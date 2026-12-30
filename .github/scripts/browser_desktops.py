@@ -514,10 +514,11 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None,
 
     if repeats > 1 or suites != "all":
         require(not release, "Release checks require repeats=1 and suites=all")
-        for item in [r for r in jobs if r["name"] == f"Browser {platform} / desktop"]:
-            require((item["run_id"], item["run_attempt"]) == (run, attempt)
-                    and item.get("conclusion") == "skipped",
-                    f"Expected desktop job to be skipped in soak mode, got {item.get('conclusion')!r}")
+        for label in ("desktop", "desktop-layout"):
+            for item in [r for r in jobs if r["name"] == f"Browser {platform} / {label}"]:
+                require((item["run_id"], item["run_attempt"]) == (run, attempt)
+                        and item.get("conclusion") == "skipped",
+                        f"Expected {label} job to be skipped in soak mode, got {item.get('conclusion')!r}")
         item = job("soak")
         start, end = seconds(item, "started_at"), seconds(item, "completed_at")
         verify = step(item, f"Verify artifact {row['id']} {row['digest']}")
@@ -571,10 +572,11 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None,
 
     require(release, "Wall clock check only runs for release or soak runs")
 
-    for item in [r for r in jobs if r["name"] == f"Browser {platform} / soak"]:
-        require((item["run_id"], item["run_attempt"]) == (run, attempt)
-                and item.get("conclusion") == "skipped",
-                f"Unexpected soak job run in default mode: {item.get('conclusion')!r}")
+    for label in ("soak", "desktop-layout"):
+        for item in [r for r in jobs if r["name"] == f"Browser {platform} / {label}"]:
+            require((item["run_id"], item["run_attempt"]) == (run, attempt)
+                    and item.get("conclusion") == "skipped",
+                    f"Unexpected {label} job run in default mode: {item.get('conclusion')!r}")
 
     item = job("desktop")
     start, end = seconds(item, "started_at"), seconds(item, "completed_at")
@@ -624,7 +626,61 @@ def check(jobs, run, attempt, platform, row, release, publish=False, trace=None,
         step(job("Wall clock"), "Check both desktops")
 
 
+def judge_desktop_split(
+    platform,
+    version,
+    repeats,
+    suites,
+    tier,
+    sync_five_scopes,
+    desktop_result,
+    desktop_layout_result,
+):
+    """Fail-closed gate for browser-desktops.yml's desktop + desktop-layout split."""
+    errors = []
+    if platform not in ("darwin-arm64", "win32-x64"):
+        errors.append(f"invalid platform={platform!r}")
+    if tier not in ("smoke", "full"):
+        errors.append(f"invalid tier={tier!r}")
+    sync_flag = sync_five_scopes if isinstance(sync_five_scopes, bool) else str(sync_five_scopes).strip().lower() == "true"
+    expect_desktop = (str(repeats) == "1" and str(suites) == "all" and not sync_flag)
+    expect_layout = (
+        expect_desktop
+        and not str(version or "").strip()
+        and platform == "win32-x64"
+        and tier == "full"
+    )
+    want_desktop = "success" if expect_desktop else "skipped"
+    want_layout = "success" if expect_layout else "skipped"
+    if desktop_result != want_desktop:
+        errors.append(f"desktop: expected {want_desktop!r}, got {desktop_result!r}")
+    if desktop_layout_result != want_layout:
+        errors.append(f"desktop-layout: expected {want_layout!r}, got {desktop_layout_result!r}")
+    return len(errors) == 0, errors
+
+
 def main(mode, *args):
+    if mode == "check-split":
+        ok, errors = judge_desktop_split(
+            platform=os.environ.get("PLATFORM", ""),
+            version=os.environ.get("ZAN_VERSION", ""),
+            repeats=os.environ.get("REPEATS", "1"),
+            suites=os.environ.get("SUITES", "all"),
+            tier=os.environ.get("BROWSER_TIER", "full"),
+            sync_five_scopes=os.environ.get("SYNC_FIVE_SCOPES", "false"),
+            desktop_result=os.environ.get("DESKTOP_RESULT", ""),
+            desktop_layout_result=os.environ.get("DESKTOP_LAYOUT_RESULT", ""),
+        )
+        if not ok:
+            for err in errors:
+                print(f"FAIL  {err}", file=sys.stderr)
+            sys.exit(1)
+        print(
+            f"ok    desktop-gate ({os.environ.get('PLATFORM', '')} tier={os.environ.get('BROWSER_TIER', '')}): "
+            f"desktop={os.environ.get('DESKTOP_RESULT', '')} desktop-layout={os.environ.get('DESKTOP_LAYOUT_RESULT', '')}",
+            flush=True,
+        )
+        return
     if mode == "verify-trace":
         (platform,) = args
         require(not os.environ.get("ZAN_VERSION"), "Trace is CI only")

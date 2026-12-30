@@ -1131,19 +1131,32 @@ class DesktopTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             calls_log = Path(tmp, "calls.log")
             stub = f'python() {{ printf "%s\\n" "$*" >> "{calls_log}"; }}\n'
-            for tier, trace in (("smoke", "12345"), ("full", "12345"), ("smoke", ""), ("fast", "12345")):
+            for platform, tier, trace, want in (
+                ("darwin-arm64", "smoke", "12345",
+                 "ui/scripts/real_browser/profiles.py --suite ci --tier smoke "
+                 "--ui ui/out/libzan_remote.dylib --trace-ui ui/out/trace/libzan_remote.dylib"),
+                ("darwin-arm64", "full", "12345",
+                 "ui/scripts/real_browser/profiles.py --suite ci --tier full "
+                 "--ui ui/out/libzan_remote.dylib --trace-ui ui/out/trace/libzan_remote.dylib"),
+                ("win32-x64", "smoke", "12345",
+                 "ui/scripts/real_browser/profiles.py --suite ci --tier smoke "
+                 "--ui ui/out/libzan_remote.dylib --trace-ui ui/out/trace/libzan_remote.dylib"),
+                ("win32-x64", "full", "12345",
+                 "ui/scripts/real_browser/profiles.py --suite ci --tier full --ci-group profiles-trace "
+                 "--ui ui/out/libzan_remote.dylib --trace-ui ui/out/trace/libzan_remote.dylib"),
+                ("win32-x64", "smoke", "", None),
+                ("win32-x64", "fast", "12345", None),
+            ):
                 calls_log.write_text("")
                 res = subprocess.run(["bash", "-e", "-c", stub + suites_script], capture_output=True, text=True,
-                    env={"PATH": "/usr/bin:/bin", "CANDIDATE_FLAG": "--ui", "CANDIDATE": "ui/out/libzan_remote.dylib",
-                         "BROWSER_TIER": tier, "TRACE_ID": trace})
-                if not trace or tier == "fast":
+                    env={"PATH": "/usr/bin:/bin", "PLATFORM": platform, "CANDIDATE_FLAG": "--ui",
+                         "CANDIDATE": "ui/out/libzan_remote.dylib", "BROWSER_TIER": tier, "TRACE_ID": trace})
+                if want is None:
                     self.assertNotEqual(res.returncode, 0)
                     self.assertEqual(calls_log.read_text(), "")
                 else:
                     self.assertEqual(res.returncode, 0, res.stderr)
-                    self.assertEqual(calls_log.read_text().strip(),
-                        f"ui/scripts/real_browser/profiles.py --suite ci --tier {tier} "
-                        "--ui ui/out/libzan_remote.dylib --trace-ui ui/out/trace/libzan_remote.dylib")
+                    self.assertEqual(calls_log.read_text().strip(), want)
 
     def test_verify_artifact_prefetch_empty_trace_args_bash32_safe(self):
         def strip_shell_comments(script):
@@ -1327,6 +1340,141 @@ class DesktopTest(unittest.TestCase):
                 res = subprocess.run(["bash", str(verify_script), "--macos-only"], capture_output=True, text=True, env=env)
                 self.assertEqual(res.returncode, 1, (res.stdout, res.stderr))
                 self.assertIn("ERROR: ZAN_NATIVE_UI_BUILD_ONLY=", res.stderr)
+
+
+    def test_win_full_split_phase_union_and_disjoint(self):
+        import importlib
+        import types
+
+        real_browser_dir = str(Path(__file__).resolve().parents[2] / "ui/scripts/real_browser")
+        if real_browser_dir not in sys.path:
+            sys.path.insert(0, real_browser_dir)
+        stub_mods = {
+            name: types.ModuleType(name)
+            for name in ("websocket", "psutil")
+            if name not in sys.modules
+        }
+        with patch.dict(sys.modules, stub_mods):
+            rb_profiles = importlib.import_module("profiles")
+
+        g_pt = set(rb_profiles.CI_PHASE_GROUPS["profiles-trace"])
+        g_sl = set(rb_profiles.CI_PHASE_GROUPS["sidebar-layout"])
+        full_set = set(rb_profiles.CI_FULL_PHASES)
+        self.assertEqual(g_pt | g_sl, full_set, "Split groups must cover 100% of full CI phases")
+        self.assertEqual(g_pt & g_sl, set(), "Split groups must be pairwise disjoint")
+
+        # Execute run_ci_suites with lightweight stubs to confirm runtime phase/case coverage parity.
+        def run_with_group(group, trace_lib):
+            called = []
+
+            def fake_profiles(browser, override, *, include_multiselect=False, include_e2e=False, smoke=False):
+                tag = "trace" if rb_profiles.TRACE.enabled else f"profiles(ms={include_multiselect},e2e={include_e2e},smoke={smoke})"
+                called.append(tag)
+                rb_profiles._EXECUTED_CASES.append(tag)
+
+            def fake_sidebar(browser, override):
+                called.append("sidebar")
+                rb_profiles._EXECUTED_CASES.append("sidebar")
+
+            def fake_layout(browser, override):
+                called.append("layout")
+                rb_profiles._EXECUTED_CASES.append("layout")
+
+            with patch.object(rb_profiles, "check_profiles", side_effect=fake_profiles), \
+                    patch.object(rb_profiles, "check_sidebar_actions", side_effect=fake_sidebar), \
+                    patch.object(rb_profiles, "layout_cases", side_effect=fake_layout), \
+                    patch.object(rb_profiles.mac_candidate, "swap_libraries", return_value="trace-ov"), \
+                    patch.object(rb_profiles.win_candidate, "swap_libraries", return_value="trace-ov"), \
+                    redirect_stdout(io.StringIO()):
+                rb_profiles.run_ci_suites("browser", "ov", trace_lib, tier="full", phase_group=group)
+            return called
+
+        all_calls = run_with_group("all", Path("trace.dll"))
+        pt_calls = run_with_group("profiles-trace", Path("trace.dll"))
+        sl_calls = run_with_group("sidebar-layout", None)
+        self.assertEqual(set(pt_calls) | set(sl_calls), set(all_calls))
+        self.assertEqual(set(pt_calls) & set(sl_calls), set())
+        self.assertEqual(len(pt_calls) + len(sl_calls), len(all_calls))
+
+        # Fail-closed guardrails on invalid group/tier/trace combinations.
+        with self.assertRaisesRegex(RuntimeError, "requires --tier full"):
+            rb_profiles.run_ci_suites("browser", "ov", Path("trace.dll"), tier="smoke", phase_group="profiles-trace")
+        with self.assertRaisesRegex(RuntimeError, "requires --trace-ui"):
+            rb_profiles.run_ci_suites("browser", "ov", None, tier="full", phase_group="profiles-trace")
+        with self.assertRaisesRegex(RuntimeError, "does not accept --trace-ui"):
+            rb_profiles.run_ci_suites("browser", "ov", Path("trace.dll"), tier="full", phase_group="sidebar-layout")
+
+        # Exercise the exact desktop-layout job script in browser-desktops.yml.
+        workflow = (Path(__file__).resolve().parents[1] / "workflows/browser-desktops.yml").read_text()
+        layout_job = workflow.split("\n  desktop-layout:\n", 1)[1].split("\n  desktop-gate:\n", 1)[0]
+        layout_script = workflow_script(layout_job, "Run browser suites (sidebar + layout)")
+        with tempfile.TemporaryDirectory() as tmp:
+            calls_log = Path(tmp, "calls.log")
+            stub = f'python() {{ printf "%s\\n" "$*" >> "{calls_log}"; }}\n'
+            res = subprocess.run(
+                ["bash", "-e", "-c", stub + layout_script],
+                capture_output=True, text=True,
+                env={"PATH": "/usr/bin:/bin", "CANDIDATE_FLAG": "--ui",
+                     "CANDIDATE": "ui/out/zan_remote.dll", "BROWSER_TIER": "full"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                calls_log.read_text().strip(),
+                "ui/scripts/real_browser/profiles.py --suite ci --tier full --ci-group sidebar-layout "
+                "--ui ui/out/zan_remote.dll",
+            )
+            calls_log.write_text("")
+            bad = subprocess.run(
+                ["bash", "-e", "-c", stub + layout_script],
+                capture_output=True, text=True,
+                env={"PATH": "/usr/bin:/bin", "CANDIDATE_FLAG": "--ui",
+                     "CANDIDATE": "ui/out/zan_remote.dll", "BROWSER_TIER": "smoke"},
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(calls_log.read_text(), "")
+
+        # Verify fail-closed desktop-gate judgement across all run modes and result matrices.
+        all_results = ("success", "failure", "cancelled", "skipped")
+        mode_expectations = (
+            ("win-ci-full", ("win32-x64", "", "1", "all", "full", False), ("success", "success")),
+            ("win-ci-smoke", ("win32-x64", "", "1", "all", "smoke", False), ("success", "skipped")),
+            ("mac-ci-full", ("darwin-arm64", "", "1", "all", "full", False), ("success", "skipped")),
+            ("mac-ci-smoke", ("darwin-arm64", "", "1", "all", "smoke", False), ("success", "skipped")),
+            ("win-release", ("win32-x64", "0.6.5", "1", "all", "full", False), ("success", "skipped")),
+            ("win-soak-repeats", ("win32-x64", "", "3", "all", "full", False), ("skipped", "skipped")),
+            ("win-soak-suites", ("win32-x64", "", "1", "profiles", "full", False), ("skipped", "skipped")),
+            ("win-sync-five-scopes", ("win32-x64", "", "1", "all", "full", True), ("skipped", "skipped")),
+        )
+        for mode_label, cfg, want_pair in mode_expectations:
+            for d_res in all_results:
+                for l_res in all_results:
+                    ok, errs = gates.judge_desktop_split(*cfg, d_res, l_res)
+                    want_ok = (d_res, l_res) == want_pair
+                    self.assertEqual(
+                        ok, want_ok,
+                        f"{mode_label} ({d_res}, {l_res}): got ok={ok} errs={errs}, want {want_ok}",
+                    )
+                    if not want_ok:
+                        self.assertTrue(errs)
+
+        # Also exercise the exact CLI entrypoint used by desktop-gate in browser-desktops.yml.
+        gate_script = Path(__file__).resolve().parent / "browser_desktops.py"
+        for env_extra, want_rc in (
+            ({"PLATFORM": "win32-x64", "ZAN_VERSION": "", "REPEATS": "1", "SUITES": "all",
+              "BROWSER_TIER": "full", "SYNC_FIVE_SCOPES": "false",
+              "DESKTOP_RESULT": "success", "DESKTOP_LAYOUT_RESULT": "success"}, 0),
+            ({"PLATFORM": "win32-x64", "ZAN_VERSION": "", "REPEATS": "1", "SUITES": "all",
+              "BROWSER_TIER": "full", "SYNC_FIVE_SCOPES": "false",
+              "DESKTOP_RESULT": "success", "DESKTOP_LAYOUT_RESULT": "skipped"}, 1),
+            ({"PLATFORM": "win32-x64", "ZAN_VERSION": "", "REPEATS": "1", "SUITES": "all",
+              "BROWSER_TIER": "smoke", "SYNC_FIVE_SCOPES": "false",
+              "DESKTOP_RESULT": "success", "DESKTOP_LAYOUT_RESULT": "skipped"}, 0),
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(gate_script), "check-split"],
+                capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", **env_extra},
+            )
+            self.assertEqual(proc.returncode, want_rc, (env_extra, proc.stdout, proc.stderr))
 
 
 if __name__ == "__main__":

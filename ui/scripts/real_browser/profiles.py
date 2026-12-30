@@ -1581,9 +1581,26 @@ def verify_trace_library(trace_lib):
             raise RuntimeError("Expected uninstrumented GPU library beside --trace-ui library")
 
 
-def run_ci_suites(browser, override, trace_lib=None, *, tier="full"):
+CI_FULL_PHASES = ("profiles", "sidebar", "layout", "trace")
+CI_PHASE_GROUPS = {
+    "all": CI_FULL_PHASES,
+    "profiles-trace": ("profiles", "trace"),
+    "sidebar-layout": ("sidebar", "layout"),
+}
+
+
+def run_ci_suites(browser, override, trace_lib=None, *, tier="full", phase_group="all"):
     if tier not in ("smoke", "full"):
         raise RuntimeError(f"Unsupported CI tier: {tier!r}")
+    if phase_group not in CI_PHASE_GROUPS:
+        raise RuntimeError(f"Unsupported CI phase group: {phase_group!r}")
+    if tier != "full" and phase_group != "all":
+        raise RuntimeError(f"--ci-group {phase_group!r} requires --tier full")
+    selected = CI_PHASE_GROUPS[phase_group]
+    if "trace" in selected and phase_group != "all" and trace_lib is None:
+        raise RuntimeError(f"--ci-group {phase_group!r} requires --trace-ui")
+    if "trace" not in selected and trace_lib is not None:
+        raise RuntimeError(f"--ci-group {phase_group!r} does not accept --trace-ui")
     t_total = time.monotonic()
     failures = []
     phases = []
@@ -1608,13 +1625,16 @@ def run_ci_suites(browser, override, trace_lib=None, *, tier="full"):
                 lambda: check_profiles(browser, override, include_multiselect=False, include_e2e=True, smoke=True),
             )
         else:
-            run_phase(
-                "Run profiles",
-                lambda: check_profiles(browser, override, include_multiselect=True, include_e2e=True),
-            )
-            run_phase("Run sidebar", lambda: check_sidebar_actions(browser, override))
-            run_phase("Run layout", lambda: layout_cases(browser, override))
-        if trace_lib is not None:
+            if "profiles" in selected:
+                run_phase(
+                    "Run profiles",
+                    lambda: check_profiles(browser, override, include_multiselect=True, include_e2e=True),
+                )
+            if "sidebar" in selected:
+                run_phase("Run sidebar", lambda: check_sidebar_actions(browser, override))
+            if "layout" in selected:
+                run_phase("Run layout", lambda: layout_cases(browser, override))
+        if "trace" in selected and trace_lib is not None:
             try:
                 t_swap = time.monotonic()
                 trace_override = (win_candidate.swap_libraries(browser, trace_lib) if sys.platform == "win32"
@@ -1632,8 +1652,9 @@ def run_ci_suites(browser, override, trace_lib=None, *, tier="full"):
                     TRACE.configure(False)
     finally:
         _EXECUTED_CASES = prev_cases
+        tag = f"[tier={tier}]" if phase_group == "all" else f"[tier={tier} group={phase_group}]"
         print(
-            f"[tier={tier}] phases={','.join(phases)} executed_cases={len(executed_cases)} "
+            f"{tag} phases={','.join(phases)} executed_cases={len(executed_cases)} "
             f"cases={','.join(executed_cases)}",
             flush=True,
         )
@@ -1642,7 +1663,7 @@ def run_ci_suites(browser, override, trace_lib=None, *, tier="full"):
         summary = "; ".join(f"{label}: {exc}" for label, exc in failures)
         raise RuntimeError(f"CI suites failed ({len(failures)} phase(s)): {summary}")
     if not executed_cases:
-        raise RuntimeError(f"CI tier={tier} executed 0 cases (phases={phases!r})")
+        raise RuntimeError(f"CI tier={tier} group={phase_group} executed 0 cases (phases={phases!r})")
 
 
 _WIN_REMOTE_DLLS = ("zan_remote.dll", "zan_invar_gpu.dll")
@@ -1687,6 +1708,8 @@ def main():
                         help="Run a single suite (or ci for all CI suites on one staged browser).")
     parser.add_argument("--tier", choices=("smoke", "full"), default="full",
                         help="CI suite tier (smoke or full; only valid with --suite ci).")
+    parser.add_argument("--ci-group", choices=tuple(CI_PHASE_GROUPS), default="all",
+                        help="Full-tier CI phase subset (all, profiles-trace, or sidebar-layout; only valid with --suite ci --tier full).")
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--ui", type=Path)
     parser.add_argument("--trace-ui", type=Path,
@@ -1712,6 +1735,12 @@ def main():
     if args.suite == "ci":
         if TRACE.enabled or not lib:
             raise RuntimeError("--suite ci requires --ui without ZAN_REQUIRE_ACTION_TRACE")
+        if args.ci_group != "all" and args.tier != "full":
+            raise RuntimeError(f"--ci-group {args.ci_group!r} requires --tier full")
+        if args.ci_group == "profiles-trace" and trace_lib is None:
+            raise RuntimeError("--ci-group profiles-trace requires --trace-ui")
+        if args.ci_group == "sidebar-layout" and trace_lib is not None:
+            raise RuntimeError("--ci-group sidebar-layout does not accept --trace-ui")
         if trace_lib is not None:
             verify_trace_library(trace_lib)
     else:
@@ -1719,6 +1748,8 @@ def main():
             raise RuntimeError("--trace-ui requires --suite ci")
         if args.tier != "full":
             raise RuntimeError("--tier smoke requires --suite ci")
+        if args.ci_group != "all":
+            raise RuntimeError("--ci-group requires --suite ci")
     packaged_lib = (mac_candidate.packaged(exe) if sys.platform == "darwin" and not lib
                     else win_candidate.packaged(exe, args.manifest) if sys.platform == "win32" and not lib
                     else None)
@@ -1746,7 +1777,7 @@ def main():
         ):
             verify_win_remote_dlls(browser)
         if args.suite == "ci":
-            run_ci_suites(browser, override, trace_lib, tier=args.tier)
+            run_ci_suites(browser, override, trace_lib, tier=args.tier, phase_group=args.ci_group)
         elif args.suite == "extended_smoke":
             import extended_smoke
             extended_smoke.run(
