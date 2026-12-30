@@ -155,7 +155,7 @@ describe("verify-extended-smoke-gate", () => {
     assert.equal(ghCalled, false);
   });
 
-  it("passes when engineVersion changed and full CI run (CI or CI (Native UI & Updater)) succeeded with all 5 required jobs green and 0 non-success/skipped jobs", async () => {
+  it("passes when engineVersion changed and full CI run (CI or CI (Native UI & Updater)) succeeded with all 6 required jobs green and 0 non-success/skipped jobs", async () => {
     for (const workflowName of ["CI", "CI (Native UI & Updater)"]) {
       const res = await verifyExtendedSmokeGate(
         {
@@ -171,7 +171,7 @@ describe("verify-extended-smoke-gate", () => {
       assert.equal(res.skipped, false);
       assert.equal(res.workflowName, workflowName);
       assert.equal(res.headSha, HEAD_SHA);
-      assert.equal(res.totalJobs, 6);
+      assert.equal(res.totalJobs, REQUIRED_EXTENDED_SMOKE_JOBS.length + 1);
     }
 
     const logs = [];
@@ -229,6 +229,61 @@ describe("verify-extended-smoke-gate", () => {
         ),
       /Browser win32-x64 \/ extended_smoke.*conclusion=skipped/,
     );
+  });
+
+  it("rejects win32-x64 / desktop-layout when missing, skipped, failed, or cancelled", async () => {
+    const runData = {
+      id: 888002,
+      name: "CI (Native UI & Updater)",
+      path: ALLOWED_CI_WORKFLOW_PATH,
+      head_sha: HEAD_SHA,
+      head_repository: { full_name: "AFK-surf/zan" },
+      status: "completed",
+      conclusion: "success",
+      run_attempt: 1,
+    };
+    const missingJobs = makeAllGreenJobs().filter((j) => j.name !== "Browser win32-x64 / desktop-layout");
+    const missingEval = evaluateExtendedSmokeRun({ runData, jobs: missingJobs, expectedHeadSha: HEAD_SHA });
+    assert.equal(missingEval.ok, false);
+    assert.ok(missingEval.errors.some((e) => /Browser win32-x64 \/ desktop-layout.*missing/.test(e)));
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            extendedSmokeRunId: "888002",
+            expectedHeadSha: HEAD_SHA,
+          },
+          { run: makeGhRunner({ runId: "888002", jobs: missingJobs }) },
+        ),
+      /Browser win32-x64 \/ desktop-layout.*missing/,
+    );
+
+    for (const badConclusion of ["skipped", "failure", "cancelled"]) {
+      const badJobs = makeAllGreenJobs().map((j) =>
+        j.name === "Browser win32-x64 / desktop-layout" ? { ...j, conclusion: badConclusion } : j,
+      );
+      const ev = evaluateExtendedSmokeRun({ runData, jobs: badJobs, expectedHeadSha: HEAD_SHA });
+      assert.equal(ev.ok, false, `expected desktop-layout=${badConclusion} to fail`);
+      assert.ok(
+        ev.errors.some((e) => new RegExp(`Browser win32-x64 / desktop-layout.*conclusion=${badConclusion}`).test(e)),
+        `expected error mentioning desktop-layout conclusion=${badConclusion}, got ${JSON.stringify(ev.errors)}`,
+      );
+      await assert.rejects(
+        () =>
+          verifyExtendedSmokeGate(
+            {
+              liveEngineVersion: LIVE_ENGINE,
+              candidateEngineVersion: NEXT_ENGINE,
+              extendedSmokeRunId: "888002",
+              expectedHeadSha: HEAD_SHA,
+            },
+            { run: makeGhRunner({ runId: "888002", jobs: badJobs }) },
+          ),
+        new RegExp(`Browser win32-x64 / desktop-layout.*conclusion=${badConclusion}`),
+      );
+    }
   });
 
   it("rejects counterexample 3: headSha mismatch", async () => {

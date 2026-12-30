@@ -2,9 +2,9 @@
  * Pre-publish gate enforcing that any host-cut release (where candidate
  * `engineVersion` differs from live `https://zan.bz/r/latest.json`) is backed
  * by a full `CI` / `CI (Native UI & Updater)` run on the exact 40-char head SHA
- * that completed with `conclusion === "success"`, all four desktop/extended_smoke
- * browser jobs plus `Integration Required` succeeded, and 0 jobs ended outside
- * `success` / `skipped`.
+ * that completed with `conclusion === "success"`, all five desktop/extended_smoke
+ * browser jobs (including Windows `desktop-layout`) plus `Integration Required`
+ * succeeded, and 0 jobs ended outside `success` / `skipped`.
  */
 import { execFileSync } from "node:child_process";
 import path from "node:path";
@@ -17,6 +17,7 @@ export const REQUIRED_EXTENDED_SMOKE_JOBS = [
   "Browser darwin-arm64 / desktop",
   "Browser darwin-arm64 / extended_smoke",
   "Browser win32-x64 / desktop",
+  "Browser win32-x64 / desktop-layout",
   "Browser win32-x64 / extended_smoke",
   "Integration Required",
 ];
@@ -315,7 +316,7 @@ export async function verifyExtendedSmokeGate(opts = {}, deps = {}) {
     headSha: evaluation.headSha,
     totalJobs: evaluation.totalJobs,
     requiredJobs: evaluation.requiredJobs,
-    reason: `engineVersion changed (${liveEngineVersion} -> ${candidateEngineVersion}); verified CI run ${runId} (${evaluation.workflowName}) completed/success (${evaluation.totalJobs} jobs, all 5 required jobs green, 0 non-success/skipped)`,
+    reason: `engineVersion changed (${liveEngineVersion} -> ${candidateEngineVersion}); verified CI run ${runId} (${evaluation.workflowName}) completed/success (${evaluation.totalJobs} jobs, all ${REQUIRED_EXTENDED_SMOKE_JOBS.length} required jobs green, 0 non-success/skipped)`,
   };
 }
 
