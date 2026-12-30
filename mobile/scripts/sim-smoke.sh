@@ -296,6 +296,7 @@ validate_out_dir() {
 # Using exec inside a subshell ensures backgrounded server PID is Python directly (no orphan).
 run_py_engine_exec() {
   exec python3 - "$@" <<'PY'
+import hashlib
 import http.server
 import json
 import math
@@ -303,6 +304,7 @@ import os
 import re
 import socketserver
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -4501,6 +4503,45 @@ def run_ime_and_ab_self_tests():
     assert [s["order"] for s in spec["schedule"][:4]] == ["forward", "reverse", "forward", "reverse"]
     print("[self-test] PASS ab-summary (coldstart-ab-spec): alternating 5x5 schedule verified")
 
+    # Vision OCR transient e5rtError handling: recover from transient init failure, propagate persistent error, never recover OCR_LOAD_FAIL.
+    e5rt_err = (
+        'Swift/ErrorType.swift:254: Fatal error: Error raised at top level: '
+        'TextRecognition.CRImageReaderError.e5rtError('
+        '"e5rt_execution_stream_operation_create_precompiled_compute_operation_with_options call failed", 13)'
+    )
+    ok_payload = '[{"text":"Find in Page","x":0.1,"y":0.5,"w":0.3,"h":0.05}]'
+    flaky_failed = [False]
+    def _flaky_once(_timeout):
+        if not flaky_failed[0]:
+            flaky_failed[0] = True
+            return 1, "", e5rt_err
+        return 0, ok_payload, ""
+    out1 = _run_vision_ocr_with_retry(_flaky_once, deadline=time.monotonic() + 30.0, retry_delay_s=0.0)
+    assert "Find in Page" in out1, out1
+
+    def _always_e5rt(_timeout):
+        return 1, "", e5rt_err
+    failed_e5rt = False
+    try:
+        _run_vision_ocr_with_retry(_always_e5rt, deadline=time.monotonic() + 30.0, retry_delay_s=0.0)
+    except RuntimeError as exc:
+        failed_e5rt = "e5rtError" in str(exc)
+    assert failed_e5rt, "persistent e5rtError must fail with original error"
+
+    load_failed = [False]
+    def _load_fail_then_ok(_timeout):
+        if not load_failed[0]:
+            load_failed[0] = True
+            return 2, "", "OCR_LOAD_FAIL\n"
+        return 0, ok_payload, ""
+    failed_load = False
+    try:
+        _run_vision_ocr_with_retry(_load_fail_then_ok, deadline=time.monotonic() + 30.0, retry_delay_s=0.0)
+    except RuntimeError as exc:
+        failed_load = "OCR_LOAD_FAIL" in str(exc)
+    assert failed_load, "OCR_LOAD_FAIL must fail immediately without succeeding on retry"
+    print("[self-test] PASS vision-ocr-retry: transient e5rtError recovery/exhaustion and immediate OCR_LOAD_FAIL failure verified")
+
 
 def _extract_settings_obj(state_path):
     if not os.path.isfile(state_path) or os.path.getsize(state_path) == 0:
@@ -4521,18 +4562,119 @@ def _extract_settings_obj(state_path):
     return None, None
 
 
+_VISION_OCR_TOTAL_BUDGET_S = 85.0
+_VISION_OCR_COMPILE_CAP_S = 40.0
+_VISION_OCR_ATTEMPT_CAP_S = 40.0
+_VISION_OCR_MAX_ATTEMPTS = 3
+_VISION_OCR_RETRY_DELAY_S = 0.5
+
+
+def _is_vision_ocr_transient_error(stderr):
+    """Return True only for macOS Vision cold-init E5RT/CRImageReader transient errors."""
+    if not stderr or "OCR_LOAD_FAIL" in stderr:
+        return False
+    return any(
+        tok in stderr
+        for tok in ("e5rtError", "CRImageReaderError", "create_precompiled_compute_operation")
+    )
+
+
+def _run_vision_ocr_with_retry(
+    run_once,
+    deadline,
+    per_attempt_cap_s=_VISION_OCR_ATTEMPT_CAP_S,
+    max_attempts=_VISION_OCR_MAX_ATTEMPTS,
+    retry_delay_s=_VISION_OCR_RETRY_DELAY_S,
+    clock=time.monotonic,
+    sleep_fn=time.sleep,
+):
+    """Execute Vision OCR with bounded retries on transient E5RT init errors under a single wall-clock deadline."""
+    last_err = ""
+    for attempt in range(1, max_attempts + 1):
+        remaining = deadline - clock()
+        if remaining <= 0.5:
+            raise RuntimeError(last_err or "Vision OCR total time budget exhausted")
+        attempt_timeout = min(per_attempt_cap_s, remaining)
+        rc, stdout, stderr = run_once(attempt_timeout)
+        if rc == 0:
+            return stdout
+        last_err = (stderr or "").strip() or f"exit code {rc}"
+        if attempt < max_attempts and _is_vision_ocr_transient_error(stderr):
+            remaining_after = deadline - clock()
+            if remaining_after > retry_delay_s + 0.5:
+                if retry_delay_s > 0:
+                    sleep_fn(retry_delay_s)
+                continue
+        raise RuntimeError(last_err)
+    raise RuntimeError(last_err or "Vision OCR failed")
+
+
+def _vision_ocr_binary(swift_ocr, compile_timeout_s=_VISION_OCR_COMPILE_CAP_S):
+    """Compile and cache the macOS Vision OCR helper once per source hash to avoid per-call Swift JIT overhead."""
+    digest = hashlib.sha256(swift_ocr.encode("utf-8")).hexdigest()[:16]
+    uid = os.getuid()
+    cache_dir = os.path.join(tempfile.gettempdir(), f"zan-sim-smoke-ocr-{uid}")
+    bin_path = os.path.join(cache_dir, f"vision-ocr-{digest}")
+    swift_path = None
+    tmp_bin = None
+    try:
+        try:
+            st = os.lstat(cache_dir)
+        except FileNotFoundError:
+            os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+            st = os.lstat(cache_dir)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            return None
+        try:
+            bst = os.lstat(bin_path)
+            if (
+                stat.S_ISREG(bst.st_mode)
+                and bst.st_uid == uid
+                and (stat.S_IMODE(bst.st_mode) & 0o022) == 0
+                and os.access(bin_path, os.X_OK)
+            ):
+                return bin_path
+            return None
+        except FileNotFoundError:
+            pass
+        tmp_bin = f"{bin_path}.tmp.{os.getpid()}"
+        with tempfile.NamedTemporaryFile("w", suffix=".swift", dir=cache_dir, delete=False) as tf:
+            tf.write(swift_ocr)
+            swift_path = tf.name
+        timeout_s = max(1.0, min(_VISION_OCR_COMPILE_CAP_S, float(compile_timeout_s)))
+        proc = subprocess.run(["swiftc", "-O", swift_path, "-o", tmp_bin], text=True, capture_output=True, timeout=timeout_s)
+        if proc.returncode != 0 or not os.path.isfile(tmp_bin):
+            return None
+        os.chmod(tmp_bin, 0o700)
+        os.replace(tmp_bin, bin_path)
+        tmp_bin = None
+        return bin_path
+    except Exception:
+        return None
+    finally:
+        for p in (swift_path, tmp_bin):
+            if p:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+
 def _vision_ocr_rows(png_path):
     """Run macOS Vision OCR on png_path and return top-to-bottom horizontal rows with normalized bounds."""
     if sys.platform != "darwin":
         raise RuntimeError(f"Vision OCR unavailable on non-darwin platform ({sys.platform})")
+    # .accurate fixes .fast misreads on tactile sheets (e.g. "Find in Page" -> "ind in Page"),
+    # and usesCPUOnly = true avoids 14-60s+ Metal/ANE device-probe hangs on locked/headless macOS hosts.
     swift_ocr = (
         "import Foundation\nimport Vision\nimport ImageIO\n"
         "let url = URL(fileURLWithPath: CommandLine.arguments[1])\n"
         "guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),\n"
         "      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { fputs(\"OCR_LOAD_FAIL\\n\", stderr); exit(2) }\n"
         "let req = VNRecognizeTextRequest()\n"
-        "req.recognitionLevel = .fast\n"
+        "req.recognitionLevel = .accurate\n"
         "req.usesLanguageCorrection = false\n"
+        "req.usesCPUOnly = true\n"
         "let handler = VNImageRequestHandler(cgImage: cg, options: [:])\n"
         "try handler.perform([req])\n"
         "var out: [[String: Any]] = []\n"
@@ -4545,20 +4687,32 @@ def _vision_ocr_rows(png_path):
         "let data = try JSONSerialization.data(withJSONObject: out, options: [])\n"
         "if let s = String(data: data, encoding: .utf8) { print(s) }\n"
     )
-    with tempfile.NamedTemporaryFile("w", suffix=".swift", delete=False) as tf:
-        tf.write(swift_ocr)
-        swift_path = tf.name
-    try:
-        proc = subprocess.run(["swift", swift_path, png_path], text=True, capture_output=True, timeout=60)
-    finally:
+    deadline = time.monotonic() + _VISION_OCR_TOTAL_BUDGET_S
+    compile_budget = min(_VISION_OCR_COMPILE_CAP_S, max(0.0, deadline - time.monotonic() - 10.0))
+    bin_path = _vision_ocr_binary(swift_ocr, compile_timeout_s=compile_budget) if compile_budget >= 5.0 else None
+
+    def _run_once(attempt_timeout):
+        if bin_path is not None:
+            proc = subprocess.run([bin_path, png_path], text=True, capture_output=True, timeout=attempt_timeout)
+            return proc.returncode, proc.stdout, proc.stderr
+        with tempfile.NamedTemporaryFile("w", suffix=".swift", delete=False) as tf:
+            tf.write(swift_ocr)
+            swift_path = tf.name
         try:
-            os.unlink(swift_path)
-        except OSError:
-            pass
-    if proc.returncode != 0:
-        raise RuntimeError(f"Vision OCR failed on {png_path}: {proc.stderr.strip()}")
+            proc = subprocess.run(["swift", swift_path, png_path], text=True, capture_output=True, timeout=attempt_timeout)
+            return proc.returncode, proc.stdout, proc.stderr
+        finally:
+            try:
+                os.unlink(swift_path)
+            except OSError:
+                pass
+
     try:
-        obs_list = json.loads(proc.stdout.strip() or "[]")
+        raw_stdout = _run_vision_ocr_with_retry(_run_once, deadline)
+    except Exception as exc:
+        raise RuntimeError(f"Vision OCR failed on {png_path}: {exc}")
+    try:
+        obs_list = json.loads(raw_stdout.strip() or "[]")
     except Exception as exc:
         raise RuntimeError(f"Vision OCR returned invalid JSON on {png_path}: {exc}")
     valid_obs = []
@@ -8622,7 +8776,7 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
             cmd = [sys.executable, "-c", "import sys; sys.platform='linux'; exec(open(sys.argv[1]).read())", str(eng), *map(str, args)]
         else:
             cmd = [sys.executable, str(eng), *map(str, args)]
-        p = subprocess.run(cmd, text=True, capture_output=True, timeout=90)
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=120)
         if p.returncode != expected_rc:
             raise AssertionError(f"{label}: expected rc={expected_rc}, got {p.returncode}: {(p.stdout + p.stderr).strip()}")
 
@@ -9081,6 +9235,16 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
         run_eng(1, "tactile-ocr-assert-missing-fail", "ocr-assert", root / "spaces_restored.png", "--must", r"find\s+in\s+page")
         run_eng(2, "tactile-ocr-assert-forbid-precedence-rc2", "ocr-assert", root / "spaces_restored.png", "--must", r"find\s+in\s+page", "--forbid", r"\bwork\b")
         run_eng(3, "tactile-ocr-assert-missing-file-rc3", "ocr-assert", root / "does_not_exist.png", "--must", r"\bwork\b")
+        # Cache dir occupied by regular file -> must fall back cleanly to swift interpreter without FileExistsError
+        blocked_tmp = root / "blocked_ocr_tmp"
+        blocked_tmp.mkdir()
+        (blocked_tmp / f"zan-sim-smoke-ocr-{os.getuid()}").write_text("occupied", encoding="utf-8")
+        blocked_env = dict(os.environ, TMPDIR=str(blocked_tmp))
+        p_fb = subprocess.run(
+            [sys.executable, str(eng), "ocr-assert", str(root / "spaces_restored.png"), "--must", r"\bwork\b"],
+            text=True, capture_output=True, env=blocked_env, timeout=120,
+        )
+        assert p_fb.returncode == 0, f"tactile-ocr-assert-cache-file-collision-fallback: expected rc=0, got {p_fb.returncode}: {(p_fb.stdout + p_fb.stderr).strip()}"
         run_eng(0, "tactile-diff-region-changed-pass", "diff-region", root / "relaunch_white.png", root / "relaunch_green.png", "0.20", "0.80", "0.02")
         run_eng(1, "tactile-diff-region-identical-fail", "diff-region", root / "relaunch_white.png", root / "relaunch_white.png", "0.20", "0.80", "0.02")
         # RGBA alpha-compositing: transparent black (0,0,0,0) over white == white -> 0% diff (must FAIL)
