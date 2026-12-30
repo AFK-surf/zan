@@ -321,19 +321,23 @@ fn MobileAppState::forget_incog_partition(self : MobileAppState, id : String) ->
 fn MobileAppState::close_slot(self : MobileAppState, id : String, drop_incognito~ : Bool = false) -> Unit {
   if self.find_tab_id.v == Some(id) { self.close_find() }
   let mut was_persistent = false
+  let closed : Array[BrowserSlot] = []
   let kept : Array[BrowserSlot] = []
   for s in self.slots {
     if s.tab_id == id {
       if s.persistent { was_persistent = true }
-      (s.stop)()
-      s.view.close()
+      closed.push(s)
     } else {
       kept.push(s)
     }
   }
-  if was_persistent && !drop_incognito { self.tab_snapshots.invalidate(id) }
   self.slots.clear()
   for s in kept { self.slots.push(s) }
+  for s in closed {
+    (s.stop)()
+    s.view.close()
+  }
+  if was_persistent && !drop_incognito { self.tab_snapshots.invalidate(id) }
   self.bump_slot()
   self.set_tab_error(id, "")
   if drop_incognito {
@@ -672,19 +676,18 @@ pub fn MobileAppState::visible_reading_tab_id(self : MobileAppState) -> Option[S
 
 ///| Closes orphaned browser slots and drops cached snapshots for any tab no longer present in `manager`.
 pub fn MobileAppState::reconcile_removed_tabs(self : MobileAppState) -> Unit {
-  let live_normal : Array[String] = []
-  let live_all : Array[String] = []
-  for t in self.manager.v.tabs {
-    live_normal.push(t.id)
-    live_all.push(t.id)
-  }
-  for t in self.manager.v.incognito_tabs { live_all.push(t.id) }
+  let live_normal : Map[String, Bool] = Map::new()
+  let live_incog : Map[String, Bool] = Map::new()
+  for t in self.manager.v.tabs { live_normal.set(t.id, true) }
+  for t in self.manager.v.incognito_tabs { live_incog.set(t.id, true) }
   let orphan_slots : Array[(String, Bool)] = []
   for s in self.slots {
-    if !live_all.contains(s.tab_id) { orphan_slots.push((s.tab_id, !s.persistent)) }
+    if !live_normal.contains(s.tab_id) && !live_incog.contains(s.tab_id) {
+      orphan_slots.push((s.tab_id, !s.persistent))
+    }
   }
   for entry in orphan_slots { self.close_slot(entry.0, drop_incognito=entry.1) }
-  self.tab_snapshots.prune_to(live_normal)
+  self.tab_snapshots.prune_to_map(live_normal)
 }
 
 ///| Reactive per-tab snapshot key lookup for tab card previews.

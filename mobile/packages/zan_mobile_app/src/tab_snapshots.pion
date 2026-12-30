@@ -224,9 +224,18 @@ pub fn TabSnapshotCache::drop_tab(self : TabSnapshotCache, tab_id : String) -> U
 
 ///| Drops any cached, in-flight, or signal state for tabs not present in `live_ids`.
 pub fn TabSnapshotCache::prune_to(self : TabSnapshotCache, live_ids : Array[String]) -> Unit {
+  let live_map : Map[String, Bool] = Map::new()
+  for id in live_ids { live_map.set(id, true) }
+  self.prune_to_map(live_map)
+}
+
+///| O(N) map-backed variant of `prune_to` for callers that already hold a live-tab lookup map.
+pub fn TabSnapshotCache::prune_to_map(self : TabSnapshotCache, live_ids : Map[String, Bool]) -> Unit {
+  let stale_cache : Array[String] = []
   for id in self.cache.keys() {
-    if !live_ids.contains(id) { self.drop_tab(id) }
+    if !live_ids.contains(id) { stale_cache.push(id) }
   }
+  for id in stale_cache { self.drop_tab(id) }
   let stale_flight : Array[String] = []
   for id in self.in_flight.keys() {
     if !live_ids.contains(id) { stale_flight.push(id) }
