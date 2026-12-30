@@ -13,6 +13,14 @@ import "zan_sync_core"
 let INSTALL_STATE_FILE : String = "install_state.json"
 let INSTALL_LOCK_FILE : String = "install.lock"
 let INSTALL_LOCK_DEFAULT_TIMEOUT_MS : Int64 = 15000L
+pub let MANAGED_BUCKET_PENDING_REBIND : String = "*"
+
+pub fn next_managed_bucket_on_account_reset(prev : Option[String]) -> Option[String] {
+  match prev {
+    Some(b) if b.length() > 0 => Some(MANAGED_BUCKET_PENDING_REBIND)
+    _ => None
+  }
+}
 
 pub fn is_install_mode(cfg : SyncCliConfig) -> Bool { cfg.install_dir.length() > 0 }
 pub fn install_sync_dir(cfg : SyncCliConfig) -> String { if cfg.install_dir.length() == 0 { "" } else { path_join(cfg.install_dir, "sync") } }
@@ -99,10 +107,49 @@ pub struct InstallStateDoc {
   pub profile_dirs : Array[String]
   pub migrated_legacy_slots : Array[String]
   pub paused_foreign_dirs : Array[String]
+  pub primary_profile_id : Option[String]
+  pub bound_data_dir : Option[String]
+  pub buckets_enabled : Bool
+  pub dir_bindings : Map[String, String]
+  pub dir_bucket_prefixes : Map[String, String]
 }
 
 pub fn empty_install_state_doc(device_id : String) -> InstallStateDoc {
-  InstallStateDoc::{ schema_version: 1, device_id, account_email: None, auth_generation: 0L, migrated: false, signed_out: false, pending_auth: None, profile_dirs: [], migrated_legacy_slots: [], paused_foreign_dirs: [] }
+  InstallStateDoc::{
+    schema_version: 1, device_id, account_email: None, auth_generation: 0L,
+    migrated: false, signed_out: false, pending_auth: None,
+    profile_dirs: [], migrated_legacy_slots: [], paused_foreign_dirs: [],
+    primary_profile_id: None, bound_data_dir: None, buckets_enabled: false, dir_bindings: Map::new(), dir_bucket_prefixes: Map::new(),
+  }
+}
+
+fn parse_str_map_opt(f : Array[json::JsonField], key : String) -> Result[Map[String, String], String] {
+  let out : Map[String, String] = Map::new()
+  match zan_sync_core::j_get_unique(f, key, "install_state.json")? {
+    None | Some(json::JsonValue::JNull) => Ok(out)
+    Some(json::JsonValue::JObj(entries)) => {
+      for e in entries {
+        if out.get(e.key).is_some() { return Err("install_state.json duplicate key in '" + key + "': " + e.key) }
+        match e.value {
+          json::JsonValue::JStr(s) => out.set(e.key, s)
+          _ => return Err("install_state.json '" + key + "." + e.key + "' must be a string")
+        }
+      }
+      Ok(out)
+    }
+    Some(_) => Err("install_state.json '" + key + "' must be an object")
+  }
+}
+
+fn push_str_map(f : Array[json::JsonField], key : String, m : Map[String, String]) -> Unit {
+  let ks : Array[String] = []
+  for k in m.keys() { ks.push(k) }
+  zan_sync_core::sort_strings(ks)
+  let mf : Array[json::JsonField] = []
+  for k in ks {
+    if m.get(k) is Some(v) { mf.push(json::JsonField::{ key: k, value: json::JsonValue::JStr(v) }) }
+  }
+  f.push(json::JsonField::{ key, value: json::JsonValue::JObj(mf) })
 }
 
 fn parse_str_arr(f : Array[json::JsonField], key : String) -> Result[Array[String], String] {
@@ -134,6 +181,13 @@ fn parse_pending_auth_opt(f : Array[json::JsonField]) -> Result[Option[PendingAu
 
 pub fn parse_install_state_doc(raw : String) -> Result[InstallStateDoc, String] {
   let f = zan_sync_core::parse_obj(raw, "install_state.json")?
+  let primary_profile_id = match zan_sync_core::opt_null_str(f, "primary_profile_id", "install_state.json")? {
+    Some(p) if p.length() > 0 => Some(zan_sync_core::validate_profile_id(p)?)
+    _ => None
+  }
+  let dir_bindings = parse_str_map_opt(f, "dir_bindings")?
+  let buckets_enabled = zan_sync_core::opt_bool(f, "buckets_enabled", "install_state.json")?.unwrap_or(false) ||
+  dir_bindings.length() > 0 || primary_profile_id.is_some()
   Ok(InstallStateDoc::{
     schema_version: zan_sync_core::opt_i64(f, "schema_version", "install_state.json")?.unwrap_or(1L).to_int(),
     device_id: zan_sync_core::opt_str(f, "device_id", "install_state.json")?.unwrap_or(""),
@@ -145,6 +199,14 @@ pub fn parse_install_state_doc(raw : String) -> Result[InstallStateDoc, String] 
     profile_dirs: parse_str_arr(f, "profile_dirs")?,
     migrated_legacy_slots: parse_str_arr(f, "migrated_legacy_slots")?,
     paused_foreign_dirs: parse_str_arr(f, "paused_foreign_dirs")?,
+    primary_profile_id,
+    bound_data_dir: match zan_sync_core::opt_null_str(f, "data_dir", "install_state.json")? {
+      Some(d) if d.length() > 0 => Some(normalize_data_dir_key(d))
+      _ => None
+    },
+    buckets_enabled,
+    dir_bindings,
+    dir_bucket_prefixes: parse_str_map_opt(f, "dir_bucket_prefixes")?,
   })
 }
 
@@ -175,6 +237,17 @@ pub fn install_state_doc_to_json(d : InstallStateDoc) -> json::JsonValue {
   push_str_arr(f, "profile_dirs", d.profile_dirs)
   push_str_arr(f, "migrated_legacy_slots", d.migrated_legacy_slots)
   push_str_arr(f, "paused_foreign_dirs", d.paused_foreign_dirs)
+  if d.primary_profile_id is Some(p) && p.length() > 0 {
+    f.push(json::JsonField::{ key: "primary_profile_id", value: json::JsonValue::JStr(p) })
+  }
+  if d.bound_data_dir is Some(dd) && dd.length() > 0 {
+    f.push(json::JsonField::{ key: "data_dir", value: json::JsonValue::JStr(dd) })
+  }
+  if d.buckets_enabled {
+    f.push(json::JsonField::{ key: "buckets_enabled", value: json::JsonValue::JBool(true) })
+  }
+  push_str_map(f, "dir_bindings", d.dir_bindings)
+  push_str_map(f, "dir_bucket_prefixes", d.dir_bucket_prefixes)
   json::JsonValue::JObj(f)
 }
 
@@ -220,6 +293,23 @@ pub fn has_local_profile_data(w : World, cfg : SyncCliConfig, st : zan_sync_core
   Ok(zan_sync_core::has_sync_state(st) || stat_file_exists(w, sync_path(cfg, "inbox.json"))? || stat_file_exists(w, sync_path(cfg, "outbox.json"))?)
 }
 
+fn outbox_explicitly_matches_email(w : World, cfg : SyncCliConfig, target_email : Option[String]) -> Bool {
+  let te = match target_email {
+    Some(e) if e.length() > 0 => e
+    _ => return false
+  }
+  match read_optional_text(w, sync_path(cfg, "outbox.json")) {
+    Ok(Some(raw)) => match zan_sync_core::parse_outbox_doc(raw) {
+      Ok(ob) => match ob.account_email {
+        Some(oe) if oe.length() > 0 => emails_equal_ci(oe, te)
+        _ => false
+      }
+      Err(_) => false
+    }
+    _ => false
+  }
+}
+
 ///| Single shared isolation predicate for installation mode:
 ///| true if profile is paused, bound to a different email, or has unowned local data (no email).
 pub fn profile_needs_isolation(
@@ -231,7 +321,12 @@ pub fn profile_needs_isolation(
     (Some(se), Some(te)) if !emails_equal_ci(se, te) => return Ok(true)
     _ => ()
   }
-  if st.account_email.is_none() && has_local_profile_data(w, cfg, st)? { return Ok(true) }
+  if st.account_email.is_none() && has_local_profile_data(w, cfg, st)? {
+    let brand_new_owned_outbox = !stat_file_exists(w, sync_path(cfg, "state.json"))? &&
+    !stat_file_exists(w, sync_path(cfg, "inbox.json"))? &&
+    outbox_explicitly_matches_email(w, cfg, target_email)
+    if !brand_new_owned_outbox { return Ok(true) }
+  }
   Ok(false)
 }
 
@@ -410,7 +505,11 @@ pub fn commit_pending_auth_locked(
     let needs_iso = profile_needs_isolation(w, p_cfg, p_st, ist, Some(pa.target_email))?
     if is_confirmed {
       if needs_iso { isolate_previous_account_files(w, p_cfg, p_st.account_email, p_st.device_id)? }
-      save_state_file(w, p_cfg, zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc(pa.target_device_id), account_email: Some(pa.target_email) })?
+      save_state_file(w, p_cfg, zan_sync_core::SyncStateDoc::{
+        ..zan_sync_core::empty_sync_state_doc(pa.target_device_id),
+        account_email: Some(pa.target_email),
+        managed_bucket_id: next_managed_bucket_on_account_reset(p_st.managed_bucket_id),
+      })?
       paused = remove_str(paused, nm)
     } else if needs_iso {
       paused = add_unique_str(paused, nm)
@@ -421,6 +520,9 @@ pub fn commit_pending_auth_locked(
       ..ist, device_id: pa.target_device_id, account_email: Some(pa.target_email),
       auth_generation: ist.auth_generation + 1L, migrated: true, signed_out: false,
       pending_auth: None, paused_foreign_dirs: paused,
+      primary_profile_id: None, bound_data_dir: ist.bound_data_dir,
+      buckets_enabled: ist.buckets_enabled || ist.dir_bindings.length() > 0 || ist.primary_profile_id.is_some(),
+      dir_bindings: Map::new(), dir_bucket_prefixes: Map::new(),
     },
     sync_profile_dir(cfg),
   )
@@ -510,4 +612,249 @@ pub fn write_signed_out_all_profiles(w : World, cfg : SyncCliConfig, device_id :
     let e2 = atomic_write_text(w, path_join(pdir, "status.json"), st_json)
     match (e1, e2) { (Err(e), _) | (_, Err(e)) => Err(e), _ => Ok(()) }
   })
+}
+
+pub struct ResolvedBucketBinding {
+  pub logical_bucket : String
+  pub bucket_prefix : String
+  pub primary_profile_id : Option[String]
+  pub next_ist : InstallStateDoc
+}
+
+pub fn resolve_data_dir_key_readonly(w : World, raw_dir : String) -> String {
+  let norm = normalize_data_dir_key(raw_dir)
+  if norm.length() == 0 { return "" }
+  match fs::canonicalize(w, norm) {
+    Ok(c) => normalize_data_dir_key(c)
+    Err(_) => {
+      let mut cur = norm
+      let tail : Array[String] = []
+      while cur.length() > 0 {
+        let p = path_parent(cur)
+        if p == cur || p.length() == 0 { break }
+        let seg = cur.slice(p.length(), cur.length())
+        let clean_seg = if seg.starts_with("/") || seg.starts_with("\\") { seg.slice(1, seg.length()) } else { seg }
+        if clean_seg.length() > 0 { tail.push(clean_seg) }
+        cur = p
+        if fs::canonicalize(w, cur) is Ok(c) {
+          let mut out = normalize_data_dir_key(c)
+          let mut i = tail.length() - 1
+          while i >= 0 { out = path_join(out, tail[i]); i = i - 1 }
+          return normalize_data_dir_key(out)
+        }
+      }
+      norm
+    }
+  }
+}
+
+pub fn check_install_data_dir_match(w : World, ist : InstallStateDoc, cfg : SyncCliConfig) -> Result[String, String] {
+  let cur_dd = resolve_data_dir_key_readonly(w, cfg.data_dir)
+  match ist.bound_data_dir {
+    Some(prev_dd) if prev_dd.length() > 0 && cur_dd.length() > 0 && prev_dd != cur_dd => {
+      Err("bucket binding conflict: --install-dir is already bound to a different --data-dir")
+    }
+    _ => Ok(cur_dd)
+  }
+}
+
+pub fn check_omitted_bucket_allowed(ist : InstallStateDoc, cfg : SyncCliConfig) -> Result[Unit, String] {
+  let bucketing_active = ist.buckets_enabled || ist.dir_bindings.length() > 0 || ist.primary_profile_id.is_some()
+  if !bucketing_active { return Ok(()) }
+  let dir_name = cfg.profile
+  if ist.dir_bucket_prefixes.get(dir_name) == Some("") { return Ok(()) }
+  match ist.dir_bindings.get(dir_name) {
+    Some(b) => Err("bucket binding conflict: directory '" + dir_name + "' is bound to secondary bucket '" + b + "'; explicit --bucket is required")
+    None => Err("bucket binding conflict: installation uses bucket bindings; pass explicit --bucket for directory '" + dir_name + "'")
+  }
+}
+
+///| Single unified read-only invariant gate for profiles with persisted `managed_bucket_id`:
+///| - Legacy mode (no `--install-dir`): always fail-closed.
+///| - Install mode: requires `install_state` to have bound the same canonical `data_dir` and
+///|   `cfg.profile` with a matching bucket (allowing only `"primary"` -> confirmed `primary_profile_id`),
+///|   and rejects any mismatched explicit `--bucket` before touching local state or Drive.
+pub fn verify_profile_bucket_binding(
+  w : World,
+  cfg : SyncCliConfig,
+  st : zan_sync_core::SyncStateDoc,
+  ist_opt : Option[InstallStateDoc],
+  allow_paused_rebind : Bool = false,
+) -> Result[Unit, String] {
+  let mb = match st.managed_bucket_id {
+    Some(b) if b.length() > 0 => b
+    _ => return Ok(())
+  }
+  if !is_install_mode(cfg) {
+    return Err("bucket binding conflict: profile '" + cfg.profile + "' is managed by bucket '" + mb + "'; pass --install-dir and --bucket")
+  }
+  let ist = match ist_opt {
+    Some(d) => d
+    None => return Err("bucket binding conflict: profile '" + cfg.profile + "' is managed by bucket '" + mb + "', but install_state is missing")
+  }
+  let cur_dd = check_install_data_dir_match(w, ist, cfg)?
+  match ist.bound_data_dir {
+    Some(prev_dd) if prev_dd == cur_dd => ()
+    _ => return Err("bucket binding conflict: profile '" + cfg.profile + "' is managed by bucket '" + mb + "', but --install-dir is not bound to this --data-dir")
+  }
+  if mb == MANAGED_BUCKET_PENDING_REBIND {
+    if allow_paused_rebind {
+      return Ok(())
+    }
+    match cfg.bucket {
+      Some(req) if req.length() > 0 => return Ok(())
+      _ => return Err("bucket binding conflict: profile '" + cfg.profile + "' requires explicit --bucket after account switch")
+    }
+  }
+  if allow_paused_rebind && is_paused_foreign_dir(ist, cfg.profile) && ist.dir_bindings.get(cfg.profile).is_none() {
+    return Ok(())
+  }
+  let bound_b = match ist.dir_bindings.get(cfg.profile) {
+    Some(b) if b.length() > 0 => b
+    _ => return Err("bucket binding conflict: profile '" + cfg.profile + "' is managed by bucket '" + mb + "', but is not bound in this --install-dir")
+  }
+  let bound_is_root = ist.dir_bucket_prefixes.get(cfg.profile) == Some("")
+  let mb_matches_bound = bound_b == mb || (mb == "primary" && bound_is_root && ist.primary_profile_id == Some(bound_b))
+  if !mb_matches_bound {
+    return Err("bucket binding conflict: profile '" + cfg.profile + "' is managed by bucket '" + mb + "', conflicting with install binding '" + bound_b + "'")
+  }
+  if cfg.bucket is Some(req) {
+    let req_matches = req == bound_b || (req == "primary" && bound_is_root) ||
+    (mb == "primary" && bound_is_root && ist.primary_profile_id.is_none() && bound_b == "primary")
+    if !req_matches {
+      return Err("bucket binding conflict: profile '" + cfg.profile + "' is managed by bucket '" + mb + "', cannot sync with --bucket '" + req + "'")
+    }
+  }
+  Ok(())
+}
+
+fn is_legacy_root_device_path(p : String) -> Bool {
+  if !p.starts_with("v1/devices/") { return false }
+  let rest = p.slice(11, p.length())
+  let sl = rest.index_of("/")
+  if sl <= 0 { return false }
+  let rel = rest.slice(sl + 1, rest.length())
+  rel != "meta.json" && rel != "index.json" && !rel.starts_with("profiles/")
+}
+
+fn has_any_secondary_device_path(st : zan_sync_core::SyncStateDoc) -> Bool {
+  for p in st.file_ids.keys() { if p.contains("/profiles/") { return true } }
+  for p in st.history_cursors.keys() { if p.contains("/profiles/") { return true } }
+  for p in st.history_cursor_fids.keys() { if p.contains("/profiles/") { return true } }
+  for p in st.content_hashes.keys() { if p.contains("/profiles/") { return true } }
+  false
+}
+
+pub fn has_legacy_root_sync_data(w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc) -> Result[Bool, String] {
+  for p in st.file_ids.keys() { if is_legacy_root_device_path(p) { return Ok(true) } }
+  for p in st.history_cursors.keys() { if is_legacy_root_device_path(p) { return Ok(true) } }
+  for p in st.history_cursor_fids.keys() { if is_legacy_root_device_path(p) { return Ok(true) } }
+  for p in st.content_hashes.keys() { if is_legacy_root_device_path(p) { return Ok(true) } }
+  if !has_any_secondary_device_path(st) && stat_file_exists(w, sync_path(cfg, "inbox.json"))? {
+    if read_optional_text(w, sync_path(cfg, "inbox.json"))? is Some(raw) && zan_sync_core::trim_ws(raw).length() > 0 {
+      return Ok(true)
+    }
+  }
+  Ok(false)
+}
+
+///| Pure 1:1 bidirectional `dir_name <-> logical_bucket` validation and resolution.
+///| In `is_preflight=true`, rejects all definite conflicts (0 Drive calls, 0 local writes) while
+///| allowing an ambiguous primary-ID candidate on the root/default/legacy-root dir when
+///| `primary_profile_id` is not yet known so Step 1b can fetch remote `index.json` and normalize.
+///| In `is_preflight=false`, enforces all final invariants before persisting `install_state.json`.
+pub fn resolve_and_check_bucket_binding(
+  w : World,
+  ist : InstallStateDoc,
+  cfg : SyncCliConfig,
+  raw_bucket : String,
+  candidate_primary : Option[String],
+  st : zan_sync_core::SyncStateDoc,
+  is_preflight : Bool = false,
+) -> Result[ResolvedBucketBinding, String] {
+  let cur_dd = check_install_data_dir_match(w, ist, cfg)?
+  let req = validate_bucket_arg(raw_bucket)?
+  let eff_primary = match ist.primary_profile_id {
+    Some(p) if p.length() > 0 => Some(p)
+    _ => match candidate_primary {
+      Some(cp) if cp.length() > 0 => Some(zan_sync_core::validate_profile_id(cp)?)
+      _ => None
+    }
+  }
+  if eff_primary is Some(ep) {
+    for d in ist.dir_bindings.keys() {
+      if ist.dir_bindings.get(d) == Some(ep) {
+        if ist.dir_bucket_prefixes.get(d) is Some(pfx) && pfx.length() > 0 {
+          return Err("bucket binding conflict: primary_profile_id '" + ep + "' conflicts with existing secondary binding for directory '" + d + "'")
+        }
+      }
+    }
+  }
+  let dir_name = cfg.profile
+  let has_leg_root = has_legacy_root_sync_data(w, cfg, st)?
+  // Check if `req` is already bound to ANY dir as a secondary bucket (definite non-primary).
+  let mut req_bound_secondary_dir : Option[String] = None
+  for d in ist.dir_bindings.keys() {
+    if ist.dir_bindings.get(d) == Some(req) && ist.dir_bucket_prefixes.get(d) is Some(pfx) && pfx.length() > 0 {
+      req_bound_secondary_dir = Some(d)
+      break
+    }
+  }
+  let cur_is_bound_root = ist.dir_bucket_prefixes.get(dir_name) == Some("")
+  let defer_unknown_primary = is_preflight && eff_primary.is_none() && req != "primary" &&
+  req_bound_secondary_dir.is_none() && (dir_name == "default" || cur_is_bound_root || (ist.dir_bindings.get(dir_name).is_none() && has_leg_root))
+
+  let is_primary = req == "primary" || (eff_primary is Some(ep) && req == ep) || defer_unknown_primary
+  let logical_bucket = if defer_unknown_primary { req } else if is_primary { eff_primary.unwrap_or("primary") } else { req }
+  let bucket_prefix = if is_primary {
+    ""
+  } else {
+    zan_sync_core::profile_bucket_rel_prefix(req, eff_primary.unwrap_or("primary"))?
+  }
+  if dir_name == "default" && bucket_prefix.length() > 0 {
+    return Err("bucket binding conflict: directory 'default' may only bind to the primary bucket")
+  }
+  match ist.dir_bindings.get(dir_name) {
+    Some(existing_b) => {
+      if ist.dir_bucket_prefixes.get(dir_name) is Some(existing_pfx) && existing_pfx != bucket_prefix {
+        return Err("bucket binding conflict: directory '" + dir_name + "' is bound to prefix '" + existing_pfx + "', cannot switch to '" + bucket_prefix + "'")
+      }
+      let same_bucket = existing_b == logical_bucket ||
+      (existing_b == "primary" && bucket_prefix.length() == 0 && (eff_primary == Some(logical_bucket) || defer_unknown_primary))
+      if !same_bucket {
+        return Err("bucket binding conflict: directory '" + dir_name + "' is already bound to bucket '" + existing_b + "', cannot rebind to '" + logical_bucket + "'")
+      }
+    }
+    None => {
+      if bucket_prefix.length() > 0 && has_leg_root {
+        return Err("bucket binding conflict: directory '" + dir_name + "' already has legacy root sync state and cannot bind to secondary bucket '" + logical_bucket + "'")
+      }
+    }
+  }
+  for other_dir in ist.dir_bindings.keys() {
+    if other_dir == dir_name { continue }
+    let other_b = ist.dir_bindings.get(other_dir).unwrap_or("")
+    let other_pfx = ist.dir_bucket_prefixes.get(other_dir)
+    let other_is_primary = other_pfx == Some("") || other_b == "primary" || (eff_primary is Some(ep) && other_b == ep)
+    if other_b == logical_bucket || (is_primary && other_is_primary) {
+      return Err("bucket binding conflict: bucket '" + logical_bucket + "' is already bound to directory '" + other_dir + "'")
+    }
+  }
+  let next_bindings = zan_sync_core::clone_str_map(ist.dir_bindings)
+  let next_prefixes = zan_sync_core::clone_str_map(ist.dir_bucket_prefixes)
+  if eff_primary is Some(ep) {
+    for d in ist.dir_bindings.keys() {
+      if ist.dir_bindings.get(d) == Some("primary") && ist.dir_bucket_prefixes.get(d) == Some("") {
+        next_bindings.set(d, ep)
+      }
+    }
+  }
+  next_bindings.set(dir_name, logical_bucket)
+  next_prefixes.set(dir_name, bucket_prefix)
+  let next_dd = match ist.bound_data_dir { Some(d) if d.length() > 0 => Some(d), _ => if cur_dd.length() > 0 { Some(cur_dd) } else { None } }
+  let next_ist = register_profile_dir(
+    InstallStateDoc::{ ..ist, buckets_enabled: true, primary_profile_id: eff_primary, bound_data_dir: next_dd, dir_bindings: next_bindings, dir_bucket_prefixes: next_prefixes },
+    sync_profile_dir(cfg),
+  )
+  Ok(ResolvedBucketBinding::{ logical_bucket, bucket_prefix, primary_profile_id: eff_primary, next_ist })
 }

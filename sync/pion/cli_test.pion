@@ -459,3 +459,171 @@ test "install_pending_auth_cross_profile_recovery_and_stale_generation_no_rollba
 
   let _ = fs::remove_all(w, base)
 }
+
+test "bucket_flag_validation_bidirectional_bindings_and_path_routing" (w : World) {
+  // 1. --bucket validation: reject 'default', traversal, uppercase, Windows reserved; require --install-dir; sync-only in dispatch
+  for bad in ["default", "", "../evil", "a/b", "a\\b", "Work", "Primary", "con", "nul.txt", ".lead", "trail."] {
+    assert(validate_bucket_arg(bad).is_err(), "must reject invalid --bucket: " + bad)
+  }
+  assert(validate_bucket_arg("primary") == Ok("primary"), "primary alias accepted")
+  assert(validate_bucket_arg("work") == Ok("work"), "secondary bucket accepted")
+  assert(parse_cli_flags(w, ["zan-sync", "sync", "--data-dir", "/tmp/x", "--bucket", "work"], 2).is_err(), "--bucket requires --install-dir")
+  assert(parse_cli_flags(w, ["zan-sync", "sync", "--data-dir", "/tmp/x", "--install-dir", "/tmp/x", "--bucket", "default"], 2).is_err(), "--bucket default rejected by CLI parser")
+  for sub in ["status", "login", "logout", "delete-remote"] {
+    let dr = dispatch(w, ["zan-sync", sub, "--data-dir", "/tmp/x", "--install-dir", "/tmp/x", "--bucket", "work", "--confirm"])
+    assert(dr.is_err(), "dispatch must reject --bucket on " + sub)
+  }
+  let ok_cfg = match parse_cli_flags(w, ["zan-sync", "sync", "--data-dir", "/tmp/x", "--install-dir", "/tmp/x", "--bucket", "work"], 2) {
+    Ok(c) => c
+    Err(e) => { assert(false, "valid --bucket flags failed: " + e); default_cli_config() }
+  }
+  assert(ok_cfg.bucket == Some("work"), "parsed --bucket work")
+
+  // 2. Pure bidirectional dir <-> logical_bucket binding matrix
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "b2b" }
+  let tmp_base = path_join(fs::temp_dir(w), "zan-sync-b2b-unit-" + suffix)
+  let base_cfg = SyncCliConfig::{ ..default_cli_config(), data_dir: tmp_base, install_dir: tmp_base, profile: "default" }
+  let empty_st = zan_sync_core::empty_sync_state_doc("dev1")
+  let ist0 = InstallStateDoc::{ ..empty_install_state_doc("dev1"), migrated: true }
+
+  // Fresh `default` dir cannot bind secondary `work` in final check
+  assert(resolve_and_check_bucket_binding(w, ist0, base_cfg, "work", None, empty_st, is_preflight=false).is_err(), "default dir cannot bind secondary work")
+
+  // Bind default -> primary (root "")
+  let r1 = match resolve_and_check_bucket_binding(w, ist0, base_cfg, "primary", None, empty_st, is_preflight=false) {
+    Ok(r) => r
+    Err(e) => { assert(false, "bind primary failed: " + e); panic(e) }
+  }
+  assert(r1.logical_bucket == "primary" && r1.bucket_prefix == "", "primary routes to legacy root")
+  assert(r1.next_ist.dir_bindings.get("default") == Some("primary"), "dir_bindings records default->primary")
+
+  // Pre-flight allows ambiguous primary-ID candidate `p_main` on `default` when primary_profile_id is unknown
+  assert(resolve_and_check_bucket_binding(w, r1.next_ist, base_cfg, "p_main", None, empty_st, is_preflight=true).is_ok(), "preflight defers unknown primary candidate on default")
+  // Final check rejects `work` on `default` when remote index did not name `work` as primary
+  assert(resolve_and_check_bucket_binding(w, r1.next_ist, base_cfg, "work", None, empty_st, is_preflight=false).is_err(), "same dir default->work must fail")
+
+  // Bind work -> work (profiles/work/)
+  let work_cfg = SyncCliConfig::{ ..base_cfg, profile: "work" }
+  let r2 = match resolve_and_check_bucket_binding(w, r1.next_ist, work_cfg, "work", None, empty_st, is_preflight=false) {
+    Ok(r) => r
+    Err(e) => { assert(false, "bind work failed: " + e); panic(e) }
+  }
+  assert(r2.logical_bucket == "work" && r2.bucket_prefix == "profiles/work/", "secondary routes to profiles/work/")
+
+  // Omitted --bucket check: allowed for root `default`, rejected for bound secondary `work` and unbound `p2`
+  let p2_cfg = SyncCliConfig::{ ..base_cfg, profile: "p2" }
+  assert(check_omitted_bucket_allowed(r2.next_ist, base_cfg).is_ok(), "bound root default may omit --bucket")
+  assert(check_omitted_bucket_allowed(r2.next_ist, work_cfg).is_err(), "bound secondary work cannot omit --bucket")
+  assert(check_omitted_bucket_allowed(r2.next_ist, p2_cfg).is_err(), "unbound p2 cannot omit --bucket once bucketed")
+
+  // Different --data-dir with same --install-dir rejected
+  let other_dd_cfg = SyncCliConfig::{ ..work_cfg, data_dir: tmp_base + "-other" }
+  assert(resolve_and_check_bucket_binding(w, r2.next_ist, other_dd_cfg, "work", None, empty_st, is_preflight=true).is_err(), "different data_dir must be rejected")
+
+  // Same dir (work) -> side rejected; another dir (p2) -> work rejected; default -> work rejected even in preflight (work is secondary!)
+  assert(resolve_and_check_bucket_binding(w, r2.next_ist, work_cfg, "side", None, empty_st, is_preflight=true).is_err(), "work->side must fail")
+  assert(resolve_and_check_bucket_binding(w, r2.next_ist, p2_cfg, "work", None, empty_st, is_preflight=true).is_err(), "p2->work must fail")
+  assert(resolve_and_check_bucket_binding(w, r2.next_ist, base_cfg, "work", None, empty_st, is_preflight=true).is_err(), "default->work fails in preflight when work is bound secondary")
+
+  // Remote index naming 'work' as primary must conflict and NEVER drift 'work' to legacy root
+  assert(resolve_and_check_bucket_binding(w, r2.next_ist, work_cfg, "work", Some("work"), empty_st, is_preflight=false).is_err(), "secondary work must not drift to primary root")
+
+  // Remote index naming 'p_main' as primary: default upgrades primary->p_main at root "", p2->p_main rejected
+  let r3 = match resolve_and_check_bucket_binding(w, r2.next_ist, base_cfg, "p_main", Some("p_main"), empty_st, is_preflight=false) {
+    Ok(r) => r
+    Err(e) => { assert(false, "primary upgrade to p_main failed: " + e); panic(e) }
+  }
+  assert(r3.logical_bucket == "p_main" && r3.bucket_prefix == "" && r3.primary_profile_id == Some("p_main"), "primary alias normalizes to p_main at root")
+  assert(resolve_and_check_bucket_binding(w, r3.next_ist, p2_cfg, "p_main", Some("p_main"), empty_st, is_preflight=true).is_err(), "p2->p_main conflicts with default")
+
+  // Fresh dir with real primary ID from remote index routes to legacy root on first round
+  let r_first = match resolve_and_check_bucket_binding(w, ist0, base_cfg, "p_main", Some("p_main"), empty_st, is_preflight=false) {
+    Ok(r) => r
+    Err(e) => { assert(false, "first-round real primary failed: " + e); panic(e) }
+  }
+  assert(r_first.logical_bucket == "p_main" && r_first.bucket_prefix == "", "first-round real primary routes to legacy root")
+
+  // Unbound dir with legacy root file_ids OR read-only history_cursors cannot bind secondary
+  let leg_st = zan_sync_core::empty_sync_state_doc("dev1")
+  leg_st.history_cursors.set("v1/devices/peer1/history/2026-12-30T10.jsonl", 128L)
+  assert(resolve_and_check_bucket_binding(w, ist0, work_cfg, "work", None, leg_st, is_preflight=false).is_err(), "legacy root history_cursors dir cannot bind secondary")
+
+  // 3. Path routing, strict uploaded-space owner filter, and peer_cache full-path isolation
+  assert(split_device_path("v1/devices/d1/profiles/work/spaces.json") == Some(("d1", "profiles/work/spaces.json")), "split device path")
+  assert(strip_bucket_prefix("spaces.json", "") == Some("spaces.json"), "root matches root")
+  assert(strip_bucket_prefix("profiles/work/spaces.json", "").is_none(), "root ignores secondary")
+  assert(strip_bucket_prefix("spaces.json", "profiles/work/").is_none(), "secondary ignores root")
+  assert(strip_bucket_prefix("profiles/work/spaces.json", "profiles/work/") == Some("spaces.json"), "secondary matches own bucket")
+  assert(strip_bucket_prefix("profiles/side/spaces.json", "profiles/work/").is_none(), "secondary ignores other bucket")
+  assert(peer_blob_name("v1/devices/d1/spaces.json") != peer_blob_name("v1/devices/d1/profiles/work/spaces.json"), "peer_cache isolates root vs secondary")
+  assert(peer_blob_name("v1/devices/d1/profiles/work/spaces.json") != peer_blob_name("v1/devices/d1/profiles/side/spaces.json"), "peer_cache isolates secondary buckets")
+
+  let so_w_ok = match zan_sync_core::make_space_owner_live_entry("sp_w_ok", "work", 100L) { Ok(e) => e, Err(e) => panic(e) }
+  let so_w_stale = match zan_sync_core::make_space_owner_live_entry("sp_w_stale", "work", 200L) { Ok(e) => e, Err(e) => panic(e) }
+  let so_w_missing = match zan_sync_core::make_space_owner_live_entry("sp_w_missing", "work", 100L) { Ok(e) => e, Err(e) => panic(e) }
+  let so_other_bucket = match zan_sync_core::make_space_owner_live_entry("sp_p_new", "p_main", 100L) { Ok(e) => e, Err(e) => panic(e) }
+  let idx_doc = zan_sync_core::ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 200L, primary_profile_id: "p_main",
+    profiles: [], space_owners: [so_w_ok, so_w_stale, so_w_missing, so_other_bucket], extra: [],
+  }
+  let up_spaces = match zan_sync_core::parse_spaces_doc("{\"updated_at_ms\":150,\"spaces\":[{\"id\":\"sp_w_ok\",\"name\":\"OK\",\"updated_at_ms\":150},{\"id\":\"sp_w_stale\",\"name\":\"Stale\",\"updated_at_ms\":120}],\"favorites\":[],\"folders\":[],\"pinnedTabs\":[],\"archivedTabs\":[],\"boosts\":[]}") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  // When sc_spaces=true and uploaded_spaces has sp_w_ok@150 (>=100) and sp_w_stale@120 (<200): ONLY sp_w_ok advances!
+  let filt_ok = filter_index_for_uploaded_spaces(idx_doc, true, Some(up_spaces), "work", "profiles/work/", Some("p_main"), None)
+  assert(filt_ok.space_owners.length() == 1 && filt_ok.space_owners[0].id == "sp_w_ok", "only live uploaded space with ts >= owner advances")
+  // When sc_spaces=false: zero new space_owners advance
+  let filt_no_sp = filter_index_for_uploaded_spaces(idx_doc, false, Some(up_spaces), "work", "profiles/work/", Some("p_main"), None)
+  assert(filt_no_sp.space_owners.is_empty(), "spaces=false blocks all new space_owners")
+  // Stale local doc.primary_profile_id="work" + owner="work" during primary sync (settled="p_main") must NOT bypass bucket check!
+  let stale_prim_doc = zan_sync_core::ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 150L, primary_profile_id: "work",
+    profiles: [], space_owners: [so_w_ok], extra: [],
+  }
+  let filt_stale_prim = filter_index_for_uploaded_spaces(stale_prim_doc, true, Some(up_spaces), "p_main", "", Some("p_main"), None)
+  assert(filt_stale_prim.space_owners.is_empty(), "stale local primary_profile_id must never advance another bucket's owner")
+
+  // 4. Unified verify_profile_bucket_binding + primary_profile_id == "default" alias normalization
+  let managed_work_st = zan_sync_core::SyncStateDoc::{ ..empty_st, managed_bucket_id: Some("work") }
+  let legacy_work_cfg = SyncCliConfig::{ ..work_cfg, install_dir: "", bucket: None }
+  assert(verify_profile_bucket_binding(w, legacy_work_cfg, managed_work_st, None).is_err(), "legacy mode rejects managed_bucket_id")
+  assert(verify_profile_bucket_binding(w, SyncCliConfig::{ ..work_cfg, bucket: Some("primary") }, managed_work_st, Some(r2.next_ist)).is_err(), "mismatched --bucket primary on managed work rejected")
+  assert(verify_profile_bucket_binding(w, SyncCliConfig::{ ..work_cfg, bucket: Some("work") }, managed_work_st, Some(r2.next_ist)).is_ok(), "matching install_dir + bucket work accepted")
+  assert(verify_profile_bucket_binding(w, work_cfg, managed_work_st, Some(ist0)).is_err(), "unbound install_state rejects managed work")
+  // Paused-foreign recovery: install-mode login allowed when bound_data_dir matches & dir is paused with cleared bindings; sync still rejected
+  let paused_ist = InstallStateDoc::{
+    ..r2.next_ist,
+    dir_bindings: Map::new(),
+    dir_bucket_prefixes: Map::new(),
+    paused_foreign_dirs: ["work"],
+  }
+  assert(verify_profile_bucket_binding(w, work_cfg, managed_work_st, Some(paused_ist), allow_paused_rebind=false).is_err(), "sync still rejects paused managed work")
+  assert(verify_profile_bucket_binding(w, work_cfg, managed_work_st, Some(paused_ist), allow_paused_rebind=true).is_ok(), "install login allows paused managed work for --confirm recovery")
+  // Monotonic 3-state managed_bucket_id transitions: None -> None, Some(b) -> Some("*"), Some("*") -> Some("*")
+  assert(next_managed_bucket_on_account_reset(None).is_none(), "unmanaged profile stays None on account reset")
+  assert(next_managed_bucket_on_account_reset(Some("work")) == Some(MANAGED_BUCKET_PENDING_REBIND), "managed profile becomes pending-rebind sentinel")
+  assert(next_managed_bucket_on_account_reset(Some(MANAGED_BUCKET_PENDING_REBIND)) == Some(MANAGED_BUCKET_PENDING_REBIND), "pending-rebind sentinel stays monotonic")
+  let pending_work_st = zan_sync_core::SyncStateDoc::{ ..empty_st, managed_bucket_id: Some(MANAGED_BUCKET_PENDING_REBIND) }
+  let post_confirm_ist = InstallStateDoc::{ ..paused_ist, paused_foreign_dirs: [] }
+  assert(verify_profile_bucket_binding(w, legacy_work_cfg, pending_work_st, None, allow_paused_rebind=false).is_err(), "legacy sync rejects pending-rebind")
+  assert(verify_profile_bucket_binding(w, legacy_work_cfg, pending_work_st, None, allow_paused_rebind=true).is_err(), "legacy login rejects pending-rebind")
+  assert(verify_profile_bucket_binding(w, work_cfg, pending_work_st, None, allow_paused_rebind=true).is_err(), "missing install_state login rejects pending-rebind")
+  assert(verify_profile_bucket_binding(w, work_cfg, pending_work_st, Some(post_confirm_ist), allow_paused_rebind=false).is_err(), "install sync omitting --bucket rejects pending-rebind")
+  assert(verify_profile_bucket_binding(w, work_cfg, pending_work_st, Some(post_confirm_ist), allow_paused_rebind=true).is_ok(), "install login with matching data_dir allows pending-rebind")
+  assert(verify_profile_bucket_binding(w, SyncCliConfig::{ ..work_cfg, bucket: Some("work") }, pending_work_st, Some(post_confirm_ist), allow_paused_rebind=false).is_ok(), "install sync with explicit --bucket allows pending-rebind")
+  // Monotonic install-level buckets_enabled: even with empty dir_bindings & None primary_profile_id, omitted --bucket is rejected
+  let post_switch_empty_ist = InstallStateDoc::{
+    ..empty_install_state_doc("dev_b"),
+    buckets_enabled: true,
+    bound_data_dir: r2.next_ist.bound_data_dir,
+  }
+  assert(check_omitted_bucket_allowed(post_switch_empty_ist, SyncCliConfig::{ ..base_cfg, profile: "p2" }).is_err(), "buckets_enabled=true with empty bindings rejects omitted --bucket for new dir p2")
+  assert(check_omitted_bucket_allowed(empty_install_state_doc("dev_leg"), SyncCliConfig::{ ..base_cfg, profile: "p2" }).is_ok(), "pure non-bucketed install still allows omitted --bucket")
+
+  let r_def_prim = match resolve_and_check_bucket_binding(w, ist0, base_cfg, "primary", Some("default"), empty_st, is_preflight=false) {
+    Ok(r) => r
+    Err(e) => { assert(false, "primary alias with primary_profile_id='default' must succeed: " + e); panic(e) }
+  }
+  assert(r_def_prim.logical_bucket == "default" && r_def_prim.bucket_prefix == "" && r_def_prim.primary_profile_id == Some("default"), "internal primary_profile_id='default' supported via 'primary' alias")
+}

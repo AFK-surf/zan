@@ -33,6 +33,7 @@ class MockGoogleState:
         self.about_requests = 0
         self.hit_429_count = 0
         self.patch_500_hits = 0
+        self.real_500_hits = 0
         self.about_email = "lin@example.com"
         self.about_override_email = None
         self.force_401 = False
@@ -44,6 +45,7 @@ class MockGoogleState:
         self.force_429_exact_name = None
         self.force_about_429_retry_after = None
         self.force_patch_500_name = None
+        self.force_real_500_name = None
         self.fail_after_n_posts = None
         self.post_count = 0
         self.block_post_after = None
@@ -288,7 +290,13 @@ def make_handler(state: MockGoogleState):
                     store = state.account_files(email)
                     tname = store[fid]["name"] if fid in store else None
                     fail500 = state.force_patch_500_name
+                    fail_real_500 = state.force_real_500_name
                 if self._check_rate_limit(tname):
+                    return
+                if fail_real_500 and tname == fail_real_500:
+                    with state.lock:
+                        state.real_500_hits += 1
+                    self._send_json(500, {"error": {"code": 500, "message": "simulated HTTP 500 server error"}}, extra_headers={"Retry-After": "0"})
                     return
                 if fail500 and tname == fail500:
                     with state.lock:
@@ -2554,6 +2562,622 @@ def run_all_tests(bin_path):
             assert r_rec_w.returncode == 0 and json.loads(r_rec_w.stdout)["device_id"] == "recovered_cli_dev_99", r_rec_w.stderr
 
             print("[PASS] 13. Part 2a install-level single-account identity (foreign/unowned pause, signed_out-before-keyring, stale callback barrier, --data-dir guard, active-token migration, CLI pending_auth)")
+
+            # 14. Part 2b: `--bucket` bidirectional binding matrix, remote bucket routing, peer_cache isolation,
+            #     monotonic `index.json` publishing, primary normalization on device 2, and content-before-ownership replay.
+            p2b_email = "p2b@example.com"
+            with state.lock:
+                state.about_email = p2b_email
+
+            # (A) Bidirectional binding conflict matrix (0 Drive requests / 0 Drive writes + byte-identical install_state.json)
+            b_conf_dir = os.path.join(tmp, "p2b_conflicts")
+            b_conf_kr = os.path.join(tmp, "p2b_conflicts_kr")
+            rc_bc, _, err_bc = do_inst_login(b_conf_dir, b_conf_kr, profile="default", confirm=False)
+            assert rc_bc == 0, err_bc
+
+            def sync_bucket(d_dir, kr_f, profile, bucket, extra_args=None):
+                cmd = common_sync + [
+                    "--data-dir", d_dir, "--install-dir", d_dir,
+                    "--profile", profile, "--bucket", bucket,
+                    "--keyring-file", kr_f,
+                ] + (extra_args or [])
+                return run_cli(bin_path, cmd, env=sync_env)
+
+            b_ist_path = os.path.join(b_conf_dir, "sync", "install_state.json")
+
+            # (A1) Reject `--bucket default`, invalid bucket IDs, and non-sync subcommands with `--bucket` (0 Drive/about calls, 0 local writes)
+            ist_snap0 = open(b_ist_path, "rb").read()
+            with state.lock:
+                state.drive_requests.clear()
+                ab_before_a1 = state.about_requests
+            for bad_b in ("default", "../evil", "a/b", "Work", "con"):
+                r_bad = sync_bucket(b_conf_dir, b_conf_kr, "default", bad_b)
+                assert r_bad.returncode != 0, f"expected --bucket {bad_b} to fail"
+            for bad_sub in (["status"], ["login", "--no-browser"], ["logout"], ["delete-remote", "--confirm"]):
+                r_sub = run_cli(
+                    bin_path,
+                    bad_sub + ["--data-dir", b_conf_dir, "--install-dir", b_conf_dir, "--profile", "work", "--bucket", "work", "--keyring-file", b_conf_kr],
+                    env=sync_env,
+                )
+                assert r_sub.returncode != 0 and "--bucket" in r_sub.stderr, (bad_sub, r_sub.stderr)
+            with state.lock:
+                assert len(state.drive_requests) == 0 and state.about_requests == ab_before_a1
+            assert open(b_ist_path, "rb").read() == ist_snap0, "invalid/non-sync --bucket must not modify install_state.json"
+
+            # (A2) Bind `default` -> `primary` and `work` -> `work`, then:
+            #      - `default` -> `work` rejected (0 Drive/about calls, 0 local edits)
+            #      - omitting `--bucket` on bound secondary `work` or unbound `p2` rejected (0 Drive/about calls, 0 dir creation)
+            #      - omitting `--bucket` on bound root `default` still succeeds
+            #      - different `--data-dir` sharing `--install-dir` rejected (0 Drive/about calls, 0 dir creation)
+            assert sync_bucket(b_conf_dir, b_conf_kr, "default", "primary").returncode == 0
+            assert sync_bucket(b_conf_dir, b_conf_kr, "work", "work").returncode == 0
+            ist_snap2 = open(b_ist_path, "rb").read()
+            def_st_snap = open(os.path.join(pdir(b_conf_dir, "default"), "state.json"), "rb").read()
+            with state.lock:
+                state.drive_requests.clear()
+                ab_before_a2 = state.about_requests
+            r_same1 = sync_bucket(b_conf_dir, b_conf_kr, "default", "work")
+            assert r_same1.returncode != 0 and "conflict" in r_same1.stderr.lower(), r_same1.stderr
+            r_omit_w = run_cli(bin_path, common_sync + ["--data-dir", b_conf_dir, "--install-dir", b_conf_dir, "--profile", "work", "--keyring-file", b_conf_kr], env=sync_env)
+            assert r_omit_w.returncode != 0 and "conflict" in r_omit_w.stderr.lower(), r_omit_w.stderr
+            r_omit_p2 = run_cli(bin_path, common_sync + ["--data-dir", b_conf_dir, "--install-dir", b_conf_dir, "--profile", "p2", "--keyring-file", b_conf_kr], env=sync_env)
+            assert r_omit_p2.returncode != 0 and "conflict" in r_omit_p2.stderr.lower(), r_omit_p2.stderr
+            other_data_dir = os.path.join(tmp, "p2b_other_data_dir")
+            r_diff_dd = run_cli(bin_path, common_sync + ["--data-dir", other_data_dir, "--install-dir", b_conf_dir, "--profile", "work", "--bucket", "work", "--keyring-file", b_conf_kr], env=sync_env)
+            assert r_diff_dd.returncode != 0 and "conflict" in r_diff_dd.stderr.lower(), r_diff_dd.stderr
+            with state.lock:
+                assert len(state.drive_requests) == 0 and state.about_requests == ab_before_a2, f"definite conflicts must make 0 Drive/about calls: {state.drive_requests}"
+            assert open(b_ist_path, "rb").read() == ist_snap2
+            assert open(os.path.join(pdir(b_conf_dir, "default"), "state.json"), "rb").read() == def_st_snap
+            assert not os.path.exists(pdir(b_conf_dir, "p2")), "pre-lock conflict must create 0 dirs/files for p2"
+            assert not os.path.exists(other_data_dir), "data_dir conflict must create 0 dirs/files"
+            assert run_cli(bin_path, common_sync + ["--data-dir", b_conf_dir, "--install-dir", b_conf_dir, "--profile", "default", "--keyring-file", b_conf_kr], env=sync_env).returncode == 0
+
+            # (A3) `work` -> `side` rejected; empty `p1` -> `side`, then empty `p2` -> `side` rejected with 0 dirs/sync.lock created
+            with state.lock:
+                state.drive_requests.clear()
+                ab_before_a3 = state.about_requests
+            r_same2 = sync_bucket(b_conf_dir, b_conf_kr, "work", "side")
+            assert r_same2.returncode != 0 and "conflict" in r_same2.stderr.lower(), r_same2.stderr
+            with state.lock:
+                assert len(state.drive_requests) == 0 and state.about_requests == ab_before_a3
+            assert open(b_ist_path, "rb").read() == ist_snap2
+
+            assert sync_bucket(b_conf_dir, b_conf_kr, "p1", "side").returncode == 0
+            ist_snap3 = open(b_ist_path, "rb").read()
+            with state.lock:
+                state.drive_requests.clear()
+                ab_before_p2 = state.about_requests
+            r_two_dirs = sync_bucket(b_conf_dir, b_conf_kr, "p2", "side")
+            assert r_two_dirs.returncode != 0 and "conflict" in r_two_dirs.stderr.lower(), r_two_dirs.stderr
+            with state.lock:
+                assert len(state.drive_requests) == 0 and state.about_requests == ab_before_p2
+            assert open(b_ist_path, "rb").read() == ist_snap3
+            assert not os.path.exists(pdir(b_conf_dir, "p2")), "p2 conflict must create 0 dirs and 0 sync.lock"
+
+            # (A3b) Legacy root dir (primary_profile_id unknown) bound to `primary` can normalize to remote `p_main`
+            #       when called with `--bucket p_main` (pre-flight defers, Step 1b normalizes!)
+            norm_fid = state.add_file(
+                "v1/devices/peer_norm/index.json",
+                json.dumps({"schema_version": 1, "updated_at_ms": 4000, "primary_profile_id": "p_main", "profiles": [{"id": "p_main", "name": "Main", "updated_at_ms": 4000}], "space_owners": []}).encode("utf-8"),
+                email=p2b_email,
+            )
+            r_norm_def = sync_bucket(b_conf_dir, b_conf_kr, "default", "p_main")
+            with state.lock:
+                del state.account_files(p2b_email)[norm_fid]
+            assert r_norm_def.returncode == 0, f"default bound to primary must normalize to remote p_main: {r_norm_def.stderr}"
+            assert json.load(open(b_ist_path))["primary_profile_id"] == "p_main"
+            # Reset primary_profile_id to unset for A4 drift test
+            ist_for_a4 = json.load(open(b_ist_path))
+            ist_for_a4.pop("primary_profile_id", None)
+            ist_for_a4["dir_bindings"]["default"] = "primary"
+            json.dump(ist_for_a4, open(b_ist_path, "w"))
+            ist_snap3 = open(b_ist_path, "rb").read()
+
+            # (A4) Existing secondary binding `work` (`profiles/work/`) must NOT drift to legacy root when a remote
+            #      index.json arrives naming `work` as `primary_profile_id`; 0 Drive writes & install_state.json untouched!
+            remote_drift_idx = {
+                "schema_version": 1, "updated_at_ms": 5000, "primary_profile_id": "work",
+                "profiles": [{"id": "work", "name": "Work", "updated_at_ms": 5000}],
+                "space_owners": [],
+            }
+            drift_fid = state.add_file(
+                "v1/devices/peer_drift/index.json",
+                json.dumps(remote_drift_idx).encode("utf-8"),
+                email=p2b_email,
+            )
+            with state.lock:
+                state.drive_requests.clear()
+            r_drift = sync_bucket(b_conf_dir, b_conf_kr, "work", "work")
+            assert r_drift.returncode != 0 and "conflict" in r_drift.stderr.lower(), r_drift.stderr
+            with state.lock:
+                drift_writes = [(m, p) for m, p in state.drive_requests if m in ("POST", "PATCH", "DELETE")]
+                del state.account_files(p2b_email)[drift_fid]
+            assert len(drift_writes) == 0, f"remote-index drift conflict must issue 0 Drive writes: {drift_writes}"
+            assert open(b_ist_path, "rb").read() == ist_snap3, "drift conflict must NOT mutate install_state.json"
+
+            # (B) Dual-bucket roundtrip isolation (dev1 & dev2) + Dev2 primary normalization + peer_cache + monotonic index
+            p2b_iso_email = "p2b_iso@example.com"
+            with state.lock:
+                state.about_email = p2b_iso_email
+            d1_dir = os.path.join(tmp, "p2b_d1")
+            d1_kr = os.path.join(tmp, "p2b_d1_kr")
+            d2_dir = os.path.join(tmp, "p2b_d2")
+            d2_kr = os.path.join(tmp, "p2b_d2_kr")
+            assert do_inst_login(d1_dir, d1_kr, profile="default", confirm=False)[0] == 0
+            assert do_inst_login(d2_dir, d2_kr, profile="default", confirm=False)[0] == 0
+            d1_id = json.load(open(os.path.join(d1_dir, "sync", "install_state.json")))["device_id"]
+            d2_id = json.load(open(os.path.join(d2_dir, "sync", "install_state.json")))["device_id"]
+
+            # Dev1 writes primary (legacy root) + profile_index (primary_profile_id="p_main") and secondary `work` (profiles/work/)
+            os.makedirs(pdir(d1_dir, "default"), exist_ok=True)
+            os.makedirs(pdir(d1_dir, "work"), exist_ok=True)
+            json.dump({
+                "meta": {"schema_version": 1, "device_name": "Dev1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": 1700009000000},
+                "tabs": {"platform": "macos", "updated_at_ms": 1700009000000, "tabs": [{"title": "PrimTab", "url": "https://prim.example/", "updated_at_ms": 1700009000000}]},
+                "spaces": {"updated_at_ms": 1000, "spaces": [{"id": "sp_prim", "name": "PrimarySpace", "updated_at_ms": 1000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "bookmarks": {"updated_at_ms": 1000, "bookmarks": [{"id": "bm_prim", "title": "PrimBM", "url": "https://prim.example/", "updated_at_ms": 1000}]},
+                "profile_index": {
+                    "schema_version": 1, "updated_at_ms": 1000, "primary_profile_id": "p_main",
+                    "profiles": [
+                        {"id": "p_main", "name": "Personal", "order": 0, "updated_at_ms": 1000},
+                        {"id": "work", "name": "Work", "order": 1, "updated_at_ms": 1000},
+                    ],
+                    "space_owners": [{"id": "sp_prim", "profile_id": "p_main", "updated_at_ms": 1000}],
+                },
+            }, open(os.path.join(pdir(d1_dir, "default"), "outbox.json"), "w"))
+            json.dump({
+                "account_email": p2b_iso_email,
+                "meta": {"schema_version": 1, "device_name": "Dev1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": 1700009000100},
+                "tabs": {"platform": "macos", "updated_at_ms": 1700009000100, "tabs": [{"title": "WorkTab", "url": "https://work.example/", "updated_at_ms": 1700009000100}]},
+                "spaces": {"updated_at_ms": 2000, "spaces": [{"id": "sp_work", "name": "WorkSpace", "updated_at_ms": 2000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "bookmarks": {"updated_at_ms": 2000, "bookmarks": [{"id": "bm_work", "title": "WorkBM", "url": "https://work.example/", "updated_at_ms": 2000}]},
+            }, open(os.path.join(pdir(d1_dir, "work"), "outbox.json"), "w"))
+
+            r_d1_p = sync_bucket(d1_dir, d1_kr, "default", "primary")
+            assert r_d1_p.returncode == 0, r_d1_p.stderr
+            r_d1_w = sync_bucket(d1_dir, d1_kr, "work", "work")
+            assert r_d1_w.returncode == 0, r_d1_w.stderr
+
+            iso_files = state.account_files(p2b_iso_email)
+            iso_names = {rec["name"] for rec in iso_files.values()}
+            assert f"v1/devices/{d1_id}/spaces.json" in iso_names, f"primary must use legacy root: {iso_names}"
+            assert f"v1/devices/{d1_id}/profiles/work/spaces.json" in iso_names, f"secondary must use profiles/work/: {iso_names}"
+            assert f"v1/devices/{d1_id}/index.json" in iso_names, f"index.json must live at device root: {iso_names}"
+
+            # Legacy mode (omitting BOTH --install-dir and --bucket) on bucket-managed `work` MUST fail closed on both
+            # `login` and `sync`, leaving primary bucket remote content & version completely untouched!
+            d1_prim_sp_rec = [r for r in iso_files.values() if r["name"] == f"v1/devices/{d1_id}/spaces.json"][0]
+            prim_sp_snap = (d1_prim_sp_rec["content"], d1_prim_sp_rec["version"])
+            r_leg_login = run_cli(
+                bin_path,
+                [
+                    "login", "--no-browser", "--data-dir", d1_dir, "--profile", "work", "--keyring-file", d1_kr,
+                    "--auth-url", f"{base_url}/oauth2/auth", "--token-url", f"{base_url}/oauth2/token",
+                    "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3",
+                ],
+                env=sync_env,
+            )
+            assert r_leg_login.returncode != 0 and "managed by bucket" in r_leg_login.stderr.lower(), r_leg_login.stderr
+            r_leg_sync = run_cli(bin_path, common_sync + ["--data-dir", d1_dir, "--profile", "work", "--keyring-file", d1_kr], env=sync_env)
+            assert r_leg_sync.returncode != 0 and "managed by bucket" in r_leg_sync.stderr.lower(), r_leg_sync.stderr
+            assert (d1_prim_sp_rec["content"], d1_prim_sp_rec["version"]) == prim_sp_snap, "legacy mode on work must not touch primary root"
+
+            # Cross-install-dir swap: D1's managed `work` data_dir + logged-in-but-unbound `d2_dir` as --install-dir
+            # (both omitting --bucket AND explicit --bucket primary) MUST fail closed with 0 Drive calls & both states unchanged!
+            d1_work_st_snap = open(os.path.join(pdir(d1_dir, "work"), "state.json"), "rb").read()
+            d2_ist_snap = open(os.path.join(d2_dir, "sync", "install_state.json"), "rb").read()
+            with state.lock:
+                state.drive_requests.clear()
+            r_xinst_omit = run_cli(bin_path, common_sync + ["--data-dir", d1_dir, "--install-dir", d2_dir, "--profile", "work", "--keyring-file", d2_kr], env=sync_env)
+            r_xinst_prim = run_cli(bin_path, common_sync + ["--data-dir", d1_dir, "--install-dir", d2_dir, "--profile", "work", "--bucket", "primary", "--keyring-file", d2_kr], env=sync_env)
+            assert r_xinst_omit.returncode != 0 and "conflict" in r_xinst_omit.stderr.lower(), r_xinst_omit.stderr
+            assert r_xinst_prim.returncode != 0 and "conflict" in r_xinst_prim.stderr.lower(), r_xinst_prim.stderr
+            with state.lock:
+                assert len(state.drive_requests) == 0, f"cross-install-dir conflict must make 0 Drive calls: {state.drive_requests}"
+            assert open(os.path.join(pdir(d1_dir, "work"), "state.json"), "rb").read() == d1_work_st_snap
+            assert open(os.path.join(d2_dir, "sync", "install_state.json"), "rb").read() == d2_ist_snap
+
+            # Login on D1/work with non-existent wrong `--install-dir` D3 MUST fail closed BEFORE creating D3!
+            d3_missing = os.path.join(tmp, "p2b_d3_nonexistent")
+            r_d3_login = run_cli(
+                bin_path,
+                [
+                    "login", "--no-browser", "--data-dir", d1_dir, "--install-dir", d3_missing, "--profile", "work", "--keyring-file", d1_kr,
+                    "--auth-url", f"{base_url}/oauth2/auth", "--token-url", f"{base_url}/oauth2/token",
+                    "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3",
+                ],
+                env=sync_env,
+            )
+            assert r_d3_login.returncode != 0 and "conflict" in r_d3_login.stderr.lower(), r_d3_login.stderr
+            assert not os.path.exists(d3_missing), "rejected login on wrong --install-dir must NOT create D3"
+
+            # Dev2 (no own index yet) passes real primary ID `--bucket p_main` AND local outbox with stale
+            # primary_profile_id="work" + owner.profile_id="work" (while cloud primary is "p_main" and work bucket has no sp_prim_d2):
+            # first round MUST route to legacy root, normalize index.json to "p_main", AND NOT advance sp_prim_d2 -> work!
+            os.makedirs(pdir(d2_dir, "default"), exist_ok=True)
+            os.makedirs(pdir(d2_dir, "work"), exist_ok=True)
+            json.dump({
+                "meta": {"schema_version": 1, "device_name": "Dev2", "platform": "windows", "app_version": "0.7.0", "updated_at_ms": 1700009001000},
+                "spaces": {"updated_at_ms": 1500, "spaces": [{"id": "sp_prim_d2", "name": "Dev2Prim", "updated_at_ms": 1500}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "profile_index": {
+                    "schema_version": 1, "updated_at_ms": 1500, "primary_profile_id": "work",
+                    "profiles": [{"id": "p_main", "name": "Personal", "order": 0, "updated_at_ms": 1500}],
+                    "space_owners": [{"id": "sp_prim_d2", "profile_id": "work", "updated_at_ms": 1500}],
+                },
+            }, open(os.path.join(pdir(d2_dir, "default"), "outbox.json"), "w"))
+            json.dump({
+                "account_email": p2b_iso_email,
+                "meta": {"schema_version": 1, "device_name": "Dev2", "platform": "windows", "app_version": "0.7.0", "updated_at_ms": 1700009001100},
+                "spaces": {"updated_at_ms": 2500, "spaces": [{"id": "sp_work_d2", "name": "Dev2Work", "updated_at_ms": 2500}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            }, open(os.path.join(pdir(d2_dir, "work"), "outbox.json"), "w"))
+
+            r_d2_p = sync_bucket(d2_dir, d2_kr, "default", "p_main")
+            assert r_d2_p.returncode == 0, r_d2_p.stderr
+            r_d2_w = sync_bucket(d2_dir, d2_kr, "work", "work")
+            assert r_d2_w.returncode == 0, r_d2_w.stderr
+
+            # Verify Dev2 routed `p_main` to legacy root on round 1, normalized primary_profile_id to `p_main`,
+            # and did NOT advance sp_prim_d2 -> work despite stale local doc.primary_profile_id="work"!
+            iso_by_name = {rec["name"]: rec for rec in iso_files.values()}
+            assert f"v1/devices/{d2_id}/spaces.json" in iso_by_name, "Dev2 first-round real primary must route to legacy root"
+            assert f"v1/devices/{d2_id}/profiles/p_main/spaces.json" not in iso_by_name
+            assert f"v1/devices/{d2_id}/profiles/work/spaces.json" in iso_by_name
+            d2_rem_idx = json.loads(iso_by_name[f"v1/devices/{d2_id}/index.json"]["content"].decode("utf-8"))
+            assert d2_rem_idx["primary_profile_id"] == "p_main", f"Dev2 index.json must normalize primary_profile_id: {d2_rem_idx}"
+            assert all(so["id"] != "sp_prim_d2" for so in d2_rem_idx["space_owners"]), f"stale local primary_profile_id='work' must not advance sp_prim_d2->work: {d2_rem_idx}"
+
+            # Verify zero cross-bucket leakage in Dev2's disk inbox.json for both primary and work
+            d2_prim_in = json.load(open(os.path.join(pdir(d2_dir, "default"), "inbox.json")))
+            d2_work_in = json.load(open(os.path.join(pdir(d2_dir, "work"), "inbox.json")))
+            assert {s["id"] for s in d2_prim_in["spaces"]["spaces"]} == {"sp_prim", "sp_prim_d2"}, d2_prim_in["spaces"]
+            assert [b["id"] for b in d2_prim_in["bookmarks"]["bookmarks"]] == ["bm_prim"], d2_prim_in["bookmarks"]
+            assert [t["url"] for d in d2_prim_in["other_devices"] for t in d["tabs"]] == ["https://prim.example/"]
+            assert {s["id"] for s in d2_work_in["spaces"]["spaces"]} == {"sp_work", "sp_work_d2"}, d2_work_in["spaces"]
+            assert [b["id"] for b in d2_work_in["bookmarks"]["bookmarks"]] == ["bm_work"], d2_work_in["bookmarks"]
+            assert [t["url"] for d in d2_work_in["other_devices"] for t in d["tabs"]] == ["https://work.example/"]
+            assert d2_prim_in["profile_index"]["primary_profile_id"] == "p_main"
+
+            # Bound root `default` with `--install-dir` but OMITTED `--bucket` must preserve inbox profile_index
+            # (p_main + all existing owners) AND publish new valid primary owner sp_prim_omitted -> p_main!
+            json.dump({
+                "meta": {"schema_version": 1, "device_name": "Dev2", "platform": "windows", "app_version": "0.7.0", "updated_at_ms": 1700009001800},
+                "spaces": {"updated_at_ms": 1800, "spaces": [
+                    {"id": "sp_prim_d2", "name": "Dev2Prim", "updated_at_ms": 1500},
+                    {"id": "sp_prim_omitted", "name": "Dev2PrimOmitted", "updated_at_ms": 1800},
+                ], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "profile_index": {
+                    "schema_version": 1, "updated_at_ms": 1800, "primary_profile_id": "p_main",
+                    "profiles": [{"id": "p_main", "name": "Personal", "order": 0, "updated_at_ms": 1500}],
+                    "space_owners": [{"id": "sp_prim_omitted", "profile_id": "p_main", "updated_at_ms": 1800}],
+                },
+            }, open(os.path.join(pdir(d2_dir, "default"), "outbox.json"), "w"))
+            r_d2_omit = run_cli(bin_path, common_sync + ["--data-dir", d2_dir, "--install-dir", d2_dir, "--profile", "default", "--keyring-file", d2_kr], env=sync_env)
+            assert r_d2_omit.returncode == 0, r_d2_omit.stderr
+            d2_omit_in = json.load(open(os.path.join(pdir(d2_dir, "default"), "inbox.json")))
+            assert "profile_index" in d2_omit_in and d2_omit_in["profile_index"]["primary_profile_id"] == "p_main", d2_omit_in
+            omit_owners = {so["id"]: so["profile_id"] for so in d2_omit_in["profile_index"]["space_owners"]}
+            assert omit_owners.get("sp_prim") == "p_main" and omit_owners.get("sp_prim_omitted") == "p_main", omit_owners
+            d2_rem_idx2 = json.loads([r["content"] for r in iso_files.values() if r["name"] == f"v1/devices/{d2_id}/index.json"][0].decode("utf-8"))
+            assert {so["id"]: so["profile_id"] for so in d2_rem_idx2["space_owners"]}.get("sp_prim_omitted") == "p_main", d2_rem_idx2
+
+            # Warm peer_cache hit on round 2 (0 peer GETs) + second secondary bucket `side` (with its own peer file)
+            # actually fetches `side` peer content while NOT evicting `work`'s peer_cache!
+            side_peer_path = f"v1/devices/{d1_id}/profiles/side/spaces.json"
+            state.add_file(
+                side_peer_path,
+                json.dumps({"updated_at_ms": 2600, "spaces": [{"id": "sp_side_peer", "name": "SidePeer", "updated_at_ms": 2600}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []}).encode("utf-8"),
+                email=p2b_iso_email,
+            )
+            with state.lock:
+                d1_fids = {fid: rec["name"] for fid, rec in iso_files.items() if rec["name"].startswith(f"v1/devices/{d1_id}/")}
+                state.drive_requests.clear()
+            assert sync_bucket(d2_dir, d2_kr, "default", "p_main").returncode == 0
+            assert sync_bucket(d2_dir, d2_kr, "work", "work").returncode == 0
+            with state.lock:
+                warm_gets = [d1_fids[p[len("/drive/v3/files/"):].split("?", 1)[0]] for m, p in state.drive_requests if m == "GET" and p.startswith("/drive/v3/files/") and p[len("/drive/v3/files/"):].split("?", 1)[0] in d1_fids]
+            assert warm_gets == [], f"warm round 2 must issue 0 peer GETs, got {warm_gets}"
+            # Sync `side` on Dev2 -> positive check: fetches side_peer_path into side inbox; negative check: work still gets 0 peer GETs!
+            with state.lock:
+                state.drive_requests.clear()
+            assert sync_bucket(d2_dir, d2_kr, "side", "side").returncode == 0
+            with state.lock:
+                side_gets = [d1_fids[p[len("/drive/v3/files/"):].split("?", 1)[0]] for m, p in state.drive_requests if m == "GET" and p.startswith("/drive/v3/files/") and p[len("/drive/v3/files/"):].split("?", 1)[0] in d1_fids]
+            assert side_peer_path in side_gets, f"side sync must fetch its own peer file: {side_gets}"
+            assert [s["id"] for s in json.load(open(os.path.join(pdir(d2_dir, "side"), "inbox.json")))["spaces"]["spaces"]] == ["sp_side_peer"]
+            with state.lock:
+                state.drive_requests.clear()
+            assert sync_bucket(d2_dir, d2_kr, "work", "work").returncode == 0
+            with state.lock:
+                after_side_gets = [d1_fids[p[len("/drive/v3/files/"):].split("?", 1)[0]] for m, p in state.drive_requests if m == "GET" and p.startswith("/drive/v3/files/") and p[len("/drive/v3/files/"):].split("?", 1)[0] in d1_fids]
+            assert after_side_gets == [], f"syncing side must not evict work peer_cache, got {after_side_gets}"
+
+            # (C) Content-before-ownership: real HTTP 500 on work/spaces.json + --enabled-scopes tabs + cross-bucket/stale space_owners withheld; replay succeeds
+            work_sp_path = f"v1/devices/{d1_id}/profiles/work/spaces.json"
+            d1_idx_path = f"v1/devices/{d1_id}/index.json"
+            move_outbox = {
+                "account_email": p2b_iso_email,
+                "meta": {"schema_version": 1, "device_name": "Dev1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": 1700009005000},
+                "tabs": {"platform": "macos", "updated_at_ms": 1700009005000, "tabs": [{"title": "WorkTab", "url": "https://work.example/", "updated_at_ms": 1700009005000}]},
+                "spaces": {"updated_at_ms": 5000, "spaces": [
+                    {"id": "sp_work", "name": "WorkSpace", "updated_at_ms": 2000},
+                    {"id": "sp_moved", "name": "MovedSpace", "updated_at_ms": 5000},
+                ], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "profile_index": {
+                    "schema_version": 1, "updated_at_ms": 5000, "primary_profile_id": "p_main",
+                    "profiles": [{"id": "work", "name": "Work", "order": 1, "updated_at_ms": 2000}],
+                    "space_owners": [{"id": "sp_moved", "profile_id": "work", "updated_at_ms": 5000}],
+                },
+            }
+            json.dump(move_outbox, open(os.path.join(pdir(d1_dir, "work"), "outbox.json"), "w"))
+
+            # (C1) Real HTTP 500 on work/spaces.json -> real_500_hits > 0 AND index.json must NOT publish sp_moved
+            with state.lock:
+                state.real_500_hits = 0
+                state.force_real_500_name = work_sp_path
+            r_fail_sp = sync_bucket(d1_dir, d1_kr, "work", "work")
+            with state.lock:
+                state.force_real_500_name = None
+                hits_500 = state.real_500_hits
+            assert r_fail_sp.returncode != 0 and hits_500 > 0, f"expected real_500_hits > 0, got rc={r_fail_sp.returncode} hits={hits_500}"
+            idx_after_500 = json.loads([r["content"] for r in iso_files.values() if r["name"] == d1_idx_path][0].decode("utf-8"))
+            assert all(so["id"] != "sp_moved" for so in idx_after_500["space_owners"]), f"HTTP 500 on spaces.json must not advance space_owners: {idx_after_500}"
+
+            # (C2) `--enabled-scopes tabs` skips spaces.json -> must NOT advance sp_moved ownership in index.json
+            r_tabs_only = sync_bucket(d1_dir, d1_kr, "work", "work", extra_args=["--enabled-scopes", "tabs"])
+            assert r_tabs_only.returncode == 0, r_tabs_only.stderr
+            idx_after_tabs = json.loads([r["content"] for r in iso_files.values() if r["name"] == d1_idx_path][0].decode("utf-8"))
+            assert all(so["id"] != "sp_moved" for so in idx_after_tabs["space_owners"]), f"tabs-only sync must not advance space_owners: {idx_after_tabs}"
+
+            # (C2b) Cross-bucket (primary trying to advance sp_moved->work) & stale uploaded space version (< owner ts) must NOT advance sp_moved
+            stale_outbox = json.loads(json.dumps(move_outbox))
+            stale_outbox["spaces"]["spaces"][1]["updated_at_ms"] = 4999
+            json.dump(stale_outbox, open(os.path.join(pdir(d1_dir, "work"), "outbox.json"), "w"))
+            assert sync_bucket(d1_dir, d1_kr, "work", "work").returncode == 0
+            idx_after_stale = json.loads([r["content"] for r in iso_files.values() if r["name"] == d1_idx_path][0].decode("utf-8"))
+            assert all(so["id"] != "sp_moved" for so in idx_after_stale["space_owners"]), f"stale space version must not advance space_owners: {idx_after_stale}"
+
+            # (C3) Replay with real live sp_moved@5000 -> spaces.json succeeds first, then index.json publishes sp_moved -> work
+            json.dump(move_outbox, open(os.path.join(pdir(d1_dir, "work"), "outbox.json"), "w"))
+            r_replay = sync_bucket(d1_dir, d1_kr, "work", "work")
+            assert r_replay.returncode == 0, r_replay.stderr
+            work_sp_remote = json.loads([r["content"] for r in iso_files.values() if r["name"] == work_sp_path][0].decode("utf-8"))
+            assert any(s["id"] == "sp_moved" and s["updated_at_ms"] == 5000 for s in work_sp_remote["spaces"]), f"remote work/spaces.json must contain sp_moved@5000: {work_sp_remote}"
+            idx_after_replay = json.loads([r["content"] for r in iso_files.values() if r["name"] == d1_idx_path][0].decode("utf-8"))
+            owners_replay = {so["id"]: so for so in idx_after_replay["space_owners"]}
+            assert owners_replay.get("sp_moved", {}).get("profile_id") == "work", f"replay must publish sp_moved->work: {idx_after_replay}"
+            assert owners_replay.get("sp_prim", {}).get("profile_id") == "p_main", f"existing sp_prim preserved: {idx_after_replay}"
+
+            # (D) Monotonic same-device index.json (with real uploaded live space sp_mono@9000):
+            #     newer write first (ts=9000), older write second (ts=4000) NEVER regresses;
+            #     duplicate remote own index.json merges ALL copies before deleting obsolete copy;
+            #     corrupt duplicate or own index.json fails closed with 0 writes and 0 deletes!
+            json.dump({
+                "account_email": p2b_iso_email,
+                "meta": move_outbox["meta"],
+                "spaces": {"updated_at_ms": 9000, "spaces": [
+                    {"id": "sp_work", "name": "WorkSpace", "updated_at_ms": 2000},
+                    {"id": "sp_moved", "name": "MovedSpace", "updated_at_ms": 5000},
+                    {"id": "sp_mono", "name": "MonoSpace", "updated_at_ms": 9000},
+                ], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "profile_index": {
+                    "schema_version": 1, "updated_at_ms": 9000, "primary_profile_id": "p_main",
+                    "profiles": [{"id": "work", "name": "Work-V9", "order": 1, "updated_at_ms": 9000}],
+                    "space_owners": [{"id": "sp_mono", "profile_id": "work", "updated_at_ms": 9000}],
+                },
+            }, open(os.path.join(pdir(d1_dir, "work"), "outbox.json"), "w"))
+            assert sync_bucket(d1_dir, d1_kr, "work", "work").returncode == 0
+
+            json.dump({
+                "account_email": p2b_iso_email,
+                "meta": move_outbox["meta"],
+                "profile_index": {
+                    "schema_version": 1, "updated_at_ms": 4000, "primary_profile_id": "p_main",
+                    "profiles": [{"id": "work", "name": "Work-Stale-V4", "order": 1, "updated_at_ms": 4000}],
+                    "space_owners": [{"id": "sp_mono", "profile_id": "p_main", "updated_at_ms": 4000}],
+                },
+            }, open(os.path.join(pdir(d1_dir, "work"), "outbox.json"), "w"))
+            assert sync_bucket(d1_dir, d1_kr, "work", "work").returncode == 0
+
+            idx_mono = json.loads([r["content"] for r in iso_files.values() if r["name"] == d1_idx_path][0].decode("utf-8"))
+            profs_mono = {p["id"]: p for p in idx_mono["profiles"]}
+            owners_mono = {so["id"]: so for so in idx_mono["space_owners"]}
+            assert profs_mono["work"]["name"] == "Work-V9" and profs_mono["work"]["updated_at_ms"] == 9000, idx_mono
+            assert owners_mono["sp_mono"]["profile_id"] == "work" and owners_mono["sp_mono"]["updated_at_ms"] == 9000, idx_mono
+            assert owners_mono["sp_moved"]["profile_id"] == "work", idx_mono
+
+            # Duplicate own index.json: older-mtime copy has Work-V9@9000, newer-mtime copy only has Work-V4@4000
+            # -> sync MUST merge BOTH (retaining Work-V9@9000 and sp_mono@9000) before deleting obsolete copy!
+            dup_newer_fid = state.add_file(
+                d1_idx_path,
+                json.dumps({
+                    "schema_version": 1, "updated_at_ms": 4000, "primary_profile_id": "p_main",
+                    "profiles": [{"id": "work", "name": "Work-NewerMtime-V4", "order": 1, "updated_at_ms": 4000}],
+                    "space_owners": [],
+                }).encode("utf-8"),
+                modified_time="2099-01-01T00:00:00.000Z",
+                email=p2b_iso_email,
+            )
+            assert sync_bucket(d1_dir, d1_kr, "work", "work").returncode == 0
+            idx_copies_after = [r for r in iso_files.values() if r["name"] == d1_idx_path]
+            assert len(idx_copies_after) == 1, f"duplicate own index.json must be deduplicated after merge: {len(idx_copies_after)}"
+            idx_dedup = json.loads(idx_copies_after[0]["content"].decode("utf-8"))
+            assert {p["id"]: p for p in idx_dedup["profiles"]}["work"]["name"] == "Work-V9", f"duplicate merge must preserve @9000: {idx_dedup}"
+            assert {so["id"]: so for so in idx_dedup["space_owners"]}["sp_mono"]["updated_at_ms"] == 9000, idx_dedup
+
+            # Corrupt duplicate copy of own index.json -> fail-closed with 0 writes and 0 deletes (both copies intact)
+            corrupt_dup_fid = state.add_file(
+                d1_idx_path, b"{corrupt-dup-index", modified_time="2000-01-01T00:00:00.000Z", email=p2b_iso_email,
+            )
+            with state.lock:
+                state.drive_requests.clear()
+            r_corrupt_dup = sync_bucket(d1_dir, d1_kr, "work", "work")
+            with state.lock:
+                corrupt_muts = [(m, p) for m, p in state.drive_requests if m in ("POST", "PATCH", "DELETE")]
+            assert r_corrupt_dup.returncode != 0 and len(corrupt_muts) == 0, f"corrupt duplicate index.json must fail closed with 0 writes/deletes: {corrupt_muts}"
+            assert corrupt_dup_fid in iso_files and len([r for r in iso_files.values() if r["name"] == d1_idx_path]) == 2
+
+            # (E) delete-remote preserves managed_bucket_id -> subsequent legacy-mode login & sync on `work` still rejected (remote stays empty)
+            p2b_del_email = "p2b_del@example.com"
+            with state.lock:
+                state.about_email = p2b_del_email
+            del_dir = os.path.join(tmp, "p2b_del_inst")
+            del_kr = os.path.join(tmp, "p2b_del_kr")
+            assert do_inst_login(del_dir, del_kr, profile="default", confirm=False)[0] == 0
+            assert sync_bucket(del_dir, del_kr, "work", "work").returncode == 0
+            r_del_w = run_cli(
+                bin_path,
+                [
+                    "delete-remote", "--confirm", "--data-dir", del_dir, "--install-dir", del_dir,
+                    "--profile", "work", "--keyring-file", del_kr,
+                    "--token-url", f"{base_url}/oauth2/token", "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3",
+                ],
+                env=sync_env,
+            )
+            assert r_del_w.returncode == 0, r_del_w.stderr
+            assert len(state.account_files(p2b_del_email)) == 0
+            assert json.load(open(os.path.join(pdir(del_dir, "work"), "state.json"))).get("managed_bucket_id") == "work"
+            # Even when signed_out after delete-remote, unbound new dir `p2` omitting `--bucket` MUST fail pre-lock (0 dir, 0 Drive, 0 /about)
+            with state.lock:
+                state.drive_requests.clear()
+                ab_before_del_p2 = state.about_requests
+            r_del_p2_omit = run_cli(bin_path, common_sync + ["--data-dir", del_dir, "--install-dir", del_dir, "--profile", "p2", "--keyring-file", del_kr], env=sync_env)
+            assert r_del_p2_omit.returncode != 0 and "conflict" in r_del_p2_omit.stderr.lower(), r_del_p2_omit.stderr
+            assert not os.path.exists(pdir(del_dir, "p2")), "signed_out rejected omitted --bucket for p2 must NOT create p2 dir"
+            with state.lock:
+                assert len(state.drive_requests) == 0 and state.about_requests == ab_before_del_p2, "signed_out rejected omitted --bucket for p2 must make 0 Drive/about calls"
+            # Seed recognizable outbox in work so rejected legacy login/sync proves 0 upload to remote
+            json.dump({
+                "meta": {"schema_version": 1, "device_name": "DelWork", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": 1700009500000},
+                "spaces": {"updated_at_ms": 9500, "spaces": [{"id": "sp_del_must_not_upload", "name": "MustNotUpload", "updated_at_ms": 9500}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            }, open(os.path.join(pdir(del_dir, "work"), "outbox.json"), "w"))
+            r_del_leg_in = run_cli(
+                bin_path,
+                [
+                    "login", "--no-browser", "--data-dir", del_dir, "--profile", "work", "--keyring-file", del_kr,
+                    "--auth-url", f"{base_url}/oauth2/auth", "--token-url", f"{base_url}/oauth2/token",
+                    "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3",
+                ],
+                env=sync_env,
+            )
+            r_del_leg_sync = run_cli(bin_path, common_sync + ["--data-dir", del_dir, "--profile", "work", "--keyring-file", del_kr], env=sync_env)
+            assert r_del_leg_in.returncode != 0 and "managed by bucket" in r_del_leg_in.stderr.lower(), r_del_leg_in.stderr
+            assert r_del_leg_sync.returncode != 0 and "managed by bucket" in r_del_leg_sync.stderr.lower(), r_del_leg_sync.stderr
+            assert len(state.account_files(p2b_del_email)) == 0, "remote must remain empty after rejected legacy login/sync"
+
+            # (F) Remote valid index.json with primary_profile_id == "default":
+            #     bind with `--bucket primary`, then omit `--bucket` -> succeeds & preserves profile_index; explicit `--bucket default` still rejected!
+            p2b_def_email = "p2b_defprim@example.com"
+            with state.lock:
+                state.about_email = p2b_def_email
+            state.add_file(
+                "v1/devices/peer_defprim/index.json",
+                json.dumps({
+                    "schema_version": 1, "updated_at_ms": 3000, "primary_profile_id": "default",
+                    "profiles": [{"id": "default", "name": "Default", "order": 0, "updated_at_ms": 3000}],
+                    "space_owners": [{"id": "sp_def_peer", "profile_id": "default", "updated_at_ms": 3000}],
+                }).encode("utf-8"),
+                email=p2b_def_email,
+            )
+            defp_dir = os.path.join(tmp, "p2b_defprim_inst")
+            defp_kr = os.path.join(tmp, "p2b_defprim_kr")
+            assert do_inst_login(defp_dir, defp_kr, profile="default", confirm=False)[0] == 0
+            assert sync_bucket(defp_dir, defp_kr, "default", "primary").returncode == 0
+            r_defp_omit = run_cli(bin_path, common_sync + ["--data-dir", defp_dir, "--install-dir", defp_dir, "--profile", "default", "--keyring-file", defp_kr], env=sync_env)
+            assert r_defp_omit.returncode == 0, r_defp_omit.stderr
+            defp_in = json.load(open(os.path.join(pdir(defp_dir, "default"), "inbox.json")))
+            assert defp_in["profile_index"]["primary_profile_id"] == "default", defp_in
+            assert sync_bucket(defp_dir, defp_kr, "default", "default").returncode != 0, "explicit --bucket default must still be rejected"
+
+            # (G) Account switch A -> B on bucketed installation (default + work + side):
+            #     switching on `default` with `--confirm` pauses `work` and `side` (0 uploads before confirm);
+            #     `work` `login --confirm` isolates old A outbox, clears old managed_bucket_id, rebinds & syncs under B,
+            #     while `side` remains paused!
+            sw_a_email = "p2b_sw_a@example.com"
+            sw_b_email = "p2b_sw_b@example.com"
+            sw_dir = os.path.join(tmp, "p2b_sw_ab")
+            sw_kr = os.path.join(tmp, "p2b_sw_ab_kr")
+            with state.lock:
+                state.about_email = sw_a_email
+            assert do_inst_login(sw_dir, sw_kr, profile="default", confirm=False)[0] == 0
+            assert sync_bucket(sw_dir, sw_kr, "default", "primary").returncode == 0
+            assert sync_bucket(sw_dir, sw_kr, "work", "work").returncode == 0
+            assert sync_bucket(sw_dir, sw_kr, "side", "side").returncode == 0
+            json.dump({
+                "account_email": sw_a_email,
+                "meta": {"schema_version": 1, "device_name": "SwA", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": 1700009600000},
+                "spaces": {"updated_at_ms": 9600, "spaces": [{"id": "sp_sw_a_only", "name": "OldAWork", "updated_at_ms": 9600}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            }, open(os.path.join(pdir(sw_dir, "work"), "outbox.json"), "w"))
+
+            # Switch installation A -> B on `default` with --confirm
+            with state.lock:
+                state.about_email = sw_b_email
+            assert do_inst_login(sw_dir, sw_kr, profile="default", confirm=True)[0] == 0
+            assert json.load(open(os.path.join(sw_dir, "sync", "install_state.json"))).get("buckets_enabled") is True
+            # Immediately after A -> B switch (before B binds any bucket): brand-new unbound `p2` omitting `--bucket`
+            # MUST fail closed with 0 dir creation, 0 Drive calls, and 0 /about calls!
+            with state.lock:
+                state.drive_requests.clear()
+                ab_before_sw_p2 = state.about_requests
+            r_sw_p2_omit = run_cli(bin_path, common_sync + ["--data-dir", sw_dir, "--install-dir", sw_dir, "--profile", "p2", "--keyring-file", sw_kr], env=sync_env)
+            assert r_sw_p2_omit.returncode != 0 and "conflict" in r_sw_p2_omit.stderr.lower(), r_sw_p2_omit.stderr
+            assert not os.path.exists(pdir(sw_dir, "p2")), "rejected omitted --bucket for new dir p2 must NOT create p2 dir"
+            with state.lock:
+                assert len(state.drive_requests) == 0 and state.about_requests == ab_before_sw_p2, "rejected omitted --bucket for p2 must make 0 Drive/about calls"
+            # Explicit `--bucket p2` on brand-new `p2` succeeds and writes ONLY to profiles/p2/ secondary path!
+            os.makedirs(pdir(sw_dir, "p2"), exist_ok=True)
+            json.dump({
+                "account_email": sw_b_email,
+                "meta": {"schema_version": 1, "device_name": "SwBP2", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": 1700009650000},
+                "spaces": {"updated_at_ms": 9650, "spaces": [{"id": "sp_sw_b_p2_only", "name": "NewBP2", "updated_at_ms": 9650}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            }, open(os.path.join(pdir(sw_dir, "p2"), "outbox.json"), "w"))
+            assert sync_bucket(sw_dir, sw_kr, "p2", "p2").returncode == 0
+            with state.lock:
+                sw_b_p2_hits = [f["name"] for f in state.account_files(sw_b_email).values() if b"sp_sw_b_p2_only" in f["content"]]
+            assert len(sw_b_p2_hits) >= 1 and all("/profiles/p2/" in n for n in sw_b_p2_hits), sw_b_p2_hits
+            # Before `work` confirms: sync on `work` refused with 0 Drive calls
+            with state.lock:
+                state.drive_requests.clear()
+            assert sync_bucket(sw_dir, sw_kr, "work", "work").returncode != 0
+            with state.lock:
+                assert len(state.drive_requests) == 0, "unconfirmed paused work must make 0 Drive calls"
+            # Confirm `work` under B -> parks A outbox, transitions managed_bucket_id to pending-rebind "*", unpauses ONLY `work`, keeps `side` paused
+            rc_sw_w, out_sw_w, err_sw_w = do_inst_login(sw_dir, sw_kr, profile="work", confirm=True)
+            assert rc_sw_w == 0 and json.loads(out_sw_w)["state"] == "synced", f"{out_sw_w} {err_sw_w}"
+            assert not os.path.exists(os.path.join(pdir(sw_dir, "work"), "outbox.json"))
+            assert not os.path.exists(os.path.join(pdir(sw_dir, "work"), "inbox.json"))
+            assert json.load(open(os.path.join(pdir(sw_dir, "work"), "state.json"))).get("managed_bucket_id") == "*"
+            parked_sw_w = glob.glob(os.path.join(pdir(sw_dir, "work"), "outbox.parked.*.json"))
+            assert len(parked_sw_w) == 1 and "sp_sw_a_only" in open(parked_sw_w[0]).read()
+            assert "side" in json.load(open(os.path.join(sw_dir, "sync", "install_state.json")))["paused_foreign_dirs"]
+            # Before explicit `--bucket` rebind: legacy mode sync AND install-mode sync omitting `--bucket` MUST both fail with 0 Drive/about calls & no inbox.json!
+            with state.lock:
+                state.drive_requests.clear()
+                ab_before_sw_w = state.about_requests
+            r_sw_leg = run_cli(bin_path, common_sync + ["--data-dir", sw_dir, "--profile", "work", "--keyring-file", sw_kr], env=sync_env)
+            assert r_sw_leg.returncode != 0 and "conflict" in r_sw_leg.stderr.lower(), r_sw_leg.stderr
+            r_sw_omit = run_cli(bin_path, common_sync + ["--data-dir", sw_dir, "--install-dir", sw_dir, "--profile", "work", "--keyring-file", sw_kr], env=sync_env)
+            assert r_sw_omit.returncode != 0 and "conflict" in r_sw_omit.stderr.lower(), r_sw_omit.stderr
+            with state.lock:
+                assert len(state.drive_requests) == 0 and state.about_requests == ab_before_sw_w, "pending-rebind work rejected calls must make 0 Drive/about calls"
+            assert not os.path.exists(os.path.join(pdir(sw_dir, "work"), "inbox.json")), "rejected sync must NOT write inbox.json"
+            # Seed a recognizable B/work outbox record and rebind with explicit `--bucket work` -> MUST land ONLY in profiles/work/, NEVER in B root!
+            json.dump({
+                "account_email": sw_b_email,
+                "meta": {"schema_version": 1, "device_name": "SwB", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": 1700009700000},
+                "spaces": {"updated_at_ms": 9700, "spaces": [{"id": "sp_sw_b_work_only", "name": "NewBWork", "updated_at_ms": 9700}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            }, open(os.path.join(pdir(sw_dir, "work"), "outbox.json"), "w"))
+            assert sync_bucket(sw_dir, sw_kr, "work", "work").returncode == 0
+            assert json.load(open(os.path.join(pdir(sw_dir, "work"), "state.json"))).get("managed_bucket_id") == "work"
+            assert sync_bucket(sw_dir, sw_kr, "side", "side").returncode != 0
+            with state.lock:
+                sw_b_files = state.account_files(sw_b_email)
+                sw_b_blobs = b"".join(f["content"] for f in sw_b_files.values())
+                sw_b_work_hits = [f["name"] for f in sw_b_files.values() if b"sp_sw_b_work_only" in f["content"]]
+            assert b"sp_sw_a_only" not in sw_b_blobs, "A's parked outbox must NOT leak to B"
+            assert len(sw_b_work_hits) >= 1 and all("/profiles/work/" in n for n in sw_b_work_hits), sw_b_work_hits
+
+            print("[PASS] 14. Part 2b --bucket bidirectional bindings, remote bucket routing, Dev2 primary normalization, content-before-ownership replay, and monotonic index.json")
 
     finally:
         server.shutdown()

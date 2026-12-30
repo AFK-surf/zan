@@ -290,6 +290,7 @@ test "duplicate_gdrive_file_id_resolution_and_inbox_roundtrip" {
     spaces: empty_spaces_doc(),
     bookmarks: empty_bookmarks_doc(),
     extensions: empty_extensions_doc(),
+    profile_index: None,
   }
   let rt = ok_or_fail(parse_inbox_doc(json::stringify(inbox_doc_to_json(inbox))), "parse inbox")
   assert(rt.synced_scopes.length() == 2 && rt.synced_scopes[0] == "tabs", "synced_scopes roundtrip")
@@ -513,6 +514,7 @@ test "strict_schema_rejects_mistyped_known_fields_while_preserving_absent_and_nu
     spaces: empty_spaces_doc(),
     bookmarks: empty_bookmarks_doc(),
     extensions: empty_extensions_doc(),
+    profile_index: None,
   }
   let inbox_wire = json::stringify(inbox_doc_to_json(inbox_with_colliding))
   let inbox_rt = ok_or_fail(parse_inbox_doc(inbox_wire), "reparse inbox after filtering colliding extras")
