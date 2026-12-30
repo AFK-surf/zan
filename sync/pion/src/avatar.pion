@@ -44,12 +44,16 @@ fn remove_avatar_artifact(w : World, path : String, label : String) -> Result[Un
 ///| Thoroughly remove cached avatar binary and metadata for this profile.
 ///| Attempts both removals even if the first fails so no orphan file remains.
 ///| Never includes absolute local paths in returned error strings.
-pub fn clear_avatar_cache(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
-  let img_res = remove_avatar_artifact(w, avatar_file_path(cfg), zan_sync_core::AVATAR_FILE_NAME)
-  let meta_res = remove_avatar_artifact(w, avatar_meta_path(cfg), zan_sync_core::AVATAR_META_FILE_NAME)
+pub fn clear_avatar_cache_at(w : World, profile_dir : String) -> Result[Unit, String] {
+  let img_res = remove_avatar_artifact(w, path_join(profile_dir, zan_sync_core::AVATAR_FILE_NAME), zan_sync_core::AVATAR_FILE_NAME)
+  let meta_res = remove_avatar_artifact(w, path_join(profile_dir, zan_sync_core::AVATAR_META_FILE_NAME), zan_sync_core::AVATAR_META_FILE_NAME)
   if img_res is Err(e) { return Err(e) }
   if meta_res is Err(e) { return Err(e) }
   Ok(())
+}
+
+pub fn clear_avatar_cache(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  clear_avatar_cache_at(w, sync_profile_dir(cfg))
 }
 
 ///| Return `(Some("avatar.img"), Some(sha256))` ONLY when both `avatar_meta.json` and

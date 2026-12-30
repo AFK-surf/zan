@@ -1122,6 +1122,38 @@ def run_all_tests(bin_path):
             assert rc == 0, f"Different-account login after delete-remote failed: {err}"
             assert not os.path.exists(os.path.join(pdir(dir_b), "outbox.json")), "A's outbox must be parked when B logs in after delete-remote"
             assert len(glob.glob(os.path.join(pdir(dir_b), "outbox.parked.*.json"))) == 1
+
+            # (c) Legacy single-profile (no --install-dir): state.json without account_email & no history + unmarked outbox
+            # -> delete-remote --confirm must persist account_email=A so subsequent login B parks outbox & never leaks to B
+            dir_leg_c = os.path.join(tmp, "legacy_del_c")
+            kr_leg_c = os.path.join(tmp, "kr_leg_c")
+            with state.lock:
+                state.about_email = "lin@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_leg_c, kr_leg_c)
+            assert rc == 0, err
+            with open(os.path.join(pdir(dir_leg_c), "state.json"), "w") as fh:
+                json.dump({"schema_version": 1, "device_id": "leg_c_dev", "last_sync_ms": 0}, fh)
+            with open(os.path.join(pdir(dir_leg_c), "outbox.json"), "w") as fh:
+                json.dump({"meta": {"schema_version": 1, "device_id": "", "device_name": "LegC", "platform": "macos", "app_version": "0.6.9", "updated_at_ms": 1700007000000}, "spaces": {"updated_at_ms": 1700007000000, "spaces": [{"id": "sp_legacy_del_c", "name": "LegCMustPark", "updated_at_ms": 1700007000000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []}}, fh)
+            r_lc_del = run_cli(
+                bin_path,
+                ["delete-remote", "--confirm", "--data-dir", dir_leg_c, "--keyring-file", kr_leg_c, "--token-url", f"{base_url}/oauth2/token", "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3"],
+                env=sync_env,
+            )
+            assert r_lc_del.returncode == 0, r_lc_del.stderr
+            assert json.load(open(os.path.join(pdir(dir_leg_c), "state.json"))).get("account_email") == "lin@example.com", "legacy delete-remote must preserve verified account_email"
+            with state.lock:
+                state.about_email = "other@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_leg_c, kr_leg_c)
+            assert rc == 0, err
+            assert not os.path.exists(os.path.join(pdir(dir_leg_c), "outbox.json")), "legacy outbox must be parked when B logs in"
+            parked_lc = glob.glob(os.path.join(pdir(dir_leg_c), "outbox.parked.*.json"))
+            assert len(parked_lc) == 1 and "sp_legacy_del_c" in open(parked_lc[0]).read()
+            r_lc_sync = run_cli(bin_path, common_sync + ["--data-dir", dir_leg_c, "--keyring-file", kr_leg_c], env=sync_env)
+            assert r_lc_sync.returncode == 0, r_lc_sync.stderr
+            with state.lock:
+                other_blobs = b"".join(f["content"] for f in state.account_files("other@example.com").values())
+            assert b"sp_legacy_del_c" not in other_blobs, "parked legacy outbox must NOT leak to remote B"
             print("[PASS] 7. Dual-profile/outbox parking, 0-DELETE guard, pending recovery, delete-remote + same/other re-login")
 
             # 8) consecutive_failures lifecycle (increment, backoff/status/offline preservation, paused_reauth,
@@ -2266,6 +2298,262 @@ def run_all_tests(bin_path):
             assert not os.path.exists(del_cache_dir), "delete-remote must wipe peer_cache directory"
 
             print("[PASS] 12. Peer file cache (0 GETs unchanged, corrupt fail-open self-heal, partial update, orphan prune, logout/switch/delete-remote wipe)")
+
+            # 13. Part 2a installation-level single-account identity, lock, active-token migration & pending_auth:
+            # (1) Foreign-paused profile `work` (with B inbox & unmarked outbox) stays paused after ordinary login A (0 uploads);
+            #     explicit `--confirm` unpauses ONLY `work` without clearing other paused profiles;
+            # (2) Crash after logout writes `signed_out=true` leaving unexpired token -> next sync rejects as signed_out (0 Drive calls) & cleans slot;
+            # (3) Legacy default (signed out A, no token) + work (active token B/d2) -> migration inherits B/d2 & pauses default;
+            # (4) Install-level `pending_auth` cross-profile recovery + stale generation never rolls back device_id.
+            inst_env = os.environ.copy()
+            inst_env.update(sync_env)
+
+            def do_inst_login(d_dir, kr_f, profile="default", confirm=False):
+                cmd = [
+                    bin_path, "login", "--no-browser", "--data-dir", d_dir, "--install-dir", d_dir,
+                    "--profile", profile, "--keyring-file", kr_f,
+                    "--auth-url", f"{base_url}/oauth2/auth", "--token-url", f"{base_url}/oauth2/token",
+                    "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3",
+                ] + (["--confirm"] if confirm else [])
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=inst_env)
+                aline = p.stdout.readline().strip()
+                assert aline.startswith("AUTH_URL="), f"expected AUTH_URL, got {aline}"
+                qs_ = urllib.parse.parse_qs(urllib.parse.urlparse(aline[len("AUTH_URL="):]).query)
+                with urllib.request.urlopen(f"{qs_['redirect_uri'][0]}?code=p2a_code&state={qs_['state'][0]}", timeout=10) as resp_:
+                    assert resp_.status == 200
+                out_, err_ = p.communicate(timeout=15)
+                return p.returncode, out_, err_
+
+            # (1) Seed legacy default(A) + work(B) + side(B); migrate -> default(A) wins, work & side paused
+            p2a_dir = os.path.join(tmp, "p2a_inst")
+            p2a_kr = os.path.join(tmp, "p2a_kr")
+            with state.lock:
+                state.about_email = "p2a_a@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, p2a_dir, p2a_kr, profile="default")
+            assert rc == 0, err
+            with state.lock:
+                state.about_email = "p2a_b@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, p2a_dir, p2a_kr, profile="work")
+            assert rc == 0, err
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, p2a_dir, p2a_kr, profile="side")
+            assert rc == 0, err
+            # Put B's inbox & unmarked outbox inside `work`
+            w_dir = os.path.join(p2a_dir, "sync", "profiles", "work")
+            with open(os.path.join(w_dir, "inbox.json"), "w") as fh:
+                json.dump({"updated_at_ms": 1700006000000, "synced_scopes": ["spaces"], "other_devices": [], "history_visits": [], "history_deletes": [], "spaces": {"updated_at_ms": 1700006000000, "spaces": [{"id": "sp_b", "name": "BOnly", "updated_at_ms": 1700006000000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []}, "bookmarks": {"updated_at_ms": 0, "bookmarks": []}, "extensions": {"updated_at_ms": 0, "extensions": []}}, fh)
+            with open(os.path.join(w_dir, "outbox.json"), "w") as fh:
+                json.dump({"meta": {"schema_version": 1, "device_id": "", "device_name": "WorkB", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": 1700006000000}, "spaces": {"updated_at_ms": 1700006000000, "spaces": [{"id": "sp_b_leak", "name": "MustNotLeak", "updated_at_ms": 1700006000000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []}}, fh)
+
+            # Ordinary login A on `work` (NO --confirm) must NOT unpause `work` and must preserve its B inbox/outbox
+            with state.lock:
+                state.about_email = "p2a_a@example.com"
+            rc_ord, out_ord, err_ord = do_inst_login(p2a_dir, p2a_kr, profile="work", confirm=False)
+            assert rc_ord == 0, err_ord
+            assert json.loads(out_ord)["state"] == "paused_reauth", f"ordinary login must keep foreign work paused: {out_ord}"
+            assert os.path.exists(os.path.join(w_dir, "inbox.json")) and os.path.exists(os.path.join(w_dir, "outbox.json"))
+            with state.lock:
+                state.drive_requests.clear()
+            r_w_sync = run_cli(bin_path, common_sync + ["--data-dir", p2a_dir, "--install-dir", p2a_dir, "--profile", "work", "--keyring-file", p2a_kr], env=sync_env)
+            assert r_w_sync.returncode != 0, "paused foreign work must refuse sync"
+            with state.lock:
+                assert len(state.drive_requests) == 0, f"paused foreign work must make 0 Drive calls, got {state.drive_requests}"
+
+            # Explicit `--confirm` login on `work` unpauses ONLY `work` (parks its outbox) while keeping `side` paused!
+            rc_cf, out_cf, err_cf = do_inst_login(p2a_dir, p2a_kr, profile="work", confirm=True)
+            assert rc_cf == 0, err_cf
+            assert json.loads(out_cf)["state"] == "synced", f"confirmed login must unpause work: {out_cf}"
+            assert not os.path.exists(os.path.join(w_dir, "outbox.json")), "confirmed switch must park old B outbox"
+            parked_w = [fn for fn in os.listdir(w_dir) if fn.startswith("outbox.parked.")]
+            assert len(parked_w) == 1, f"expected 1 parked outbox in work, got {parked_w}"
+            with open(os.path.join(w_dir, parked_w[0])) as fh:
+                assert "sp_b_leak" in fh.read(), "parked outbox must preserve old B content"
+            with open(os.path.join(p2a_dir, "sync", "install_state.json")) as fh:
+                ist_after_cf = json.load(fh)
+            assert "work" not in ist_after_cf["paused_foreign_dirs"] and "side" in ist_after_cf["paused_foreign_dirs"], f"only work unpaused, side stays paused: {ist_after_cf}"
+
+            # (1b) Legacy state.json WITHOUT account_email + unmarked outbox:
+            # First test DIRECT sync BEFORE any login (even with no pause record yet -> 0 uploads, no email backfill);
+            # then ordinary login A stays paused; then A->B confirmed switch (pending_auth path) parks outbox & 0 leak to B!
+            u_dir = os.path.join(p2a_dir, "sync", "profiles", "legacy_unowned")
+            os.makedirs(u_dir, exist_ok=True)
+            with open(os.path.join(u_dir, "state.json"), "w") as fh:
+                json.dump({"schema_version": 1, "device_id": "old_unowned_dev", "last_sync_ms": 0}, fh)
+            with open(os.path.join(u_dir, "outbox.json"), "w") as fh:
+                json.dump({"meta": {"schema_version": 1, "device_id": "", "device_name": "OldU", "platform": "macos", "app_version": "0.6.9", "updated_at_ms": 1700006000000}, "spaces": {"updated_at_ms": 1700006000000, "spaces": [{"id": "sp_u_leak", "name": "UnownedMustNotLeak", "updated_at_ms": 1700006000000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []}}, fh)
+            with state.lock:
+                state.drive_requests.clear()
+            r_u_direct = run_cli(bin_path, common_sync + ["--data-dir", p2a_dir, "--install-dir", p2a_dir, "--profile", "legacy_unowned", "--keyring-file", p2a_kr], env=sync_env)
+            assert r_u_direct.returncode != 0, "unowned legacy profile must refuse direct sync even before login"
+            with state.lock:
+                assert len(state.drive_requests) == 0, f"unowned direct sync must make 0 Drive calls, got {state.drive_requests}"
+            with open(os.path.join(u_dir, "state.json")) as fh:
+                assert "account_email" not in json.load(fh), "direct sync must NOT backfill account_email on unowned legacy state"
+            rc_u_ord, out_u_ord, err_u_ord = do_inst_login(p2a_dir, p2a_kr, profile="legacy_unowned", confirm=False)
+            assert rc_u_ord == 0 and json.loads(out_u_ord)["state"] == "paused_reauth", f"unowned legacy must stay paused: {out_u_ord} {err_u_ord}"
+            with open(os.path.join(u_dir, "state.json")) as fh:
+                assert "account_email" not in json.load(fh), "ordinary login must NOT backfill account_email on unowned legacy state"
+            # Switch installation account A -> B with --confirm on legacy_unowned (exercises commit_pending_auth_locked):
+            with state.lock:
+                state.about_email = "p2a_b@example.com"
+            rc_u_sw, out_u_sw, err_u_sw = do_inst_login(p2a_dir, p2a_kr, profile="legacy_unowned", confirm=True)
+            assert rc_u_sw == 0 and json.loads(out_u_sw)["state"] == "synced", f"{out_u_sw} {err_u_sw}"
+            parked_u = [fn for fn in os.listdir(u_dir) if fn.startswith("outbox.parked.")]
+            assert len(parked_u) == 1 and "sp_u_leak" in open(os.path.join(u_dir, parked_u[0])).read(), f"A->B confirm switch must park unowned outbox: {parked_u}"
+            r_u_b_sync = run_cli(bin_path, common_sync + ["--data-dir", p2a_dir, "--install-dir", p2a_dir, "--profile", "legacy_unowned", "--keyring-file", p2a_kr], env=sync_env)
+            assert r_u_b_sync.returncode == 0, r_u_b_sync.stderr
+            with state.lock:
+                b_blobs = b"".join(f["content"] for f in state.account_files("p2a_b@example.com").values())
+            assert b"sp_u_leak" not in b_blobs, "unowned outbox marker must NOT leak to remote B after A->B switch"
+
+            # (1c) delete-remote run from an unowned legacy profile must NEVER backfill account_email into its state.json;
+            # subsequent ordinary login A + sync must still keep it paused with 0 uploads!
+            du_dir = os.path.join(p2a_dir, "sync", "profiles", "legacy_del_unowned")
+            os.makedirs(du_dir, exist_ok=True)
+            with open(os.path.join(du_dir, "state.json"), "w") as fh:
+                json.dump({"schema_version": 1, "device_id": "old_del_dev", "last_sync_ms": 0}, fh)
+            with open(os.path.join(du_dir, "outbox.json"), "w") as fh:
+                json.dump({"meta": {"schema_version": 1, "device_id": "", "device_name": "OldDU", "platform": "macos", "app_version": "0.6.9", "updated_at_ms": 1700006000000}, "spaces": {"updated_at_ms": 1700006000000, "spaces": [{"id": "sp_du_leak", "name": "DelUnownedMustNotLeak", "updated_at_ms": 1700006000000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []}}, fh)
+            r_du_del = run_cli(bin_path, [
+                "delete-remote", "--confirm", "--data-dir", p2a_dir, "--install-dir", p2a_dir,
+                "--profile", "legacy_del_unowned", "--keyring-file", p2a_kr,
+                "--token-url", f"{base_url}/oauth2/token", "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3",
+            ], env=inst_env)
+            assert r_du_del.returncode == 0, r_du_del.stderr
+            with open(os.path.join(du_dir, "state.json")) as fh:
+                assert "account_email" not in json.load(fh), "delete-remote must NOT backfill account_email into unowned profile"
+            with state.lock:
+                state.about_email = "p2a_a@example.com"
+            rc_du_l, out_du_l, err_du_l = do_inst_login(p2a_dir, p2a_kr, profile="legacy_del_unowned", confirm=False)
+            assert rc_du_l == 0 and json.loads(out_du_l)["state"] == "paused_reauth", f"unowned profile after delete-remote must stay paused: {out_du_l} {err_du_l}"
+            with state.lock:
+                state.drive_requests.clear()
+            r_du_s = run_cli(bin_path, common_sync + ["--data-dir", p2a_dir, "--install-dir", p2a_dir, "--profile", "legacy_del_unowned", "--keyring-file", p2a_kr], env=sync_env)
+            assert r_du_s.returncode != 0, "unowned profile after delete-remote + ordinary login must refuse sync"
+            with state.lock:
+                assert len(state.drive_requests) == 0, f"unowned profile after delete-remote must make 0 Drive calls, got {state.drive_requests}"
+            # Re-confirm `default` on A so step (2) can verify purged slot via `default`, while `side` stays paused
+            rc_def_cf, _, err_def_cf = do_inst_login(p2a_dir, p2a_kr, profile="default", confirm=True)
+            assert rc_def_cf == 0, err_def_cf
+            with open(os.path.join(p2a_dir, "sync", "install_state.json")) as fh:
+                assert "side" in json.load(fh)["paused_foreign_dirs"]
+
+            # (2) Simulate crash after logout writes signed_out=true leaving unexpired token:
+            # paused `side` runs sync FIRST -> must return signed_out (0 Drive calls) AND purge leftover keyring slot.
+            ist_path = os.path.join(p2a_dir, "sync", "install_state.json")
+            with open(ist_path) as fh:
+                ist_doc = json.load(fh)
+            assert "side" in ist_doc["paused_foreign_dirs"]
+            def kr_dir_files(kdir):
+                return sorted(os.path.join(r_, fn_) for r_, _, fns_ in os.walk(kdir) for fn_ in fns_)
+
+            kr_files_before = kr_dir_files(p2a_kr)
+            assert len(kr_files_before) > 0, "expected active keyring files before crash test"
+            ist_doc["signed_out"] = True
+            ist_doc["auth_generation"] = ist_doc.get("auth_generation", 0) + 1
+            with open(ist_path, "w") as fh:
+                json.dump(ist_doc, fh)
+            with state.lock:
+                state.drive_requests.clear()
+            r_so_side = run_cli(bin_path, common_sync + ["--data-dir", p2a_dir, "--install-dir", p2a_dir, "--profile", "side", "--keyring-file", p2a_kr], env=sync_env)
+            assert r_so_side.returncode == 0 and json.loads(r_so_side.stdout)["state"] == "signed_out", f"paused side must observe signed_out first: {r_so_side.stdout} {r_so_side.stderr}"
+            with state.lock:
+                assert len(state.drive_requests) == 0, f"signed_out=true must make 0 Drive calls even with leftover token: {state.drive_requests}"
+            kr_files_after = kr_dir_files(p2a_kr)
+            assert len(kr_files_after) < len(kr_files_before), f"paused side sync must purge leftover keyring slot: before={kr_files_before} after={kr_files_after}"
+            # Flip signed_out back to false and verify default sync still sees no token (slot truly deleted)
+            ist_doc["signed_out"] = False
+            with open(ist_path, "w") as fh:
+                json.dump(ist_doc, fh)
+            r_so_verify = run_cli(bin_path, common_sync + ["--data-dir", p2a_dir, "--install-dir", p2a_dir, "--profile", "default", "--keyring-file", p2a_kr], env=sync_env)
+            assert r_so_verify.returncode == 0 and json.loads(r_so_verify.stdout)["state"] == "signed_out", f"purged slot must stay empty: {r_so_verify.stdout} {r_so_verify.stderr}"
+            with state.lock:
+                assert len(state.drive_requests) == 0, f"purged slot must make 0 Drive calls: {state.drive_requests}"
+
+            # (2b) Two-process barrier: Proc A prints AUTH_URL and waits -> Proc B logs out -> release Proc A callback:
+            # stale callback must be rejected and signed_out must remain true.
+            rc_re, _, err_re = do_inst_login(p2a_dir, p2a_kr, profile="default", confirm=False)
+            assert rc_re == 0, err_re
+            cmd_a = [
+                bin_path, "login", "--no-browser", "--data-dir", p2a_dir, "--install-dir", p2a_dir,
+                "--profile", "default", "--keyring-file", p2a_kr,
+                "--auth-url", f"{base_url}/oauth2/auth", "--token-url", f"{base_url}/oauth2/token",
+                "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3",
+            ]
+            proc_a = subprocess.Popen(cmd_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=inst_env)
+            aline_a = proc_a.stdout.readline().strip()
+            assert aline_a.startswith("AUTH_URL="), f"expected AUTH_URL from proc A, got {aline_a}"
+            r_b_out = run_cli(bin_path, ["logout", "--data-dir", p2a_dir, "--install-dir", p2a_dir, "--profile", "work", "--keyring-file", p2a_kr], env=inst_env)
+            assert r_b_out.returncode == 0, r_b_out.stderr
+            qs_a = urllib.parse.parse_qs(urllib.parse.urlparse(aline_a[len("AUTH_URL="):]).query)
+            try:
+                urllib.request.urlopen(f"{qs_a['redirect_uri'][0]}?code=stale_cb_code&state={qs_a['state'][0]}", timeout=10)
+            except urllib.error.HTTPError as he:
+                assert he.code == 500, f"expected 500 for stale callback, got {he.code}"
+            _, err_a = proc_a.communicate(timeout=15)
+            assert proc_a.returncode != 0 and "superseded" in err_a.lower(), f"stale login callback must fail: rc={proc_a.returncode} err={err_a}"
+            with open(ist_path) as fh:
+                assert json.load(fh)["signed_out"] is True, "stale login callback must not overwrite signed_out=true"
+            with open(os.path.join(p2a_dir, "sync", "profiles", "default", "status.json")) as fh:
+                assert json.load(fh)["state"] == "signed_out", "default status.json on disk must remain signed_out after stale callback"
+            r_st_a = run_cli(bin_path, ["status", "--data-dir", p2a_dir, "--install-dir", p2a_dir, "--profile", "default"], env=inst_env)
+            assert r_st_a.returncode == 0 and json.loads(r_st_a.stdout)["state"] == "signed_out"
+
+            # (2c) logout --install-dir without --data-dir must fail with zero files created in CWD
+            empty_cwd = os.path.join(tmp, "empty_logout_cwd")
+            os.makedirs(empty_cwd, exist_ok=True)
+            r_nodata = subprocess.run(
+                [bin_path, "logout", "--install-dir", p2a_dir, "--keyring-file", p2a_kr],
+                cwd=empty_cwd, capture_output=True, text=True, env=inst_env, timeout=15,
+            )
+            assert r_nodata.returncode != 0 and "--data-dir" in r_nodata.stderr, f"expected missing --data-dir error: {r_nodata.stderr}"
+            assert os.listdir(empty_cwd) == [], f"logout without --data-dir must create zero files in CWD, got {os.listdir(empty_cwd)}"
+
+            # (3) Legacy default(A, signed out -> no token) + work(B, active token) -> migration inherits B/work device_id & pauses default
+            p2a_mig = os.path.join(tmp, "p2a_mig")
+            p2a_mig_kr = os.path.join(tmp, "p2a_mig_kr")
+            with state.lock:
+                state.about_email = "mig_old_a@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, p2a_mig, p2a_mig_kr, profile="default")
+            assert rc == 0, err
+            assert run_cli(bin_path, ["logout", "--data-dir", p2a_mig, "--profile", "default", "--keyring-file", p2a_mig_kr], env=sync_env).returncode == 0
+            with state.lock:
+                state.about_email = "mig_live_b@example.com"
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, p2a_mig, p2a_mig_kr, profile="work")
+            assert rc == 0, err
+            with open(os.path.join(p2a_mig, "sync", "profiles", "work", "state.json")) as fh:
+                work_dev_id = json.load(fh)["device_id"]
+            r_mig_def = run_cli(bin_path, common_sync + ["--data-dir", p2a_mig, "--install-dir", p2a_mig, "--profile", "default", "--keyring-file", p2a_mig_kr], env=sync_env)
+            assert r_mig_def.returncode != 0, "default(A) must be paused after active work(B) wins migration"
+            with open(os.path.join(p2a_mig, "sync", "install_state.json")) as fh:
+                mig_ist = json.load(fh)
+            assert mig_ist["device_id"] == work_dev_id and mig_ist["account_email"] == "mig_live_b@example.com", f"must inherit active work(B/d2): {mig_ist}"
+            assert "default" in mig_ist["paused_foreign_dirs"], f"signed-out default(A) must be paused: {mig_ist}"
+            r_mig_work = run_cli(bin_path, common_sync + ["--data-dir", p2a_mig, "--install-dir", p2a_mig, "--profile", "work", "--keyring-file", p2a_mig_kr], env=sync_env)
+            assert r_mig_work.returncode == 0 and json.loads(r_mig_work.stdout)["device_id"] == work_dev_id, r_mig_work.stderr
+
+            # (4) Real CLI subprocess CROSS-PROFILE install-level pending_auth recovery:
+            # `work` leaves pending_auth in install_state.json, and `default` (different profile!) completes recovery on startup.
+            mig_ist_path = os.path.join(p2a_mig, "sync", "install_state.json")
+            with open(mig_ist_path) as fh:
+                cur_mig_ist = json.load(fh)
+            cur_mig_ist["pending_auth"] = {
+                "target_email": "mig_live_b@example.com",
+                "target_device_id": "recovered_cli_dev_99",
+                "expected_generation": cur_mig_ist["auth_generation"],
+                "confirm_profile": "work",
+            }
+            with open(mig_ist_path, "w") as fh:
+                json.dump(cur_mig_ist, fh)
+            # Run CLI from `default` (which is paused for A, different from `work`): it must still reconcile install pending_auth!
+            r_rec_def = run_cli(bin_path, common_sync + ["--data-dir", p2a_mig, "--install-dir", p2a_mig, "--profile", "default", "--keyring-file", p2a_mig_kr], env=sync_env)
+            assert r_rec_def.returncode != 0, "default(A) remains paused after recovering work's pending_auth"
+            with open(mig_ist_path) as fh:
+                rec_ist = json.load(fh)
+            assert rec_ist["device_id"] == "recovered_cli_dev_99" and "pending_auth" not in rec_ist and rec_ist["auth_generation"] == cur_mig_ist["auth_generation"] + 1, f"cross-profile CLI recovery failed: {rec_ist}"
+            r_rec_w = run_cli(bin_path, common_sync + ["--data-dir", p2a_mig, "--install-dir", p2a_mig, "--profile", "work", "--keyring-file", p2a_mig_kr], env=sync_env)
+            assert r_rec_w.returncode == 0 and json.loads(r_rec_w.stdout)["device_id"] == "recovered_cli_dev_99", r_rec_w.stderr
+
+            print("[PASS] 13. Part 2a install-level single-account identity (foreign/unowned pause, signed_out-before-keyring, stale callback barrier, --data-dir guard, active-token migration, CLI pending_auth)")
 
     finally:
         server.shutdown()

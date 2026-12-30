@@ -1,0 +1,513 @@
+///| Installation-level single-account identity, symlink-safe `install.lock`,
+///| active-token legacy migration, install-level `pending_auth` recovery, and multi-profile cleanup.
+
+import "crypto"
+import "fs"
+import "ioerr"
+import "json"
+import "keyring"
+import "proc"
+import "rand"
+import "zan_sync_core"
+
+let INSTALL_STATE_FILE : String = "install_state.json"
+let INSTALL_LOCK_FILE : String = "install.lock"
+let INSTALL_LOCK_DEFAULT_TIMEOUT_MS : Int64 = 15000L
+
+pub fn is_install_mode(cfg : SyncCliConfig) -> Bool { cfg.install_dir.length() > 0 }
+pub fn install_sync_dir(cfg : SyncCliConfig) -> String { if cfg.install_dir.length() == 0 { "" } else { path_join(cfg.install_dir, "sync") } }
+pub fn install_path(cfg : SyncCliConfig, name : String) -> String { path_join(install_sync_dir(cfg), name) }
+
+fn open_install_dir(w : World, cfg : SyncCliConfig, create : Bool) -> Result[fs::Dir, String] {
+  let dir = install_sync_dir(cfg)
+  if dir.length() == 0 { return Err("missing required --install-dir") }
+  match fs::try_lstat(w, dir) {
+    Ok(Some(m)) if m.kind is fs::FileKind::Symlink => return Err("install sync dir must not be a symlink")
+    Ok(Some(m)) if !(m.kind is fs::FileKind::Dir) => return Err("install sync path is not a directory")
+    Ok(Some(_)) => ()
+    Ok(None) => {
+      if !create { return Err("install sync dir not found") }
+      let parent = path_parent(dir)
+      if parent.length() > 0 { ensure_dir_all(w, parent)? }
+      match fs::create_dir(w, dir) {
+        Ok(_) => ()
+        Err(ce) if ce.kind is ioerr::ErrorKind::AlreadyExists => ()
+        Err(e) => return Err("create install sync dir: " + e.message)
+      }
+    }
+    Err(e) => return Err("stat install sync dir: " + e.message)
+  }
+  match fs::open_dir(w, dir) {
+    Ok(d) => { if create { let _ = fs::dir_set_permissions(w, d, 448L) }; Ok(d) }
+    Err(e) => Err("open install sync dir: " + e.message)
+  }
+}
+
+///| Acquire exclusive lock on `<install_sync_dir>/install.lock` via `fs::Dir` (order: `profile_lock -> install_lock`).
+pub fn with_install_lock[T](
+  w : World, cfg : SyncCliConfig, body : () -> Result[T, String],
+  timeout_ms : Int64 = INSTALL_LOCK_DEFAULT_TIMEOUT_MS,
+) -> Result[T, String] {
+  if !is_install_mode(cfg) { return body() }
+  let d = open_install_dir(w, cfg, true)?
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, nonblock: true, mode: 384 }
+  let file = match fs::dir_open_file(w, d, INSTALL_LOCK_FILE, opts) {
+    Ok(f) => f
+    Err(e) => { let _ = fs::dir_close(w, d); return Err("open install.lock: " + e.message) }
+  }
+  let is_reg = match fs::file_metadata(w, file) { Ok(m) => m.kind is fs::FileKind::File, Err(_) => false }
+  if !is_reg {
+    let _ = fs::close(w, file); let _ = fs::dir_close(w, d)
+    return Err("install.lock must be a regular file")
+  }
+  let deadline = proc::monotonic_ms(w) + (if timeout_ms > 0L { timeout_ms } else { 1L })
+  let mut locked = false
+  while !locked {
+    match fs::try_lock(w, file) {
+      Ok(true) => locked = true
+      Ok(false) => {
+        if proc::monotonic_ms(w) >= deadline {
+          let _ = fs::close(w, file); let _ = fs::dir_close(w, d)
+          return Err("timed out waiting for installation sync lock")
+        }
+        sleep_ms(w, 25)
+      }
+      Err(e) => { let _ = fs::close(w, file); let _ = fs::dir_close(w, d); return Err("lock install.lock: " + e.message) }
+    }
+  }
+  let res = body()
+  let _ = fs::close(w, file)
+  let _ = fs::dir_close(w, d)
+  res
+}
+
+pub struct PendingAuthDoc {
+  pub target_email : String
+  pub target_device_id : String
+  pub expected_generation : Int64
+  pub confirm_profile : Option[String]
+}
+
+pub struct InstallStateDoc {
+  pub schema_version : Int
+  pub device_id : String
+  pub account_email : Option[String]
+  pub auth_generation : Int64
+  pub migrated : Bool
+  pub signed_out : Bool
+  pub pending_auth : Option[PendingAuthDoc]
+  pub profile_dirs : Array[String]
+  pub migrated_legacy_slots : Array[String]
+  pub paused_foreign_dirs : Array[String]
+}
+
+pub fn empty_install_state_doc(device_id : String) -> InstallStateDoc {
+  InstallStateDoc::{ schema_version: 1, device_id, account_email: None, auth_generation: 0L, migrated: false, signed_out: false, pending_auth: None, profile_dirs: [], migrated_legacy_slots: [], paused_foreign_dirs: [] }
+}
+
+fn parse_str_arr(f : Array[json::JsonField], key : String) -> Result[Array[String], String] {
+  let out : Array[String] = []
+  if zan_sync_core::opt_arr(f, key, "install_state.json")? is Some(items) {
+    for it in items {
+      match it { json::JsonValue::JStr(s) if s.length() > 0 => out.push(s), _ => return Err("install_state.json '" + key + "' must contain strings") }
+    }
+  }
+  Ok(out)
+}
+
+fn parse_pending_auth_opt(f : Array[json::JsonField]) -> Result[Option[PendingAuthDoc], String] {
+  match zan_sync_core::j_get_unique(f, "pending_auth", "install_state.json")? {
+    None | Some(json::JsonValue::JNull) => Ok(None)
+    Some(jv) => {
+      let pf = zan_sync_core::as_obj(jv, "pending_auth")?
+      let target_email = zan_sync_core::opt_str(pf, "target_email", "pending_auth")?.unwrap_or("")
+      let target_device_id = zan_sync_core::opt_str(pf, "target_device_id", "pending_auth")?.unwrap_or("")
+      if target_email.length() == 0 || target_device_id.length() == 0 { return Err("pending_auth requires non-empty target_email and target_device_id") }
+      Ok(Some(PendingAuthDoc::{
+        target_email, target_device_id,
+        expected_generation: zan_sync_core::opt_i64(pf, "expected_generation", "pending_auth")?.unwrap_or(0L),
+        confirm_profile: zan_sync_core::opt_null_str(pf, "confirm_profile", "pending_auth")?,
+      }))
+    }
+  }
+}
+
+pub fn parse_install_state_doc(raw : String) -> Result[InstallStateDoc, String] {
+  let f = zan_sync_core::parse_obj(raw, "install_state.json")?
+  Ok(InstallStateDoc::{
+    schema_version: zan_sync_core::opt_i64(f, "schema_version", "install_state.json")?.unwrap_or(1L).to_int(),
+    device_id: zan_sync_core::opt_str(f, "device_id", "install_state.json")?.unwrap_or(""),
+    account_email: match zan_sync_core::opt_null_str(f, "account_email", "install_state.json")? { Some(e) if e.length() > 0 => Some(e), _ => None },
+    auth_generation: zan_sync_core::opt_i64(f, "auth_generation", "install_state.json")?.unwrap_or(0L),
+    migrated: zan_sync_core::opt_bool(f, "migrated", "install_state.json")?.unwrap_or(false),
+    signed_out: zan_sync_core::opt_bool(f, "signed_out", "install_state.json")?.unwrap_or(false),
+    pending_auth: parse_pending_auth_opt(f)?,
+    profile_dirs: parse_str_arr(f, "profile_dirs")?,
+    migrated_legacy_slots: parse_str_arr(f, "migrated_legacy_slots")?,
+    paused_foreign_dirs: parse_str_arr(f, "paused_foreign_dirs")?,
+  })
+}
+
+fn push_str_arr(f : Array[json::JsonField], key : String, arr : Array[String]) -> Unit {
+  let vs : Array[json::JsonValue] = []
+  for s in arr { vs.push(json::JsonValue::JStr(s)) }
+  f.push(json::JsonField::{ key, value: json::JsonValue::JArr(vs) })
+}
+
+pub fn install_state_doc_to_json(d : InstallStateDoc) -> json::JsonValue {
+  let f : Array[json::JsonField] = [
+    json::JsonField::{ key: "schema_version", value: json::JsonValue::JInt(d.schema_version.to_int64()) },
+    json::JsonField::{ key: "device_id", value: json::JsonValue::JStr(d.device_id) },
+    json::JsonField::{ key: "auth_generation", value: json::JsonValue::JInt(d.auth_generation) },
+    json::JsonField::{ key: "migrated", value: json::JsonValue::JBool(d.migrated) },
+    json::JsonField::{ key: "signed_out", value: json::JsonValue::JBool(d.signed_out) },
+  ]
+  if d.account_email is Some(e) && e.length() > 0 { f.push(json::JsonField::{ key: "account_email", value: json::JsonValue::JStr(e) }) }
+  if d.pending_auth is Some(pa) {
+    let pf : Array[json::JsonField] = [
+      json::JsonField::{ key: "target_email", value: json::JsonValue::JStr(pa.target_email) },
+      json::JsonField::{ key: "target_device_id", value: json::JsonValue::JStr(pa.target_device_id) },
+      json::JsonField::{ key: "expected_generation", value: json::JsonValue::JInt(pa.expected_generation) },
+    ]
+    if pa.confirm_profile is Some(cp) && cp.length() > 0 { pf.push(json::JsonField::{ key: "confirm_profile", value: json::JsonValue::JStr(cp) }) }
+    f.push(json::JsonField::{ key: "pending_auth", value: json::JsonValue::JObj(pf) })
+  }
+  push_str_arr(f, "profile_dirs", d.profile_dirs)
+  push_str_arr(f, "migrated_legacy_slots", d.migrated_legacy_slots)
+  push_str_arr(f, "paused_foreign_dirs", d.paused_foreign_dirs)
+  json::JsonValue::JObj(f)
+}
+
+pub fn load_install_state(w : World, cfg : SyncCliConfig) -> Result[Option[InstallStateDoc], String] {
+  match read_optional_text(w, install_path(cfg, INSTALL_STATE_FILE))? {
+    Some(raw) => Ok(Some(parse_install_state_doc(raw)?))
+    None => Ok(None)
+  }
+}
+
+pub fn save_install_state(w : World, cfg : SyncCliConfig, d : InstallStateDoc) -> Result[Unit, String] {
+  let jval = install_state_doc_to_json(d)
+  if zan_sync_core::json_contains_secret_keys(jval) { return Err("refusing to write install_state.json with secret fields") }
+  atomic_write_text(w, install_path(cfg, INSTALL_STATE_FILE), json::stringify(jval) + "\n")
+}
+
+pub fn add_unique_str(arr : Array[String], item : String) -> Array[String] {
+  if item.length() == 0 { return arr }
+  for existing in arr { if existing == item { return arr } }
+  let next : Array[String] = []
+  for existing in arr { next.push(existing) }
+  next.push(item)
+  zan_sync_core::sort_strings(next)
+  next
+}
+
+pub fn remove_str(arr : Array[String], item : String) -> Array[String] {
+  let next : Array[String] = []
+  for existing in arr { if existing != item { next.push(existing) } }
+  next
+}
+
+pub fn register_profile_dir(d : InstallStateDoc, prof_dir : String) -> InstallStateDoc {
+  InstallStateDoc::{ ..d, profile_dirs: add_unique_str(d.profile_dirs, normalize_data_dir_key(prof_dir)) }
+}
+
+pub fn is_paused_foreign_dir(d : InstallStateDoc, profile_name : String) -> Bool {
+  for p in d.paused_foreign_dirs { if p == profile_name { return true } }
+  false
+}
+
+pub fn has_local_profile_data(w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc) -> Result[Bool, String] {
+  Ok(zan_sync_core::has_sync_state(st) || stat_file_exists(w, sync_path(cfg, "inbox.json"))? || stat_file_exists(w, sync_path(cfg, "outbox.json"))?)
+}
+
+///| Single shared isolation predicate for installation mode:
+///| true if profile is paused, bound to a different email, or has unowned local data (no email).
+pub fn profile_needs_isolation(
+  w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc,
+  ist : InstallStateDoc, target_email : Option[String],
+) -> Result[Bool, String] {
+  if is_paused_foreign_dir(ist, cfg.profile) { return Ok(true) }
+  match (st.account_email, target_email) {
+    (Some(se), Some(te)) if !emails_equal_ci(se, te) => return Ok(true)
+    _ => ()
+  }
+  if st.account_email.is_none() && has_local_profile_data(w, cfg, st)? { return Ok(true) }
+  Ok(false)
+}
+
+///| Disjoint installation keyring account (`install:v1@<hash>`), colliding with no valid profile name.
+pub fn install_keyring_account(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  if cfg.install_dir.length() == 0 { return Err("missing required --install-dir") }
+  ensure_dir_all(w, cfg.install_dir)?
+  let canon = match fs::canonicalize(w, cfg.install_dir) { Ok(c) => c, Err(e) => return Err("canonicalize install-dir failed: " + e.message) }
+  Ok("install:v1@" + crypto::sha256_hex(normalize_data_dir_key(canon).to_bytes()).slice(0, 16))
+}
+
+fn legacy_slot_for_profile(w : World, cfg : SyncCliConfig, profile_name : String) -> Result[String, String] {
+  legacy_keyring_account(w, SyncCliConfig::{ ..cfg, profile: profile_name })
+}
+
+fn list_profile_subdir_names(w : World, sync_root : String) -> Result[Array[String], String] {
+  let names : Array[String] = []
+  if sync_root.length() == 0 { return Ok(names) }
+  let pdir = path_join(sync_root, "profiles")
+  match fs::try_lstat(w, pdir) {
+    Ok(Some(m)) if m.kind is fs::FileKind::Dir => {
+      let d = match fs::open_dir(w, pdir) { Ok(dh) => dh, Err(e) => return Err("open profiles dir: " + e.message) }
+      let ents = match fs::dir_read_dir(w, d) {
+        Ok(es) => { let _ = fs::dir_close(w, d); es }
+        Err(e) => { let _ = fs::dir_close(w, d); return Err("read profiles dir: " + e.message) }
+      }
+      for ent in ents {
+        if ent.name.length() > 0 && ent.name != "." && ent.name != ".." {
+          match fs::try_lstat(w, path_join(pdir, ent.name)) {
+            Ok(Some(sm)) if sm.kind is fs::FileKind::Dir => names.push(ent.name)
+            Ok(_) => ()
+            Err(e) => return Err("stat profile dir " + ent.name + ": " + e.message)
+          }
+        }
+      }
+    }
+    Ok(Some(_)) => return Err("profiles path is not a directory")
+    Ok(None) => ()
+    Err(e) => return Err("stat profiles dir: " + e.message)
+  }
+  zan_sync_core::sort_strings(names)
+  Ok(names)
+}
+
+///| Order-independent, fail-closed one-time legacy migration under `install.lock`.
+///| Active token wins over signed-out history; active `default` wins over active secondaries.
+pub fn ensure_install_migrated_locked(w : World, cfg : SyncCliConfig, gen_id : Bool) -> Result[InstallStateDoc, String] {
+  let mut ist = match load_install_state(w, cfg)? { Some(d) => d, None => empty_install_state_doc("") }
+  if ist.migrated {
+    if ist.device_id.length() == 0 && gen_id {
+      let nid = match rand::random_hex(w, 16) { Ok(h) => h, Err(e) => return Err("device_id CSPRNG: " + e.message) }
+      ist = InstallStateDoc::{ ..ist, device_id: nid }
+      save_install_state(w, cfg, ist)?
+    }
+    return Ok(ist)
+  }
+  let sync_root = if cfg.data_dir.length() > 0 { path_join(cfg.data_dir, "sync") } else { "" }
+  let pdir = path_join(sync_root, "profiles")
+  let names = list_profile_subdir_names(w, sync_root)?
+  let svc = keyring_service(cfg)
+  let kr = open_keyring(cfg)
+  let inst_acct = install_keyring_account(w, cfg)?
+
+  // Scan each profile's state.json and legacy keyring slot (fail-closed).
+  let mut winner_name = ""
+  let mut winner_dev = ""
+  let mut winner_email : Option[String] = None
+  let mut winner_tok_raw : Option[String] = None
+  let mut winner_slot = ""
+  let hist_emails : Map[String, String] = Map::new()
+  let mut taken_slots = ist.migrated_legacy_slots
+  for nm in names {
+    let sp = path_join(path_join(pdir, nm), "state.json")
+    let (st_email, st_dev) = match read_optional_text(w, sp)? {
+      Some(sraw) => { let sd = zan_sync_core::parse_sync_state_doc(sraw)?; (sd.account_email, sd.device_id) }
+      None => (None, "")
+    }
+    if st_email is Some(he) && he.length() > 0 { hist_emails.set(nm, he) }
+    if cfg.data_dir.length() > 0 {
+      let sl = legacy_slot_for_profile(w, cfg, nm)?
+      match kr.get_string(svc, sl) {
+        Ok(Some(raw)) if raw.length() > 0 => {
+          let tok = zan_sync_core::parse_stored_tokens(raw)?
+          let active_email = match tok.account_email { Some(e) if e.length() > 0 => Some(e), _ => st_email }
+          if winner_name.length() == 0 || (nm == "default" && winner_name != "default") {
+            winner_name = nm; winner_dev = st_dev; winner_email = active_email; winner_tok_raw = Some(raw); winner_slot = sl
+          }
+        }
+        Ok(_) => ()
+        Err(e) => return Err("legacy keyring read failed: " + e.message())
+      }
+    }
+  }
+  if cfg.data_dir.length() > 0 {
+    if legacy_slot_for_profile(w, cfg, "default") is Ok(dsl) { taken_slots = add_unique_str(taken_slots, dsl) }
+  }
+
+  let has_inst_tok = match kr.get_string(svc, inst_acct) {
+    Ok(Some(v)) if v.length() > 0 => true
+    Ok(_) => false
+    Err(e) => return Err("keyring read failed: " + e.message())
+  }
+  if !has_inst_tok {
+    if winner_tok_raw is Some(raw) {
+      if kr.set_string(svc, inst_acct, raw) is Err(e) { return Err("keyring migration write failed: " + e.message()) }
+      match kr.get_string(svc, inst_acct) {
+        Ok(Some(rb)) if rb == raw => ()
+        Ok(_) => return Err("keyring migration read-back verification failed")
+        Err(e) => return Err("keyring migration read-back failed: " + e.message())
+      }
+      taken_slots = add_unique_str(taken_slots, winner_slot)
+    }
+  }
+
+  let mut paused : Array[String] = []
+  let chosen_email = match ist.account_email { Some(e) if e.length() > 0 => Some(e), _ => winner_email }
+  for nm in names {
+    if nm == winner_name { continue }
+    match (hist_emails.get(nm), chosen_email) {
+      (Some(he), Some(ce)) if !emails_equal_ci(he, ce) => paused = add_unique_str(paused, nm)
+      _ => if cfg.data_dir.length() > 0 {
+        if legacy_slot_for_profile(w, cfg, nm) is Ok(sl) { taken_slots = add_unique_str(taken_slots, sl) }
+      }
+    }
+  }
+  let mut chosen_dev = if ist.device_id.length() > 0 { ist.device_id } else { winner_dev }
+  if chosen_dev.length() == 0 && gen_id {
+    chosen_dev = match rand::random_hex(w, 16) { Ok(h) => h, Err(e) => return Err("device_id CSPRNG: " + e.message) }
+  }
+  let is_signed_out = !has_inst_tok && winner_tok_raw.is_none()
+  let next_ist = InstallStateDoc::{
+    ..ist, device_id: chosen_dev, account_email: chosen_email,
+    migrated: true, signed_out: is_signed_out,
+    migrated_legacy_slots: taken_slots, paused_foreign_dirs: paused,
+  }
+  save_install_state(w, cfg, next_ist)?
+  Ok(next_ist)
+}
+
+///| Reconcile install-level `pending_auth` from any profile; discard stale generations without rollback.
+pub fn reconcile_install_pending_auth_locked(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  if !is_install_mode(cfg) { return Ok(()) }
+  let ist = match load_install_state(w, cfg)? { Some(d) => d, None => return Ok(()) }
+  let pa = match ist.pending_auth { Some(p) => p, None => return Ok(()) }
+  if pa.expected_generation != ist.auth_generation {
+    return save_install_state(w, cfg, InstallStateDoc::{ ..ist, pending_auth: None })
+  }
+  let svc = keyring_service(cfg)
+  let inst_acct = install_keyring_account(w, cfg)?
+  let kr_email = match open_keyring(cfg).get_string(svc, inst_acct) {
+    Ok(Some(raw)) => match zan_sync_core::parse_stored_tokens(raw) { Ok(t) => t.account_email, Err(_) => None }
+    Ok(None) => None
+    Err(e) => return Err("keyring read failed: " + e.message())
+  }
+  match kr_email {
+    Some(ke) if emails_equal_ci(ke, pa.target_email) => commit_pending_auth_locked(w, cfg, ist, pa)
+    _ => save_install_state(w, cfg, InstallStateDoc::{ ..ist, pending_auth: None })
+  }
+}
+
+pub fn commit_pending_auth_locked(
+  w : World, cfg : SyncCliConfig, ist : InstallStateDoc, pa : PendingAuthDoc,
+) -> Result[Unit, String] {
+  if pa.expected_generation != ist.auth_generation {
+    return save_install_state(w, cfg, InstallStateDoc::{ ..ist, pending_auth: None })
+  }
+  clear_all_profiles_avatar_cache(w, cfg)?
+  clear_all_profiles_peer_cache(w, cfg)?
+  let mut paused = ist.paused_foreign_dirs
+  let sync_root = if cfg.data_dir.length() > 0 { path_join(cfg.data_dir, "sync") } else { "" }
+  let names = list_profile_subdir_names(w, sync_root)?
+  for nm in names {
+    let p_cfg = SyncCliConfig::{ ..cfg, profile: nm }
+    let p_st = load_or_init_state(w, p_cfg, false)?
+    let is_confirmed = pa.confirm_profile == Some(nm)
+    let needs_iso = profile_needs_isolation(w, p_cfg, p_st, ist, Some(pa.target_email))?
+    if is_confirmed {
+      if needs_iso { isolate_previous_account_files(w, p_cfg, p_st.account_email, p_st.device_id)? }
+      save_state_file(w, p_cfg, zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc(pa.target_device_id), account_email: Some(pa.target_email) })?
+      paused = remove_str(paused, nm)
+    } else if needs_iso {
+      paused = add_unique_str(paused, nm)
+    }
+  }
+  let next_ist = register_profile_dir(
+    InstallStateDoc::{
+      ..ist, device_id: pa.target_device_id, account_email: Some(pa.target_email),
+      auth_generation: ist.auth_generation + 1L, migrated: true, signed_out: false,
+      pending_auth: None, paused_foreign_dirs: paused,
+    },
+    sync_profile_dir(cfg),
+  )
+  save_install_state(w, cfg, next_ist)
+}
+
+///| Read installation keyring tokens; `signed_out` is checked first and cleans up leftover slots.
+pub fn read_install_keyring_tokens(w : World, cfg : SyncCliConfig) -> Result[Option[String], String] {
+  let svc = keyring_service(cfg)
+  let inst_acct = install_keyring_account(w, cfg)?
+  let kr = open_keyring(cfg)
+  if load_install_state(w, cfg)? is Some(ist) {
+    if ist.signed_out { delete_install_keyring_checked(w, cfg)?; return Ok(None) }
+    match kr.get_string(svc, inst_acct) {
+      Ok(Some(v)) => return Ok(Some(v))
+      Ok(None) => if ist.migrated { return Ok(None) }
+      Err(e) => return Err("keyring read failed: " + e.message())
+    }
+  }
+  let ist2 = ensure_install_migrated_locked(w, cfg, false)?
+  if ist2.signed_out { return Ok(None) }
+  match kr.get_string(svc, inst_acct) { Ok(v) => Ok(v), Err(e) => Err("keyring read failed: " + e.message()) }
+}
+
+pub fn delete_install_keyring_checked(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  let svc = keyring_service(cfg)
+  let kr = open_keyring(cfg)
+  let mut slots : Array[String] = [install_keyring_account(w, cfg)?]
+  if load_install_state(w, cfg)? is Some(ist) {
+    for sl in ist.migrated_legacy_slots { slots = add_unique_str(slots, sl) }
+  }
+  if cfg.data_dir.length() > 0 {
+    if legacy_slot_for_profile(w, cfg, "default") is Ok(dsl) { slots = add_unique_str(slots, dsl) }
+    if legacy_keyring_account(w, cfg) is Ok(csl) { slots = add_unique_str(slots, csl) }
+  }
+  for sl in slots {
+    match kr.delete(svc, sl) {
+      Ok(_) | Err(keyring::KeyringError::NotFound) => ()
+      Err(e) => return Err("keyring delete failed: " + e.message())
+    }
+  }
+  Ok(())
+}
+
+pub fn collect_all_profile_sync_dirs(w : World, cfg : SyncCliConfig) -> Array[String] {
+  let dirs : Map[String, Bool] = Map::new()
+  if cfg.data_dir.length() > 0 { dirs.set(normalize_data_dir_key(sync_profile_dir(cfg)), true) }
+  if is_install_mode(cfg) {
+    if load_install_state(w, cfg) is Ok(Some(ist)) {
+      for b in ist.profile_dirs { if b.length() > 0 { dirs.set(normalize_data_dir_key(b), true) } }
+    }
+    for root in [install_sync_dir(cfg), if cfg.data_dir.length() > 0 { path_join(cfg.data_dir, "sync") } else { "" }] {
+      if list_profile_subdir_names(w, root) is Ok(names) {
+        for nm in names { dirs.set(normalize_data_dir_key(path_join(path_join(root, "profiles"), nm)), true) }
+      }
+    }
+  }
+  let out : Array[String] = []
+  for k in dirs.keys() { out.push(k) }
+  zan_sync_core::sort_strings(out)
+  out
+}
+
+fn for_each_profile_dir(w : World, cfg : SyncCliConfig, f : (String) -> Result[Unit, String]) -> Result[Unit, String] {
+  let mut first_err : Option[String] = None
+  for pdir in collect_all_profile_sync_dirs(w, cfg) {
+    if f(pdir) is Err(e) && first_err.is_none() { first_err = Some(e) }
+  }
+  match first_err { Some(e) => Err(e), None => Ok(()) }
+}
+
+pub fn clear_all_profiles_peer_cache(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  if !is_install_mode(cfg) { return clear_peer_cache(w, cfg) }
+  for_each_profile_dir(w, cfg, fn(pdir) { clear_peer_cache_at(w, path_join(pdir, "peer_cache")) })
+}
+
+pub fn clear_all_profiles_avatar_cache(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  if !is_install_mode(cfg) { return clear_avatar_cache(w, cfg) }
+  for_each_profile_dir(w, cfg, fn(pdir) { clear_avatar_cache_at(w, pdir) })
+}
+
+pub fn write_signed_out_all_profiles(w : World, cfg : SyncCliConfig, device_id : String) -> Result[Unit, String] {
+  if !is_install_mode(cfg) { return Ok(()) }
+  let st_json = zan_sync_core::stringify_status(zan_sync_core::default_sync_status(device_id)) + "\n"
+  for_each_profile_dir(w, cfg, fn(pdir) {
+    let e1 = remove_optional_file(w, path_join(pdir, "state.json.pending"))
+    let e2 = atomic_write_text(w, path_join(pdir, "status.json"), st_json)
+    match (e1, e2) { (Err(e), _) | (_, Err(e)) => Err(e), _ => Ok(()) }
+  })
+}

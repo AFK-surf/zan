@@ -3,17 +3,27 @@
 import "os"
 import "zan_sync_core"
 
-///| Strictly read-only status inspection (reads status.json first; falls back to state.json only if missing).
+///| Strictly read-only status inspection (install signed_out takes precedence in install mode).
 fn run_status(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   if cfg.data_dir.length() == 0 {
     return Err("missing required --data-dir")
+  }
+  if is_install_mode(cfg) {
+    if load_install_state(w, cfg)? is Some(ist) && ist.signed_out {
+      return Ok(zan_sync_core::stringify_status(zan_sync_core::default_sync_status(ist.device_id)) + "\n")
+    }
   }
   let st = match read_optional_text(w, sync_path(cfg, "status.json"))? {
     Some(raw) => zan_sync_core::parse_status(raw)?
     None => {
       let st_doc = load_or_init_state(w, cfg, false)?
+      let dev_id = if st_doc.device_id.length() > 0 || !is_install_mode(cfg) {
+        st_doc.device_id
+      } else {
+        match load_install_state(w, cfg)? { Some(ist) => ist.device_id, None => "" }
+      }
       zan_sync_core::SyncStatus::{
-        ..zan_sync_core::default_sync_status(st_doc.device_id),
+        ..zan_sync_core::default_sync_status(dev_id),
         consecutive_failures: st_doc.consecutive_failures,
       }
     }
@@ -27,6 +37,9 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   }
   let sub = args[1]
   let cfg = parse_cli_flags(w, args, 2)?
+  if cfg.data_dir.length() == 0 {
+    return Err("missing required --data-dir")
+  }
   if cfg.expected_email.is_some() && sub != "delete-remote" {
     return Err("--expected-email is only valid with delete-remote")
   }

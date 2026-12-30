@@ -352,3 +352,110 @@ test "peer_cache_roundtrip_validation_orphan_prune_and_account_isolation" (w : W
 
   let _ = fs::remove_all(w, base)
 }
+
+test "install_lock_timeout_and_symlink_rejection" (w : World) {
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "fallback" }
+  let base = path_join(fs::temp_dir(w), "zan-sync-instlock-2a-" + suffix)
+  let cfg = SyncCliConfig::{ ..default_cli_config(), data_dir: base, install_dir: base }
+
+  let outer = with_install_lock(w, cfg, fn() {
+    let inner = with_install_lock(w, cfg, fn() { Ok("unexpected") }, timeout_ms=60L)
+    match inner {
+      Ok(_) => assert(false, "second lock acquire must time out while lock held")
+      Err(e) => assert(e.contains("timed out"), "expected timeout error, got: " + e)
+    }
+    Ok("held")
+  })
+  assert(outer == Ok("held"), "outer install lock succeeded")
+
+  if !fs::is_windows() {
+    let lock_path = install_path(cfg, "install.lock")
+    let target = path_join(base, "victim.txt")
+    assert(atomic_write_text(w, target, "untouched").is_ok(), "write target")
+    let _ = remove_optional_file(w, lock_path)
+    if fs::symlink(w, target, lock_path) is Ok(_) {
+      assert(with_install_lock(w, cfg, fn() { Ok("bad") }, timeout_ms=50L).is_err(), "symlink install.lock must be refused")
+      assert(read_optional_text(w, target) == Ok(Some("untouched")), "symlink target untouched")
+    }
+  }
+  let _ = fs::remove_all(w, base)
+}
+
+test "active_token_migration_distinguishes_signed_out_history_and_namespace_disjoint" (w : World) {
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "fallback" }
+  let base = path_join(fs::temp_dir(w), "zan-sync-mig-2a-" + suffix)
+  let kr_file = path_join(base, "keyring.json")
+  let _ = fs::create_dir_all(w, base)
+
+  let def_leg = SyncCliConfig::{ ..default_cli_config(), data_dir: base, profile: "default", keyring_file: kr_file }
+  let work_leg = SyncCliConfig::{ ..def_leg, profile: "work" }
+  let inst_prof_leg = SyncCliConfig::{ ..def_leg, profile: "install" }
+  let def_inst = SyncCliConfig::{ ..def_leg, install_dir: base }
+  let work_inst = SyncCliConfig::{ ..work_leg, install_dir: base }
+
+  // Disjoint namespace from legacy profile literally named "install"
+  let inst_acct = match install_keyring_account(w, def_inst) { Ok(s) => s, Err(_) => "" }
+  let leg_inst_acct = match legacy_keyring_account(w, inst_prof_leg) { Ok(s) => s, Err(_) => "" }
+  assert(inst_acct.length() > 0 && inst_acct != leg_inst_acct, "install:v1@ must not collide with profile 'install'")
+
+  // Case A: default was signed out of A (NO token, historical state.json email A); work is actively signed into B (token + d2)
+  assert(save_state_file(w, def_leg, zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc("d1"), account_email: Some("a@example.com") }).is_ok(), "save default history")
+  assert(save_state_file(w, work_leg, zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc("d2"), account_email: Some("b@example.com") }).is_ok(), "save work active")
+  let tok_b = zan_sync_core::OAuthTokens::{ access_token: "acc_b", refresh_token: "ref_b", expires_at_ms: 9999999999999L, account_email: Some("b@example.com") }
+  assert(save_keyring_tokens(w, work_leg, tok_b).is_ok(), "save legacy work token")
+
+  let ist = match ensure_install_migrated_locked(w, def_inst, true) {
+    Ok(d) => d
+    Err(e) => { assert(false, "migration failed: " + e); empty_install_state_doc("") }
+  }
+  assert(ist.migrated && !ist.signed_out && ist.device_id == "d2" && ist.account_email == Some("b@example.com"), "active work(B/d2) must win over signed-out default(A)")
+  assert(is_paused_foreign_dir(ist, "default"), "signed-out historical default(A) must be paused")
+  let def_after = match load_or_init_state(w, def_leg, false) { Ok(d) => d, Err(_) => zan_sync_core::empty_sync_state_doc("") }
+  assert(def_after.account_email == Some("a@example.com"), "default retains historical email A")
+
+  // Simulate crash after logout writes signed_out=true while unexpired token remains in keyring
+  assert(save_install_state(w, def_inst, InstallStateDoc::{ ..ist, signed_out: true, auth_generation: ist.auth_generation + 1L }).is_ok(), "mark signed_out")
+  assert(read_keyring_tokens(w, work_inst) == Ok(None), "signed_out=true must block leftover keyring token and clean it up")
+  assert(refresh_access_token_locked(w, work_inst, Some("b@example.com"), "acc_b", cmd="sync").is_err(), "refresh must fail closed when signed_out=true")
+  // Verify leftover keyring slot was cleaned up
+  let kr_after = open_keyring(def_inst).get_string(keyring_service(def_inst), inst_acct)
+  assert(kr_after == Ok(None), "signed_out read must clean leftover install keyring slot")
+
+  let _ = fs::remove_all(w, base)
+}
+
+test "install_pending_auth_cross_profile_recovery_and_stale_generation_no_rollback" (w : World) {
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "fallback" }
+  let base = path_join(fs::temp_dir(w), "zan-sync-pend-2a-" + suffix)
+  let kr_file = path_join(base, "keyring.json")
+  let _ = fs::create_dir_all(w, base)
+
+  let def_cfg = SyncCliConfig::{ ..default_cli_config(), data_dir: base, install_dir: base, profile: "default", keyring_file: kr_file }
+  let work_cfg = SyncCliConfig::{ ..def_cfg, profile: "work" }
+
+  // Seed install_state at gen=1 (A/dev_a) + pending_auth targeting (B/dev_b, expected_gen=1) + keyring already updated to B
+  let pa1 = PendingAuthDoc::{ target_email: "b@example.com", target_device_id: "dev_b", expected_generation: 1L, confirm_profile: None }
+  let ist1 = InstallStateDoc::{
+    ..empty_install_state_doc("dev_a"), account_email: Some("a@example.com"),
+    auth_generation: 1L, migrated: true, pending_auth: Some(pa1),
+  }
+  assert(save_install_state(w, def_cfg, ist1).is_ok(), "save pending install_state")
+  assert(save_state_file(w, def_cfg, zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc("dev_a"), account_email: Some("a@example.com") }).is_ok(), "save default A")
+  let tok_b = zan_sync_core::OAuthTokens::{ access_token: "acc_b", refresh_token: "ref_b", expires_at_ms: 9999999999999L, account_email: Some("b@example.com") }
+  assert(save_keyring_tokens(w, def_cfg, tok_b).is_ok(), "save B token")
+
+  // Reconcile from ANOTHER profile (`work`): commits dev_b and bumps auth_generation to 2, pausing `default` (A)
+  assert(reconcile_install_pending_auth_locked(w, work_cfg).is_ok(), "cross-profile reconcile succeeds")
+  let after1 = match load_install_state(w, def_cfg) { Ok(Some(d)) => d, _ => empty_install_state_doc("") }
+  assert(after1.device_id == "dev_b" && after1.account_email == Some("b@example.com") && after1.auth_generation == 2L && after1.pending_auth.is_none(), "committed B/dev_b at gen=2")
+  assert(is_paused_foreign_dir(after1, "default"), "unconfirmed foreign default(A) stays paused")
+
+  // Stale pending_auth (expected_generation=1 while current auth_generation=2, device_id=dev_b) must be discarded WITHOUT rolling back dev_b
+  let stale_pa = PendingAuthDoc::{ target_email: "b@example.com", target_device_id: "dev_stale_old", expected_generation: 1L, confirm_profile: None }
+  assert(save_install_state(w, def_cfg, InstallStateDoc::{ ..after1, pending_auth: Some(stale_pa) }).is_ok(), "inject stale pending_auth")
+  assert(reconcile_install_pending_auth_locked(w, def_cfg).is_ok(), "stale reconcile succeeds")
+  let after2 = match load_install_state(w, def_cfg) { Ok(Some(d)) => d, _ => empty_install_state_doc("") }
+  assert(after2.device_id == "dev_b" && after2.auth_generation == 2L && after2.pending_auth.is_none(), "stale pending_auth must NOT roll back device_id")
+
+  let _ = fs::remove_all(w, base)
+}

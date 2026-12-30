@@ -238,7 +238,13 @@ pub fn clear_peer_cache(w : World, cfg : SyncCliConfig) -> Result[Unit, String] 
   if cfg.data_dir.length() == 0 {
     return Ok(())
   }
-  let dir = peer_cache_dir(cfg)
+  clear_peer_cache_at(w, peer_cache_dir(cfg))
+}
+
+pub fn clear_peer_cache_at(w : World, dir : String) -> Result[Unit, String] {
+  if dir.length() == 0 {
+    return Ok(())
+  }
   match fs::try_lstat(w, dir) {
     Ok(None) => return Ok(())
     Ok(Some(m)) if m.kind is fs::FileKind::Symlink => {
