@@ -4,6 +4,7 @@
 #endif
 #include <windows.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "iv_gpu.h"
@@ -26,8 +27,42 @@ struct ZanWinGpu {
   uint64_t epoch;
   uint32_t max_abi;
   uint32_t capabilities;
+  uint32_t err_log_count;
   bool device_lost;
 };
+
+const char* iv_result_name(iv_result rc) {
+  switch (rc) {
+    case IV_OK:
+      return "IV_OK";
+    case IV_INVALID:
+      return "IV_INVALID";
+    case IV_UNSUPPORTED:
+      return "IV_UNSUPPORTED";
+    case IV_LIMIT:
+      return "IV_LIMIT";
+    case IV_NO_SPACE:
+      return "IV_NO_SPACE";
+    case IV_STALE:
+      return "IV_STALE";
+    case IV_NEED_FULL:
+      return "IV_NEED_FULL";
+    case IV_DEVICE_LOST:
+      return "IV_DEVICE_LOST";
+    case IV_BUSY:
+      return "IV_BUSY";
+    default:
+      return "IV_UNKNOWN";
+  }
+}
+
+bool should_log_error(ZanWinGpu* w, bool always) {
+  if (!w) {
+    return true;
+  }
+  const uint32_t n = ++w->err_log_count;
+  return always || n <= 16u || (n % 64u) == 0u;
+}
 
 void* win_create_device(void* device,
                         void* queue,
@@ -50,7 +85,13 @@ void* win_create_device(void* device,
   d.live_bytes = 0;
 
   iv_gpu* gpu = nullptr;
-  if (iv_gpu_create(&d, &gpu) != IV_OK || !gpu) {
+  const iv_result create_rc = iv_gpu_create(&d, &gpu);
+  if (create_rc != IV_OK || !gpu) {
+    fprintf(stderr,
+            "[zan-d3d11] iv_gpu_create failed rc=%d(%s) abi=%u caps=0x%x epoch=%llu\n",
+            static_cast<int>(create_rc), iv_result_name(create_rc),
+            static_cast<unsigned>(max_abi), static_cast<unsigned>(caps),
+            static_cast<unsigned long long>(epoch));
     return nullptr;
   }
   auto* handle = static_cast<ZanWinGpu*>(calloc(1, sizeof(ZanWinGpu)));
@@ -101,21 +142,53 @@ bool win_encode(void* handle,
   }
   iv_frame inspected = {};
   inspected.struct_size = sizeof(inspected);
-  if (iv_wire_inspect(bytes, length, &inspected) != IV_OK ||
-      inspected.abi_version < IV_WIRE_V1 || inspected.abi_version > w->max_abi ||
+  const iv_result inspect_rc = iv_wire_inspect(bytes, length, &inspected);
+  if (inspect_rc != IV_OK) {
+    if (should_log_error(w, false)) {
+      fprintf(stderr,
+              "[zan-d3d11] iv_wire_inspect failed rc=%d(%s) surface=%u gen=%llu ser=%llu len=%zu\n",
+              static_cast<int>(inspect_rc), iv_result_name(inspect_rc),
+              static_cast<unsigned>(key.surface),
+              static_cast<unsigned long long>(key.generation),
+              static_cast<unsigned long long>(key.serial), length);
+    }
+    return false;
+  }
+  if (inspected.abi_version < IV_WIRE_V1 || inspected.abi_version > w->max_abi ||
       (inspected.capabilities & ~w->capabilities) != 0 ||
       inspected.backdrop != 0 ||
       inspected.epoch != key.epoch || inspected.surface != key.surface ||
       inspected.slot != key.slot || inspected.generation != key.generation ||
       inspected.serial != key.serial) {
+    if (should_log_error(w, false)) {
+      fprintf(stderr,
+              "[zan-d3d11] wire header mismatch surface=%u gen=%llu ser=%llu "
+              "abi=%u/%u caps=0x%x/0x%x backdrop=%u\n",
+              static_cast<unsigned>(key.surface),
+              static_cast<unsigned long long>(key.generation),
+              static_cast<unsigned long long>(key.serial),
+              static_cast<unsigned>(inspected.abi_version),
+              static_cast<unsigned>(w->max_abi),
+              static_cast<unsigned>(inspected.capabilities),
+              static_cast<unsigned>(w->capabilities),
+              static_cast<unsigned>(inspected.backdrop));
+    }
     return false;
   }
   const iv_result bind_rc = iv_gpu_bind(w->gpu, key.surface, key.generation);
-  if (bind_rc == IV_DEVICE_LOST) {
-    w->device_lost = true;
-    return false;
-  }
   if (bind_rc != IV_OK) {
+    const bool lost = (bind_rc == IV_DEVICE_LOST);
+    if (lost) {
+      w->device_lost = true;
+    }
+    if (should_log_error(w, lost)) {
+      fprintf(stderr,
+              "[zan-d3d11] iv_gpu_bind failed rc=%d(%s) surface=%u gen=%llu ser=%llu\n",
+              static_cast<int>(bind_rc), iv_result_name(bind_rc),
+              static_cast<unsigned>(key.surface),
+              static_cast<unsigned long long>(key.generation),
+              static_cast<unsigned long long>(key.serial));
+    }
     return false;
   }
 
@@ -131,11 +204,20 @@ bool win_encode(void* handle,
 
   iv_gpu_lease actual = {};
   const iv_result rc = iv_gpu_encode(w->gpu, &pass, bytes, length, &actual);
-  if (rc == IV_DEVICE_LOST) {
-    w->device_lost = true;
-    return false;
-  }
   if (rc != IV_OK) {
+    const bool lost = (rc == IV_DEVICE_LOST);
+    if (lost) {
+      w->device_lost = true;
+    }
+    if (should_log_error(w, lost)) {
+      fprintf(stderr,
+              "[zan-d3d11] iv_gpu_encode failed rc=%d(%s) surface=%u gen=%llu ser=%llu slot=%u len=%zu\n",
+              static_cast<int>(rc), iv_result_name(rc),
+              static_cast<unsigned>(key.surface),
+              static_cast<unsigned long long>(key.generation),
+              static_cast<unsigned long long>(key.serial),
+              static_cast<unsigned>(key.slot), length);
+    }
     return false;
   }
   if (actual.serial != key.serial || actual.epoch != key.epoch ||

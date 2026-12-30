@@ -45,6 +45,7 @@
 #include <string>
 #include <vector>
 
+#include "iv_gpu.h"
 #include "iv_wire.h"
 #include "remote_ops.h"
 #include "zan_gpu_win_api.h"
@@ -2076,6 +2077,167 @@ int main(int argc, char** argv) {
     gpu_opaque = nullptr;
     check_warp_refcounts(wt_opaque, "opaque_kept_destroy");
     close_warp_target(wt_opaque);
+  }
+
+  // ---- 7d. Compact non-square glyph atlas (#1801): 4 concurrent surfaces cross x=2048 under default live_bytes=0 (128 MiB) ----
+  // Verifies that `zan_invar_gpu.dll` keeps the D3D11 glyph atlas compact across bound surfaces
+  // (non-square single-page IV_ATLAS_MASK) so 4 concurrent surfaces growing IV_ATLAS_MASK
+  // (IV_BGRA8_PREMUL, fmt=2) past x=2048 with y<512 never trip IV_LIMIT under the default
+  // 128 MiB live_bytes budget, including with unretired in-flight frames, subsequent
+  // incremental updates, and unbind+rebind.
+  {
+    constexpr uint64_t kEpoch6 = 6;
+    constexpr uint32_t kSurfCount = 4;
+    constexpr uint32_t kCapsV2 =
+        IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D;
+
+    WarpTarget wt_atlas = {};
+    CHECK(open_warp_target(wt_atlas));
+    void* gpu_atlas = gpu_api2->calls.create(wt_atlas.dev, wt_atlas.ctx, kEpoch6);
+    CHECK(gpu_atlas != nullptr);
+    CHECK(!gpu_lost_fn(gpu_atlas));
+
+    // Create 2 distinct target textures per surface so slot 1 and slot 2 leases can remain
+    // simultaneously in flight across all 4 surfaces without colliding on target reuse.
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = kWidth;
+    td.Height = kHeight;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    ID3D11Texture2D* targets_a[kSurfCount] = {};
+    ID3D11Texture2D* targets_b[kSurfCount] = {};
+    bool targets_ok = true;
+    for (uint32_t i = 0; i < kSurfCount; ++i) {
+      if (FAILED(wt_atlas.dev->CreateTexture2D(&td, nullptr, &targets_a[i])) || !targets_a[i] ||
+          FAILED(wt_atlas.dev->CreateTexture2D(&td, nullptr, &targets_b[i])) || !targets_b[i]) {
+        targets_ok = false;
+      }
+    }
+    CHECK(targets_ok);
+
+    auto encode_atlas_pkt = [&](const ZanLease& lease,
+                                uint64_t base_serial,
+                                uint32_t flags,
+                                iv_rect rect,
+                                uint8_t fill_byte,
+                                std::vector<uint8_t>& out_pkt) -> bool {
+      const size_t px_bytes = static_cast<size_t>(rect.width) * rect.height * 4u;
+      std::vector<uint8_t> pixels(px_bytes, fill_byte);
+      iv_frame f = {};
+      f.struct_size = sizeof(f);
+      f.abi_version = IV_WIRE_V2;
+      f.capabilities = kCapsV2;
+      f.flags = flags;
+      f.epoch = lease.epoch;
+      f.generation = lease.generation;
+      f.serial = lease.serial;
+      f.base_serial = base_serial;
+      f.surface = lease.surface;
+      f.slot = lease.slot;
+      f.atlas_generation = 1;
+      f.width = static_cast<uint32_t>(kWidth);
+      f.height = static_cast<uint32_t>(kHeight);
+      f.scale = static_cast<float>(kScale);
+      f.logical_width = static_cast<float>(kWidth);
+      f.logical_height = static_cast<float>(kHeight);
+      f.clear[3] = 1.0f;
+      if ((flags & IV_FULL_FRAME) == 0u) {
+        f.damage_count = 1;
+        f.damage[0] = {0u, 0u, 16u, 16u};
+      }
+      f.update_count = 1;
+      f.updates[0].id = IV_ATLAS_MASK;
+      f.updates[0].format = IV_BGRA8_PREMUL;
+      f.updates[0].rect = rect;
+      f.updates[0].length = static_cast<uint32_t>(px_bytes);
+      f.updates[0].pixels = pixels.data();
+
+      out_pkt.resize(IV_WIRE_V2_HEADER_BYTES + 1024u + px_bytes);
+      size_t written = 0;
+      if (iv_wire_encode(&f, nullptr, 0, out_pkt.data(), out_pkt.size(), &written) != IV_OK) {
+        return false;
+      }
+      out_pkt.resize(written);
+      return true;
+    };
+
+    if (gpu_atlas && targets_ok) {
+      // Phase A: all 4 surfaces start with <= 2048 atlas updates and retire cleanly.
+      for (uint32_t s = 1; s <= kSurfCount; ++s) {
+        ZanLease l1 = {kEpoch6, 1u, 1u, s, 0u};
+        std::vector<uint8_t> pkt;
+        CHECK(encode_atlas_pkt(l1, 0u, IV_FULL_FRAME | IV_FULL_RESOURCES,
+                               {0u, (s - 1u) * 24u, 128u, 22u}, 0x40u, pkt));
+        CHECK(gpu_api2->calls.encode(gpu_atlas, l1, wt_atlas.ctx, targets_a[s - 1u],
+                                     pkt.data(), pkt.size()));
+        CHECK(!gpu_lost_fn(gpu_atlas));
+        CHECK(gpu_api2->calls.retire(gpu_atlas, l1));
+      }
+
+      // Phase B: all 4 surfaces cross x=2048 (rect=(2048,0 128x22), BGRA8) while keeping
+      // every serial=2 lease unretired in flight.
+      ZanLease inflight_s2[kSurfCount] = {};
+      for (uint32_t s = 1; s <= kSurfCount; ++s) {
+        ZanLease l2 = {kEpoch6, 1u, 2u, s, 1u};
+        inflight_s2[s - 1u] = l2;
+        std::vector<uint8_t> pkt;
+        CHECK(encode_atlas_pkt(l2, 1u, 0u, {2048u, 0u, 128u, 22u}, 0x80u, pkt));
+        CHECK(gpu_api2->calls.encode(gpu_atlas, l2, wt_atlas.ctx, targets_a[s - 1u],
+                                     pkt.data(), pkt.size()));
+        CHECK(!gpu_lost_fn(gpu_atlas));
+      }
+
+      // Phase C: subsequent incremental atlas updates across x=2048 on all 4 surfaces while
+      // serial=2 leases are still unretired in flight.
+      ZanLease inflight_s3[kSurfCount] = {};
+      for (uint32_t s = 1; s <= kSurfCount; ++s) {
+        ZanLease l3 = {kEpoch6, 1u, 3u, s, 2u};
+        inflight_s3[s - 1u] = l3;
+        std::vector<uint8_t> pkt;
+        CHECK(encode_atlas_pkt(l3, 2u, 0u, {2176u, (s - 1u) * 24u, 64u, 22u}, 0xC0u, pkt));
+        CHECK(gpu_api2->calls.encode(gpu_atlas, l3, wt_atlas.ctx, targets_b[s - 1u],
+                                     pkt.data(), pkt.size()));
+        CHECK(!gpu_lost_fn(gpu_atlas));
+      }
+
+      // Retire all in-flight serial=2 and serial=3 leases, then unbind all 4 surfaces.
+      for (uint32_t i = 0; i < kSurfCount; ++i) {
+        CHECK(gpu_api2->calls.retire(gpu_atlas, inflight_s2[i]));
+        CHECK(gpu_api2->calls.retire(gpu_atlas, inflight_s3[i]));
+        CHECK(gpu_api2->calls.unbind(gpu_atlas, inflight_s3[i]));
+      }
+
+      // Phase D: rebind all 4 surfaces at generation=2 and encode cross-2048 updates again.
+      for (uint32_t s = 1; s <= kSurfCount; ++s) {
+        ZanLease l4 = {kEpoch6, 2u, 1u, s, 0u};
+        std::vector<uint8_t> pkt;
+        CHECK(encode_atlas_pkt(l4, 0u, IV_FULL_FRAME | IV_FULL_RESOURCES,
+                               {2048u, 24u * (s - 1u), 128u, 22u}, 0xE0u, pkt));
+        CHECK(gpu_api2->calls.encode(gpu_atlas, l4, wt_atlas.ctx, targets_a[s - 1u],
+                                     pkt.data(), pkt.size()));
+        CHECK(!gpu_lost_fn(gpu_atlas));
+        CHECK(gpu_api2->calls.retire(gpu_atlas, l4));
+        CHECK(gpu_api2->calls.unbind(gpu_atlas, l4));
+      }
+
+      printf("remote_win_gpu_test: [compact_atlas_1801] 4 surfaces x cross-2048 + in-flight + rebind OK\n");
+    }
+
+    if (gpu_atlas) {
+      CHECK(gpu_api2->calls.destroy(gpu_atlas));
+      gpu_atlas = nullptr;
+    }
+    for (uint32_t i = 0; i < kSurfCount; ++i) {
+      if (targets_b[i]) targets_b[i]->Release();
+      if (targets_a[i]) targets_a[i]->Release();
+    }
+    check_warp_refcounts(wt_atlas, "compact_atlas_1801_destroy");
+    close_warp_target(wt_atlas);
   }
 
   // ---- 8. Wire v2 (`zan_gpu_v2` + level-7 `ZAN_REMOTE_WITH_REPORTS`) in fresh child process ----
