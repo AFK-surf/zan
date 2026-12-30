@@ -41,6 +41,8 @@ struct FamilyState {
   search_here : () -> Bool
   // (whether the chrome is drawn tactile, `mobile_core::UiStyle`: what stands in it is made anew as this turns)
   tactile : () -> Bool
+  // (whether the host set the tactile words in its own rounded face, `family_round_face`)
+  rounded : signals::Signal[Bool]
   cat_refused_epoch : signals::Ref[Option[Int]]
   hits_cache : signals::Ref[Option[(String, Int, Bool, Option[String], Array[mobile_core::SuggestionItem], Array[String], Map[String, Int])]]
 }
@@ -63,7 +65,7 @@ fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) 
     here: family_look(root, fn() { space().id }), accent: family_look(root, fn() { family_accent(space().palette, dark_now()) }), dark: dark_now,
     search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }),
     tactile: family_look(root, fn() { let _ = app.settings_rev.get(); app.manager.v.settings.ui_style == mobile_core::UiStyle::Tactile }),
-    cat_refused_epoch: signals::ref_new(None),
+    rounded: signals::signal(false), cat_refused_epoch: signals::ref_new(None),
     hits_cache: signals::ref_new(None),
   }
 }
@@ -400,6 +402,7 @@ fn family_panes(v : view::View) -> Option[(Double, Double)] {
 #render_thread
 fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shield_confirmed : signals::Signal[Bool]) -> Unit {
   let s = FamilyState::new(root, app, dark)
+  family_round_face(root, s.tactile, s.rounded)
   let incognito_blocked = fn() { app.should_exclude_from_capture() && !shield_confirmed.get() }
   mobile_tokens::provide_preset(root, fn() {
     mobile_tokens::MobilePreset::default().with_icons(.Invar({ ..mobile_tokens::IconVariant::default(), stroke: .Regular })).with_cta(.Ink).with_canvas(.OledBlack).with_dark((s.dark)()).with_brand((s.accent)())
@@ -526,11 +529,21 @@ fn family_site_mark(parent : view::View, url : String, size : Double, by? : view
 #render_thread
 fn family_tab_count(parent : view::View, s : FamilyState, kind : mobile_ui::IconButtonKind) -> Unit {
   parent.show(fn() { !mobile_ui::stack_paned(parent) }, at_once=true, fn(slot) {
-    let _ = mobile_ui::IconButton(slot, label=fn() { let n = s.tabs_here().length(); if n == 1 { "1 tab" } else { "\{n} tabs" } }, kind~, on_press=fn() { s.app.select_shell_tab(1) }, figure=fn(disc, size, ink) {
+    let label = fn() { let n = s.tabs_here().length(); if n == 1 { "1 tab" } else { "\{n} tabs" } }
+    let go = fn() { s.app.select_shell_tab(1) }
+    let figure = fn(disc : view::View, size : Double, ink : mobile_ui::Ink) {
       let _ = disc.box(fn(frame) {
         let _ = mobile_ui::chosen_ring(frame.fixed(size, size).center(), radius=mobile_tokens::r_xs, width=2.0, ink~)
         let _ = mobile_ui::Label(frame, text=fn() { let n = s.tabs_here().length(); if n > 99 { "99" } else { "\{n}" } }, style=.Caption1, weight=mobile_tokens::w_semibold, ink~, tabular=true)
       })
-    })
+    }
+    // (tactile, a key of the page's own gel, as the bar's are)
+    if family_tactile(slot) {
+      let _ = mobile_ui::Pressable(slot, label~, on_press=go, feel=.None, children=fn(press) {
+        let _ = family_key(press, .Capsule, children=fn(disc) { figure(disc.fixed(mobile_tokens::round_btn, mobile_tokens::round_btn).center(), mobile_tokens::g_22, .Primary) })
+      })
+      return
+    }
+    let _ = mobile_ui::IconButton(slot, label~, kind~, on_press=go, figure~)
   })
 }

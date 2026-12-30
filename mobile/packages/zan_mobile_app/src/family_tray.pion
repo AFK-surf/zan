@@ -294,7 +294,7 @@ fn family_menu_step(s : FamilyState) -> mobile_ui::TrayStep {
     let act = fn(does : (mobile_core::MobileTab) -> Unit) -> () -> Unit { fn() { host.close(); if s.app.manager.v.active_tab() is Some(t) && t.id == id { does(t) } } }
     let _ = mobile_ui::TrayPane(v, title=fn() { "Page" }, close=fn() { host.close() }, children=fn(body) {
       // (where the page is, in a capsule: Back at its head, and a press on its name puts the address up to be edited)
-      let where = mobile_ui::Surface(body, kind=.Well, radius=.Capsule, children=fn(at) {
+      let where = fn(at : view::View) {
         let _ = at.row(view::Live::Is(true)).align_items(view::Along::Middle).height(view::Live::Is(Some(mobile_tokens::composer_h))).pad_xy(mobile_tokens::sp_2, 0.0)
         let _ = mobile_ui::IconButton(at, icon=invar_icons::chevron_left(), label=fn() { "Back" }, kind=.Plain, disabled=fn() { !(s.tab() is Some(t) && t.can_go_back) }, on_press=fn() { host.close(); s.web_back() })
         // (a page with no address yet says what a press there does)
@@ -311,8 +311,8 @@ fn family_menu_step(s : FamilyState) -> mobile_ui::TrayStep {
           ui::clipboard_set(tab.url)
           s.toasts.show(.Success, fn() { "Link copied" })
         }))
-      })
-      if family_tactile(body) { let _ = family_sunk(where) }
+      }
+      if family_tactile(body) { let _ = family_well(body, .Capsule, where) } else { let _ = mobile_ui::Surface(body, kind=.Well, radius=.Capsule, children=where) }
       let _ = body.box(fn(row) {
         let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_8)).wraps(view::Live::Is(Some(mobile_tokens::sp_8)))
         family_action(row, 2, "Share", invar_icons::share_up(), act(fn(tab) {

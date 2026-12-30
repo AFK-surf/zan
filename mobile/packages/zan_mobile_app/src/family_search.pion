@@ -150,7 +150,7 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
       })
     })
   })
-  if tactile { let _ = family_lit(panel) }
+  if tactile { let _ = family_plate(panel) }
   // (the cat behind the panel's lip, in the room the page leaves over it: its eyes on the field as words are typed; never in Incognito)
   family_cat(
     col, family_cat_search_w, fn() {

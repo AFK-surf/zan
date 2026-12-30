@@ -336,7 +336,7 @@ fn family_space_sheet(host : view::View, s : FamilyState) -> Unit {
     let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
     mobile_tokens::provide_look(layer, fn(look) {
       let own = look.with_brand(family_accent(space().palette, look.dark))
-      if (s.tactile)() { family_tactile_look(own) } else { own }
+      if (s.tactile)() { family_tactile_look(own, s.rounded.get()) } else { own }
     })
     let _ = mobile_ui::Sheet(layer, host=s.space_sheet, fit=fn() { true }, head=fn(head) {
       let _ = mobile_ui::SheetHead(head, title=fn() { "Edit Space" }, on_close=fn() { s.space_sheet.close() })
