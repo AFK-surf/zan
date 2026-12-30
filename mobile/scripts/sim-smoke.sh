@@ -4861,6 +4861,102 @@ elif cmd == "verify-sync-off":
         )
         sys.exit(1)
     print(f"PASS: UI Settings Sync=Off verified (ocr_rows={len(row_texts)}, sync=Off, sign_in_hidden=true)")
+elif cmd == "verify-bottom-line-visible":
+    # verify-bottom-line-visible <before_png> <tap_x> <tap_y> <screen_w> <screen_h>
+    if len(sys.argv) < 7:
+        sys.stderr.write("FAIL: verify-bottom-line-visible requires <before_png> <tap_x> <tap_y> <screen_w> <screen_h>\n")
+        sys.exit(1)
+    before_png = sys.argv[2]
+    try:
+        tap_x = float(sys.argv[3])
+        tap_y = float(sys.argv[4])
+        screen_w = float(sys.argv[5])
+        screen_h = float(sys.argv[6])
+    except ValueError as exc:
+        sys.stderr.write(f"FAIL: invalid tap/screen arguments for verify-bottom-line-visible: {exc}\n")
+        sys.exit(1)
+    if screen_w <= 0 or screen_h <= 0 or not (0 <= tap_x < screen_w) or not (0 <= tap_y < screen_h):
+        sys.stderr.write(
+            f"FAIL: tap/screen bounds invalid for verify-bottom-line-visible "
+            f"(tap=({tap_x}, {tap_y}), screen={screen_w}x{screen_h})\n"
+        )
+        sys.exit(1)
+    try:
+        bw, bh, bbpp, brows = _decode_png_rgb_rows(before_png)
+    except Exception as exc:
+        sys.stderr.write(f"FAIL: invalid bottom-line screenshot {before_png}: {exc}\n")
+        sys.exit(1)
+    px = min(bw - 1, max(0, int(round(tap_x * bw / screen_w))))
+    py = min(bh - 1, max(0, int(round(tap_y * bh / screen_h))))
+    def _is_yellow_at(row_bytes, x_idx):
+        bi = x_idx * bbpp
+        br, bg, bb = row_bytes[bi], row_bytes[bi + 1], row_bytes[bi + 2]
+        if bbpp == 4:
+            ba = row_bytes[bi + 3]
+            br = (br * ba + 255 * (255 - ba)) // 255
+            bg = (bg * ba + 255 * (255 - ba)) // 255
+            bb = (bb * ba + 255 * (255 - ba)) // 255
+        return br >= 210 and bg >= 175 and bb <= 70
+
+    y0 = int(bh * 0.60)
+    yellow_px = 0
+    cur_consec = 0
+    cur_start = None
+    max_consec = 0
+    max_row_ratio = 0.0
+    qualified_bands = []
+    for y in range(y0, bh):
+        brow = brows[y]
+        row_y = 0
+        for x in range(bw):
+            if _is_yellow_at(brow, x):
+                yellow_px += 1
+                row_y += 1
+        row_ratio = row_y / max(1, bw)
+        if row_ratio > max_row_ratio:
+            max_row_ratio = row_ratio
+        if 4 * row_y >= bw:
+            if cur_consec == 0:
+                cur_start = y
+            cur_consec += 1
+            if cur_consec > max_consec:
+                max_consec = cur_consec
+        else:
+            if cur_consec >= 8 and cur_start is not None:
+                qualified_bands.append((cur_start, y - 1))
+            cur_consec = 0
+            cur_start = None
+    if cur_consec >= 8 and cur_start is not None:
+        qualified_bands.append((cur_start, bh - 1))
+
+    tap_in_band = any(bs <= py <= be for bs, be in qualified_bands)
+    rx = max(6, bw // 40)
+    ry = max(4, bh // 120)
+    nx0, nx1 = max(0, px - rx), min(bw - 1, px + rx)
+    ny0, ny1 = max(0, py - ry), min(bh - 1, py + ry)
+    tap_box_yellow = 0
+    tap_box_total = 0
+    for y in range(ny0, ny1 + 1):
+        brow = brows[y]
+        for x in range(nx0, nx1 + 1):
+            tap_box_total += 1
+            if _is_yellow_at(brow, x):
+                tap_box_yellow += 1
+    tap_yellow_ratio = tap_box_yellow / max(1, tap_box_total)
+
+    if yellow_px < 200 or max_consec < 8 or not tap_in_band or tap_yellow_ratio < 0.30:
+        sys.stderr.write(
+            f"FAIL: last-line yellow target not covering tap point in {before_png} "
+            f"(yellow_px={yellow_px}, consec_rows={max_consec}, max_row_ratio={max_row_ratio:.3f}, "
+            f"tap_px=({px},{py}), tap_in_band={tap_in_band}, tap_yellow_ratio={tap_yellow_ratio:.3f}, "
+            f"bands={qualified_bands}, {bw}x{bh})\n"
+        )
+        sys.exit(1)
+    print(
+        f"PASS: bottom-line yellow target painted verified "
+        f"(yellow_px={yellow_px}, consec_rows={max_consec}, max_row_ratio={max_row_ratio:.2f}, "
+        f"tap_px=({px},{py}), tap_yellow_ratio={tap_yellow_ratio:.2f}, {bw}x{bh})"
+    )
 elif cmd == "verify-bottom-line-tap":
     # verify-bottom-line-tap <before_png> <after_png> <req_log> <pre_lines>
     before_png, after_png, req_log, pre_lines = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
@@ -4888,7 +4984,17 @@ elif cmd == "verify-bottom-line-tap":
             bi = x * bbpp
             ai = x * abpp
             br, bg, bb = brow[bi], brow[bi + 1], brow[bi + 2]
+            if bbpp == 4:
+                ba = brow[bi + 3]
+                br = (br * ba + 255 * (255 - ba)) // 255
+                bg = (bg * ba + 255 * (255 - ba)) // 255
+                bb = (bb * ba + 255 * (255 - ba)) // 255
             ar, ag, ab = arow[ai], arow[ai + 1], arow[ai + 2]
+            if abpp == 4:
+                aa = arow[ai + 3]
+                ar = (ar * aa + 255 * (255 - aa)) // 255
+                ag = (ag * aa + 255 * (255 - aa)) // 255
+                ab = (ab * aa + 255 * (255 - aa)) // 255
             is_y = br >= 210 and bg >= 175 and bb <= 70
             is_g = ar <= 70 and ag >= 160 and 45 <= ab <= 135
             if is_y:
@@ -5658,6 +5764,14 @@ run_android_smoke() {
       break
     fi
     if [ "$sync_rc" -eq 20 ] && [ "$sync_att" -lt 3 ]; then
+      cp -f "$OUT_DIR/android-01b-settings-sync-off.png" "$OUT_DIR/android-01b-settings-sync-off.attempt-${sync_att}.png" || {
+        echo "FAIL: failed to preserve attempt artifact $OUT_DIR/android-01b-settings-sync-off.png -> $OUT_DIR/android-01b-settings-sync-off.attempt-${sync_att}.png" >&2
+        exit 1
+      }
+      cp -f "$sync_cold_log" "$OUT_DIR/android-coldstart-logcat.attempt-${sync_att}.log" || {
+        echo "FAIL: failed to preserve attempt artifact $sync_cold_log -> $OUT_DIR/android-coldstart-logcat.attempt-${sync_att}.log" >&2
+        exit 1
+      }
       echo "[android] Settings screen not yet open (attempt ${sync_att}/3), retrying Settings gear tap..." >&2
       sleep 0.8
       continue
@@ -5684,24 +5798,40 @@ run_android_smoke() {
   sleep 1
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02-page-a.png"
 
-  # 6b. Scroll Page A to bottom, verify last line visible above floating bar and tappable
+  # 6b. Scroll Page A to bottom, wait boundedly for yellow target to cover tap point, then verify tap
   echo "[android] verifying Page A last-line visibility & tap above floating bottom bar..."
   local swipe_x=$(( screen_w / 2 ))
   local swipe_y1=$(( screen_h * 75 / 100 ))
   local swipe_y2=$(( screen_h * 18 / 100 ))
+  local bottom_tap_y=$(( screen_h - 86 * eff_dpi / 160 ))
   for _ in 1 2 3 4; do
     run_with_timeout 15 adb -s "$serial" shell input swipe "$swipe_x" "$swipe_y1" "$swipe_x" "$swipe_y2" 180
     sleep 0.4
   done
   sleep 0.6
-  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02a-page-a-bottom.png"
+  local bottom_att bottom_painted=0
+  for bottom_att in $(seq 1 8); do
+    run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02a-page-a-bottom.png"
+    if run_py_engine verify-bottom-line-visible "$OUT_DIR/android-02a-page-a-bottom.png" "$swipe_x" "$bottom_tap_y" "$screen_w" "$screen_h"; then
+      bottom_painted=1
+      break
+    fi
+    if [ "$bottom_att" -lt 8 ]; then
+      cp -f "$OUT_DIR/android-02a-page-a-bottom.png" "$OUT_DIR/android-02a-page-a-bottom.attempt-${bottom_att}.png" || {
+        echo "FAIL: failed to preserve attempt artifact $OUT_DIR/android-02a-page-a-bottom.png -> $OUT_DIR/android-02a-page-a-bottom.attempt-${bottom_att}.png" >&2
+        exit 1
+      }
+      run_with_timeout 15 adb -s "$serial" shell input swipe "$swipe_x" "$swipe_y1" "$swipe_x" "$swipe_y2" 180
+      sleep 0.6
+    fi
+  done
+  if [ "$bottom_painted" -ne 1 ]; then
+    run_py_engine verify-bottom-line-visible "$OUT_DIR/android-02a-page-a-bottom.png" "$swipe_x" "$bottom_tap_y" "$screen_w" "$screen_h"
+  fi
   local pre_bottom_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
     pre_bottom_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
   fi
-  local eff_dpi="${screen_dpi:-420}"
-  [[ "$eff_dpi" =~ ^[1-9][0-9]*$ ]] || eff_dpi=420
-  local bottom_tap_y=$(( screen_h - 86 * eff_dpi / 160 ))
   echo "[android] tapping Page A bottom target at (${swipe_x}, ${bottom_tap_y})"
   run_with_timeout 15 adb -s "$serial" shell input tap "$swipe_x" "$bottom_tap_y"
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_bottom_lines" "/page-a-bottom-hit" \
@@ -5865,7 +5995,13 @@ run_android_smoke() {
       paint_ok=1
       break
     fi
-    sleep 0.5
+    if [ "$paint_try" -lt 20 ]; then
+      cp -f "$OUT_DIR/android-06-after-relaunch.png" "$OUT_DIR/android-06-after-relaunch.attempt-${paint_try}.png" || {
+        echo "FAIL: failed to preserve attempt artifact $OUT_DIR/android-06-after-relaunch.png -> $OUT_DIR/android-06-after-relaunch.attempt-${paint_try}.png" >&2
+        exit 1
+      }
+      sleep 0.5
+    fi
   done
   if [ "$paint_ok" -ne 1 ]; then
     run_py_engine verify-relaunch-paint "$OUT_DIR/android-06-after-relaunch.png"
@@ -6205,22 +6341,40 @@ if m:
   sleep 1
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02-page-a.png" >/dev/null
 
-  # Scroll Page A to bottom, verify last line visible above floating bar and tappable
+  # Scroll Page A to bottom, wait boundedly for yellow target to cover tap point, then verify tap
   echo "[ios] verifying Page A last-line visibility & tap above floating bottom bar..."
   local swipe_x=$(( ios_w / 2 ))
   local swipe_y1=$(( ios_h * 75 / 100 ))
   local swipe_y2=$(( ios_h * 18 / 100 ))
+  local bottom_tap_y=$(( ios_h - 86 ))
   for _ in 1 2 3 4; do
     run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$swipe_x" --start-y "$swipe_y1" --end-x "$swipe_x" --end-y "$swipe_y2" --duration 0.18 >/dev/null
     sleep 0.4
   done
   sleep 0.6
-  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02a-page-a-bottom.png" >/dev/null
+  local bottom_att bottom_painted=0
+  for bottom_att in $(seq 1 8); do
+    run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02a-page-a-bottom.png" >/dev/null
+    if run_py_engine verify-bottom-line-visible "$OUT_DIR/ios-02a-page-a-bottom.png" "$swipe_x" "$bottom_tap_y" "$ios_w" "$ios_h"; then
+      bottom_painted=1
+      break
+    fi
+    if [ "$bottom_att" -lt 8 ]; then
+      cp -f "$OUT_DIR/ios-02a-page-a-bottom.png" "$OUT_DIR/ios-02a-page-a-bottom.attempt-${bottom_att}.png" || {
+        echo "FAIL: failed to preserve attempt artifact $OUT_DIR/ios-02a-page-a-bottom.png -> $OUT_DIR/ios-02a-page-a-bottom.attempt-${bottom_att}.png" >&2
+        exit 1
+      }
+      run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$swipe_x" --start-y "$swipe_y1" --end-x "$swipe_x" --end-y "$swipe_y2" --duration 0.18 >/dev/null
+      sleep 0.6
+    fi
+  done
+  if [ "$bottom_painted" -ne 1 ]; then
+    run_py_engine verify-bottom-line-visible "$OUT_DIR/ios-02a-page-a-bottom.png" "$swipe_x" "$bottom_tap_y" "$ios_w" "$ios_h"
+  fi
   local pre_bottom_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
     pre_bottom_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
   fi
-  local bottom_tap_y=$(( ios_h - 86 ))
   echo "[ios] tapping Page A bottom target at (${swipe_x}, ${bottom_tap_y})"
   run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$swipe_x" -y "$bottom_tap_y" >/dev/null
   run_py_engine wait-request "$OUT_DIR/smoke-server.log" "$pre_bottom_lines" "/page-a-bottom-hit" \
@@ -6379,7 +6533,13 @@ PYSNAP
       paint_ok=1
       break
     fi
-    sleep 0.5
+    if [ "$paint_try" -lt 20 ]; then
+      cp -f "$OUT_DIR/ios-06-after-relaunch.png" "$OUT_DIR/ios-06-after-relaunch.attempt-${paint_try}.png" || {
+        echo "FAIL: failed to preserve attempt artifact $OUT_DIR/ios-06-after-relaunch.png -> $OUT_DIR/ios-06-after-relaunch.attempt-${paint_try}.png" >&2
+        exit 1
+      }
+      sleep 0.5
+    fi
   done
   if [ "$paint_ok" -ne 1 ]; then
     run_py_engine verify-relaunch-paint "$OUT_DIR/ios-06-after-relaunch.png"
@@ -7209,6 +7369,20 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
         write_png(root / "w_b_e.png", bw_test, 100, (255, 255, 255), [(0, 70, exact_cols, 90, (255, 214, 0))])
         write_png(root / "w_a_e.png", bw_test, 100, (255, 255, 255), [(0, 70, exact_cols, 90, (0, 200, 83))])
         run_eng(0, f"bottom-width-{bw_test}-exact-{exact_cols}", "verify-bottom-line-tap", root / "w_b_e.png", root / "w_a_e.png", root / "server.log", 0)
+    # Pre-tap yellow-bar visibility gate with tap-point band & neighborhood coverage
+    run_eng(0, "bottom-visible-yellow-pass", "verify-bottom-line-visible", root / "w_b_e.png", 40, 80, 393, 100)
+    write_png(root / "midpage_blue.png", 200, 400, (11, 61, 145))
+    run_eng(1, "bottom-visible-blue-midpage-fail", "verify-bottom-line-visible", root / "midpage_blue.png", 100, 350, 200, 400)
+    write_png(root / "bottom_peek_below_tap.png", 393, 852, (11, 61, 145), [(0, 792, 393, 800, (255, 214, 0))])
+    run_eng(1, "bottom-visible-peeking-below-tap-fail", "verify-bottom-line-visible", root / "bottom_peek_below_tap.png", 196, 766, 393, 852)
+    write_png(root / "bottom_text_on_tap.png", 393, 852, (11, 61, 145), [
+        (0, 730, 393, 810, (255, 214, 0)),
+        (188, 762, 193, 770, (17, 17, 17)),
+        (198, 762, 203, 770, (17, 17, 17)),
+    ])
+    run_eng(0, "bottom-visible-text-overlay-on-tap-pass", "verify-bottom-line-visible", root / "bottom_text_on_tap.png", 196, 766, 393, 852)
+    write_png(root / "bottom_left_only_yellow.png", 393, 852, (11, 61, 145), [(0, 730, 120, 810, (255, 214, 0))])
+    run_eng(1, "bottom-visible-off-target-blue-fail", "verify-bottom-line-visible", root / "bottom_left_only_yellow.png", 320, 766, 393, 852)
 
     # Group 5: unified artifact manifest & strict relaunch.txt with single-mutation summary tests
     good_relaunch = 'PASS: relaunch_first_200_ms=125 (server HTTP 200 request confirmed for /page-b: [mono=1.000] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -)\n'
@@ -7317,6 +7491,8 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
     run_eng(1, "relaunch-paint-blue", "verify-relaunch-paint", root / "relaunch_blue.png")
     (root / "relaunch_trunc.png").write_bytes((root / "relaunch_green.png").read_bytes()[:24])
     run_eng(1, "relaunch-paint-truncated", "verify-relaunch-paint", root / "relaunch_trunc.png")
+    write_rgba_png(root / "bottom_yellow_transparent.png", 200, 400, (255, 214, 0, 0))
+    run_eng(1, "bottom-visible-transparent-rgba-fail", "verify-bottom-line-visible", root / "bottom_yellow_transparent.png", 100, 350, 200, 400)
 
     # Group 7: Android native crash strict allowlist + cross-PID attribution checks
     bt_crash_log = (
