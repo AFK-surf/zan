@@ -565,6 +565,101 @@ void TestInboxOtherDevicesParsing() {
             utf8_inbox.other_devices[0].tabs.size() == 1 &&
             utf8_inbox.other_devices[0].tabs[0].url == "https://ok.example.com/",
         "tab with invalid UTF-8 URL is dropped while valid tab is kept");
+
+  // SSOT inbox.json size cap (16 MiB) and exact production length guards
+  // shared across zan_sync_bridge.cc and zan_sync_data.cc.
+  constexpr int64_t kOld4MiB = 4LL * 1024LL * 1024LL;
+  constexpr int64_t kCap16MiB = 16LL * 1024LL * 1024LL;
+  Check(zan::kMaxSyncInboxJsonBytes == static_cast<size_t>(kCap16MiB),
+        "kMaxSyncInboxJsonBytes is 16 MiB");
+  Check(!zan::IsValidSyncInboxByteLength(-1),
+        "IsValidSyncInboxByteLength rejects -1");
+  Check(zan::IsValidSyncInboxByteLength(0),
+        "IsValidSyncInboxByteLength accepts 0");
+  Check(zan::IsValidSyncInboxByteLength(kOld4MiB),
+        "IsValidSyncInboxByteLength accepts 4 MiB");
+  Check(zan::IsValidSyncInboxByteLength(kOld4MiB + 1),
+        "IsValidSyncInboxByteLength accepts 4 MiB + 1 B");
+  Check(zan::IsValidSyncInboxByteLength(kCap16MiB - 1),
+        "IsValidSyncInboxByteLength accepts 16 MiB - 1 B");
+  Check(zan::IsValidSyncInboxByteLength(kCap16MiB),
+        "IsValidSyncInboxByteLength accepts 16 MiB");
+  Check(!zan::IsValidSyncInboxByteLength(kCap16MiB + 1),
+        "IsValidSyncInboxByteLength rejects 16 MiB + 1 B");
+
+  Check(!zan::IsValidStrictSyncInboxByteLength(-1),
+        "IsValidStrictSyncInboxByteLength rejects -1");
+  Check(!zan::IsValidStrictSyncInboxByteLength(0),
+        "IsValidStrictSyncInboxByteLength rejects 0");
+  Check(zan::IsValidStrictSyncInboxByteLength(kOld4MiB),
+        "IsValidStrictSyncInboxByteLength accepts 4 MiB");
+  Check(zan::IsValidStrictSyncInboxByteLength(kOld4MiB + 1),
+        "IsValidStrictSyncInboxByteLength accepts 4 MiB + 1 B");
+  Check(zan::IsValidStrictSyncInboxByteLength(kCap16MiB - 1),
+        "IsValidStrictSyncInboxByteLength accepts 16 MiB - 1 B");
+  Check(zan::IsValidStrictSyncInboxByteLength(kCap16MiB),
+        "IsValidStrictSyncInboxByteLength accepts 16 MiB");
+  Check(!zan::IsValidStrictSyncInboxByteLength(kCap16MiB + 1),
+        "IsValidStrictSyncInboxByteLength rejects 16 MiB + 1 B");
+
+  auto make_exact_size_inbox = [](size_t exact_bytes) -> std::string {
+    const std::string prefix =
+        R"({"updated_at_ms":1735000999000,"synced_scopes":["tabs","history","spaces"],"history_visits":[)";
+    const std::string suffix =
+        R"(],"other_devices":[{"device_id":"dev-large","device_name":"Large","platform":"macos","updated_at_ms":1,"tabs":[{"title":"TailTab","url":"https://zan.bz/large","updated_at_ms":1}]}]})";
+    std::string out;
+    out.reserve(exact_bytes);
+    out.append(prefix);
+    const size_t pad_len = exact_bytes - prefix.size() - suffix.size();
+    out.append(pad_len, ' ');
+    out.append(suffix);
+    return out;
+  };
+
+  // Exact 4 MiB + 1 B fixture parses trailing other_devices cleanly.
+  {
+    const std::string over_4mib =
+        make_exact_size_inbox(static_cast<size_t>(kOld4MiB) + 1u);
+    Check(over_4mib.size() == static_cast<size_t>(kOld4MiB) + 1u,
+          "4 MiB + 1 B inbox fixture has exact byte length");
+    const zan::SyncInboxInfo parsed =
+        zan::ParseBoundedOtherDevicesFromInboxJson(over_4mib);
+    Check(parsed.updated_at_ms == 1735000999000LL &&
+              parsed.other_devices.size() == 1 &&
+              parsed.other_devices[0].device_id == "dev-large" &&
+              parsed.other_devices[0].tabs.size() == 1 &&
+              parsed.other_devices[0].tabs[0].url == "https://zan.bz/large",
+          "ParseBoundedOtherDevicesFromInboxJson parses exact 4 MiB + 1 B inbox");
+  }
+
+  // Exact 16 MiB fixture parses trailing other_devices cleanly.
+  {
+    const std::string exact_16mib =
+        make_exact_size_inbox(static_cast<size_t>(kCap16MiB));
+    Check(exact_16mib.size() == static_cast<size_t>(kCap16MiB),
+          "16 MiB inbox fixture has exact byte length");
+    const zan::SyncInboxInfo parsed =
+        zan::ParseBoundedOtherDevicesFromInboxJson(exact_16mib);
+    Check(parsed.updated_at_ms == 1735000999000LL &&
+              parsed.other_devices.size() == 1 &&
+              parsed.other_devices[0].device_id == "dev-large" &&
+              parsed.other_devices[0].tabs.size() == 1 &&
+              parsed.other_devices[0].tabs[0].url == "https://zan.bz/large",
+          "ParseBoundedOtherDevicesFromInboxJson parses exact 16 MiB inbox");
+  }
+
+  // Exact 16 MiB + 1 B fixture is rejected and returns empty SyncInboxInfo.
+  {
+    const std::string over_16mib =
+        make_exact_size_inbox(static_cast<size_t>(kCap16MiB) + 1u);
+    Check(over_16mib.size() == static_cast<size_t>(kCap16MiB) + 1u,
+          "16 MiB + 1 B inbox fixture has exact byte length");
+    const zan::SyncInboxInfo parsed =
+        zan::ParseBoundedOtherDevicesFromInboxJson(over_16mib);
+    Check(parsed.updated_at_ms == 0 && parsed.synced_scopes.empty() &&
+              parsed.other_devices.empty(),
+          "ParseBoundedOtherDevicesFromInboxJson rejects 16 MiB + 1 B inbox");
+  }
 }
 
 void TestHelperPathsAndTimeouts() {
