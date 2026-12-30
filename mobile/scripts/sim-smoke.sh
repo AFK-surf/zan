@@ -419,6 +419,146 @@ def is_uiautomator_teardown_fatal(lines, idx, app_id="surf.afk.zan"):
     return has_matching_pid and has_bad_fd and has_binder_frame
 
 
+EXEMPT_ANDROID_SYSTEM_PROCS = frozenset({
+    "com.android.bluetooth",
+    "droid.bluetooth",
+})
+ANDROID_LIBC_FATAL_PID_RE = re.compile(
+    r"\bFatal signal (?:6|11)\b.*?\bpid\s+(\d+)\s+\(([^)]+)\)"
+)
+ANDROID_DEBUG_THREADTIME_RE = re.compile(
+    r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+DEBUG\s*: ?(.*)$"
+)
+ANDROID_DEBUG_TIME_RE = re.compile(
+    r"^\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+[VDIWEFA]/DEBUG\(\s*(\d+)\s*\)\s*: ?(.*)$"
+)
+ANDROID_DEBUG_BRIEF_PID_RE = re.compile(
+    r"^[VDIWEFA]/DEBUG\(\s*(\d+)\s*\)\s*: ?(.*)$"
+)
+ANDROID_DEBUG_BANNER_RE = re.compile(r"^\*{3}\s+\*{3}\s+\*{3}")
+ANDROID_DEBUG_PID_RE = re.compile(r"\bpid:\s*(\d+)\b")
+ANDROID_DEBUG_PROC_RE = re.compile(r"\bpid:\s*(\d+),\s*tid:\s*\d+.*?>>>\s*([^\s<]+)\s*<<<")
+ANDROID_DEBUG_CMDLINE_RE = re.compile(r"^\s*Cmdline:\s*(\S+)")
+
+
+def _parse_android_debug_line(line):
+    stripped = line.rstrip("\r\n")
+    m = ANDROID_DEBUG_THREADTIME_RE.match(stripped)
+    if m:
+        return m.group(1), m.group(2)
+    m = ANDROID_DEBUG_TIME_RE.match(stripped)
+    if m:
+        return m.group(1), m.group(2)
+    m = ANDROID_DEBUG_BRIEF_PID_RE.match(stripped)
+    if m:
+        return m.group(1), m.group(2)
+    return None
+
+
+def _is_exempt_android_system_proc(proc_name):
+    return (proc_name or "").strip().lower() in EXEMPT_ANDROID_SYSTEM_PROCS
+
+
+def _has_forbidden_crash_context(text, app_id):
+    low = (text or "").lower()
+    a = (app_id or "").strip().lower()
+    if a and a in low:
+        return True
+    for tok in ("webview", "sandboxed", "dboxed_process", "<unknown>"):
+        if tok in low:
+            return True
+    return False
+
+
+def _collect_android_debug_blocks(lines, app_id):
+    """Group all F DEBUG lines into logical tombstone blocks per (debug_pid, banner), ignoring interleaved non-DEBUG lines."""
+    blocks = []
+    active_by_pid = {}
+    block_by_line = {}
+    for i, ln in enumerate(lines):
+        parsed = _parse_android_debug_line(ln)
+        if parsed is None:
+            continue
+        dbg_pid, msg = parsed
+        is_banner = ANDROID_DEBUG_BANNER_RE.match(msg.strip()) is not None
+        if is_banner or dbg_pid not in active_by_pid:
+            blk = {
+                "debug_pid": dbg_pid,
+                "procs": [],
+                "pids": set(),
+                "has_forbidden": False,
+            }
+            blocks.append(blk)
+            active_by_pid[dbg_pid] = blk
+        else:
+            blk = active_by_pid[dbg_pid]
+        block_by_line[i] = blk
+        if _has_forbidden_crash_context(msg, app_id):
+            blk["has_forbidden"] = True
+        for mpid in ANDROID_DEBUG_PID_RE.finditer(msg):
+            blk["pids"].add(mpid.group(1))
+        mp = ANDROID_DEBUG_PROC_RE.search(msg)
+        if mp:
+            blk["pids"].add(mp.group(1))
+            blk["procs"].append(mp.group(2))
+        mc = ANDROID_DEBUG_CMDLINE_RE.match(msg)
+        if mc:
+            blk["procs"].append(mc.group(1))
+    return blocks, block_by_line
+
+
+def _pid_has_conflicting_attribution(lines, target_pid, app_id, blocks=None):
+    """Return True if any libc line or logical F DEBUG tombstone block referencing target_pid has non-allowlisted or forbidden attribution."""
+    pid_s = str(target_pid)
+    for ln in lines:
+        ml = ANDROID_LIBC_FATAL_PID_RE.search(ln)
+        if ml and ml.group(1) == pid_s:
+            if not _is_exempt_android_system_proc(ml.group(2)) or _has_forbidden_crash_context(ln, app_id):
+                return True
+    if blocks is None:
+        blocks, _ = _collect_android_debug_blocks(lines, app_id)
+    for blk in blocks:
+        if pid_s in blk["pids"]:
+            if blk["has_forbidden"] or not blk["procs"]:
+                return True
+            if not all(_is_exempt_android_system_proc(pr) for pr in blk["procs"]):
+                return True
+    return False
+
+
+def is_unrelated_android_native_crash(lines, idx, app_id="surf.afk.zan"):
+    """Return True iff lines[idx] is an Android native crash strictly allowlisted to known unrelated system daemons."""
+    line = lines[idx]
+    if _has_forbidden_crash_context(line, app_id):
+        return False
+
+    # Case 1: libc `Fatal signal 6/11 ... pid <N> (<proc>)`
+    m_libc = ANDROID_LIBC_FATAL_PID_RE.search(line)
+    if m_libc:
+        crash_pid, crash_proc = m_libc.group(1), m_libc.group(2).strip()
+        if not _is_exempt_android_system_proc(crash_proc):
+            return False
+        if _pid_has_conflicting_attribution(lines, crash_pid, app_id):
+            return False
+        return True
+
+    # Case 2: tombstoned `F DEBUG : signal 6/11 (SIGABRT/SIGSEGV)...`
+    parsed_here = _parse_android_debug_line(line)
+    if parsed_here is not None:
+        blocks, block_by_line = _collect_android_debug_blocks(lines, app_id)
+        blk = block_by_line.get(idx)
+        if blk is None or blk["has_forbidden"] or not blk["procs"]:
+            return False
+        if not all(_is_exempt_android_system_proc(pr) for pr in blk["procs"]):
+            return False
+        for tpid in blk["pids"]:
+            if _pid_has_conflicting_attribution(lines, tpid, app_id, blocks=blocks):
+                return False
+        return True
+
+    return False
+
+
 def parse_webview_version(dumpsys_text):
     """Extract (package_name, version_str, major_int) strictly from `Current WebView package`."""
     patterns = [
@@ -804,6 +944,12 @@ def verify_artifacts(
                             label == "FATAL EXCEPTION"
                             and platform == "android"
                             and is_uiautomator_teardown_fatal(log_lines, idx, app_id)
+                        ):
+                            continue
+                        if (
+                            label == "native crash signal"
+                            and platform == "android"
+                            and is_unrelated_android_native_crash(log_lines, idx, app_id)
                         ):
                             continue
                         snippet = line.strip()[:220]
@@ -4693,7 +4839,21 @@ elif cmd == "verify-sync-off":
     ]
     has_sync_off = (len(sync_off_rows) == 1 and len(sync_on_rows) == 0)
     has_signin = bool(re.search(r"\bsign\s*in\b", full_text, re.IGNORECASE))
-    if not (has_settings and has_sync_off) or has_signin:
+    if has_signin or len(sync_on_rows) > 0:
+        sys.stderr.write(
+            f"FAIL: UI Sync=Off assertion failed on {png_path} "
+            f"(settings={has_settings}, sync_off_rows={len(sync_off_rows)}, sync_on_rows={len(sync_on_rows)}, sign_in={has_signin}); "
+            f"OCR rows={row_texts}\n"
+        )
+        sys.exit(1)
+    if not has_settings:
+        sys.stderr.write(
+            f"FAIL: Settings screen not yet open on {png_path} "
+            f"(settings={has_settings}, sync_off_rows={len(sync_off_rows)}, sync_on_rows={len(sync_on_rows)}, sign_in={has_signin}); "
+            f"OCR rows={row_texts}\n"
+        )
+        sys.exit(20)
+    if not has_sync_off:
         sys.stderr.write(
             f"FAIL: UI Sync=Off assertion failed on {png_path} "
             f"(settings={has_settings}, sync_off_rows={len(sync_off_rows)}, sync_on_rows={len(sync_on_rows)}, sign_in={has_signin}); "
@@ -4979,6 +5139,44 @@ elif cmd == "verify-ios-privacy-snapshot":
         f"(fg_purple={fg_ratio:.3f}, checked={len(cands)}, snapshot={snap_name}, size={snap_size}B, "
         f"decoded_png=True, pixel_format={pixel_fmt}, bg_purple={bg_purple_ratio:.4f})"
     )
+elif cmd == "verify-relaunch-paint":
+    # verify-relaunch-paint <png_path>
+    png_path = sys.argv[2]
+    try:
+        w, h, bpp, rows = _decode_png_rgb_rows(png_path)
+    except Exception as exc:
+        sys.stderr.write(f"FAIL: invalid relaunch screenshot {png_path}: {exc}\n")
+        sys.exit(1)
+    y0, y1 = int(h * 0.20), int(h * 0.78)
+    x0, x1 = int(w * 0.08), int(w * 0.92)
+    total = 0
+    green_px = 0
+    white_px = 0
+    for y in range(y0, y1):
+        row = rows[y]
+        for x in range(x0, x1):
+            i = x * bpp
+            r, g, b = row[i], row[i + 1], row[i + 2]
+            if bpp == 4:
+                a = row[i + 3]
+                r = (r * a + 255 * (255 - a)) // 255
+                g = (g * a + 255 * (255 - a)) // 255
+                b = (b * a + 255 * (255 - a)) // 255
+            total += 1
+            # Page B background is #0E6B3E (14, 107, 62)
+            if r <= 45 and 75 <= g <= 145 and 35 <= b <= 95 and (g - r) >= 45 and (g - b) >= 20:
+                green_px += 1
+            elif r >= 240 and g >= 240 and b >= 240:
+                white_px += 1
+    green_ratio = green_px / max(1, total)
+    white_ratio = white_px / max(1, total)
+    if green_ratio < 0.35:
+        sys.stderr.write(
+            f"FAIL: relaunch Page B appears blank/unpainted in {png_path} "
+            f"(green_ratio={green_ratio:.3f} < 0.35, white_ratio={white_ratio:.3f}, {w}x{h})\n"
+        )
+        sys.exit(1)
+    print(f"PASS: relaunch Page B painted verified (green_ratio={green_ratio:.3f}, white_ratio={white_ratio:.3f}, {w}x{h})")
 elif cmd == "verify-required-artifacts":
     # verify-required-artifacts <platform> <out_dir>
     plat, odir = sys.argv[2], sys.argv[3]
@@ -5440,17 +5638,32 @@ run_android_smoke() {
   local nav_top_y=$(( back_y + 10 * eff_dpi / 160 ))
   local spaces_badge_x=$(( screen_w * 905 / 1000 ))
   local settings_btn_x=$(( screen_w * 905 / 1000 ))
-  run_with_timeout 15 adb -s "$serial" shell input tap "$spaces_badge_x" "$nav_top_y"
-  sleep 0.9
-  run_with_timeout 15 adb -s "$serial" shell input tap "$settings_btn_x" "$reading_bar_y"
-  sleep 1.2
-  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-01b-settings-sync-off.png"
   local sync_cold_log="$OUT_DIR/android-coldstart-logcat.log"
-  if ! run_with_timeout 15 adb -s "$serial" logcat -d > "$sync_cold_log"; then
-    echo "FAIL: failed to collect Android cold-start logcat for Sync=Off check" >&2
-    exit 1
-  fi
-  run_py_engine verify-sync-off "$OUT_DIR/android-01b-settings-sync-off.png" "$sync_cold_log"
+  local sync_att sync_rc=1
+  run_with_timeout 15 adb -s "$serial" shell input tap "$spaces_badge_x" "$nav_top_y"
+  sleep 1.0
+  for sync_att in 1 2 3; do
+    run_with_timeout 15 adb -s "$serial" shell input tap "$settings_btn_x" "$reading_bar_y"
+    sleep 1.2
+    run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-01b-settings-sync-off.png"
+    if ! run_with_timeout 25 adb -s "$serial" logcat -d > "$sync_cold_log"; then
+      echo "FAIL: failed to collect Android cold-start logcat for Sync=Off check" >&2
+      exit 1
+    fi
+    set +e
+    run_py_engine verify-sync-off "$OUT_DIR/android-01b-settings-sync-off.png" "$sync_cold_log"
+    sync_rc=$?
+    set -e
+    if [ "$sync_rc" -eq 0 ]; then
+      break
+    fi
+    if [ "$sync_rc" -eq 20 ] && [ "$sync_att" -lt 3 ]; then
+      echo "[android] Settings screen not yet open (attempt ${sync_att}/3), retrying Settings gear tap..." >&2
+      sleep 0.8
+      continue
+    fi
+    exit "$sync_rc"
+  done
   local back_x=$(( screen_w * 8 / 100 ))
   run_with_timeout 15 adb -s "$serial" shell input tap "$back_x" "$nav_top_y"
   sleep 0.9
@@ -5644,9 +5857,19 @@ run_android_smoke() {
     run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log" 2>/dev/null || true
     exit 1
   fi
-  # Brief settle after HTTP 200 so WebView paints the first frame before capture.
-  sleep 1
-  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-06-after-relaunch.png"
+  # Poll up to ~10s after HTTP 200 until WebView paints Page B green content (reject persistent white/blank screen).
+  local paint_try paint_ok=0
+  for paint_try in $(seq 1 20); do
+    run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-06-after-relaunch.png"
+    if run_py_engine verify-relaunch-paint "$OUT_DIR/android-06-after-relaunch.png"; then
+      paint_ok=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$paint_ok" -ne 1 ]; then
+    run_py_engine verify-relaunch-paint "$OUT_DIR/android-06-after-relaunch.png"
+  fi
   run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log"
   relaunch_pid="$(run_with_timeout 10 adb -s "$serial" shell pidof "$ANDROID_APP_ID" 2>/dev/null | tr -d '\r' || true)"
   if [ -z "$relaunch_pid" ]; then
@@ -6148,9 +6371,19 @@ PYSNAP
       > "$relaunch_log" 2>/dev/null || true
     exit 1
   fi
-  # Brief settle after HTTP 200 so WKWebView paints the first frame before capture.
-  sleep 2
-  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-06-after-relaunch.png" >/dev/null
+  # Poll up to ~10s after HTTP 200 until WKWebView paints Page B green content (reject persistent white/blank screen).
+  local paint_try paint_ok=0
+  for paint_try in $(seq 1 20); do
+    run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-06-after-relaunch.png" >/dev/null
+    if run_py_engine verify-relaunch-paint "$OUT_DIR/ios-06-after-relaunch.png"; then
+      paint_ok=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$paint_ok" -ne 1 ]; then
+    run_py_engine verify-relaunch-paint "$OUT_DIR/ios-06-after-relaunch.png"
+  fi
   if ! ps -p "$relaunch_pid" >/dev/null 2>&1; then
     echo "FAIL: iOS app process $relaunch_pid exited after cold relaunch" >&2
     exit 1
@@ -7062,7 +7295,137 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
         mutate_round(r1, "ios", case)
         run_eng(1, f"summary-{case}", "summarize-rounds", sroot, "ios", "0")
 
-print("[self-test] PASS shell (extended-smoke-gates): Sync=Off state/log/OCR, iOS privacy snapshot (ASTC4x4/RGBA/BGRA/multi-snap), bottom-line consecutive-row tap, and unified artifact manifest verified")
+    # Group 6: Relaunch Page B painted-content hard gate (RGB + opaque RGBA pass; blank white, blue Page A, transparent RGBA, and corrupt fail)
+    def write_rgba_png(path, w, h, rgba):
+        raw = b"".join(b"\x00" + bytes(rgba) * w for _ in range(h))
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+        Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+    write_png(root / "relaunch_green.png", 200, 400, (14, 107, 62))
+    write_rgba_png(root / "relaunch_green_rgba_opaque.png", 200, 400, (14, 107, 62, 255))
+    write_rgba_png(root / "relaunch_green_rgba_transparent.png", 200, 400, (14, 107, 62, 0))
+    write_rgba_png(root / "relaunch_green_rgba_semi.png", 200, 400, (14, 107, 62, 80))
+    write_png(root / "relaunch_white.png", 200, 400, (255, 255, 255))
+    write_png(root / "relaunch_blue.png", 200, 400, (11, 61, 145))
+    run_eng(0, "relaunch-paint-green-rgb", "verify-relaunch-paint", root / "relaunch_green.png")
+    run_eng(0, "relaunch-paint-green-rgba-opaque", "verify-relaunch-paint", root / "relaunch_green_rgba_opaque.png")
+    run_eng(1, "relaunch-paint-green-rgba-transparent", "verify-relaunch-paint", root / "relaunch_green_rgba_transparent.png")
+    run_eng(1, "relaunch-paint-green-rgba-semi", "verify-relaunch-paint", root / "relaunch_green_rgba_semi.png")
+    run_eng(1, "relaunch-paint-white", "verify-relaunch-paint", root / "relaunch_white.png")
+    run_eng(1, "relaunch-paint-blue", "verify-relaunch-paint", root / "relaunch_blue.png")
+    (root / "relaunch_trunc.png").write_bytes((root / "relaunch_green.png").read_bytes()[:24])
+    run_eng(1, "relaunch-paint-truncated", "verify-relaunch-paint", root / "relaunch_trunc.png")
+
+    # Group 7: Android native crash strict allowlist + cross-PID attribution checks
+    bt_crash_log = (
+        "12-30 01:15:10.123  1331  1350 F libc    : Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE) in tid 1350 (bt_stack), pid 1331 (droid.bluetooth)\n"
+        "12-30 01:15:10.200  1999  1999 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : Cmdline: com.android.bluetooth\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : pid: 1331, tid: 1350, name: bt_stack  >>> com.android.bluetooth <<<\n"
+        "12-30 01:15:10.202  1999  1999 F DEBUG   : signal 6 (SIGABRT), code -1 (SI_QUEUE), fault addr --------\n"
+    )
+    app_libc_crash_log = (
+        "12-30 01:15:10.123  5400  5410 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR) in tid 5410 (RenderThread), pid 5400 (surf.afk.zan)\n"
+    )
+    trunc_sandbox_libc_log = (
+        "12-30 01:15:10.123  5400  5410 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR) in tid 5410 (CrRendererMain), pid 5400 (dboxed_process0)\n"
+    )
+    unknown_proc_libc_log = (
+        "12-30 01:15:10.123  5400  5410 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR) in tid 5410 (worker), pid 5400 (<unknown>)\n"
+    )
+    webview_sandbox_debug_log = (
+        "12-30 01:15:10.200  1999  1999 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : Cmdline: com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : pid: 5401, tid: 5411, name: CrRendererMain  >>> com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0 <<<\n"
+        "12-30 01:15:10.202  1999  1999 F DEBUG   : signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0\n"
+    )
+    app_debug_crash_log = (
+        "12-30 01:15:10.200  1999  1999 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : pid: 5400, tid: 5410, name: RenderThread  >>> surf.afk.zan:sandboxed_process0 <<<\n"
+        "12-30 01:15:10.202  1999  1999 F DEBUG   : signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0\n"
+    )
+    conflicting_pid_cmdline_log = (
+        "12-30 01:15:10.123  1331  1350 F libc    : Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE) in tid 1350 (bt_stack), pid 1331 (droid.bluetooth)\n"
+        "12-30 01:15:10.200  1999  1999 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : Cmdline: surf.afk.zan\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : pid: 1331, tid: 1350, name: bt_stack  >>> com.android.bluetooth <<<\n"
+        "12-30 01:15:10.202  1999  1999 F DEBUG   : signal 6 (SIGABRT), code -1 (SI_QUEUE), fault addr --------\n"
+    )
+    next_banner_unattributed_log = (
+        "12-30 01:15:10.200  1999  1999 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : Cmdline: com.android.bluetooth\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : pid: 1331, tid: 1350, name: bt_stack  >>> com.android.bluetooth <<<\n"
+        "12-30 01:15:10.202  1999  1999 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+        "12-30 01:15:10.203  1999  1999 F DEBUG   : signal 6 (SIGABRT), code -1 (SI_QUEUE), fault addr --------\n"
+    )
+    unattributed_debug_log = (
+        "12-30 01:15:10.202  1999  1999 F DEBUG   : signal 6 (SIGABRT), code -1 (SI_QUEUE), fault addr --------\n"
+    )
+    interleave_50 = "".join(
+        f"12-30 01:15:10.{300 + k:03d}  4000  4001 I Other   : noise line {k}\n"
+        for k in range(50)
+    )
+    bt_crash_interleaved_log = (
+        "12-30 01:15:10.123  1331  1350 F libc    : Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE) in tid 1350 (bt_stack), pid 1331 (droid.bluetooth)\n"
+        "12-30 01:15:10.200  1999  1999 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : Cmdline: com.android.bluetooth\n"
+        + interleave_50
+        + "12-30 01:15:10.401  1999  1999 F DEBUG   : pid: 1331, tid: 1350, name: bt_stack  >>> com.android.bluetooth <<<\n"
+        + "12-30 01:15:10.402  1999  1999 F DEBUG   : signal 6 (SIGABRT), code -1 (SI_QUEUE), fault addr --------\n"
+    )
+    conflicting_interleaved_log = (
+        "12-30 01:15:10.123  1331  1350 F libc    : Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE) in tid 1350 (bt_stack), pid 1331 (droid.bluetooth)\n"
+        "12-30 01:15:10.200  1999  1999 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n"
+        "12-30 01:15:10.201  1999  1999 F DEBUG   : Cmdline: surf.afk.zan\n"
+        + interleave_50
+        + "12-30 01:15:10.401  1999  1999 F DEBUG   : pid: 1331, tid: 1350, name: bt_stack  >>> com.android.bluetooth <<<\n"
+        + "12-30 01:15:10.402  1999  1999 F DEBUG   : signal 6 (SIGABRT), code -1 (SI_QUEUE), fault addr --------\n"
+    )
+    for cname, plat_c, wv_c, ltxt, exp_rc in (
+        ("android-unrelated-bluetooth-crash", "android", "136.0.7103.60", bt_crash_log, 0),
+        ("android-unrelated-bluetooth-interleaved-50", "android", "136.0.7103.60", bt_crash_interleaved_log, 0),
+        ("ios-never-exempt-bluetooth-crash", "ios", "", bt_crash_log, 1),
+        ("android-app-libc-sigsegv", "android", "136.0.7103.60", app_libc_crash_log, 1),
+        ("android-trunc-dboxed-process0", "android", "136.0.7103.60", trunc_sandbox_libc_log, 1),
+        ("android-unknown-proc-libc", "android", "136.0.7103.60", unknown_proc_libc_log, 1),
+        ("android-webview-sandbox-debug", "android", "136.0.7103.60", webview_sandbox_debug_log, 1),
+        ("android-app-debug-sandboxed-sigsegv", "android", "136.0.7103.60", app_debug_crash_log, 1),
+        ("android-conflicting-pid-cmdline", "android", "136.0.7103.60", conflicting_pid_cmdline_log, 1),
+        ("android-conflicting-pid-cmdline-interleaved-50", "android", "136.0.7103.60", conflicting_interleaved_log, 1),
+        ("android-next-banner-unattributed", "android", "136.0.7103.60", next_banner_unattributed_log, 1),
+        ("android-unattributed-debug-sigabrt", "android", "136.0.7103.60", unattributed_debug_log, 1),
+    ):
+        lp = root / f"{cname}.log"
+        lp.write_text(ltxt, encoding="utf-8")
+        run_eng(exp_rc, cname, "verify", plat_c, root / "good.json", lp, wv_c,
+                f"{url_a}::Zan Smoke Page A", f"{url_b}::Zan Smoke Page B",
+                "--forbid", "/incognito", "Zan Secret Incognito", "zan-incognito")
+
+    # Group 8: verify-sync-off exit code 20 (only Settings not open) vs 1 (confirmed violation)
+    if sys.platform == "darwin":
+        swift_spaces = root / "spaces_only.swift"
+        swift_spaces.write_text(textwrap.dedent("""
+            import AppKit
+            let outPath = CommandLine.arguments[1]
+            let im = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 960, pixelsHigh: 1500, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: im)
+            NSColor.white.setFill()
+            NSBezierPath(rect: NSRect(x: 0, y: 0, width: 960, height: 1500)).fill()
+            for (i, s) in ["Work", "No tabs in Work"].enumerated() {
+              (s as NSString).draw(at: NSPoint(x: 80, y: 1300 - 170 * i), withAttributes: [.font: NSFont.systemFont(ofSize: 62), .foregroundColor: NSColor.black])
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            try im.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: outPath))
+        """), encoding="utf-8")
+        subprocess.run(["swift", str(swift_spaces), str(root / "spaces_only.png")], check=True, timeout=90)
+        run_eng(20, "ocr-spaces-not-open-retryable", "verify-sync-off", root / "spaces_only.png", root / "clean.log")
+        run_eng(1, "ocr-spaces-with-oauth-hard-fail", "verify-sync-off", root / "spaces_only.png", root / "activity.log")
+        run_eng(1, "ocr-settings-sync-on-hard-fail", "verify-sync-off", root / "on.png", root / "clean.log")
+
+print("[self-test] PASS shell (extended-smoke-gates): Sync=Off state/log/OCR (rc=20 vs rc=1), iOS privacy snapshot (ASTC4x4/RGBA/BGRA/multi-snap), bottom-line consecutive-row tap, relaunch Page B paint (RGB+RGBA alpha), Android strict allowlist native-crash scoping, and unified artifact manifest verified")
 PYEXT
 }
 
