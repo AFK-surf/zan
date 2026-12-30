@@ -646,8 +646,10 @@ def _required_smoke_artifacts(plat):
         f"{plat}-02a-page-a-bottom.png",
         f"{plat}-02b-page-a-bottom-tapped.png",
         f"{plat}-06-after-relaunch.png",
+        f"{plat}-07-open-to-spaces.png",
         "mobile_state.json",
         "mobile_state.after-relaunch.json",
+        "mobile_state.open-to-spaces.json",
     ]
     if plat == "ios":
         req.extend([
@@ -656,12 +658,14 @@ def _required_smoke_artifacts(plat):
             "ios-coldstart.log",
             "ios-sim.log",
             "ios-relaunch.log",
+            "ios-open-to-spaces.log",
         ])
     elif plat == "android":
         req.extend([
             "android-coldstart-logcat.log",
             "android-logcat.log",
             "android-relaunch-logcat.log",
+            "android-open-to-spaces-logcat.log",
         ])
     else:
         raise ValueError(f"unknown platform for verify_required_artifacts: {plat}")
@@ -927,38 +931,44 @@ def verify_artifacts(
 
     # 3. Log checks (non-empty required; zero fatal patterns)
     if log_path:
-        if not os.path.isfile(log_path):
-            errors.append(f"log file missing at {log_path}")
-        else:
-            non_ws_lines = 0
-            fatal_patterns = list(build_log_fatal_patterns(app_id)) + list(SYNC_LOG_FORBIDDEN_PATTERNS)
-            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                log_lines = f.readlines()
-            for idx, line in enumerate(log_lines):
-                lineno = idx + 1
-                if line.strip():
-                    non_ws_lines += 1
-                for label, regex in fatal_patterns:
-                    if regex.search(line):
-                        if (
-                            label == "FATAL EXCEPTION"
-                            and platform == "android"
-                            and is_uiautomator_teardown_fatal(log_lines, idx, app_id)
-                        ):
-                            continue
-                        if (
-                            label == "native crash signal"
-                            and platform == "android"
-                            and is_unrelated_android_native_crash(log_lines, idx, app_id)
-                        ):
-                            continue
-                        snippet = line.strip()[:220]
-                        errors.append(f"log fatal pattern [{label}] at line {lineno}: {snippet}")
-                        break
-            if non_ws_lines == 0:
-                errors.append(f"log file is empty (0 non-whitespace lines): {log_path}")
+        errors.extend(_scan_fatal_log_file(log_path, platform, app_id))
 
     return errors
+
+
+def _scan_fatal_log_file(log_path, platform, app_id="surf.afk.zan"):
+    """Scan a simulator/emulator log file for non-emptiness and zero fatal or forbidden sync patterns."""
+    errs = []
+    if not os.path.isfile(log_path):
+        return [f"log file missing at {log_path}"]
+    non_ws_lines = 0
+    fatal_patterns = list(build_log_fatal_patterns(app_id)) + list(SYNC_LOG_FORBIDDEN_PATTERNS)
+    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+        log_lines = f.readlines()
+    for idx, line in enumerate(log_lines):
+        lineno = idx + 1
+        if line.strip():
+            non_ws_lines += 1
+        for label, regex in fatal_patterns:
+            if regex.search(line):
+                if (
+                    label == "FATAL EXCEPTION"
+                    and platform == "android"
+                    and is_uiautomator_teardown_fatal(log_lines, idx, app_id)
+                ):
+                    continue
+                if (
+                    label == "native crash signal"
+                    and platform == "android"
+                    and is_unrelated_android_native_crash(log_lines, idx, app_id)
+                ):
+                    continue
+                snippet = line.strip()[:220]
+                errs.append(f"log fatal pattern [{label}] at line {lineno}: {snippet}")
+                break
+    if non_ws_lines == 0:
+        errs.append(f"log file is empty (0 non-whitespace lines): {log_path}")
+    return errs
 
 
 def serve_smoke_pages(bind_host, port_file, req_log_file, tls_cert=None, tls_key=None):
@@ -4475,6 +4485,164 @@ def run_ime_and_ab_self_tests():
     print("[self-test] PASS ab-summary (coldstart-ab-spec): alternating 5x5 schedule verified")
 
 
+def _extract_settings_obj(state_path):
+    if not os.path.isfile(state_path) or os.path.getsize(state_path) == 0:
+        return None, f"mobile_state.json missing or empty: {state_path}"
+    try:
+        with open(state_path, "r", encoding="utf-8", errors="replace") as sf:
+            sdata = json.load(sf)
+    except Exception as exc:
+        return None, f"invalid mobile_state.json {state_path}: {exc}"
+    if isinstance(sdata, dict):
+        if any(k in sdata for k in ("tab_snapshot", "version", "spaces", "active_space_id", "startup_surface")):
+            ts = sdata.get("tab_snapshot")
+            if isinstance(ts, dict) and isinstance(ts.get("settings"), dict):
+                return ts["settings"], None
+            return None, None
+        if isinstance(sdata.get("settings"), dict):
+            return sdata["settings"], None
+    return None, None
+
+
+def _vision_ocr_rows(png_path):
+    """Run macOS Vision OCR on png_path and return top-to-bottom horizontal rows with normalized bounds."""
+    if sys.platform != "darwin":
+        raise RuntimeError(f"Vision OCR unavailable on non-darwin platform ({sys.platform})")
+    swift_ocr = (
+        "import Foundation\nimport Vision\nimport ImageIO\n"
+        "let url = URL(fileURLWithPath: CommandLine.arguments[1])\n"
+        "guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),\n"
+        "      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { fputs(\"OCR_LOAD_FAIL\\n\", stderr); exit(2) }\n"
+        "let req = VNRecognizeTextRequest()\n"
+        "req.recognitionLevel = .fast\n"
+        "req.usesLanguageCorrection = false\n"
+        "let handler = VNImageRequestHandler(cgImage: cg, options: [:])\n"
+        "try handler.perform([req])\n"
+        "var out: [[String: Any]] = []\n"
+        "for obs in req.results ?? [] {\n"
+        "  if let top = obs.topCandidates(1).first {\n"
+        "    let b = obs.boundingBox\n"
+        "    out.append([\"text\": top.string, \"x\": b.origin.x, \"y\": b.origin.y, \"w\": b.size.width, \"h\": b.size.height])\n"
+        "  }\n"
+        "}\n"
+        "let data = try JSONSerialization.data(withJSONObject: out, options: [])\n"
+        "if let s = String(data: data, encoding: .utf8) { print(s) }\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".swift", delete=False) as tf:
+        tf.write(swift_ocr)
+        swift_path = tf.name
+    try:
+        proc = subprocess.run(["swift", swift_path, png_path], text=True, capture_output=True, timeout=60)
+    finally:
+        try:
+            os.unlink(swift_path)
+        except OSError:
+            pass
+    if proc.returncode != 0:
+        raise RuntimeError(f"Vision OCR failed on {png_path}: {proc.stderr.strip()}")
+    try:
+        obs_list = json.loads(proc.stdout.strip() or "[]")
+    except Exception as exc:
+        raise RuntimeError(f"Vision OCR returned invalid JSON on {png_path}: {exc}")
+    valid_obs = []
+    for item in obs_list:
+        txt = str(item.get("text", "")).strip()
+        if not txt:
+            continue
+        x = float(item.get("x", 0.0))
+        y = float(item.get("y", 0.0))
+        w = max(0.0, float(item.get("w", 0.0)))
+        h = max(0.001, float(item.get("h", 0.001)))
+        valid_obs.append({"text": txt, "x": x, "y": y, "w": w, "h": h, "y_mid": y + h * 0.5, "y_max": y + h})
+    valid_obs.sort(key=lambda o: (-o["y_mid"], o["x"]))
+    grouped = []
+    for o in valid_obs:
+        placed = False
+        for row in grouped:
+            ref = row[0]
+            overlap = min(o["y_max"], ref["y_max"]) - max(o["y"], ref["y"])
+            if overlap > 0 or abs(o["y_mid"] - ref["y_mid"]) <= 0.5 * min(o["h"], ref["h"]):
+                row.append(o)
+                placed = True
+                break
+        if not placed:
+            grouped.append([o])
+    out_rows = []
+    for row in grouped:
+        row.sort(key=lambda o: o["x"])
+        x_min = min(o["x"] for o in row)
+        x_max = max(o["x"] + o["w"] for o in row)
+        y_mid = sum(o["y_mid"] for o in row) / len(row)
+        out_rows.append({
+            "text": " ".join(o["text"] for o in row),
+            "x_mid": (x_min + x_max) * 0.5,
+            "y_mid": y_mid,
+        })
+    return out_rows
+
+
+def _measure_page_b_green_ratio(png_path):
+    """Measure Page B #0E6B3E green and white pixel ratios inside the central web viewport."""
+    w, h, bpp, rows = _decode_png_rgb_rows(png_path)
+    y0, y1 = int(h * 0.20), int(h * 0.78)
+    x0, x1 = int(w * 0.08), int(w * 0.92)
+    total = 0
+    green_px = 0
+    white_px = 0
+    for y in range(y0, y1):
+        row = rows[y]
+        for x in range(x0, x1):
+            i = x * bpp
+            r, g, b = row[i], row[i + 1], row[i + 2]
+            if bpp == 4:
+                a = row[i + 3]
+                r = (r * a + 255 * (255 - a)) // 255
+                g = (g * a + 255 * (255 - a)) // 255
+                b = (b * a + 255 * (255 - a)) // 255
+            total += 1
+            if r <= 45 and 75 <= g <= 145 and 35 <= b <= 95 and (g - r) >= 45 and (g - b) >= 20:
+                green_px += 1
+            elif r >= 240 and g >= 240 and b >= 240:
+                white_px += 1
+    return green_px / max(1, total), white_px / max(1, total), w, h
+
+
+def _verify_spaces_screen_ocr(png_path, expected_titles):
+    """Verify png_path is a non-green Spaces screen with top space pills and at least one restored tab title."""
+    try:
+        green_ratio, _, w, h = _measure_page_b_green_ratio(png_path)
+    except Exception as exc:
+        return 1, f"invalid Open To = Spaces screenshot {png_path}: {exc}", None, 0, 0
+    if green_ratio >= 0.25:
+        return (
+            1,
+            f"Open To = Spaces screenshot {png_path} still shows green Page B (green_ratio={green_ratio:.3f} >= 0.25, {w}x{h})",
+            green_ratio,
+            w,
+            h,
+        )
+    try:
+        ocr_rows = _vision_ocr_rows(png_path)
+    except Exception as exc:
+        return 1, f"Vision OCR failed for Open To = Spaces screenshot {png_path}: {exc}", green_ratio, w, h
+    top_text = " ".join(r["text"] for r in ocr_rows if r["y_mid"] >= 0.78)
+    body_text = " ".join(r["text"] for r in ocr_rows if r["y_mid"] < 0.85)
+    body_norm = re.sub(r"\s+", " ", body_text).lower()
+    pill_hits = sum(1 for pill in ("work", "design", "personal") if re.search(rf"\b{pill}\b", top_text, re.IGNORECASE))
+    title_hits = [t for t in expected_titles if t and re.sub(r"\s+", " ", t).strip().lower() in body_norm]
+    if pill_hits < 2 or not title_hits:
+        row_texts = [r["text"] for r in ocr_rows]
+        return (
+            20,
+            f"Spaces screen with restored tabs not yet rendered in {png_path} "
+            f"(space_pills={pill_hits}/3, restored_titles={len(title_hits)}, green_ratio={green_ratio:.3f}); OCR rows={row_texts}",
+            green_ratio,
+            w,
+            h,
+        )
+    return 0, "", green_ratio, w, h
+
+
 cmd = sys.argv[1]
 if cmd == "self-test":
     run_self_test()
@@ -4721,21 +4889,10 @@ elif cmd == "verify-sync-off":
         sys.stderr.write(f"FAIL: invalid Settings Sync=Off PNG {png_path}: {exc}\n")
         sys.exit(1)
     if state_path:
-        if not os.path.isfile(state_path) or os.path.getsize(state_path) == 0:
-            sys.stderr.write(f"FAIL: mobile_state.json missing or empty for Sync=Off check: {state_path}\n")
+        settings_obj, st_err = _extract_settings_obj(state_path)
+        if st_err:
+            sys.stderr.write(f"FAIL: {st_err}\n")
             sys.exit(1)
-        try:
-            with open(state_path, "r", encoding="utf-8", errors="replace") as sf:
-                sdata = json.load(sf)
-        except Exception as exc:
-            sys.stderr.write(f"FAIL: invalid mobile_state.json {state_path}: {exc}\n")
-            sys.exit(1)
-        settings_obj = None
-        if isinstance(sdata, dict):
-            if isinstance(sdata.get("tab_snapshot"), dict) and isinstance(sdata["tab_snapshot"].get("settings"), dict):
-                settings_obj = sdata["tab_snapshot"]["settings"]
-            elif isinstance(sdata.get("settings"), dict):
-                settings_obj = sdata["settings"]
         if not isinstance(settings_obj, dict) or settings_obj.get("sync_feature_enabled") is not False:
             got_val = settings_obj.get("sync_feature_enabled") if isinstance(settings_obj, dict) else "<missing settings>"
             sys.stderr.write(
@@ -4755,78 +4912,12 @@ elif cmd == "verify-sync-off":
             if pat_re.search(ltxt):
                 sys.stderr.write(f"FAIL: {pat_name} found in cold-start log while Sync is default-off\n")
                 sys.exit(1)
-    if sys.platform != "darwin":
-        sys.stderr.write(
-            f"FAIL: Vision OCR unavailable on non-darwin platform ({sys.platform}); refusing unverified UI Sync=Off pass\n"
-        )
-        sys.exit(1)
-    swift_ocr = (
-        "import Foundation\nimport Vision\nimport ImageIO\n"
-        "let url = URL(fileURLWithPath: CommandLine.arguments[1])\n"
-        "guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),\n"
-        "      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { fputs(\"OCR_LOAD_FAIL\\n\", stderr); exit(2) }\n"
-        "let req = VNRecognizeTextRequest()\n"
-        "req.recognitionLevel = .fast\n"
-        "req.usesLanguageCorrection = false\n"
-        "let handler = VNImageRequestHandler(cgImage: cg, options: [:])\n"
-        "try handler.perform([req])\n"
-        "var out: [[String: Any]] = []\n"
-        "for obs in req.results ?? [] {\n"
-        "  if let top = obs.topCandidates(1).first {\n"
-        "    let b = obs.boundingBox\n"
-        "    out.append([\"text\": top.string, \"x\": b.origin.x, \"y\": b.origin.y, \"w\": b.size.width, \"h\": b.size.height])\n"
-        "  }\n"
-        "}\n"
-        "let data = try JSONSerialization.data(withJSONObject: out, options: [])\n"
-        "if let s = String(data: data, encoding: .utf8) { print(s) }\n"
-    )
-    with tempfile.NamedTemporaryFile("w", suffix=".swift", delete=False) as tf:
-        tf.write(swift_ocr)
-        swift_path = tf.name
     try:
-        proc = subprocess.run(["swift", swift_path, png_path], text=True, capture_output=True, timeout=60)
-    finally:
-        try:
-            os.unlink(swift_path)
-        except OSError:
-            pass
-    if proc.returncode != 0:
-        sys.stderr.write(f"FAIL: Vision OCR failed on {png_path}: {proc.stderr.strip()}\n")
-        sys.exit(1)
-    try:
-        obs_list = json.loads(proc.stdout.strip() or "[]")
+        ocr_rows = _vision_ocr_rows(png_path)
     except Exception as exc:
-        sys.stderr.write(f"FAIL: Vision OCR returned invalid JSON on {png_path}: {exc}\n")
+        sys.stderr.write(f"FAIL: {exc}\n")
         sys.exit(1)
-    # Sort top-to-bottom (Vision origin is bottom-left: higher y = higher on screen), then left-to-right.
-    valid_obs = []
-    for item in obs_list:
-        txt = str(item.get("text", "")).strip()
-        if not txt:
-            continue
-        x = float(item.get("x", 0.0))
-        y = float(item.get("y", 0.0))
-        w = max(0.0, float(item.get("w", 0.0)))
-        h = max(0.001, float(item.get("h", 0.001)))
-        valid_obs.append({"text": txt, "x": x, "y": y, "w": w, "h": h, "y_mid": y + h * 0.5, "y_max": y + h})
-    valid_obs.sort(key=lambda o: (-o["y_mid"], o["x"]))
-    rows = []
-    for o in valid_obs:
-        placed = False
-        for row in rows:
-            # Same horizontal row if vertical bounds overlap or midpoints are within half the smaller height
-            ref = row[0]
-            overlap = min(o["y_max"], ref["y_max"]) - max(o["y"], ref["y"])
-            if overlap > 0 or abs(o["y_mid"] - ref["y_mid"]) <= 0.5 * min(o["h"], ref["h"]):
-                row.append(o)
-                placed = True
-                break
-        if not placed:
-            rows.append([o])
-    row_texts = []
-    for row in rows:
-        row.sort(key=lambda o: o["x"])
-        row_texts.append(" ".join(o["text"] for o in row))
+    row_texts = [r["text"] for r in ocr_rows]
     full_text = " ".join(row_texts)
     has_settings = any("settings" in rt.lower() for rt in row_texts)
     sync_off_rows = [
@@ -4861,6 +4952,191 @@ elif cmd == "verify-sync-off":
         )
         sys.exit(1)
     print(f"PASS: UI Settings Sync=Off verified (ocr_rows={len(row_texts)}, sync=Off, sign_in_hidden=true)")
+elif cmd == "find-ocr-tap":
+    # find-ocr-tap <png_path> <screen_w> <screen_h> <target_regex> [--require-row <regex>]
+    if len(sys.argv) < 6:
+        raise SystemExit("ERROR: find-ocr-tap requires <png_path> <screen_w> <screen_h> <target_regex>")
+    png_path = sys.argv[2]
+    screen_w = float(sys.argv[3])
+    screen_h = float(sys.argv[4])
+    target_re = sys.argv[5]
+    req_re = ""
+    i = 6
+    while i < len(sys.argv):
+        if sys.argv[i] == "--require-row" and i + 1 < len(sys.argv):
+            req_re = sys.argv[i + 1]
+            i += 2
+        else:
+            raise SystemExit(f"ERROR: unknown find-ocr-tap arg: {sys.argv[i]}")
+    if screen_w <= 0 or screen_h <= 0:
+        sys.stderr.write(f"FAIL: invalid screen dimensions for find-ocr-tap: {screen_w}x{screen_h}\n")
+        sys.exit(1)
+    try:
+        _decode_png_rgb_rows(png_path, max_row=32)
+        ocr_rows = _vision_ocr_rows(png_path)
+    except Exception as exc:
+        sys.stderr.write(f"FAIL: find-ocr-tap failed on {png_path}: {exc}\n")
+        sys.exit(1)
+    row_texts = [r["text"] for r in ocr_rows]
+    if req_re and not any(re.search(req_re, rt, re.IGNORECASE) for rt in row_texts):
+        sys.stderr.write(f"FAIL: expected screen marker /{req_re}/ not yet visible in {png_path}; OCR rows={row_texts}\n")
+        sys.exit(20)
+    matches = [r for r in ocr_rows if re.search(target_re, r["text"], re.IGNORECASE)]
+    if len(matches) == 0:
+        sys.stderr.write(f"FAIL: target row /{target_re}/ not found in {png_path}; OCR rows={row_texts}\n")
+        sys.exit(20)
+    if len(matches) > 1:
+        sys.stderr.write(f"FAIL: ambiguous target row /{target_re}/ ({len(matches)} matches) in {png_path}; OCR rows={row_texts}\n")
+        sys.exit(1)
+    hit = matches[0]
+    tx = min(int(screen_w) - 1, max(0, int(round(hit["x_mid"] * screen_w))))
+    ty = min(int(screen_h) - 1, max(0, int(round((1.0 - hit["y_mid"]) * screen_h))))
+    print(f"{tx} {ty}")
+elif cmd == "find-open-to-spaces-tap":
+    # find-open-to-spaces-tap <png_path> <screen_w> <screen_h>
+    if len(sys.argv) < 5:
+        raise SystemExit("ERROR: find-open-to-spaces-tap requires <png_path> <screen_w> <screen_h>")
+    png_path = sys.argv[2]
+    screen_w = float(sys.argv[3])
+    screen_h = float(sys.argv[4])
+    if screen_w <= 0 or screen_h <= 0:
+        sys.stderr.write(f"FAIL: invalid screen dimensions for find-open-to-spaces-tap: {screen_w}x{screen_h}\n")
+        sys.exit(1)
+    try:
+        _decode_png_rgb_rows(png_path, max_row=32)
+        ocr_rows = _vision_ocr_rows(png_path)
+    except Exception as exc:
+        sys.stderr.write(f"FAIL: find-open-to-spaces-tap failed on {png_path}: {exc}\n")
+        sys.exit(1)
+    row_texts = [r["text"] for r in ocr_rows]
+    headers = [r for r in ocr_rows if re.fullmatch(r"(?:[‹<]\s*)?open\s+to", r["text"].strip(), re.IGNORECASE)]
+    last_rows = [r for r in ocr_rows if re.fullmatch(r"(?:[✓✔•○◯]\s*)?last\s+page(?:\s*[✓✔])?", r["text"].strip(), re.IGNORECASE)]
+    spaces_rows = [r for r in ocr_rows if re.fullmatch(r"(?:[✓✔•○◯]\s*)?spaces(?:\s*[✓✔])?", r["text"].strip(), re.IGNORECASE)]
+    if len(last_rows) > 1 or len(spaces_rows) > 1:
+        sys.stderr.write(
+            f"FAIL: ambiguous Open To option rows in {png_path} "
+            f"(last_page={len(last_rows)}, spaces={len(spaces_rows)}); OCR rows={row_texts}\n"
+        )
+        sys.exit(1)
+    if not headers or len(last_rows) != 1 or len(spaces_rows) != 1:
+        sys.stderr.write(
+            f"FAIL: Open To subpage structure not yet settled in {png_path} "
+            f"(headers={len(headers)}, last_page={len(last_rows)}, spaces={len(spaces_rows)}); OCR rows={row_texts}\n"
+        )
+        sys.exit(20)
+    hdr = max(headers, key=lambda r: r["y_mid"])
+    lp, sp = last_rows[0], spaces_rows[0]
+    if not (hdr["y_mid"] > lp["y_mid"] > sp["y_mid"]):
+        sys.stderr.write(
+            f"FAIL: Open To subpage row vertical order invalid in {png_path} "
+            f"(header_y={hdr['y_mid']:.3f}, last_page_y={lp['y_mid']:.3f}, spaces_y={sp['y_mid']:.3f}); OCR rows={row_texts}\n"
+        )
+        sys.exit(20)
+    tx = min(int(screen_w) - 1, max(0, int(round(sp["x_mid"] * screen_w))))
+    ty = min(int(screen_h) - 1, max(0, int(round((1.0 - sp["y_mid"]) * screen_h))))
+    print(f"{tx} {ty}")
+elif cmd == "sleep-until-elapsed":
+    # sleep-until-elapsed <start_mono> <min_seconds>
+    rem = float(sys.argv[3]) - (mono_now() - float(sys.argv[2]))
+    if rem > 0:
+        time.sleep(rem)
+elif cmd == "verify-open-to-spaces-screen":
+    # verify-open-to-spaces-screen <png_path> <expected_title_1> [<expected_title_2> ...]
+    png_path = sys.argv[2]
+    exp_titles = sys.argv[3:]
+    rc, msg, green_ratio, w, h = _verify_spaces_screen_ocr(png_path, exp_titles)
+    if rc != 0:
+        sys.stderr.write(f"FAIL: {msg}\n")
+        sys.exit(rc)
+    print(f"PASS: Open To = Spaces screen rendered (green_ratio={green_ratio:.3f}, {w}x{h})")
+elif cmd == "check-open-to":
+    # check-open-to <state_json> <expected_value>
+    state_path, expected_val = sys.argv[2], sys.argv[3]
+    settings_obj, st_err = _extract_settings_obj(state_path)
+    if st_err:
+        sys.stderr.write(f"FAIL: {st_err}\n")
+        sys.exit(1)
+    got_val = settings_obj.get("open_to") if isinstance(settings_obj, dict) else None
+    if got_val != expected_val:
+        sys.stderr.write(f"FAIL: mobile_state.json open_to mismatch (got {got_val!r}, expected {expected_val!r})\n")
+        sys.exit(1)
+    print(f"PASS: mobile_state.json open_to={got_val}")
+elif cmd == "verify-open-to-spaces":
+    # verify-open-to-spaces <platform> <state_json> <relaunch_log> <server_log> <pre_lines> <png_path> <wv_or_empty> <exp_url::title> ... [--app-id <id>] [--forbid <sub1> ...]
+    if len(sys.argv) < 9:
+        raise SystemExit(
+            "ERROR: verify-open-to-spaces requires <platform> <state_json> <relaunch_log> <server_log> <pre_lines> <png_path> <wv_or_empty> <exp_url::title> ..."
+        )
+    plat = sys.argv[2]
+    state_path = sys.argv[3]
+    relaunch_log = sys.argv[4]
+    server_log = sys.argv[5]
+    pre_lines = int(sys.argv[6])
+    png_path = sys.argv[7]
+    wv = sys.argv[8]
+    rest = sys.argv[9:]
+    expected = []
+    forbidden = []
+    app_id = "surf.afk.zan"
+    in_forbid = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--forbid":
+            in_forbid = True
+            i += 1
+            continue
+        if tok == "--app-id":
+            if i + 1 >= len(rest):
+                raise SystemExit("ERROR: verify-open-to-spaces --app-id requires a value")
+            app_id = rest[i + 1]
+            i += 2
+            continue
+        if in_forbid:
+            forbidden.append(tok)
+        else:
+            u, t = tok.split("::", 1)
+            expected.append((u, t))
+        i += 1
+    errs = []
+    settings_obj, st_err = _extract_settings_obj(state_path)
+    if st_err:
+        errs.append(st_err)
+    elif not isinstance(settings_obj, dict) or settings_obj.get("open_to") != "spaces":
+        got_ot = settings_obj.get("open_to") if isinstance(settings_obj, dict) else "<missing settings>"
+        errs.append(f"mobile_state.json open_to must be 'spaces' (got {got_ot!r})")
+    errs.extend(
+        verify_artifacts(state_path, relaunch_log, expected, forbidden, plat, webview_version=wv or None, app_id=app_id)
+    )
+    if not os.path.isfile(server_log):
+        errs.append(f"smoke server log missing at {server_log}")
+    else:
+        with open(server_log, "r", encoding="utf-8", errors="replace") as slf:
+            slines = slf.readlines()
+        if pre_lines < 0 or pre_lines > len(slines):
+            errs.append(f"invalid pre_lines={pre_lines} for server log with {len(slines)} lines")
+        else:
+            page_hits = [
+                ln.strip() for ln in slines[pre_lines:]
+                if re.search(r'"(?:GET|HEAD)\s+/(?:page-a|page-b)(?:[/?#\s]|")', ln)
+            ]
+            if page_hits:
+                errs.append(
+                    f"unexpected /page-a or /page-b request(s) after Open To = Spaces cold start "
+                    f"({len(page_hits)}): {page_hits[0][:200]}"
+                )
+    ocr_rc, ocr_msg, green_ratio, w, h = _verify_spaces_screen_ocr(png_path, [t for _, t in expected])
+    if ocr_rc != 0:
+        errs.append(ocr_msg)
+    if errs:
+        sys.stderr.write("FAIL: Open To = Spaces cold-start assertions failed:\n")
+        for e in errs:
+            sys.stderr.write(f"  - {e}\n")
+        sys.exit(1)
+    print(
+        f"PASS: Open To = Spaces cold-start verified "
+        f"(platform={plat}, open_to=spaces, tabs={len(expected)}, new_page_requests=0, green_ratio={green_ratio:.3f}, {w}x{h})"
+    )
 elif cmd == "verify-bottom-line-visible":
     # verify-bottom-line-visible <before_png> <tap_x> <tap_y> <screen_w> <screen_h>
     if len(sys.argv) < 7:
@@ -5249,33 +5525,10 @@ elif cmd == "verify-relaunch-paint":
     # verify-relaunch-paint <png_path>
     png_path = sys.argv[2]
     try:
-        w, h, bpp, rows = _decode_png_rgb_rows(png_path)
+        green_ratio, white_ratio, w, h = _measure_page_b_green_ratio(png_path)
     except Exception as exc:
         sys.stderr.write(f"FAIL: invalid relaunch screenshot {png_path}: {exc}\n")
         sys.exit(1)
-    y0, y1 = int(h * 0.20), int(h * 0.78)
-    x0, x1 = int(w * 0.08), int(w * 0.92)
-    total = 0
-    green_px = 0
-    white_px = 0
-    for y in range(y0, y1):
-        row = rows[y]
-        for x in range(x0, x1):
-            i = x * bpp
-            r, g, b = row[i], row[i + 1], row[i + 2]
-            if bpp == 4:
-                a = row[i + 3]
-                r = (r * a + 255 * (255 - a)) // 255
-                g = (g * a + 255 * (255 - a)) // 255
-                b = (b * a + 255 * (255 - a)) // 255
-            total += 1
-            # Page B background is #0E6B3E (14, 107, 62)
-            if r <= 45 and 75 <= g <= 145 and 35 <= b <= 95 and (g - r) >= 45 and (g - b) >= 20:
-                green_px += 1
-            elif r >= 240 and g >= 240 and b >= 240:
-                white_px += 1
-    green_ratio = green_px / max(1, total)
-    white_ratio = white_px / max(1, total)
     if green_ratio < 0.35:
         sys.stderr.write(
             f"FAIL: relaunch Page B appears blank/unpainted in {png_path} "
@@ -5574,6 +5827,21 @@ sys.exit(0 if field is not None and field.get("text", sys.argv[1]) != sys.argv[1
     fi
   done
   run_with_timeout 15 adb -s "$serial" shell input keyevent KEYCODE_ENTER
+}
+
+android_query_app_pid() {
+  local serial="$1" app_id="$2" out cleaned
+  if ! out="$(run_with_timeout 10 adb -s "$serial" shell "out=\$(pidof '$app_id' 2>/dev/null); rc=\$?; if [ \"\$rc\" -eq 0 ]; then printf '%s\n' \"\$out\"; elif [ \"\$rc\" -eq 1 ]; then echo __NO_PID__; else exit \"\$rc\"; fi" 2>/dev/null)"; then
+    return 2
+  fi
+  cleaned="$(printf '%s' "$out" | tr -d '\r')"
+  while [[ "$cleaned" == $'\n'* ]]; do cleaned="${cleaned#$'\n'}"; done
+  while [[ "$cleaned" == *$'\n' ]]; do cleaned="${cleaned%$'\n'}"; done
+  if [[ "$cleaned" =~ ^(__NO_PID__|[1-9][0-9]*)$ ]]; then
+    printf '%s\n' "$cleaned"
+    return 0
+  fi
+  return 2
 }
 
 android_pull_state_json() {
@@ -6022,9 +6290,156 @@ run_android_smoke() {
     "${url_b}::${PAGE_B_TITLE}" \
     --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
   run_py_engine verify-sync-off "$OUT_DIR/android-01b-settings-sync-off.png" "$relaunch_log" --state "$relaunch_state"
+
+  # 12. Open To = Spaces cold-start check (Spaces -> Settings -> Open To -> Spaces -> cold-kill -> cold-relaunch)
+  echo "[android] verifying Open To = Spaces cold-start..."
+  run_with_timeout 15 adb -s "$serial" logcat -c
+  run_with_timeout 15 adb -s "$serial" shell input tap "$tabs_btn_x" "$reading_bar_y"
+  sleep 1.0
+  local dod3_settings_png="$OUT_DIR/android-07a-settings.png"
+  local dod3_open_to_png="$OUT_DIR/android-07b-open-to.png"
+  local dod3_open_to_xy="" dod3_spaces_xy="" dod3_att dod3_rc=1
+  for dod3_att in 1 2 3; do
+    run_with_timeout 15 adb -s "$serial" shell input tap "$settings_btn_x" "$reading_bar_y"
+    sleep 1.2
+    run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$dod3_settings_png"
+    set +e
+    dod3_open_to_xy="$(run_py_engine find-ocr-tap "$dod3_settings_png" "$screen_w" "$screen_h" '^open\s+to\b' --require-row '\bsettings\b')"
+    dod3_rc=$?
+    set -e
+    if [ "$dod3_rc" -eq 0 ] && [ -n "$dod3_open_to_xy" ]; then
+      break
+    fi
+    if [ "$dod3_rc" -eq 20 ] && [ "$dod3_att" -lt 3 ]; then
+      cp -f "$dod3_settings_png" "$OUT_DIR/android-07a-settings.attempt-${dod3_att}.png" || {
+        echo "FAIL: failed to preserve attempt artifact $dod3_settings_png" >&2
+        exit 1
+      }
+      sleep 0.8
+      continue
+    fi
+    exit "${dod3_rc:-1}"
+  done
+  [ -n "$dod3_open_to_xy" ] || { echo "FAIL: Open To row coordinates missing on Android" >&2; exit 1; }
+  local open_to_x open_to_y
+  read -r open_to_x open_to_y <<< "$dod3_open_to_xy"
+  dod3_rc=1
+  for dod3_att in 1 2; do
+    run_with_timeout 15 adb -s "$serial" shell input tap "$open_to_x" "$open_to_y"
+    sleep 1.0
+    run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$dod3_open_to_png"
+    set +e
+    dod3_spaces_xy="$(run_py_engine find-open-to-spaces-tap "$dod3_open_to_png" "$screen_w" "$screen_h")"
+    dod3_rc=$?
+    set -e
+    if [ "$dod3_rc" -eq 0 ] && [ -n "$dod3_spaces_xy" ]; then
+      break
+    fi
+    if [ "$dod3_rc" -eq 20 ] && [ "$dod3_att" -lt 2 ]; then
+      cp -f "$dod3_open_to_png" "$OUT_DIR/android-07b-open-to.attempt-${dod3_att}.png" || {
+        echo "FAIL: failed to preserve attempt artifact $dod3_open_to_png" >&2
+        exit 1
+      }
+      sleep 0.8
+      continue
+    fi
+    exit "${dod3_rc:-1}"
+  done
+  [ -n "$dod3_spaces_xy" ] || { echo "FAIL: Spaces option coordinates missing on Android" >&2; exit 1; }
+  local spaces_opt_x spaces_opt_y
+  read -r spaces_opt_x spaces_opt_y <<< "$dod3_spaces_xy"
+  run_with_timeout 15 adb -s "$serial" shell input tap "$spaces_opt_x" "$spaces_opt_y"
+  sleep 1.0
+  local dod3_state="$OUT_DIR/mobile_state.open-to-spaces.json"
+  local dod3_state_ok=0
+  for dod3_att in $(seq 1 10); do
+    if android_pull_state_json "$serial" "$ANDROID_APP_ID" "$dod3_state" && run_py_engine check-open-to "$dod3_state" spaces; then
+      dod3_state_ok=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$dod3_state_ok" -ne 1 ]; then
+    echo "FAIL: mobile_state.json did not persist open_to=spaces on Android" >&2
+    exit 1
+  fi
+  local dod3_old_pid=""
+  if ! dod3_old_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")" || ! [[ "$dod3_old_pid" =~ ^[1-9][0-9]*$ ]]; then
+    echo "FAIL: $ANDROID_APP_ID is not running with a valid numeric PID before Open To = Spaces cold-kill (got '${dod3_old_pid}')" >&2
+    exit 1
+  fi
+  local pre_dod3_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_dod3_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  run_with_timeout 15 adb -s "$serial" shell am force-stop "$ANDROID_APP_ID"
+  local dod3_dead=0 dod3_cur_pid="" dod3_q_rc=2
+  for dod3_att in $(seq 1 20); do
+    set +e
+    dod3_cur_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")"
+    dod3_q_rc=$?
+    set -e
+    if [ "$dod3_q_rc" -eq 0 ] && [ "$dod3_cur_pid" = "__NO_PID__" ]; then
+      dod3_dead=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [ "$dod3_dead" -ne 1 ]; then
+    echo "FAIL: $ANDROID_APP_ID (old_pid=$dod3_old_pid) did not confirm exit after force-stop (rc=$dod3_q_rc, got='${dod3_cur_pid}')" >&2
+    exit 1
+  fi
+  local dod3_launch_mono
+  dod3_launch_mono="$(run_py_engine mono-now)"
+  run_with_timeout 20 adb -s "$serial" shell am start -W -n "${ANDROID_APP_ID}/dev.invar.MainActivity" >/dev/null
+  local dod3_log="$OUT_DIR/android-open-to-spaces-logcat.log"
+  local dod3_pid=""
+  if ! dod3_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")" || ! [[ "$dod3_pid" =~ ^[1-9][0-9]*$ ]] || [ "$dod3_pid" = "$dod3_old_pid" ]; then
+    run_with_timeout 20 adb -s "$serial" logcat -d > "$dod3_log" 2>/dev/null || true
+    echo "FAIL: Android Open To = Spaces relaunch did not start a new numeric PID (old_pid=$dod3_old_pid, new_pid='${dod3_pid}')" >&2
+    exit 1
+  fi
+  local dod3_paint_try dod3_screen_ok=0 dod3_screen_rc=1
+  for dod3_paint_try in $(seq 1 20); do
+    run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-07-open-to-spaces.png"
+    set +e
+    run_py_engine verify-open-to-spaces-screen "$OUT_DIR/android-07-open-to-spaces.png" "$PAGE_A_TITLE" "$PAGE_B_TITLE"
+    dod3_screen_rc=$?
+    set -e
+    if [ "$dod3_screen_rc" -eq 0 ]; then
+      dod3_screen_ok=1
+      break
+    fi
+    cp -f "$OUT_DIR/android-07-open-to-spaces.png" "$OUT_DIR/android-07-open-to-spaces.attempt-${dod3_paint_try}.png" || {
+      echo "FAIL: failed to preserve attempt artifact $OUT_DIR/android-07-open-to-spaces.png" >&2
+      exit 1
+    }
+    if [ "$dod3_paint_try" -lt 20 ]; then
+      sleep 0.5
+    fi
+  done
+  run_py_engine sleep-until-elapsed "$dod3_launch_mono" 5.0
+  run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-07-open-to-spaces.png"
+  if ! run_with_timeout 20 adb -s "$serial" logcat -d > "$dod3_log"; then
+    echo "FAIL: failed to collect Android logcat after Open To = Spaces cold relaunch" >&2
+    exit 1
+  fi
+  local dod3_alive_pid=""
+  if ! dod3_alive_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")" || [ "$dod3_alive_pid" != "$dod3_pid" ]; then
+    echo "FAIL: $ANDROID_APP_ID is not running as expected pid=$dod3_pid after Open To = Spaces cold relaunch (got '${dod3_alive_pid}')" >&2
+    exit 1
+  fi
+  if [ "$dod3_screen_ok" -ne 1 ]; then
+    run_py_engine verify-open-to-spaces-screen "$OUT_DIR/android-07-open-to-spaces.png" "$PAGE_A_TITLE" "$PAGE_B_TITLE"
+  fi
+  run_py_engine verify-open-to-spaces android "$dod3_state" "$dod3_log" "$OUT_DIR/smoke-server.log" "$pre_dod3_lines" "$OUT_DIR/android-07-open-to-spaces.png" "$wv_ver" \
+    --app-id "$ANDROID_APP_ID" \
+    "${url_a}::${PAGE_A_TITLE}" \
+    "${url_b}::${PAGE_B_TITLE}" \
+    --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
   run_py_engine verify-required-artifacts android "$OUT_DIR"
 
-  echo "[android] PASS: Android smoke + cold-kill restore verified (pid=$relaunch_pid, WebView=$wv_ver)"
+  echo "[android] PASS: Android smoke + cold-kill restore verified (pid=$dod3_pid, old_pid=$dod3_old_pid, WebView=$wv_ver)"
 }
 
 # --- iOS Simulator Flow ---
@@ -6566,8 +6981,159 @@ PYSNAP
     "${url_b}::${PAGE_B_TITLE}" \
     --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
   run_py_engine verify-sync-off "$OUT_DIR/ios-01b-settings-sync-off.png" "$relaunch_log" --state "$relaunch_state"
+
+  # Open To = Spaces cold-start check (Spaces -> Settings -> Open To -> Spaces -> cold-kill -> cold-relaunch)
+  echo "[ios] verifying Open To = Spaces cold-start..."
+  local dod3_ts
+  dod3_ts="$(date -u '+%Y-%m-%d %H:%M:%S+0000')"
+  IOS_LOG_START_TS="$dod3_ts"
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tabs_btn_x" -y "$reading_bar_y" >/dev/null
+  sleep 1.0
+  local dod3_settings_png="$OUT_DIR/ios-07a-settings.png"
+  local dod3_open_to_png="$OUT_DIR/ios-07b-open-to.png"
+  local dod3_open_to_xy="" dod3_spaces_xy="" dod3_att dod3_rc=1
+  for dod3_att in 1 2 3; do
+    run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$settings_btn_x" -y "$reading_bar_y" >/dev/null
+    sleep 1.2
+    run_with_timeout 20 xcrun simctl io "$udid" screenshot "$dod3_settings_png" >/dev/null
+    set +e
+    dod3_open_to_xy="$(run_py_engine find-ocr-tap "$dod3_settings_png" "$ios_w" "$ios_h" '^open\s+to\b' --require-row '\bsettings\b')"
+    dod3_rc=$?
+    set -e
+    if [ "$dod3_rc" -eq 0 ] && [ -n "$dod3_open_to_xy" ]; then
+      break
+    fi
+    if [ "$dod3_rc" -eq 20 ] && [ "$dod3_att" -lt 3 ]; then
+      cp -f "$dod3_settings_png" "$OUT_DIR/ios-07a-settings.attempt-${dod3_att}.png" || {
+        echo "FAIL: failed to preserve attempt artifact $dod3_settings_png" >&2
+        exit 1
+      }
+      sleep 0.8
+      continue
+    fi
+    exit "${dod3_rc:-1}"
+  done
+  [ -n "$dod3_open_to_xy" ] || { echo "FAIL: Open To row coordinates missing on iOS" >&2; exit 1; }
+  local open_to_x open_to_y
+  read -r open_to_x open_to_y <<< "$dod3_open_to_xy"
+  dod3_rc=1
+  for dod3_att in 1 2; do
+    run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$open_to_x" -y "$open_to_y" >/dev/null
+    sleep 1.0
+    run_with_timeout 20 xcrun simctl io "$udid" screenshot "$dod3_open_to_png" >/dev/null
+    set +e
+    dod3_spaces_xy="$(run_py_engine find-open-to-spaces-tap "$dod3_open_to_png" "$ios_w" "$ios_h")"
+    dod3_rc=$?
+    set -e
+    if [ "$dod3_rc" -eq 0 ] && [ -n "$dod3_spaces_xy" ]; then
+      break
+    fi
+    if [ "$dod3_rc" -eq 20 ] && [ "$dod3_att" -lt 2 ]; then
+      cp -f "$dod3_open_to_png" "$OUT_DIR/ios-07b-open-to.attempt-${dod3_att}.png" || {
+        echo "FAIL: failed to preserve attempt artifact $dod3_open_to_png" >&2
+        exit 1
+      }
+      sleep 0.8
+      continue
+    fi
+    exit "${dod3_rc:-1}"
+  done
+  [ -n "$dod3_spaces_xy" ] || { echo "FAIL: Spaces option coordinates missing on iOS" >&2; exit 1; }
+  local spaces_opt_x spaces_opt_y
+  read -r spaces_opt_x spaces_opt_y <<< "$dod3_spaces_xy"
+  run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$spaces_opt_x" -y "$spaces_opt_y" >/dev/null
+  sleep 1.0
+  local dod3_state="$OUT_DIR/mobile_state.open-to-spaces.json"
+  local dod3_state_ok=0
+  for dod3_att in $(seq 1 10); do
+    found_state="$(find "$data_dir" -name mobile_state.json 2>/dev/null | head -n 1 || true)"
+    if [ -n "$found_state" ] && [ -s "$found_state" ]; then
+      cp "$found_state" "$dod3_state"
+      if run_py_engine check-open-to "$dod3_state" spaces; then
+        dod3_state_ok=1
+        break
+      fi
+    fi
+    sleep 0.5
+  done
+  if [ "$dod3_state_ok" -ne 1 ]; then
+    echo "FAIL: mobile_state.json did not persist open_to=spaces on iOS" >&2
+    exit 1
+  fi
+  local dod3_old_pid="$relaunch_pid"
+  if [ -z "$dod3_old_pid" ] || ! ps -p "$dod3_old_pid" >/dev/null 2>&1; then
+    echo "FAIL: iOS app process $dod3_old_pid is not running before Open To = Spaces cold-kill" >&2
+    exit 1
+  fi
+  local pre_dod3_lines=0
+  if [ -f "$OUT_DIR/smoke-server.log" ]; then
+    pre_dod3_lines="$(wc -l < "$OUT_DIR/smoke-server.log" | tr -d '[:space:]')"
+  fi
+  run_with_timeout 20 xcrun simctl terminate "$udid" "$IOS_BUNDLE_ID"
+  local dod3_dead=0
+  for dod3_att in $(seq 1 20); do
+    if ! ps -p "$dod3_old_pid" >/dev/null 2>&1; then
+      dod3_dead=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [ "$dod3_dead" -ne 1 ]; then
+    echo "FAIL: iOS app process $dod3_old_pid still alive after simctl terminate" >&2
+    exit 1
+  fi
+  local dod3_launch_mono dod3_launch_out dod3_pid dod3_log="$OUT_DIR/ios-open-to-spaces.log"
+  dod3_launch_mono="$(run_py_engine mono-now)"
+  dod3_launch_out="$(run_with_timeout 30 xcrun simctl launch "$udid" "$IOS_BUNDLE_ID")"
+  dod3_pid="$(printf '%s\n' "$dod3_launch_out" | awk '{print $NF}')"
+  if [ -z "$dod3_pid" ] || [ "$dod3_pid" = "$dod3_old_pid" ] || ! ps -p "$dod3_pid" >/dev/null 2>&1; then
+    run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$dod3_ts" \
+      --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+      > "$dod3_log" 2>/dev/null || true
+    echo "FAIL: iOS Open To = Spaces relaunch did not start a new live process (old_pid=$dod3_old_pid, new_pid=$dod3_pid)" >&2
+    exit 1
+  fi
+  local dod3_paint_try dod3_screen_ok=0 dod3_screen_rc=1
+  for dod3_paint_try in $(seq 1 20); do
+    run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-07-open-to-spaces.png" >/dev/null
+    set +e
+    run_py_engine verify-open-to-spaces-screen "$OUT_DIR/ios-07-open-to-spaces.png" "$PAGE_A_TITLE" "$PAGE_B_TITLE"
+    dod3_screen_rc=$?
+    set -e
+    if [ "$dod3_screen_rc" -eq 0 ]; then
+      dod3_screen_ok=1
+      break
+    fi
+    cp -f "$OUT_DIR/ios-07-open-to-spaces.png" "$OUT_DIR/ios-07-open-to-spaces.attempt-${dod3_paint_try}.png" || {
+      echo "FAIL: failed to preserve attempt artifact $OUT_DIR/ios-07-open-to-spaces.png" >&2
+      exit 1
+    }
+    if [ "$dod3_paint_try" -lt 20 ]; then
+      sleep 0.5
+    fi
+  done
+  run_py_engine sleep-until-elapsed "$dod3_launch_mono" 5.0
+  run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-07-open-to-spaces.png" >/dev/null
+  if ! run_with_timeout 30 xcrun simctl spawn "$udid" log show --style compact --start "$dod3_ts" \
+    --predicate 'process == "Zan" OR eventMessage CONTAINS "zan_mobile" OR eventMessage CONTAINS "page_error"' \
+    > "$dod3_log"; then
+    echo "FAIL: failed to collect iOS simulator logs after Open To = Spaces cold relaunch" >&2
+    exit 1
+  fi
+  if ! ps -p "$dod3_pid" >/dev/null 2>&1; then
+    echo "FAIL: iOS app process $dod3_pid exited after Open To = Spaces cold relaunch" >&2
+    exit 1
+  fi
+  if [ "$dod3_screen_ok" -ne 1 ]; then
+    run_py_engine verify-open-to-spaces-screen "$OUT_DIR/ios-07-open-to-spaces.png" "$PAGE_A_TITLE" "$PAGE_B_TITLE"
+  fi
+  run_py_engine verify-open-to-spaces ios "$dod3_state" "$dod3_log" "$OUT_DIR/smoke-server.log" "$pre_dod3_lines" "$OUT_DIR/ios-07-open-to-spaces.png" "" \
+    --app-id "$IOS_BUNDLE_ID" \
+    "${url_a}::${PAGE_A_TITLE}" \
+    "${url_b}::${PAGE_B_TITLE}" \
+    --forbid "/incognito" "${INCOG_TITLE}" "zan-incognito"
   run_py_engine verify-required-artifacts ios "$OUT_DIR"
-  echo "[ios] PASS: iOS Simulator smoke + cold-kill restore verified (udid=$udid, pid=$relaunch_pid)"
+  echo "[ios] PASS: iOS Simulator smoke + cold-kill restore verified (udid=$udid, pid=$dod3_pid, old_pid=$dod3_old_pid)"
 }
 
 # --- Argument Parsing ---
@@ -7404,10 +7970,12 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
         d.mkdir(parents=True, exist_ok=True)
         req = [
             "relaunch.txt", "smoke-server.log", "mobile_state.json", "mobile_state.after-relaunch.json",
+            "mobile_state.open-to-spaces.json",
             f"{plat}-01b-settings-sync-off.png", f"{plat}-02a-page-a-bottom.png",
             f"{plat}-02b-page-a-bottom-tapped.png", f"{plat}-06-after-relaunch.png",
-        ] + (["ios-05-incognito.png", "ios-05b-incognito-background.png", "ios-coldstart.log", "ios-sim.log", "ios-relaunch.log"]
-             if plat == "ios" else ["android-coldstart-logcat.log", "android-logcat.log", "android-relaunch-logcat.log"])
+            f"{plat}-07-open-to-spaces.png",
+        ] + (["ios-05-incognito.png", "ios-05b-incognito-background.png", "ios-coldstart.log", "ios-sim.log", "ios-relaunch.log", "ios-open-to-spaces.log"]
+             if plat == "ios" else ["android-coldstart-logcat.log", "android-logcat.log", "android-relaunch-logcat.log", "android-open-to-spaces-logcat.log"])
         for rel in req:
             if rel.endswith(".png"):
                 (d / rel).write_bytes((root / "plain.png").read_bytes())
@@ -7601,7 +8169,53 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
         run_eng(1, "ocr-spaces-with-oauth-hard-fail", "verify-sync-off", root / "spaces_only.png", root / "activity.log")
         run_eng(1, "ocr-settings-sync-on-hard-fail", "verify-sync-off", root / "on.png", root / "clean.log")
 
-print("[self-test] PASS shell (extended-smoke-gates): Sync=Off state/log/OCR (rc=20 vs rc=1), iOS privacy snapshot (ASTC4x4/RGBA/BGRA/multi-snap), bottom-line consecutive-row tap, relaunch Page B paint (RGB+RGBA alpha), Android strict allowlist native-crash scoping, and unified artifact manifest verified")
+    # Group 8: Open To = Spaces cold-start verifier (blank white rejected, empty tabs rejected, Open To row structure)
+    v1_spaces = json.loads(json.dumps(v1_good))
+    v1_spaces["tab_snapshot"]["settings"]["open_to"] = "spaces"
+    spaces_state = root / "state_open_to_spaces.json"
+    spaces_state.write_text(json.dumps(v1_spaces), encoding="utf-8")
+    v1_spaces_empty = json.loads(json.dumps(v1_spaces))
+    v1_spaces_empty["tab_snapshot"]["tabs"] = []
+    v1_spaces_empty["tab_snapshot"]["active_tab_id"] = ""
+    spaces_empty_state = root / "state_open_to_spaces_empty.json"
+    spaces_empty_state.write_text(json.dumps(v1_spaces_empty), encoding="utf-8")
+    srv_clean = root / "srv_dod3_clean.log"
+    srv_clean.write_text('[mono=1.0] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n', encoding="utf-8")
+    srv_hit = root / "srv_dod3_hit.log"
+    srv_hit.write_text('[mono=1.0] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n[mono=2.0] 127.0.0.1 - "GET /page-b HTTP/1.1" 200 -\n', encoding="utf-8")
+    dod3_tabs = [f"{url_a}::Zan Smoke Page A", f"{url_b}::Zan Smoke Page B", "--forbid", "/incognito", "Zan Secret Incognito", "zan-incognito"]
+    run_eng(1, "open-to-spaces-blank-white-fail", "verify-open-to-spaces", "ios", spaces_state, root / "clean.log", srv_clean, 1, root / "relaunch_white.png", "", *dod3_tabs)
+    run_eng(1, "open-to-spaces-green-page-fail", "verify-open-to-spaces", "ios", spaces_state, root / "clean.log", srv_clean, 1, root / "relaunch_green.png", "", *dod3_tabs)
+    if sys.platform == "darwin":
+        swift_dod3 = root / "mk_dod3.swift"
+        swift_dod3.write_text(textwrap.dedent("""\
+            import AppKit
+            func draw(_ path: String, _ items: [(CGFloat, CGFloat, String)]) throws {
+              let im = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 960, pixelsHigh: 1500, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+              NSGraphicsContext.saveGraphicsState()
+              NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: im)
+              NSColor.white.setFill()
+              NSBezierPath(rect: NSRect(x: 0, y: 0, width: 960, height: 1500)).fill()
+              for (x, y, s) in items {
+                (s as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: [.font: NSFont.systemFont(ofSize: 54), .foregroundColor: NSColor.black])
+              }
+              NSGraphicsContext.restoreGraphicsState()
+              try im.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
+            }
+            let d = CommandLine.arguments[1]
+            try draw(d + "/spaces_restored.png", [(60, 1340, "Work"), (340, 1340, "Design"), (620, 1340, "Personal"), (120, 1020, "Zan Smoke Page B")])
+            try draw(d + "/open_to_valid.png", [(360, 1340, "Open To"), (80, 1140, "Last Page"), (80, 980, "Spaces")])
+            try draw(d + "/open_to_bad_subtext.png", [(360, 1340, "Open To"), (80, 1140, "Last Page"), (80, 980, "Manage Spaces")])
+        """), encoding="utf-8")
+        subprocess.run(["swift", str(swift_dod3), str(root)], check=True, timeout=90)
+        run_eng(0, "open-to-spaces-pass", "verify-open-to-spaces", "ios", spaces_state, root / "clean.log", srv_clean, 1, root / "spaces_restored.png", "", *dod3_tabs)
+        run_eng(1, "open-to-spaces-page-b-request-fail", "verify-open-to-spaces", "ios", spaces_state, root / "clean.log", srv_hit, 1, root / "spaces_restored.png", "", *dod3_tabs)
+        run_eng(1, "open-to-spaces-empty-tabs-fail", "verify-open-to-spaces", "ios", spaces_empty_state, root / "clean.log", srv_clean, 1, root / "spaces_restored.png", "", *dod3_tabs)
+        run_eng(1, "open-to-spaces-wrong-state-fail", "verify-open-to-spaces", "ios", root / "good.json", root / "clean.log", srv_clean, 1, root / "spaces_restored.png", "", *dod3_tabs)
+        run_eng(0, "open-to-subpage-valid-tap", "find-open-to-spaces-tap", root / "open_to_valid.png", 402, 874)
+        run_eng(20, "open-to-subpage-reject-subtext", "find-open-to-spaces-tap", root / "open_to_bad_subtext.png", 402, 874)
+
+print("[self-test] PASS shell (extended-smoke-gates): Sync=Off state/log/OCR (rc=20 vs rc=1), iOS privacy snapshot (ASTC4x4/RGBA/BGRA/multi-snap), bottom-line consecutive-row tap, relaunch Page B paint (RGB+RGBA alpha), Android strict allowlist native-crash scoping, Open To = Spaces cold-start, and unified artifact manifest verified")
 PYEXT
 }
 
