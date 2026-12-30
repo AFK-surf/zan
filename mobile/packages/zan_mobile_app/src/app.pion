@@ -676,17 +676,62 @@ pub fn MobileAppState::visible_reading_tab_id(self : MobileAppState) -> Option[S
 
 ///| Closes orphaned browser slots and drops cached snapshots for any tab no longer present in `manager`.
 pub fn MobileAppState::reconcile_removed_tabs(self : MobileAppState) -> Unit {
+  if self.find_tab_id.v is Some(fid) && self.find_any_tab(fid) is None && self.find_slot(fid) is Some(_) {
+    self.close_find()
+  }
   let live_normal : Map[String, Bool] = Map::new()
   let live_incog : Map[String, Bool] = Map::new()
   for t in self.manager.v.tabs { live_normal.set(t.id, true) }
   for t in self.manager.v.incognito_tabs { live_incog.set(t.id, true) }
-  let orphan_slots : Array[(String, Bool)] = []
+  let closed : Array[BrowserSlot] = []
+  let kept : Array[BrowserSlot] = []
+  let removed_ids : Map[String, Bool] = Map::new()
+  let drop_incog_ids : Map[String, Bool] = Map::new()
+  let drop_incog_order : Array[String] = []
   for s in self.slots {
     if !live_normal.contains(s.tab_id) && !live_incog.contains(s.tab_id) {
-      orphan_slots.push((s.tab_id, !s.persistent))
+      closed.push(s)
+      removed_ids.set(s.tab_id, true)
+      if !s.persistent && !drop_incog_ids.contains(s.tab_id) {
+        drop_incog_ids.set(s.tab_id, true)
+        drop_incog_order.push(s.tab_id)
+      }
+    } else {
+      kept.push(s)
     }
   }
-  for entry in orphan_slots { self.close_slot(entry.0, drop_incognito=entry.1) }
+  if closed.length() > 0 {
+    self.slots.clear()
+    for s in kept { self.slots.push(s) }
+    for s in closed {
+      (s.stop)()
+      s.view.close()
+    }
+    let kept_errors : Array[TabError] = []
+    let mut errors_changed = false
+    for entry in self.tab_errors {
+      if removed_ids.contains(entry.tab_id) {
+        errors_changed = true
+      } else {
+        kept_errors.push(entry)
+      }
+    }
+    if errors_changed {
+      self.tab_errors.clear()
+      for e in kept_errors { self.tab_errors.push(e) }
+    }
+    if drop_incog_order.length() > 0 {
+      let kept_parts : Array[String] = []
+      for tid in self.incog_partitions {
+        if !drop_incog_ids.contains(tid) { kept_parts.push(tid) }
+      }
+      self.incog_partitions.clear()
+      for tid in kept_parts { self.incog_partitions.push(tid) }
+      for tid in drop_incog_order { ui::browser_drop_partition(app_incog_partition(tid)) }
+    }
+    self.bump_slot()
+    if errors_changed { self.bump_error() }
+  }
   self.tab_snapshots.prune_to_map(live_normal)
 }
 
