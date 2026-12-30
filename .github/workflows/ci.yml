@@ -71,6 +71,8 @@ jobs:
     outputs:
       updater: ${{ steps.filter.outputs.updater }}
       updater_win: ${{ steps.filter.outputs.updater_win }}
+      updater_win_updater: ${{ steps.filter.outputs.updater_win_updater }}
+      updater_win_sync: ${{ steps.filter.outputs.updater_win_sync }}
       updater_win_sfx: ${{ steps.filter.outputs.updater_win_sfx }}
       updater_win_sfx_pr: ${{ steps.filter.outputs.updater_win_sfx_pr }}
       updater_mac: ${{ steps.filter.outputs.updater_mac }}
@@ -586,6 +588,7 @@ jobs:
             zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
       - name: Record the Windows Authenticode leaf and issuer digests
+        if: needs.changes.outputs.updater_win_updater != 'false'
         shell: pwsh
         run: |
           $candidates = @("$PSHOME\pwsh.exe", (Get-Command node.exe).Source, "$env:SystemRoot\System32\notepad.exe")
@@ -611,44 +614,60 @@ jobs:
         shell: pwsh
         env:
           PION_CACHE_DIR: ${{ runner.temp }}\pion-cas
+          RUN_UPDATER_WIN_UPDATER: ${{ needs.changes.outputs.updater_win_updater }}
+          RUN_UPDATER_WIN_SYNC: ${{ needs.changes.outputs.updater_win_sync }}
         run: |
+          $runUpdater = $env:RUN_UPDATER_WIN_UPDATER -ne 'false'
+          $runSync = $env:RUN_UPDATER_WIN_SYNC -ne 'false'
+          if (-not $runUpdater -and -not $runSync) {
+            throw "updater-win requires at least one of updater_win_updater or updater_win_sync to be enabled"
+          }
           . scripts/release/win-pion-env.ps1
           Use-PionToolchain (Resolve-Path ".").Path -Direct
-          & $env:PIONC check --locked --json updater/pion
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Let Windows PowerShell 5.1 children of Python and Pion discover their own modules, as under cmd. pwsh adds incompatible PS7 paths.
           Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
-          & python -X utf8 .github/scripts/test-updater-win.py --run-parity
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:PIONC fmt --check sync/pion/core
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:PIONC fmt --check sync/pion
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:PIONC check --locked --json sync/pion/core
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:PIONC test --locked --json sync/pion/core
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:PIONC check --locked --json sync/pion
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:PIONC test --locked --json sync/pion
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $env:PIONC build --locked sync/pion -o "$env:RUNNER_TEMP\zan-sync.exe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & python -X utf8 sync/pion/e2e_test.py --bin "$env:RUNNER_TEMP\zan-sync.exe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($runUpdater) {
+            & $env:PIONC check --locked --json updater/pion
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & python -X utf8 .github/scripts/test-updater-win.py --run-parity
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Skipping updater/pion checks (updater_win_updater=false)"
+          }
+          if ($runSync) {
+            & $env:PIONC fmt --check sync/pion/core
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $env:PIONC fmt --check sync/pion
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $env:PIONC check --locked --json sync/pion/core
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $env:PIONC test --locked --json sync/pion/core
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $env:PIONC check --locked --json sync/pion
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $env:PIONC test --locked --json sync/pion
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $env:PIONC build --locked sync/pion -o "$env:RUNNER_TEMP\zan-sync.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & python -X utf8 sync/pion/e2e_test.py --bin "$env:RUNNER_TEMP\zan-sync.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Skipping sync/pion checks (updater_win_sync=false)"
+          }
 
-      # Keeps only the git checkouts updater/pion locks and what this run used, then main saves it.
-      # Pull requests pack too, so a broken pack fails them instead of silently stopping main's saves.
+      # Keeps only the git checkouts updater/pion and sync/pion lock and what this run used, then main saves it.
+      # Only pack and save when both halves ran so pack-ci --used-since never evicts the skipped half from the shared CAS.
+      # Pull requests that run both halves pack too, so a broken pack fails them instead of silently stopping main's saves.
       - name: Pack updater Pion CAS
         id: pion-cas-pack
-        if: steps.pion-cas.outputs.cache-hit != 'true'
+        if: steps.pion-cas.outputs.cache-hit != 'true' && needs.changes.outputs.updater_win_updater == 'true' && needs.changes.outputs.updater_win_sync == 'true'
         continue-on-error: ${{ github.ref == 'refs/heads/main' }}
         shell: cmd
         run: '"%CD%\.pion\out\pionc_win_s3.exe" cache pack-ci --cache-dir "%RUNNER_TEMP%\pion-cas" --drop-ssa --drop-testbin --locks updater/pion/pion.toml,sync/pion/pion.lock,sync/pion/core/pion.lock --used-since %PION_CAS_SINCE% --json'
 
       - name: Save updater Pion CAS (main only)
         id: pion-cas-save
-        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success' && needs.changes.outputs.updater_win_updater == 'true' && needs.changes.outputs.updater_win_sync == 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\pion-cas
