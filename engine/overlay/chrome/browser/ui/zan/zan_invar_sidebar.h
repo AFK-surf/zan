@@ -698,13 +698,29 @@ class ZanInvarSidebar : public TabStripModelObserver,
                           int32_t reply_surface_id,
                           uint64_t req_id,
                           ZanSharedStore::WriteCallback* send_write_reply);
+  bool HandleSpaceInvoke(const std::string& method,
+                         const base::DictValue& params,
+                         BrowserWindowInterface* active_browser,
+                         int32_t reply_surface_id,
+                         uint64_t req_id);
   static base::DictValue MakeStoreUpsertPatch(const std::string& field,
                                               base::DictValue item);
   static base::DictValue MakeStoreFieldPatch(const std::string& field,
                                              const std::string& id,
                                              const std::string& prop_name,
                                              base::Value prop_value);
+  static base::DictValue MakeStoreOrderPatch(
+      const std::string& field,
+      base::ListValue order,
+      const std::string& expected_profile_id);
   static bool IsBlankOrInternalTabUrl(const std::string& url);
+  static ProfileAttributesEntry* FindProfileAttributesById(
+      ProfileManager* pm,
+      const std::string& id);
+  static std::string ValidateSpaceOwnerProfile(const std::string& profile_id);
+  static std::string ParseSpaceThemeFields(const base::DictValue* raw,
+                                           base::DictValue* fields);
+  static uint64_t NextPinGeneration();
   void HandleSetDragRects(const ZanInvarRect* rects, uint32_t count);
   const base::DictValue* FindFavorite(const std::string& id) const;
   void TakeFavorites(const std::string& profile_id, base::DictValue& applied);
