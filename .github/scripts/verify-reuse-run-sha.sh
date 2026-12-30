@@ -71,6 +71,14 @@ collect_blocked_release_surface_changes() {
   local changed_path base_name dep_key old_dep_rev new_dep_rev
   while IFS= read -r -d '' changed_path; do
     [[ -n "${changed_path}" ]] || continue
+    # Any path under .github/workflows/* requires workflows:write on GITHUB_TOKEN when creating tags
+    # across workflow diffs, regardless of filename (must run before test-file exclusions).
+    case "${changed_path}" in
+      .github/workflows/*)
+        BLOCKED_CHANGES+=("${changed_path}")
+        continue
+        ;;
+    esac
     base_name="${changed_path##*/}"
     case "${base_name}" in
       *.test.mjs|test_*.py|*_test.pion|*_test.py|*_test.cc|*_test.c|*_test.m|*_test.mm|*_test.cpp|*_test.h|*_test.sh|*_test.inc|*_test.cc.in)
@@ -78,7 +86,6 @@ collect_blocked_release_surface_changes() {
         ;;
     esac
     case "${changed_path}" in
-      .github/workflows/release.yml|\
       .github/scripts/verify-reuse-run-sha.sh|\
       .github/scripts/fetch-prebuilt-pion.sh|\
       .github/scripts/browser_desktops.py|\

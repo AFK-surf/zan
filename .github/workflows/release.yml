@@ -1,9 +1,8 @@
 name: Release Zan
 
 on:
-  push:
-    tags:
-      - "v*"
+  # Releases are dispatched exclusively via workflow_dispatch (release-cut.mjs).
+  # No push.tags trigger: creating or backfilling a v* Git tag must never trigger a duplicate rebuild/publish.
   workflow_dispatch:
     inputs:
       version:
@@ -111,9 +110,7 @@ jobs:
               exit 1
             fi
           fi
-          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            RAW="${GITHUB_REF_NAME}"
-          elif [[ -n "${INPUT_VERSION}" ]]; then
+          if [[ -n "${INPUT_VERSION}" ]]; then
             RAW="${INPUT_VERSION}"
           elif [[ -n "${REUSE_ID}" ]]; then
             REUSE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_ID}" --jq '.head_sha // ""')"
@@ -157,7 +154,7 @@ jobs:
         run: |
           set -euo pipefail
           STRICT_ARGS=()
-          if [[ "${GITHUB_EVENT_NAME}" == "push" || "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
+          if [[ "${INPUT_PUBLISH_RELEASE}" == "true" ]]; then
             STRICT_ARGS=(--strict-network)
           fi
           node scripts/release/check-chromium-channel.mjs "${STRICT_ARGS[@]}"
@@ -834,8 +831,7 @@ jobs:
     if: >-
       ${{ !failure() && !cancelled() &&
       needs.resolve-version.result == 'success' &&
-      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-       (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)) &&
+      github.event_name == 'workflow_dispatch' && inputs.publish_release == true &&
       ((needs.resolve-version.outputs.reuse_run_id != '') ||
        (needs.test-updater.result == 'success' && needs.native-ui-offline.result == 'success' && needs.macos-arm64.result == 'success' && needs.windows-x64.result == 'success' &&
         needs.browser-mac.result == 'success' && needs.browser-win.result == 'success')) }}
@@ -1084,7 +1080,7 @@ jobs:
       # them. A failure here leaves nothing behind, so the same run can be dispatched again. (A run started by a
       # pushed tag has its tag already; that is the pusher's doing, not this step's.)
       - name: Upload debug symbols to Sentry
-        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ inputs.publish_release == true }}
         timeout-minutes: 10
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1185,6 +1181,7 @@ jobs:
           fi
 
       - name: Publish R2 release artifacts, .zdelta patches & signed latest.json
+        id: r2_publish
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -1253,7 +1250,7 @@ jobs:
                 exit 1
               else
                 echo "ERROR: failed to create remote tag ${TAG} (${ARTIFACT_SHA}): ${TAG_CREATE_OUT}" >&2
-                echo "Recovery (R2 already published): gh api -X POST repos/${GITHUB_REPOSITORY}/git/refs -f ref=refs/tags/${TAG} -f sha=${ARTIFACT_SHA}" >&2
+                echo "Recovery (R2 already published; tag-only backfill, do NOT re-dispatch release.yml; note: GITHUB_TOKEN lacks workflows:write if .github/workflows/* changed between candidate and HEAD): gh api -X POST repos/${GITHUB_REPOSITORY}/git/refs -f ref=refs/tags/${TAG} -f sha=${ARTIFACT_SHA}" >&2
                 exit 1
               fi
             fi
@@ -1265,7 +1262,7 @@ jobs:
       # it still matches this published v<ver>@<sha>. Otherwise degrade safely with a warning and manual clear command
       # instead of failing a completed release.
       - name: Clear ZAN_RELEASE_PUBLISH_LOCK after publish
-        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ always() && !cancelled() && steps.r2_publish.outcome == 'success' && inputs.publish_release == true }}
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -1332,7 +1329,7 @@ jobs:
           fi
 
       - name: Trigger N-1 -> N dual-platform real upgrade drills
-        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ always() && !cancelled() && steps.r2_publish.outcome == 'success' && inputs.publish_release == true }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -1399,7 +1396,7 @@ jobs:
           exit "${FAILED}"
 
       - name: Trigger Windows signed release package verify
-        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ always() && !cancelled() && steps.r2_publish.outcome == 'success' && inputs.publish_release == true }}
         continue-on-error: true
         timeout-minutes: 2
         env:
@@ -1418,7 +1415,7 @@ jobs:
       # asked for shows as this run's failure. That is all this run knows: it does not wait for the Pages run, whose
       # own failure (it fails when the feed stays behind expected_version) shows on that run, not here.
       - name: Trigger website deploy
-        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ always() && !cancelled() && steps.r2_publish.outcome == 'success' && inputs.publish_release == true }}
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
