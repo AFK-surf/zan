@@ -1769,7 +1769,7 @@ test "Import Chromium search engines and addresses: pick, run, done, reason code
 }
 
 let ai_multi_with_safari : String = "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"bookmarks\":12,\"history\":40,\"platform\":\"macos\",\"isDefaultBrowser\":false,\"sources\":[{\"id\":\"chrome\",\"name\":\"Chrome\",\"family\":\"chromium\",\"hasArcData\":false,\"keychainService\":\"Chrome Safe Storage\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}]},{\"id\":\"safari\",\"name\":\"Safari\",\"family\":\"safari\",\"hasArcData\":false,\"keychainService\":\"\",\"profiles\":[{\"id\":\"\",\"name\":\"Default\"}]}]}"
-let ai_safari_fda : String = "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":0,\"history\":0,\"bookmarksError\":\"bookmarks_permission_denied\",\"historyError\":\"history_permission_denied\",\"fullDiskAccessRequired\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+let ai_safari_fda : String = "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":0,\"history\":0,\"bookmarksError\":\"bookmarks_permission_denied\",\"historyError\":\"history_permission_denied\",\"fullDiskAccessRequired\":true,\"accessStatus\":\"fda_required\",\"platform\":\"macos\",\"isDefaultBrowser\":false}"
 let ai_safari_found : String = "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":36,\"history\":240,\"passwords\":0,\"passwordsAvailable\":false,\"cookies\":0,\"cookiesAvailable\":false,\"localStorageAvailable\":false,\"indexedDbAvailable\":false,\"extensions\":[],\"platform\":\"macos\",\"isDefaultBrowser\":false}"
 
 test "Import from Safari: source picker with icon, Full Disk Access guidance, bookmarks & history only, reason codes, private hidden" {
@@ -2009,7 +2009,7 @@ test "Import from Safari: Site Data (cookies & localStorage) pick, run, reason c
 
     // 4. Bookmarks permission denied -> container not probed, enters FDA guidance, no Site Data shown.
     {
-      let bm_denied_scan = "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":0,\"history\":0,\"bookmarksError\":\"bookmarks_permission_denied\",\"cookies\":0,\"cookiesAvailable\":false,\"localStorageAvailable\":false,\"fullDiskAccessRequired\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"
+      let bm_denied_scan = "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"keychainService\":\"\",\"bookmarks\":0,\"history\":0,\"bookmarksError\":\"bookmarks_permission_denied\",\"cookies\":0,\"cookiesAvailable\":false,\"localStorageAvailable\":false,\"fullDiskAccessRequired\":true,\"accessStatus\":\"fda_required\",\"platform\":\"macos\",\"isDefaultBrowser\":false}"
       let cc : Array[(String, String)] = []
       let (ss, tt) = ai_modal(21362, false, cc, found=bm_denied_scan)
       debug_assert(ss.arc_import.get().step == ARC_STEP_FDA, "bookmarks denied enters FDA guidance")
@@ -2379,14 +2379,11 @@ test "Import Form History: Chromium 10-category pick & Firefox pick, empty/Safar
 test "Quiet NTP existence-only probe shows card without counts and Safari FDA copy covers all Safari data" {
   with_zan_test_globals(fn() {
     let mut id = 21660
-    // 1. Quiet NTP probe with hasData=true and 0 DB counts (Arc, Chrome, Firefox, Safari) shows card with clean fallback subtitle.
-    // LEGACY-HOST: Safari's goes once engine-manifest.json pins a host that sends `accessStatus`: that one answers no
-    // quiet look with Safari (below).
+    // 1. Quiet NTP probe with hasData=true and 0 DB counts (Arc, Chrome, Firefox) shows card with clean fallback subtitle.
     let quiet_cases : Array[(String, String)] = [
       ("Import from Arc", "{\"sourceId\":\"arc\",\"sourceName\":\"Arc\",\"family\":\"chromium\",\"profile\":\"\",\"profileName\":\"\",\"hasArcData\":true,\"hasData\":true,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
       ("Import from Chrome", "{\"sourceId\":\"chrome\",\"sourceName\":\"Chrome\",\"family\":\"chromium\",\"profile\":\"Default\",\"profileName\":\"Personal\",\"hasArcData\":false,\"hasData\":true,\"bookmarks\":0,\"settings\":0,\"history\":0,\"passwords\":0,\"cookies\":0,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
       ("Import from Firefox", "{\"sourceId\":\"firefox\",\"sourceName\":\"Firefox\",\"family\":\"firefox\",\"profile\":\"Profile0\",\"profileName\":\"Default\",\"hasArcData\":false,\"hasData\":true,\"bookmarks\":0,\"history\":0,\"passwords\":0,\"cookies\":0,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
-      ("Import from Safari", "{\"sourceId\":\"safari\",\"sourceName\":\"Safari\",\"family\":\"safari\",\"profile\":\"\",\"profileName\":\"Default\",\"hasArcData\":false,\"hasData\":true,\"bookmarks\":0,\"history\":0,\"passwords\":0,\"cookies\":0,\"platform\":\"macos\",\"isDefaultBrowser\":false}"),
     ]
     for c in quiet_cases {
       for dark in [false, true] {
@@ -2996,8 +2993,6 @@ test "Import in onboarding from the one browser there is, kept from Zan: Skip Ch
       (21804, false, "light", ai_denied(), ai_folders_copy), (21805, true, "dark", ai_denied(), ai_folders_copy),
       (21850, false, "in use", chrome + ",\"accessStatus\":\"source_locked\",\"platform\":\"windows\"}", "Close Chrome and try again."),
       (21851, true, "kept on Windows", chrome + ",\"accessStatus\":\"permission_denied\",\"platform\":\"windows\"}", "Zan can’t read Chrome’s data right now."),
-      // LEGACY-HOST: goes with the test at the end of this file.
-      (21852, false, "older host", chrome + ",\"cookiesError\":\"cookies_permission_denied\",\"platform\":\"macos\"}", "In System Settings →\u{a0}Privacy & Security →\u{a0}Files & Folders, click (i) next to Zan and turn on Google\u{a0}Chrome, then try again."),
     ]
     for c in cases {
       let (id, dark, tone, answer, copy) = c
@@ -3115,24 +3110,5 @@ test "Import from a Microsoft Store Firefox in use: closed, its Profile is looke
     let run = ai_tracked_reqs(reqs, "arcImportRun")
     debug_assert(run.length() == 1 && run[0].1.contains("\"profile\":\"store-Profile1\""), "brought over from it")
     t.dispose()
-  })
-}
-
-// LEGACY-HOST: goes with the fallback it covers, once engine-manifest.json pins a host that sends `accessStatus`.
-test "Import from a host that sends no accessStatus: its refused reads still lead to Files & Folders" {
-  with_zan_test_globals(fn() {
-    let cases : Array[(Int, String, String, String)] = [
-      (21840, "chrome", "Chrome", "Google\u{a0}Chrome"), (21841, "brave", "Brave", "Brave\u{a0}Browser"),
-      (21842, "edge", "Microsoft Edge", "Microsoft\u{a0}Edge"), (21843, "firefox", "Firefox", "Firefox"),
-    ]
-    for c in cases {
-      let family = if c.1 == "firefox" { "firefox" } else { "chromium" }
-      // (it read `Bookmarks` and `History` as empty, and told only the cookies' refusal)
-      let (_, t, _) = ai_tracked_modal(c.0, false, "{\"sourceId\":\"" + c.1 + "\",\"sourceName\":\"" + c.2 + "\",\"family\":\"" + family + "\",\"profile\":\"Default\",\"hasArcData\":false,\"bookmarks\":0,\"history\":0,\"cookiesError\":\"cookies_permission_denied\",\"platform\":\"macos\"}")
-      debug_assert(t.find_last("In System Settings →\u{a0}Privacy & Security →\u{a0}Files & Folders, click (i) next to Zan and turn on " + c.3 + ", then try again.") is Some(_), c.1 + ": the way there, whole")
-      debug_assert(t.query(.Button, label="Try Again") is Some(_) && t.query(.Button, label="Open System Settings") is None, c.1 + ": no button that host cannot serve")
-      ai_audit(t, "legacy-host-" + c.1)
-      t.dispose()
-    }
   })
 }

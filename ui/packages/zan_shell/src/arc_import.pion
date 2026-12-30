@@ -407,16 +407,6 @@ fn arc_has_any_scan_error(a : ArcImport) -> Bool {
   a.search_engines_error != "" || a.open_tabs_error != "" || a.ext_data_error != ""
 }
 
-// LEGACY-HOST: a host without `accessStatus` names no folder either. Goes with the fallback in `arc_import_reply` once
-// engine-manifest.json pins a host that sends it.
-fn arc_legacy_folder_name(source_id : String, source_name : String) -> String {
-  if source_id == "chrome" { "Google Chrome" }
-  else if source_id == "chrome-beta" { "Google Chrome Beta" }
-  else if source_id == "chrome-canary" { "Google Chrome Canary" }
-  else if source_id == "brave" { "Brave Browser" }
-  else { source_name }
-}
-
 fn arc_is_access_step_status(status : String) -> Bool {
   status == "app_data_denied" || status == "fda_required"
 }
@@ -1347,22 +1337,8 @@ pub fn arc_import_reply(store : SidebarStore, method : String, origin_profile : 
     let ot_err = said("openTabsError")
     let ext_data_avail = json::as_bool(json::obj_get(v, "extensionDataAvailable").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
     let ext_data_err = said("extensionDataError")
-    let legacy_fda = json::as_bool(json::obj_get(v, "fullDiskAccessRequired").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
-    let raw_access = said("accessStatus")
-    // LEGACY-HOST: a host without `accessStatus` is read by its `*Error` codes, and by `fullDiskAccessRequired` for
-    // Safari. Both go once engine-manifest.json pins a host that sends it.
-    let mut any_denied = false
-    for e in [bm_err, hist_err, pw_err, ck_err, ls_err, idb_err, site_perms_err, sp_err, addr_err, fh_err, se_err, ot_err, ext_data_err] {
-      if e.ends_with("_permission_denied") { any_denied = true }
-    }
-    let access_status = if !ok { "" }
-      else if raw_access != "" { raw_access }
-      else if legacy_fda { "fda_required" }
-      else if !found && any_denied { "permission_denied" }
-      else { "" }
-    let access_folder = if said("accessFolderName") != "" { said("accessFolderName") }
-      else if raw_access == "" && access_status == "permission_denied" && said("platform") == "macos" { arc_legacy_folder_name(source_id, source_name) }
-      else { "" }
+    let access_status = if ok { said("accessStatus") } else { "" }
+    let access_folder = if ok { said("accessFolderName") } else { "" }
     let picked_file = method == "arcImportPick" || (cur.picked_file && cur.scan_req_source == "") ||
       json::as_bool(json::obj_get(v, "pickedFile").unwrap_or(json::JsonValue::JNull)).unwrap_or(false)
     let fda_required = access_status == "fda_required"
@@ -1981,13 +1957,8 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     let src = a.source_name
     if a.phase == ARC_MISSING {
       if a.access_status == "source_locked" { "Close " + src + " and try again." }
-      else if a.access_status == "permission_denied" {
-        if a.access_folder != "" {
-          "In System Settings →\u{a0}Privacy & Security →\u{a0}Files & Folders, click (i) next to Zan and turn on " + a.access_folder.replace(" ", "\u{a0}") + ", then try again."
-        } else {
-          "Zan can’t read " + src + "’s data right now."
-        }
-      } else if arc_has_any_scan_error(a) { "Zan couldn’t read some " + src + " data." }
+      else if a.access_status == "permission_denied" { "Zan can’t read " + src + "’s data right now." }
+      else if arc_has_any_scan_error(a) { "Zan couldn’t read some " + src + " data." }
       else if a.error == "nothing to import" && !a.has_arc_data { "There’s nothing to bring over from " + src + "." }
       else if a.has_arc_data { "Arc’s data wasn’t found here. Choose its StorableSidebar.json, in Arc’s User Data folder." }
       else { src + "’s data wasn’t found here." }
