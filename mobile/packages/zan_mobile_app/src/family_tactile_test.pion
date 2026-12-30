@@ -1,0 +1,69 @@
+///| The tactile style: picked in Settings, saved, and sound on every page it draws.
+
+import "mobile_audit"
+import "mobile_core"
+
+test "family: the regular style till Tactile is picked in Settings; then it is saved and every page is native and reads, light and dark, zero idle frames" {
+  for dark in [false, true] {
+    let r = family_rig(dark~, at=1)
+    debug_assert(r.state.manager.v.settings.ui_style == mobile_core::UiStyle::Family, "regular unless picked")
+    r.go("tap Settings\nwait 700\ntap Style\nwait 700\ntap Tactile\nwait 500")
+    debug_assert(r.state.manager.v.settings.ui_style == mobile_core::UiStyle::Tactile && r.state.space_store.v.snapshot_json().contains("\"ui_style\":\"tactile\""), "Tactile picked and in what is saved")
+    let tag = if dark { "tactile dark" } else { "tactile light" }
+    r.sound(tag + " settings")
+    r.state.shell_tab.set(0)
+    r.rest()
+    r.sound(tag + " reading")
+    r.go("tap More\nwait 700")
+    r.sound(tag + " tray")
+    r.go("tap Close\nwait 700")
+    r.state.shell_tab.set(1)
+    r.rest()
+    r.sound(tag + " spaces")
+    r.go("tap Work\nwait 900")
+    debug_assert(r.shows("Edit Space"), "the open Space's key pressed again opens its sheet")
+    r.sound(tag + " sheet")
+    r.go("tap Close\nwait 700\ntap New Tab\nwait 700")
+    r.sound(tag + " search")
+    r.t.dispose()
+  }
+}
+
+///| The 40pt faces of the sheet's choices as they are drawn (64ths of a point): only the chosen one has a ground.
+fn FamilyRig::choice_faces(self : FamilyRig) -> Array[String] {
+  let out : Array[String] = []
+  for line in self.t.drawn_text().split("\n") {
+    let f = line.split(" ")
+    if f.length() > 5 && f[0] == "inst" && f[3] == "2560" && f[4] == "2560" && f[5] == "768" { out.push(line) }
+  }
+  out
+}
+
+test "family: Edit Space open while the saved style comes turns tactile where it stands, its chosen icon drawn as in one opened after" {
+  let (r, _) = family_loading()
+  r.state.shell_tab.set(1)
+  r.rest()
+  r.go("tap Work\nwait 900")
+  let regular = r.choice_faces()
+  debug_assert(r.shows("Edit Space") && regular.length() > 0, "the sheet is open while the saved tabs are read, its chosen icon washed")
+  let seed = mobile_core::MobileSpaceStore::new()
+  seed.tabs.settings = mobile_core::MobileSettings::{ ..seed.tabs.settings, open_to: .Spaces, ui_style: .Tactile }
+  r.state.handle_persist_event(PersistEv::LoadedState(1, Ok(Some(seed.snapshot_json()))))
+  r.rest()
+  let live = r.choice_faces()
+  debug_assert(r.shows("Edit Space") && live.length() > 0 && live != regular, "still open, its chosen icon no longer the regular style's")
+  r.go("tap Close\nwait 700")
+  r.state.shell_tab.set(1)
+  r.rest()
+  r.go("tap Work\nwait 900")
+  debug_assert(r.shows("Edit Space") && live == r.choice_faces(), "what stood open is drawn as what is opened in the style:\n" + live.join("\n") + "\n" + r.choice_faces().join("\n"))
+  r.t.dispose()
+}
+
+test "family: tactile in two panes, 951x669, is native and reads, light and dark" {
+  for dark in [false, true] {
+    let r = family_rig(w=951.0, h=669.0, dark~, boot=fn(state) { state.set_ui_style(.Tactile) })
+    r.sound(if dark { "tactile 951x669 dark" } else { "tactile 951x669 light" })
+    r.t.dispose()
+  }
+}

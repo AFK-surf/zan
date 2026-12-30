@@ -12,7 +12,7 @@ import "ui"
 import "view"
 
 #derive(Eq)
-enum FamilyRoute { Browse; Settings; SearchEngines; OpenTo; Archive; Sync; About }
+enum FamilyRoute { Browse; Settings; SearchEngines; OpenTo; Style; Archive; Sync; About }
 
 struct FamilyState {
   app : MobileAppState
@@ -39,6 +39,8 @@ struct FamilyState {
   accent : () -> Int64
   dark : () -> Bool
   search_here : () -> Bool
+  // (whether the chrome is drawn tactile, `mobile_core::UiStyle`: what stands in it is made anew as this turns)
+  tactile : () -> Bool
   cat_refused_epoch : signals::Ref[Option[Int]]
   hits_cache : signals::Ref[Option[(String, Int, Bool, Option[String], Array[mobile_core::SuggestionItem], Array[String], Map[String, Int])]]
 }
@@ -60,6 +62,7 @@ fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) 
     searching, kbd_dismissed, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false), fold: FamilyFold::new(),
     here: family_look(root, fn() { space().id }), accent: family_look(root, fn() { family_accent(space().palette, dark_now()) }), dark: dark_now,
     search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }),
+    tactile: family_look(root, fn() { let _ = app.settings_rev.get(); app.manager.v.settings.ui_style == mobile_core::UiStyle::Tactile }),
     cat_refused_epoch: signals::ref_new(None),
     hits_cache: signals::ref_new(None),
   }
@@ -458,13 +461,14 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
       return
     }
     let _ = mobile_ui::NavStack(
-      host, nav=s.stack, panes=fn() { family_panes(root) }, root=fn(v) { family_spaces(v, s) }, rest=fn(v) { v.show(fn() { s.beside.get() }, at_once=true, fn(at) { family_browse(at.fill(), s) }) },
+      host, nav=s.stack, panes=fn() { family_panes(root) }, root=fn(v) { family_styled(v, s, family_spaces) }, rest=fn(v) { v.show(fn() { s.beside.get() }, at_once=true, fn(at) { family_styled(at.fill(), s, family_browse) }) },
       page=fn(v, route) {
         match route {
-          Browse => v.show(fn() { !s.beside.get() }, at_once=true, fn(at) { family_browse(at.fill(), s) })
+          Browse => v.show(fn() { !s.beside.get() }, at_once=true, fn(at) { family_styled(at.fill(), s, family_browse) })
           Settings => family_settings(v, s)
           SearchEngines => family_engines(v, s)
           OpenTo => family_open_to(v, s)
+          Style => family_style(v, s)
           Archive => family_archive(v, s)
           Sync => family_sync(v, s)
           About => family_about(v, s)
@@ -506,11 +510,16 @@ fn family_push_row(
 
 ///| A site's mark until its own icon can be fetched safely: its first letter.
 #render_thread
-fn family_site_mark(parent : view::View, url : String, size : Double) -> Unit {
-  let _ = mobile_ui::Surface(parent, kind=.Well, radius=.R(mobile_tokens::r_m), children=fn(box) {
+fn family_site_mark(parent : view::View, url : String, size : Double, by? : view::View) -> Unit {
+  let held = fn(box : view::View) {
     let _ = box.fixed(size, size).center().hides(view::Live::Is(true))
     let _ = family_text(box, fn() { family_letter(url) }, .Title3)
-  })
+  }
+  // (tactile, one that is pressed (`by`, its `mobile_ui::Pressable`) is a key)
+  match by {
+    Some(press) if family_tactile(parent) => { let _ = family_key(parent, .R(mobile_tokens::r_m), by=press, children=held) }
+    _ => { let _ = mobile_ui::Surface(parent, kind=.Well, radius=.R(mobile_tokens::r_m), children=held) }
+  }
 }
 
 ///| How many tabs are open, in a small frame; pressed, it goes to Spaces. Beside a pane that shows them it is not there.

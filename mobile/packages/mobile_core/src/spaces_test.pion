@@ -125,7 +125,7 @@ test "snapshot_json persists active Space and tab consistently across cold launc
 }
 
 test "from_snapshot_json migrates legacy top-level TabManager snapshots losslessly and fails closed on empty objects" {
-  let legacy_tm = TabManager::new(settings=MobileSettings::{ open_to: OpenTo::Spaces, search_engine: SearchEngine::Kagi, archive_after: ArchiveAfter::Days7, sync_feature_enabled: true })
+  let legacy_tm = TabManager::new(settings=MobileSettings::{ open_to: OpenTo::Spaces, search_engine: SearchEngine::Kagi, archive_after: ArchiveAfter::Days7, sync_feature_enabled: true, ui_style: UiStyle::Tactile })
   let t1 = legacy_tm.open_tab("https://zan.bz/legacy", "Legacy Tab", 5000L)
   let raw = legacy_tm.snapshot_json()
   let migrated = match MobileSpaceStore::from_snapshot_json(raw) {
@@ -134,8 +134,9 @@ test "from_snapshot_json migrates legacy top-level TabManager snapshots lossless
   }
   debug_assert(migrated.spaces.length() == 4 && migrated.spaces[3].id == INCOGNITO_SPACE_ID, "default regular spaces + Incognito built")
   debug_assert(migrated.tabs.tabs.length() == 1 && migrated.tabs.tabs[0].id == t1.id, "legacy tab migrated losslessly")
-  debug_assert(migrated.tabs.settings.open_to == OpenTo::Spaces && migrated.tabs.settings.search_engine == SearchEngine::Kagi && migrated.tabs.settings.archive_after == ArchiveAfter::Days7 && migrated.tabs.settings.sync_feature_enabled, "legacy settings preserved")
+  debug_assert(migrated.tabs.settings.open_to == OpenTo::Spaces && migrated.tabs.settings.search_engine == SearchEngine::Kagi && migrated.tabs.settings.archive_after == ArchiveAfter::Days7 && migrated.tabs.settings.sync_feature_enabled && migrated.tabs.settings.ui_style == UiStyle::Tactile, "legacy settings preserved")
   debug_assert(migrated.surface == MobileSurface::TabGrid, "OpenTo::Spaces honored after migration")
+  debug_assert(MobileSettings::default().ui_style == UiStyle::Family && UiStyle::from_key("") == UiStyle::Family, "the regular style unless tactile was saved")
 
   // Empty/unrelated object without spaces, tab_snapshot, or tabs must fail closed.
   debug_assert(MobileSpaceStore::from_snapshot_json("{}").is_err(), "empty object rejected fail-closed")

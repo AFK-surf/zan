@@ -110,7 +110,8 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
   let was = signals::ref_new(false)
   let typing = fn() { let t = field.text(); if s.on_search() { was.v = t.trim() != "" && t != s.prefill.v }; was.v }
   let rest = col.box(fn(rest) { let _ = rest.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)) })
-  let panel = mobile_ui::Surface(col, kind=.Raised, radius=.R(mobile_tokens::r_sheet), clips=true, children=fn(panel) {
+  let tactile = family_tactile(v)
+  let panel = mobile_ui::Surface(col, kind=if tactile { .Sheet } else { .Raised }, radius=.R(mobile_tokens::r_sheet), clips=true, children=fn(panel) {
     let _ = panel.height(view::Live::Is(Some(family_panel_h))).shrink(view::Live::Is(1.0)).margin(view::Live::By(fn() {
       let x = if mobile_ui::stack_paned(v) { mobile_tokens::sheet_inset } else { 0.0 }
       (x, 0.0, x, 0.0)
@@ -120,12 +121,12 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
     let _ = panel.box(fn(head) {
       let _ = head.shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() { let x = mobile_tokens::tray_side_in(family_wide(panel)); (x, 0.0, x, 0.0) }))
       let incognito = s.app.space_store.v.active_space().is_incognito()
-      let found = mobile_ui::SearchField(head, field~, placeholder=fn() { if incognito { "Private search..." } else { "Search..." } }, floating=true, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
+      let found = mobile_ui::SearchField(head, field~, placeholder=fn() { if incognito { "Private search..." } else { "Search..." } }, floating=!tactile, on_submit=fn(raw) { s.submit(raw) }, on_cancel=fn() { s.search_ended() })
       // INFRA-WORKAROUND(invar): `mobile_ui::SearchField` takes no line for its capsule and hands back only the row
       // that holds it, so the capsule is taken as that row's second node (after the one that catches Back). Goes once
       // the field says its own line.
       let parts = found.kids()
-      if parts.length() > 1 { let _ = family_lined(parts[1]) }
+      if parts.length() > 1 { let _ = if tactile { family_sunk(parts[1]) } else { family_lined(parts[1]) } }
     })
     panel.switch_by(fn() { s.app.input_error() != "" }, fn(note, wrong) {
       let _ = note.shrink(view::Live::Is(0.0))
@@ -149,6 +150,7 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
       })
     })
   })
+  if tactile { let _ = family_lit(panel) }
   // (the cat behind the panel's lip, in the room the page leaves over it: its eyes on the field as words are typed; never in Incognito)
   family_cat(
     col, family_cat_search_w, fn() {
@@ -227,9 +229,9 @@ fn family_sites(room : view::View, s : FamilyState) -> Unit {
         let _ = cell.grow(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
         cell.switch_by(fn() { let all = s.sites(); if at < all.length() { Some(all[at]) } else { None } }, fn(slot, site) {
           let p = match site { Some(x) => x; None => return }
-          let _ = mobile_ui::Pressable(slot, label=fn() { p.title }, on_press=fn() { s.submit(p.url) }, children=fn(tile) {
+          let _ = mobile_ui::Pressable(slot, label=fn() { p.title }, on_press=fn() { s.submit(p.url) }, feel=family_feel(slot), children=fn(tile) {
             let _ = tile.gap(view::Live::Is(mobile_tokens::sp_8)).padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
-            let _ = tile.box(fn(mark) { family_site_mark(mark.align_items(view::Along::Middle), p.url, 56.0) })
+            let _ = tile.box(fn(mark) { family_site_mark(mark.align_items(view::Along::Middle), p.url, 56.0, by=tile) })
             let _ = family_text(tile, fn() { p.title }, .Caption1, ink=.Secondary, centered=true)
           })
         })
