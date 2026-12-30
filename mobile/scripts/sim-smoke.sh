@@ -5476,10 +5476,11 @@ run_android_smoke() {
   local swipe_x=$(( screen_w / 2 ))
   local swipe_y1=$(( screen_h * 75 / 100 ))
   local swipe_y2=$(( screen_h * 18 / 100 ))
-  run_with_timeout 15 adb -s "$serial" shell input swipe "$swipe_x" "$swipe_y1" "$swipe_x" "$swipe_y2" 300
-  sleep 0.7
-  run_with_timeout 15 adb -s "$serial" shell input swipe "$swipe_x" "$swipe_y1" "$swipe_x" "$swipe_y2" 300
-  sleep 1.0
+  for _ in 1 2 3 4; do
+    run_with_timeout 15 adb -s "$serial" shell input swipe "$swipe_x" "$swipe_y1" "$swipe_x" "$swipe_y2" 180
+    sleep 0.4
+  done
+  sleep 0.6
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-02a-page-a-bottom.png"
   local pre_bottom_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
@@ -5986,10 +5987,11 @@ if m:
   local swipe_x=$(( ios_w / 2 ))
   local swipe_y1=$(( ios_h * 75 / 100 ))
   local swipe_y2=$(( ios_h * 18 / 100 ))
-  run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$swipe_x" --start-y "$swipe_y1" --end-x "$swipe_x" --end-y "$swipe_y2" --duration 0.3 >/dev/null
-  sleep 0.7
-  run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$swipe_x" --start-y "$swipe_y1" --end-x "$swipe_x" --end-y "$swipe_y2" --duration 0.3 >/dev/null
-  sleep 1.0
+  for _ in 1 2 3 4; do
+    run_with_timeout 15 "$axe_bin" swipe --udid "$udid" --start-x "$swipe_x" --start-y "$swipe_y1" --end-x "$swipe_x" --end-y "$swipe_y2" --duration 0.18 >/dev/null
+    sleep 0.4
+  done
+  sleep 0.6
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-02a-page-a-bottom.png" >/dev/null
   local pre_bottom_lines=0
   if [ -f "$OUT_DIR/smoke-server.log" ]; then
