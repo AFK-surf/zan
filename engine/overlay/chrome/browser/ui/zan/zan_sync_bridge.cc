@@ -28,6 +28,7 @@
 #include "base/base64.h"
 #include "base/command_line.h"
 #include "base/containers/span.h"
+#include "base/feature_list.h"
 #include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
@@ -48,6 +49,14 @@
 #include "chrome/common/chrome_switches.h"
 
 namespace zan {
+
+BASE_FEATURE(kZanMultiProfileSync,
+             "ZanMultiProfileSync",
+             base::FEATURE_DISABLED_BY_DEFAULT);
+
+bool IsMultiProfileSyncEnabled() {
+  return base::FeatureList::IsEnabled(kZanMultiProfileSync);
+}
 
 namespace {
 
@@ -495,7 +504,8 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                       std::string_view expected_email,
                                       std::shared_ptr<std::atomic<bool>> cancel_flag,
                                       OAuthLaunchCallback on_auth_url,
-                                      bool allow_avatar_read) {
+                                      bool allow_avatar_read,
+                                      const SyncInstallArgs& install_args) {
   const bool can_read_avatar =
       allow_avatar_read && subcommand != "logout" &&
       subcommand != "delete-remote";
@@ -575,46 +585,42 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     return missing;
   }
 
-  // CLI flags must match `sync/pion/src/util.pion` (`--data-dir`, `--profile`,
-  // `--enabled-scopes`, `--confirm`).
-  base::CommandLine cmd(bin_path);
-  cmd.AppendArg(std::string(subcommand));
-  if (!user_data_dir.empty()) {
-    cmd.AppendArg("--data-dir");
-    cmd.AppendArgPath(user_data_dir);
-  }
-  cmd.AppendArg("--profile");
-  cmd.AppendArg(valid_profile);
+  // Single production CLI argument builder aligned 100% with
+  // `sync/pion/src/{main,util,install}.pion` (`--bucket` only on `sync`,
+  // account-switch confirmation via `--confirm`).
   const bool intercept_login_url =
       (subcommand == "login") && !on_auth_url.is_null();
-  if (intercept_login_url) {
-    cmd.AppendArg("--no-browser");
+  SyncHelperCommandInput cmd_in;
+  cmd_in.subcommand = subcommand;
+  const std::string udd_utf8 = user_data_dir.AsUTF8Unsafe();
+  cmd_in.user_data_dir = udd_utf8;
+  cmd_in.profile_slug = valid_profile;
+  cmd_in.scopes_csv = scopes_csv;
+  cmd_in.confirm = confirm;
+  cmd_in.expected_email = valid_expected_email;
+  cmd_in.no_browser = intercept_login_url;
+  cmd_in.loopback_base = loopback_base;
+  std::string loopback_keyring_utf8;
+  if (!loopback_base.empty() && !user_data_dir.empty()) {
+    loopback_keyring_utf8 =
+        user_data_dir.AppendASCII("sync")
+            .AppendASCII("loopback-keyring-" + valid_profile + ".json")
+            .AsUTF8Unsafe();
+    cmd_in.loopback_keyring_file = loopback_keyring_utf8;
   }
-  if (!loopback_base.empty()) {
-    cmd.AppendArg("--auth-url");
-    cmd.AppendArg(loopback_base + "/oauth2/auth");
-    cmd.AppendArg("--token-url");
-    cmd.AppendArg(loopback_base + "/oauth2/token");
-    cmd.AppendArg("--api-base");
-    cmd.AppendArg(loopback_base + "/drive/v3");
-    cmd.AppendArg("--upload-base");
-    cmd.AppendArg(loopback_base + "/upload/drive/v3");
-    if (!user_data_dir.empty()) {
-      cmd.AppendArg("--keyring-file");
-      cmd.AppendArgPath(user_data_dir.AppendASCII("sync").AppendASCII(
-          "loopback-keyring-" + valid_profile + ".json"));
+  cmd_in.install_args = install_args;
+
+  base::CommandLine cmd(bin_path);
+  const std::vector<std::string> argv = BuildSyncHelperArgv(cmd_in);
+  for (size_t i = 0; i < argv.size(); ++i) {
+    if (i > 0 && argv[i - 1] == "--data-dir") {
+      cmd.AppendArgPath(user_data_dir);
+    } else if (i > 0 && (argv[i - 1] == "--install-dir" ||
+                         argv[i - 1] == "--keyring-file")) {
+      cmd.AppendArgPath(base::FilePath::FromUTF8Unsafe(argv[i]));
+    } else {
+      cmd.AppendArg(argv[i]);
     }
-  }
-  if (!scopes_csv.empty()) {
-    cmd.AppendArg("--enabled-scopes");
-    cmd.AppendArg(std::string(scopes_csv));
-  }
-  if (confirm) {
-    cmd.AppendArg("--confirm");
-  }
-  if (!valid_expected_email.empty()) {
-    cmd.AppendArg("--expected-email");
-    cmd.AppendArg(valid_expected_email);
   }
 
   base::LaunchOptions opts;
