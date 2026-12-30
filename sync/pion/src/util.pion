@@ -144,6 +144,7 @@ pub fn open_browser_url(w : World, target_url : String) -> Result[proc::Child, S
 
 pub struct SyncCliConfig {
   pub mut data_dir : String
+  pub mut install_dir : String
   pub mut profile : String
   pub backend : String
   pub mut client_id : String
@@ -163,6 +164,7 @@ pub struct SyncCliConfig {
 pub fn default_cli_config() -> SyncCliConfig {
   SyncCliConfig::{
     data_dir: "",
+    install_dir: "",
     profile: "default",
     backend: "gdrive",
     client_id: "",
@@ -216,6 +218,7 @@ pub fn parse_cli_flags(w : World, args : Array[String], start_idx : Int) -> Resu
   while i < n {
     let f = args[i]
     if f == "--data-dir" && i + 1 < n { cfg.data_dir = args[i + 1]; i = i + 2 }
+    else if f == "--install-dir" && i + 1 < n { cfg.install_dir = args[i + 1]; i = i + 2 }
     else if f == "--profile" && i + 1 < n { cfg.profile = args[i + 1]; i = i + 2 }
     else if f == "--config" && i + 1 < n { cfg_path = args[i + 1]; i = i + 2 }
     else if f == "--auth-url" && i + 1 < n { cfg.auth_url = args[i + 1]; i = i + 2 }
@@ -277,9 +280,8 @@ pub fn normalize_data_dir_key(raw_path : String) -> String {
   raw_path.slice(0, end)
 }
 
-///| Scope keyring account by both `--profile` and a 16-hex SHA-256 digest of the canonical `--data-dir`
-///| so distinct data directories never collide in the OS keyring. Fails closed if canonicalize fails.
-pub fn keyring_account(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+///| Legacy per-profile keyring slot: `<profile>@<sha256(canon(data_dir))[0..16]>`.
+pub fn legacy_keyring_account(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let canon = match fs::canonicalize(w, cfg.data_dir) {
     Ok(c) => c
     Err(e) => return Err("canonicalize data-dir failed: " + e.message)
@@ -289,11 +291,16 @@ pub fn keyring_account(w : World, cfg : SyncCliConfig) -> Result[String, String]
   Ok(cfg.profile + "@" + h.slice(0, 16))
 }
 
+pub fn keyring_account(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  if is_install_mode(cfg) { install_keyring_account(w, cfg) } else { legacy_keyring_account(w, cfg) }
+}
+
 pub fn open_keyring(cfg : SyncCliConfig) -> keyring::Keyring {
   if cfg.keyring_file.length() > 0 { keyring::Keyring::file(cfg.keyring_file) } else { keyring::Keyring::system() }
 }
 
 pub fn read_keyring_tokens(w : World, cfg : SyncCliConfig) -> Result[Option[String], String] {
+  if is_install_mode(cfg) { return read_install_keyring_tokens(w, cfg) }
   let acct = keyring_account(w, cfg)?
   match open_keyring(cfg).get_string(keyring_service(cfg), acct) {
     Ok(v) => Ok(v)
@@ -314,6 +321,7 @@ pub fn save_keyring_tokens(w : World, cfg : SyncCliConfig, tokens : zan_sync_cor
 }
 
 pub fn delete_keyring_checked(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  if is_install_mode(cfg) { return delete_install_keyring_checked(w, cfg) }
   let acct = keyring_account(w, cfg)?
   match open_keyring(cfg).delete(keyring_service(cfg), acct) {
     Ok(_) => Ok(())
@@ -361,9 +369,11 @@ pub fn isolate_previous_account_files(
   remove_optional_file(w, sync_path(cfg, "status.json"))
 }
 
-///| Reconcile an interrupted A->B account switch recorded in `state.json.pending`.
-///| Must be called under `sync.lock` before loading `state.json`.
+///| Reconcile an interrupted A->B account switch.
+///| In install mode, reconciles install-level `pending_auth` under already-held `install.lock`.
+///| In legacy mode, reconciles per-profile `state.json.pending` under `sync.lock`.
 pub fn reconcile_pending_switch(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  if is_install_mode(cfg) { return reconcile_install_pending_auth_locked(w, cfg) }
   let pending_path = sync_path(cfg, "state.json.pending")
   let raw = match read_optional_text(w, pending_path)? {
     Some(s) => s
@@ -398,8 +408,12 @@ pub fn reconcile_pending_switch(w : World, cfg : SyncCliConfig) -> Result[Unit, 
   }
 }
 
+pub fn sync_profile_dir(cfg : SyncCliConfig) -> String {
+  path_join(path_join(path_join(cfg.data_dir, "sync"), "profiles"), cfg.profile)
+}
+
 pub fn sync_path(cfg : SyncCliConfig, name : String) -> String {
-  path_join(path_join(path_join(path_join(cfg.data_dir, "sync"), "profiles"), cfg.profile), name)
+  path_join(sync_profile_dir(cfg), name)
 }
 
 pub fn write_error_preserving_status(

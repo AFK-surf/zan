@@ -16,6 +16,7 @@ let KEEP_IDLE_MS : Int = 20000
 
 struct SessionCfg {
   data_dir : String
+  install_dir : String
   profile : String
   backend : String
   client_id : String
@@ -35,6 +36,7 @@ struct SessionCfg {
 fn freeze_cli_config(c : SyncCliConfig) -> SessionCfg {
   SessionCfg::{
     data_dir: c.data_dir,
+    install_dir: c.install_dir,
     profile: c.profile,
     backend: c.backend,
     client_id: c.client_id,
@@ -55,6 +57,7 @@ fn freeze_cli_config(c : SyncCliConfig) -> SessionCfg {
 fn thaw_cli_config(c : SessionCfg) -> SyncCliConfig {
   SyncCliConfig::{
     data_dir: c.data_dir,
+    install_dir: c.install_dir,
     profile: c.profile,
     backend: c.backend,
     client_id: c.client_id,
@@ -257,7 +260,7 @@ fn call_drive_with_keep[T](
           if a.tokens.access_token != used_token { return Ok(()) }
           if !a.refreshed_once {
             a.refreshed_once = true
-            match refresh_access_token(s.w, thaw_cli_config(s.cfg), a.tokens, cmd=s.cmd) {
+            match refresh_access_token_locked(s.w, thaw_cli_config(s.cfg), a.tokens.account_email, used_token, cmd=s.cmd) {
               Ok(nt) => {
                 a.tokens = nt
                 a.refresh_err = None
@@ -1272,7 +1275,7 @@ fn verify_account_binding(
 }
 
 pub fn run_sync(w : World, cfg : SyncCliConfig) -> Result[String, String] {
-  with_sync_lock(w, cfg, fn() { run_sync_locked(w, cfg) })
+  with_sync_lock(w, cfg, fn() { with_install_lock(w, cfg, fn() { run_sync_locked(w, cfg) }) })
 }
 
 fn try_drive[T](sess : SyncSession, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc, res : Result[T, DriveCallErr], stage : String = "drive") -> Result[T, String] {
@@ -1429,7 +1432,29 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let _ = zan_sync_core::validate_endpoint_url(cfg.api_base)?
   let _ = zan_sync_core::validate_endpoint_url(cfg.upload_base)?
   reconcile_pending_switch(w, cfg)?
-  let mut st = load_or_init_state(w, cfg, true)?
+  let mut st = load_or_init_state(w, cfg, !is_install_mode(cfg))?
+  if is_install_mode(cfg) {
+    let mut ist = ensure_install_migrated_locked(w, cfg, true)?
+    ist = register_profile_dir(ist, sync_profile_dir(cfg))
+    save_install_state(w, cfg, ist)?
+    // Check signed_out and purge any crash-residue keyring slots BEFORE profile pause checks.
+    if ist.signed_out {
+      if delete_install_keyring_checked(w, cfg) is Err(ke) {
+        return Err(fail_local(w, cfg, st, None, ke, cmd="sync", stage="keyring", start_mono_ms=start_mono))
+      }
+      let _ = clear_all_profiles_avatar_cache(w, cfg)
+      if clear_all_profiles_peer_cache(w, cfg) is Err(pe) {
+        return Err(fail_local(w, cfg, st, None, "signed out, but failed to clean peer cache: " + pe, cmd="sync", stage="keyring", start_mono_ms=start_mono))
+      }
+      let out = write_status(w, cfg, zan_sync_core::SyncStateDoc::{ ..st, device_id: ist.device_id }, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)?
+      log_sync_event(w, cfg, "sync", "keyring", DiagOutcome::Skipped, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
+      return Ok(zan_sync_core::stringify_status(out) + "\n")
+    }
+    if profile_needs_isolation(w, cfg, st, ist, ist.account_email)? {
+      return Err(fail_local(w, cfg, st, st.account_email, "profile '" + cfg.profile + "' was previously synced with a different Google account; sign in with --confirm to switch this profile", cmd="sync", stage="account_bind", start_mono_ms=start_mono))
+    }
+    st = zan_sync_core::SyncStateDoc::{ ..st, device_id: ist.device_id }
+  }
   if save_state_file(w, cfg, st) is Err(e) {
     write_error_preserving_status(w, cfg, st, st.account_email, zan_sync_core::status_message_error())
     log_sync_event(w, cfg, "sync", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st.consecutive_failures)
@@ -1448,8 +1473,8 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
         }
         st = cleared
       }
-      let _ = clear_avatar_cache(w, cfg)
-      if clear_peer_cache(w, cfg) is Err(pe) {
+      let _ = clear_all_profiles_avatar_cache(w, cfg)
+      if clear_all_profiles_peer_cache(w, cfg) is Err(pe) {
         let _ = write_status(w, cfg, st, zan_sync_core::SyncState::Error, zan_sync_core::status_message_error(), None, 0L)
         log_sync_event(w, cfg, "sync", "keyring", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st.consecutive_failures)
         return Err("signed out, but failed to clean peer cache: " + pe)
@@ -1495,7 +1520,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let mut refreshed = false
   if tokens.expires_at_ms > 0L && clock_now_ms(w) + 60000L >= tokens.expires_at_ms {
     refreshed = true
-    match refresh_access_token(w, cfg, tokens, cmd="sync") {
+    match refresh_access_token_locked(w, cfg, tokens.account_email, tokens.access_token, cmd="sync") {
       Ok(nt) => tokens = nt
       Err(re) => return Err(fail_drive(w, cfg, st, tokens.account_email, refresh_err_to_drive(re), cmd="sync", stage="token_refresh", start_mono_ms=start_mono))
     }
@@ -1908,7 +1933,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
 }
 
 pub fn run_delete_remote(w : World, cfg : SyncCliConfig) -> Result[String, String] {
-  with_sync_lock(w, cfg, fn() { run_delete_remote_locked(w, cfg) })
+  with_sync_lock(w, cfg, fn() { with_install_lock(w, cfg, fn() { run_delete_remote_locked(w, cfg) }) })
 }
 
 fn fail_account_changed(w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc, start_mono_ms : Int64) -> String {
@@ -1930,10 +1955,23 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
   let _ = zan_sync_core::validate_endpoint_url(cfg.api_base)?
   reconcile_pending_switch(w, cfg)?
   let mut st = load_or_init_state(w, cfg, false)?
-  if cfg.expected_email is Some(exp) && st.account_email is Some(se) && !emails_equal_ci(se, exp) {
+  let mut remote_check_email = st.account_email
+  let mut inst_dev_id = st.device_id
+  let mut preserve_profile_state = false
+  if is_install_mode(cfg) {
+    let ist = ensure_install_migrated_locked(w, cfg, false)?
+    if ist.signed_out {
+      delete_install_keyring_checked(w, cfg)?
+      return Err("cannot delete remote data: credentials missing")
+    }
+    remote_check_email = ist.account_email
+    if ist.device_id.length() > 0 { inst_dev_id = ist.device_id }
+    preserve_profile_state = profile_needs_isolation(w, cfg, st, ist, ist.account_email)?
+  }
+  if cfg.expected_email is Some(exp) && remote_check_email is Some(se) && !emails_equal_ci(se, exp) {
     return Err(fail_account_changed(w, cfg, st, start_mono))
   }
-  if check_retry_window(w, cfg, st, st.account_email) is Err(e) {
+  if check_retry_window(w, cfg, st, remote_check_email) is Err(e) {
     log_sync_event(w, cfg, "delete-remote", "retry_window", DiagOutcome::Skipped, dur_ms=elapsed_dur_ms(w, start_mono), failures=st.consecutive_failures)
     return Err(e)
   }
@@ -1946,7 +1984,7 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
   let mut refreshed = false
   if tokens.expires_at_ms > 0L && clock_now_ms(w) + 60000L >= tokens.expires_at_ms {
     refreshed = true
-    match refresh_access_token(w, cfg, tokens, cmd="delete-remote") {
+    match refresh_access_token_locked(w, cfg, tokens.account_email, tokens.access_token, cmd="delete-remote") {
       Ok(nt) => tokens = nt
       Err(re) => return Err(fail_drive(w, cfg, st, tokens.account_email, refresh_err_to_drive(re), cmd="delete-remote", stage="token_refresh", start_mono_ms=start_mono))
     }
@@ -1954,15 +1992,31 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
   let inbox_path = sync_path(cfg, "inbox.json")
   let inbox_exists = stat_file_exists(w, inbox_path)?
   let sess = new_sync_session(w, cfg, "delete-remote", start_mono, tokens, refreshed)
-  let (bound_st, _) = verify_account_binding(sess, cfg, st, inbox_exists)?
-  st = bound_st
+  if is_install_mode(cfg) {
+    // Verify remote install account without mutating local profile state.json ownership.
+    let mut cur_email = sess_email(sess).unwrap_or("")
+    if cur_email.length() == 0 {
+      let about = try_drive(sess, cfg, st, fetch_about_user_via_drive(sess), stage="account_bind")?
+      cur_email = about.email.unwrap_or("")
+    }
+    if cur_email.length() == 0 {
+      return Err(fail_local(w, cfg, st, remote_check_email, "cannot confirm signed-in Google account identity", cmd="delete-remote", stage="account_bind", start_mono_ms=start_mono))
+    }
+    if remote_check_email is Some(re) && !emails_equal_ci(re, cur_email) {
+      return Err(fail_account_changed(w, cfg, st, start_mono))
+    }
+  } else {
+    let (bound_st, _) = verify_account_binding(sess, cfg, st, inbox_exists)?
+    st = bound_st
+    remote_check_email = bound_st.account_email
+  }
   if cfg.expected_email is Some(exp) {
     let live_about = try_drive(sess, cfg, st, fetch_about_user_via_drive(sess), stage="account_bind")?
     let live_email = live_about.email.unwrap_or("")
     if live_email.length() == 0 || !emails_equal_ci(live_email, exp) {
       return Err(fail_account_changed(w, cfg, st, start_mono))
     }
-    if st.account_email is Some(se) && !emails_equal_ci(se, exp) {
+    if remote_check_email is Some(se) && !emails_equal_ci(se, exp) {
       return Err(fail_account_changed(w, cfg, st, start_mono))
     }
   }
@@ -1972,36 +2026,58 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
     let (_, e) = it
     try_drive(sess, cfg, st, delete_remote_file(sess, e.file_id), stage="delete_files")?
   }
+  // Write signed_out=true (auth_generation++) and all profile statuses BEFORE deleting keyring.
+  let mut all_status_err : Option[String] = None
+  if is_install_mode(cfg) {
+    let cur_ist = match load_install_state(w, cfg)? { Some(d) => d, None => empty_install_state_doc(inst_dev_id) }
+    save_install_state(
+      w,
+      cfg,
+      InstallStateDoc::{
+        ..cur_ist, auth_generation: cur_ist.auth_generation + 1L,
+        migrated: true, signed_out: true, pending_auth: None,
+      },
+    )?
+    if write_signed_out_all_profiles(w, cfg, cur_ist.device_id) is Err(e) { all_status_err = Some(e) }
+  }
   delete_keyring_checked(w, cfg)?
-  finalize_delete_remote_local_cleanup(w, cfg, st, inbox_path, listed.length(), start_mono)
+  let cleanup_st = zan_sync_core::SyncStateDoc::{ ..st, device_id: inst_dev_id }
+  finalize_delete_remote_local_cleanup(w, cfg, cleanup_st, inbox_path, listed.length(), start_mono, all_status_err, preserve_profile_state)
 }
 
 fn finalize_delete_remote_local_cleanup(
   w : World, cfg : SyncCliConfig, st : zan_sync_core::SyncStateDoc,
   inbox_path : String, deleted_count : Int, start_mono : Int64,
+  all_status_err : Option[String] = None,
+  preserve_profile_state : Bool = false,
 ) -> Result[String, String] {
-  let marker_err = match atomic_write_text(w, sync_path(cfg, "adapter_cleanup_pending"), "1\n") {
+  let marker_err = if preserve_profile_state { None } else {
+    match atomic_write_text(w, sync_path(cfg, "adapter_cleanup_pending"), "1\n") {
+      Ok(_) => None
+      Err(e) => Some(e)
+    }
+  }
+  let inbox_err = if preserve_profile_state { None } else {
+    match remove_optional_file(w, inbox_path) {
+      Ok(_) => None
+      Err(e) => Some(e)
+    }
+  }
+  let avatar_err = match clear_all_profiles_avatar_cache(w, cfg) {
     Ok(_) => None
     Err(e) => Some(e)
   }
-  let inbox_err = match remove_optional_file(w, inbox_path) {
+  let peer_cache_err = match clear_all_profiles_peer_cache(w, cfg) {
     Ok(_) => None
     Err(e) => Some(e)
   }
-  let avatar_err = match clear_avatar_cache(w, cfg) {
-    Ok(_) => None
-    Err(e) => Some(e)
-  }
-  let peer_cache_err = match clear_peer_cache(w, cfg) {
-    Ok(_) => None
-    Err(e) => Some(e)
-  }
-  // Preserve account_email on reset state.json so a subsequent different-account login still parks
-  // the retained outbox.json, while the same account can re-login even if inbox cleanup failed.
+  // Preserve account_email on reset state.json; never backfill/overwrite an unowned or foreign profile.
   let reset = zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc(st.device_id), account_email: st.account_email }
-  let state_err = match save_state_file(w, cfg, reset) {
-    Ok(_) => None
-    Err(e) => Some(e)
+  let state_err = if preserve_profile_state { None } else {
+    match save_state_file(w, cfg, reset) {
+      Ok(_) => None
+      Err(e) => Some(e)
+    }
   }
   let out_res = write_status(w, cfg, reset, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)
   if marker_err is Some(me) {
@@ -2019,6 +2095,10 @@ fn finalize_delete_remote_local_cleanup(
   if peer_cache_err is Some(pce) {
     log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
     return Err("remote data deleted and signed out, but failed to clean peer cache: " + pce)
+  }
+  if all_status_err is Some(ase) {
+    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
+    return Err("remote data deleted and signed out, but failed to update profile statuses: " + ase)
   }
   if state_err is Some(se) {
     log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))

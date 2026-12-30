@@ -67,19 +67,41 @@ pub fn run_login(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   with_sync_lock(w, cfg, fn() { run_login_locked(w, cfg) })
 }
 
+fn write_login_error_status(
+  w : World, cfg : SyncCliConfig, doc : zan_sync_core::SyncStateDoc,
+  email : Option[String], msg : String, start_gen : Int64, last_error_offline : Bool = false,
+) -> Unit {
+  if !is_install_mode(cfg) {
+    write_error_preserving_status(w, cfg, doc, email, msg, last_error_offline=last_error_offline)
+    return
+  }
+  let _ = with_install_lock(w, cfg, fn() {
+    if load_install_state(w, cfg)? is Some(ist) {
+      if ist.auth_generation != start_gen || ist.signed_out { return Ok(()) }
+    }
+    write_error_preserving_status(w, cfg, doc, email, msg, last_error_offline=last_error_offline)
+    Ok(())
+  })
+}
+
 fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let start_mono = proc::monotonic_ms(w)
-  reconcile_pending_switch(w, cfg)?
-  let mut state_doc = match load_or_init_state(w, cfg, true) {
-    Ok(d) => d
+  let (state_doc, start_gen) = match with_install_lock(w, cfg, fn() {
+    reconcile_pending_switch(w, cfg)?
+    let gen = if is_install_mode(cfg) { ensure_install_migrated_locked(w, cfg, false)?.auth_generation } else { 0L }
+    Ok((load_or_init_state(w, cfg, !is_install_mode(cfg))?, gen))
+  }) {
+    Ok(v) => v
     Err(e) => {
-      write_error_preserving_status(w, cfg, zan_sync_core::empty_sync_state_doc(""), None, zan_sync_core::status_message_error())
+      if !is_install_mode(cfg) {
+        write_error_preserving_status(w, cfg, zan_sync_core::empty_sync_state_doc(""), None, zan_sync_core::status_message_error())
+      }
       log_sync_event(w, cfg, "login", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono))
       return Err(e)
     }
   }
   if cfg.client_id.length() == 0 || cfg.client_secret.length() == 0 {
-    write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_missing_config())
+    write_login_error_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_missing_config(), start_gen)
     log_sync_event(w, cfg, "login", "config", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
     return Err("missing Google OAuth client_id or client_secret")
   }
@@ -126,7 +148,7 @@ fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       Err(e) => {
         net::poller_close(w, poller)
         tcp_close(w, listen_fd)
-        write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+        write_login_error_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error(), start_gen)
         return Err(e)
       }
     }
@@ -192,12 +214,12 @@ fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       send_html(w, cb_fd, 400, "Bad Request", LOGIN_ERR_HTML)
       tcp_close(w, cb_fd)
     }
-    write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+    write_login_error_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error(), start_gen)
     log_sync_event(w, cfg, "login", "oauth_callback", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
     return Err(if cb_err.length() > 0 { cb_err } else { "no authorization code" })
   }
 
-  let res = finish_login_exchange_and_commit(w, cfg, state_doc, auth_code, verifier, redirect_uri, start_mono)
+  let res = finish_login_exchange_and_commit(w, cfg, state_doc, auth_code, verifier, redirect_uri, start_mono, start_gen)
   match res {
     Ok(out) => {
       send_html(w, cb_fd, 200, "OK", LOGIN_FINISHING_HTML)
@@ -220,31 +242,32 @@ fn finish_login_exchange_and_commit(
   verifier : String,
   redirect_uri : String,
   start_mono : Int64,
+  start_gen : Int64,
 ) -> Result[String, (Int, String, String)] {
   let mut state_doc = initial_state_doc
   let body = zan_sync_core::build_token_exchange_body(auth_code, verifier, cfg.client_id, Some(cfg.client_secret), redirect_uri)
   let (code, resp_text) = match post_oauth_form(w, cfg.token_url, body) {
     Ok(v) => v
     Err(OAuthFormErr::Offline(e)) => {
-      write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error(), last_error_offline=true)
+      write_login_error_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error(), start_gen, last_error_offline=true)
       log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Offline, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
       return Err((500, "Internal Server Error", e))
     }
     Err(OAuthFormErr::Other(http_code, e)) => {
-      write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+      write_login_error_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error(), start_gen)
       log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Error, http=http_code, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
       return Err((500, "Internal Server Error", e))
     }
   }
   if code != 200 {
-    write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+    write_login_error_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error(), start_gen)
     log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Error, http=code, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
     return Err((500, "Internal Server Error", "token exchange failed: HTTP " + code.to_string()))
   }
   let parsed_tok = match zan_sync_core::parse_oauth_token_response(resp_text, clock_now_ms(w)) {
     Ok(t) => t
     Err(e) => {
-      write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+      write_login_error_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error(), start_gen)
       log_sync_event(w, cfg, "login", "token_exchange", DiagOutcome::Error, http=200, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
       return Err((500, "Internal Server Error", e))
     }
@@ -264,7 +287,11 @@ fn finish_login_exchange_and_commit(
   }
   let tokens = zan_sync_core::OAuthTokens::{ ..parsed_tok, account_email: email }
 
-  // Account binding & crash-safe commit order: write keyring BEFORE mutating state.json / inbox.json.
+  if is_install_mode(cfg) {
+    return finish_install_login(w, cfg, tokens, about_photo_link, start_mono, start_gen)
+  }
+
+  // Legacy single-profile commit order: write keyring BEFORE mutating state.json / inbox.json.
   let inbox_path = sync_path(cfg, "inbox.json")
   let inbox_exists = match fs::stat(w, inbox_path) {
     Ok(_) => true
@@ -357,19 +384,105 @@ fn finish_login_exchange_and_commit(
   Ok(zan_sync_core::stringify_status(st) + "\n")
 }
 
+///| Commit installation-mode login atomically inside `install.lock`:
+///| keyring write + `install_state.json` (auth_generation++) + avatar + `status.json` all happen
+///| under the lock; foreign-paused profiles are NEVER unpaused by an ordinary login without `--confirm`.
+fn finish_install_login(
+  w : World, cfg : SyncCliConfig, tokens : zan_sync_core::OAuthTokens,
+  about_photo_link : Option[String], start_mono : Int64, start_gen : Int64,
+) -> Result[String, (Int, String, String)] {
+  let cur = match tokens.account_email {
+    Some(e) if e.length() > 0 => e
+    _ => return Err((400, "Bad Request", "cannot confirm signed-in Google account identity"))
+  }
+  let res = with_install_lock(w, cfg, fn() {
+    reconcile_install_pending_auth_locked(w, cfg)?
+    let ist = ensure_install_migrated_locked(w, cfg, true)?
+    if ist.auth_generation != start_gen {
+      return Err("sign-in superseded by another account change; please try again")
+    }
+    let cur_st = load_or_init_state(w, cfg, false)?
+    let is_inst_switch = match ist.account_email { Some(prev) if !emails_equal_ci(prev, cur) => true, _ => false }
+    if is_inst_switch {
+      let new_id = match rand::random_hex(w, 16) { Ok(h) => h, Err(e) => return Err("device_id CSPRNG: " + e.message) }
+      let pa = PendingAuthDoc::{
+        target_email: cur, target_device_id: new_id,
+        expected_generation: ist.auth_generation,
+        confirm_profile: if cfg.confirm { Some(cfg.profile) } else { None },
+      }
+      save_install_state(w, cfg, InstallStateDoc::{ ..ist, pending_auth: Some(pa) })?
+      if save_keyring_tokens(w, cfg, tokens) is Err(e) {
+        let _ = save_install_state(w, cfg, InstallStateDoc::{ ..ist, pending_auth: None })
+        return Err(e)
+      }
+      commit_pending_auth_locked(w, cfg, InstallStateDoc::{ ..ist, pending_auth: Some(pa) }, pa)?
+    } else {
+      save_keyring_tokens(w, cfg, tokens)?
+      let mut paused = ist.paused_foreign_dirs
+      if profile_needs_isolation(w, cfg, cur_st, ist, Some(cur))? {
+        if cfg.confirm {
+          isolate_previous_account_files(w, cfg, cur_st.account_email, cur_st.device_id)?
+          save_state_file(w, cfg, zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc(ist.device_id), account_email: Some(cur) })?
+          paused = remove_str(paused, cfg.profile)
+        } else {
+          paused = add_unique_str(paused, cfg.profile)
+        }
+      } else {
+        if cur_st.account_email.is_none() { clear_peer_cache(w, cfg)? }
+        save_state_file(w, cfg, zan_sync_core::SyncStateDoc::{ ..cur_st, device_id: ist.device_id, account_email: Some(cur), consecutive_failures: 0 })?
+      }
+      let next_ist = register_profile_dir(
+        InstallStateDoc::{
+          ..ist, account_email: Some(cur), auth_generation: ist.auth_generation + 1L,
+          migrated: true, signed_out: false, pending_auth: None, paused_foreign_dirs: paused,
+        },
+        sync_profile_dir(cfg),
+      )
+      save_install_state(w, cfg, next_ist)?
+    }
+    let final_ist = match load_install_state(w, cfg)? { Some(d) => d, None => return Err("install_state.json missing after commit") }
+    let final_st = load_or_init_state(w, cfg, false)?
+    let st_out = if is_paused_foreign_dir(final_ist, cfg.profile) {
+      write_status(w, cfg, final_st, zan_sync_core::SyncState::PausedReauth, "This profile was synced with a different account", final_st.account_email, 0L)?
+    } else {
+      refresh_avatar_swr(w, cfg, "login", cur, about_photo_link)
+      write_status(w, cfg, zan_sync_core::SyncStateDoc::{ ..final_st, device_id: final_ist.device_id }, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_signed_in(), Some(cur), 0L)?
+    }
+    log_sync_event(w, cfg, "login", "done", DiagOutcome::Ok, http=200, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
+    Ok(zan_sync_core::stringify_status(st_out) + "\n")
+  })
+  match res {
+    Ok(out) => Ok(out)
+    Err(e) => {
+      log_sync_event(w, cfg, "login", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono))
+      Err((500, "Internal Server Error", e))
+    }
+  }
+}
+
 pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
-  with_sync_lock(w, cfg, fn() {
+  if cfg.data_dir.length() == 0 { return Err("missing required --data-dir") }
+  let body = fn() -> Result[String, String] {
     let start_mono = proc::monotonic_ms(w)
+    let mut inst_dev_id = ""
+    let mut all_status_err : Option[String] = None
+    if is_install_mode(cfg) {
+      reconcile_install_pending_auth_locked(w, cfg)?
+      let ist = ensure_install_migrated_locked(w, cfg, false)?
+      inst_dev_id = ist.device_id
+      save_install_state(w, cfg, InstallStateDoc::{ ..ist, signed_out: true, auth_generation: ist.auth_generation + 1L, pending_auth: None })?
+      if write_signed_out_all_profiles(w, cfg, ist.device_id) is Err(e) { all_status_err = Some(e) }
+    }
     delete_keyring_checked(w, cfg)?
     let pending_err = match remove_optional_file(w, sync_path(cfg, "state.json.pending")) {
       Ok(_) => None
       Err(e) => Some(e)
     }
-    let avatar_err = match clear_avatar_cache(w, cfg) {
+    let avatar_err = match clear_all_profiles_avatar_cache(w, cfg) {
       Ok(_) => None
       Err(e) => Some(e)
     }
-    let peer_cache_err = match clear_peer_cache(w, cfg) {
+    let peer_cache_err = match clear_all_profiles_peer_cache(w, cfg) {
       Ok(_) => None
       Err(e) => Some(e)
     }
@@ -384,9 +497,9 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
           Err(se) => { state_save_err = Some(se); d }
         }
       } else { d }
-      Err(_) => zan_sync_core::empty_sync_state_doc("")
+      Err(_) => zan_sync_core::empty_sync_state_doc(inst_dev_id)
     }
-    let st_write = write_status(w, cfg, st_doc, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)
+    let st_write = write_status(w, cfg, zan_sync_core::SyncStateDoc::{ ..st_doc, device_id: if inst_dev_id.length() > 0 { inst_dev_id } else { st_doc.device_id } }, zan_sync_core::SyncState::SignedOut, zan_sync_core::status_message_signed_out(), None, 0L)
     if pending_err is Some(pe) {
       log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
       return Err("signed out, but failed to clean state.json.pending: " + pe)
@@ -399,6 +512,10 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
       return Err("signed out, but failed to clean peer cache: " + pce)
     }
+    if all_status_err is Some(ase) {
+      log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
+      return Err("signed out, but failed to update profile statuses: " + ase)
+    }
     if state_res is Err(se) {
       log_sync_event(w, cfg, "logout", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
       return Err("signed out, but state.json is corrupt: " + se)
@@ -410,7 +527,8 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     let st = st_write?
     log_sync_event(w, cfg, "logout", "done", DiagOutcome::Ok, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
     Ok(zan_sync_core::stringify_status(st) + "\n")
-  })
+  }
+  if is_install_mode(cfg) { with_install_lock(w, cfg, body) } else { with_sync_lock(w, cfg, body) }
 }
 
 pub enum RefreshTokenErr {
@@ -419,11 +537,11 @@ pub enum RefreshTokenErr {
   Other(Int, String)
 }
 
-pub fn refresh_access_token(
+fn do_refresh_access_token(
   w : World,
   cfg : SyncCliConfig,
   tokens : zan_sync_core::OAuthTokens,
-  cmd : String = "sync",
+  cmd : String,
 ) -> Result[zan_sync_core::OAuthTokens, RefreshTokenErr] {
   let start_mono = proc::monotonic_ms(w)
   if tokens.refresh_token.length() == 0 {
@@ -458,4 +576,44 @@ pub fn refresh_access_token(
   }
   log_sync_event(w, cfg, cmd, "token_refresh", DiagOutcome::Ok, http=200, dur_ms=elapsed_dur_ms(w, start_mono))
   Ok(next)
+}
+
+///| Refresh OAuth access token under already-held `install.lock` (in install mode).
+///| Always checks `install_state.signed_out` + re-reads keyring; never resurrects stale credentials.
+pub fn refresh_access_token_locked(
+  w : World,
+  cfg : SyncCliConfig,
+  expected_email : Option[String],
+  old_access_token : String,
+  cmd : String = "sync",
+) -> Result[zan_sync_core::OAuthTokens, RefreshTokenErr] {
+  if is_install_mode(cfg) {
+    match load_install_state(w, cfg) {
+      Ok(Some(ist)) => {
+        if ist.signed_out { return Err(RefreshTokenErr::Reauth(401, "signed out; cannot refresh token")) }
+        if expected_email is Some(exp) && ist.account_email is Some(ie) && !emails_equal_ci(exp, ie) {
+          return Err(RefreshTokenErr::Reauth(401, "signed-in account changed; cannot refresh token"))
+        }
+      }
+      Ok(None) => ()
+      Err(e) => return Err(RefreshTokenErr::Other(0, "corrupt install_state.json: " + e))
+    }
+  }
+  let raw = match read_keyring_tokens(w, cfg) {
+    Ok(Some(r)) => r
+    Ok(None) => return Err(RefreshTokenErr::Reauth(401, "signed out; credentials missing"))
+    Err(e) => return Err(RefreshTokenErr::Other(0, e))
+  }
+  let stored = match zan_sync_core::parse_stored_tokens(raw) {
+    Ok(t) => t
+    Err(e) => return Err(RefreshTokenErr::Other(0, e))
+  }
+  if expected_email is Some(exp) && stored.account_email is Some(se) && !emails_equal_ci(exp, se) {
+    return Err(RefreshTokenErr::Reauth(401, "signed-in account changed; cannot refresh token"))
+  }
+  if stored.access_token.length() > 0 && stored.access_token != old_access_token &&
+  (stored.expires_at_ms == 0L || clock_now_ms(w) + 60000L < stored.expires_at_ms) {
+    return Ok(stored)
+  }
+  do_refresh_access_token(w, cfg, stored, cmd)
 }
