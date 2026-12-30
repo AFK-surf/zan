@@ -1,7 +1,9 @@
 #include "remote_frame_placement_test.h"
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -965,6 +967,146 @@ int TestWinGpuInfoUpdateAndFallbackNativeTabsPolicy() {
   return 0;
 }
 
+int TestWinRemoteFallbackSentryReportPolicy() {
+  using namespace zan;
+  // Intentional/explicitly-disabled GPU modes must not emit DumpWithoutCrashing.
+  CHECK(!ShouldReportWinRemoteFallbackDump(WinRemoteFallbackReason::kNone, false));
+  CHECK(!ShouldReportWinRemoteFallbackDump(
+      WinRemoteFallbackReason::kDisabledBySwitch, false));
+  CHECK(!ShouldReportWinRemoteFallbackDump(
+      WinRemoteFallbackReason::kGpuCompositingUnavailable, true));
+
+  // Unexpected runtime fallback reasons must report to Sentry.
+  CHECK(ShouldReportWinRemoteFallbackDump(
+      WinRemoteFallbackReason::kGpuCompositingUnavailable, false));
+  CHECK(ShouldReportWinRemoteFallbackDump(
+      WinRemoteFallbackReason::kPermanentHostFailure, false));
+  CHECK(ShouldReportWinRemoteFallbackDump(
+      WinRemoteFallbackReason::kPermanentHostFailure, true));
+  CHECK(ShouldReportWinRemoteFallbackDump(
+      WinRemoteFallbackReason::kDeviceLostBudgetExceeded, false));
+  CHECK(ShouldReportWinRemoteFallbackDump(
+      WinRemoteFallbackReason::kInvalidAdapterLuid, false));
+
+  // Process-wide atomic gate acquires at most once.
+  std::atomic<bool> reported{false};
+  CHECK(TryAcquireWinRemoteFallbackReportSlot(reported));
+  CHECK(!TryAcquireWinRemoteFallbackReportSlot(reported));
+  CHECK(!TryAcquireWinRemoteFallbackReportSlot(reported));
+
+  // Deferred TripFallback preserves the first recorded reason and does not let
+  // later redundant trips overwrite it; falls back to fallback_reason() if none
+  // was explicitly recorded.
+  {
+    WinRemoteWinPolicy policy;
+    WinRemoteEnvConfig env{};
+    env.shell_enabled = true;
+    env.gpu_compositing_available = true;
+    env.dlls_available = true;
+    CHECK(policy.EvaluateStart(env, WinAdapterLuid{1u, 0}).action ==
+          WinRemoteAction::kUseRemote);
+    CHECK(policy.trip_reason() == WinRemoteFallbackReason::kNone);
+
+    policy.TripPermanentFailure(WinRemoteFallbackReason::kDeviceLostBudgetExceeded);
+    CHECK(policy.trip_reason() ==
+          WinRemoteFallbackReason::kDeviceLostBudgetExceeded);
+
+    policy.RecordTripReason(WinRemoteFallbackReason::kDeviceLostBudgetExceeded);
+    policy.RecordTripReason(WinRemoteFallbackReason::kPermanentHostFailure);
+    CHECK(policy.trip_reason() ==
+          WinRemoteFallbackReason::kDeviceLostBudgetExceeded);
+  }
+  {
+    WinRemoteWinPolicy policy;
+    policy.RecordTripReason(WinRemoteFallbackReason::kNone);
+    policy.RecordTripReason(WinRemoteFallbackReason::kPermanentHostFailure);
+    policy.RecordTripReason(WinRemoteFallbackReason::kInvalidAdapterLuid);
+    CHECK(policy.trip_reason() ==
+          WinRemoteFallbackReason::kPermanentHostFailure);
+
+    // Pre-reset consecutive failure snapshot survives ResetGpu() when restart()
+    // fails, and clears once restart succeeds or a present succeeds.
+    CHECK(policy.pre_reset_consecutive_failures() == 0);
+    policy.NotePreResetConsecutiveFailures(5);
+    policy.NotePreResetConsecutiveFailures(2);
+    CHECK(policy.pre_reset_consecutive_failures() == 5);
+    policy.NotePreResetConsecutiveFailures(7);
+    CHECK(policy.pre_reset_consecutive_failures() == 7);
+    policy.ClearPreResetConsecutiveFailures();
+    CHECK(policy.pre_reset_consecutive_failures() == 0);
+  }
+
+  // Asynchronous non-blocking dispatch: queuing a paused report task must not
+  // block teardown/recovery, must preserve the by-value snapshot even if caller
+  // state is subsequently cleared, and must fire at most once per process.
+  {
+    std::atomic<bool> gate{false};
+    std::vector<std::function<void()>> pending_tasks;
+    bool report_completed = false;
+    WinRemoteFallbackReportSnapshot delivered{};
+
+    // Suppressed switch mode must neither queue nor consume the one-shot gate.
+    WinRemoteFallbackReportSnapshot suppressed{
+        .reason = WinRemoteFallbackReason::kGpuCompositingUnavailable,
+        .surface_count = 2,
+        .consecutive_failures = 0,
+        .gpu_restarts = 0,
+    };
+    CHECK(!DispatchWinRemoteFallbackReport(
+        suppressed, /*gpu_disabled_by_switch=*/true, gate,
+        [&](WinRemoteFallbackReportSnapshot) {
+          pending_tasks.push_back([] {});
+        }));
+    CHECK(pending_tasks.empty());
+
+    WinRemoteFallbackReportSnapshot live_snap{
+        .reason = WinRemoteFallbackReason::kPermanentHostFailure,
+        .surface_count = 6,
+        .consecutive_failures = 8,
+        .gpu_restarts = 2,
+    };
+    CHECK(DispatchWinRemoteFallbackReport(
+        live_snap, /*gpu_disabled_by_switch=*/false, gate,
+        [&](WinRemoteFallbackReportSnapshot captured) {
+          pending_tasks.push_back([captured, &report_completed, &delivered] {
+            delivered = captured;
+            report_completed = true;
+          });
+        }));
+    // Simulate FinishTrip() continuing immediately while the ThreadPool task
+    // is still paused (not yet executed): caller clears live state and notifies
+    // native fallback restoration before the report finishes.
+    live_snap = WinRemoteFallbackReportSnapshot{};
+    bool native_ui_restored = true;
+    CHECK(native_ui_restored);
+    CHECK(pending_tasks.size() == 1);
+    CHECK(!report_completed);
+
+    // Second dispatch in the same process is rejected by the atomic gate.
+    CHECK(!DispatchWinRemoteFallbackReport(
+        WinRemoteFallbackReportSnapshot{
+            .reason = WinRemoteFallbackReason::kDeviceLostBudgetExceeded,
+            .surface_count = 1,
+            .consecutive_failures = 1,
+            .gpu_restarts = 3,
+        },
+        /*gpu_disabled_by_switch=*/false, gate,
+        [&](WinRemoteFallbackReportSnapshot) {
+          pending_tasks.push_back([] {});
+        }));
+    CHECK(pending_tasks.size() == 1);
+
+    // Now unblock the background report task and verify exact by-value payload.
+    pending_tasks[0]();
+    CHECK(report_completed);
+    CHECK(delivered.reason == WinRemoteFallbackReason::kPermanentHostFailure);
+    CHECK(delivered.surface_count == 6);
+    CHECK(delivered.consecutive_failures == 8);
+    CHECK(delivered.gpu_restarts == 2);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -991,6 +1133,8 @@ int main() {
   if (TestWinRemoteEncodeRetryState() != 0)
     return 1;
   if (TestWinGpuInfoUpdateAndFallbackNativeTabsPolicy() != 0)
+    return 1;
+  if (TestWinRemoteFallbackSentryReportPolicy() != 0)
     return 1;
   std::printf("win_remote_policy_test: OK (%d checks passed)\n", g_checks);
   return 0;

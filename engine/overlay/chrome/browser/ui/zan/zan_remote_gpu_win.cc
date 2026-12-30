@@ -10,16 +10,20 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "base/command_line.h"
+#include "base/debug/crash_logging.h"
+#include "base/debug/dump_without_crashing.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
@@ -151,6 +155,33 @@ WinGpuState QueryWinGpuState(gpu::GpuChannelHost* channel = nullptr) {
 
 void* MakeWinRemoteNativeHandleThunk(int32_t sid) {
   return MakeWinRemoteNativeHandle(sid);
+}
+
+void EmitWinRemoteFallbackCrashDump(WinRemoteFallbackReportSnapshot snapshot) {
+  const std::string surface_count = std::to_string(snapshot.surface_count);
+  const std::string consecutive_failures =
+      std::to_string(snapshot.consecutive_failures);
+  const std::string gpu_restarts = std::to_string(snapshot.gpu_restarts);
+
+  static auto* const reason_key = base::debug::AllocateCrashKeyString(
+      "zan_remote_fallback_reason", base::debug::CrashKeySize::Size64);
+  static auto* const surface_count_key = base::debug::AllocateCrashKeyString(
+      "zan_remote_surface_count", base::debug::CrashKeySize::Size32);
+  static auto* const consecutive_failures_key =
+      base::debug::AllocateCrashKeyString("zan_remote_consecutive_failures",
+                                          base::debug::CrashKeySize::Size32);
+  static auto* const gpu_restarts_key = base::debug::AllocateCrashKeyString(
+      "zan_remote_gpu_restarts", base::debug::CrashKeySize::Size32);
+
+  base::debug::ScopedCrashKeyString scoped_reason(
+      reason_key, WinRemoteFallbackReasonName(snapshot.reason));
+  base::debug::ScopedCrashKeyString scoped_surface_count(surface_count_key,
+                                                         surface_count);
+  base::debug::ScopedCrashKeyString scoped_consecutive_failures(
+      consecutive_failures_key, consecutive_failures);
+  base::debug::ScopedCrashKeyString scoped_gpu_restarts(gpu_restarts_key,
+                                                        gpu_restarts);
+  base::debug::DumpWithoutCrashing();
 }
 
 class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
@@ -729,6 +760,39 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     DetachVsync(/*force=*/true);
     if (!policy_.is_fallen_back()) Schedule(0);
   }
+  void ReportFallbackToSentry() const {
+    const auto* cmd = base::CommandLine::ForCurrentProcess();
+    const bool gpu_disabled_by_switch =
+        cmd && (cmd->HasSwitch("disable-gpu") ||
+                cmd->HasSwitch("disable-gpu-compositing"));
+    uint32_t max_consecutive_failures =
+        policy_.pre_reset_consecutive_failures();
+    for (const auto& [id, s] : surfaces_) {
+      if (s.encode_retry.consecutive_failures > max_consecutive_failures) {
+        max_consecutive_failures = s.encode_retry.consecutive_failures;
+      }
+    }
+    const uint32_t surface_count =
+        surfaces_.size() > UINT32_MAX
+            ? UINT32_MAX
+            : static_cast<uint32_t>(surfaces_.size());
+    const WinRemoteFallbackReportSnapshot snapshot{
+        .reason = policy_.trip_reason(),
+        .surface_count = surface_count,
+        .consecutive_failures = max_consecutive_failures,
+        .gpu_restarts = policy_.total_recoveries(),
+    };
+    static std::atomic<bool> g_fallback_dump_reported{false};
+    DispatchWinRemoteFallbackReport(
+        snapshot, gpu_disabled_by_switch, g_fallback_dump_reported,
+        [](WinRemoteFallbackReportSnapshot snap) {
+          base::ThreadPool::PostTask(
+              FROM_HERE,
+              {base::MayBlock(),
+               base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+              base::BindOnce(&EmitWinRemoteFallbackCrashDump, snap));
+        });
+  }
   void ApplyDecision(WinRemoteDecision decision) {
     if (decision.action == WinRemoteAction::kDisableRemote) {
       TripFallback(decision.reason);
@@ -744,6 +808,13 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     }
   }
   void FinishRebuild(uint64_t epoch) {
+    uint32_t max_consecutive_failures = 0;
+    for (const auto& [id, s] : surfaces_) {
+      if (s.encode_retry.consecutive_failures > max_consecutive_failures) {
+        max_consecutive_failures = s.encode_retry.consecutive_failures;
+      }
+    }
+    policy_.NotePreResetConsecutiveFailures(max_consecutive_failures);
     ResetGpu();
     if (api_ && !api_->restart(epoch)) {
       LOG(ERROR) << "[zan-remote-win] restart failed at epoch=" << epoch
@@ -752,12 +823,14 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       TripFallback(WinRemoteFallbackReason::kPermanentHostFailure);
       return;
     }
+    policy_.ClearPreResetConsecutiveFailures();
     DetachVsync(/*force=*/true);
     retry_pending_ = true;
     timer_.Start(FROM_HERE, base::Milliseconds(kRetryBackoffMs), this, &RemoteHostWin::Tick);
   }
   void TripFallback(WinRemoteFallbackReason reason) {
     LOG(ERROR) << "[zan-remote-win] circuit breaker tripped: reason=" << WinRemoteFallbackReasonName(reason);
+    policy_.RecordTripReason(reason);
     timer_.Stop();
     DetachVsync(/*force=*/true);
     if (in_tick_) {
@@ -769,6 +842,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   void FinishTrip() {
     if (trip_notified_) return;
     trip_notified_ = true;
+    ReportFallbackToSentry();
     gpu_data_observation_.Reset();
     if (receipts_) cc::SetZanFrameObserver(nullptr);
     ax_trees_.clear();

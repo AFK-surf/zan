@@ -1125,7 +1125,7 @@ struct FakeRemoteHost {
   std::vector<int> detached_input_views;
   base::RepeatingClosureList fallback_callbacks_;
   struct GpuDataObs { void Reset() {} } gpu_data_observation_;
-  void DetachVsync(bool = false) {}
+  int report_posted = 0, report_finished = 0; std::function<void()> pending_report; void DetachVsync(bool = false) {} void ReportFallbackToSentry() { assert(!surfaces_.empty()); ++report_posted; pending_report = [this] { ++report_finished; }; }
 """
             + reset_gpu_src
             + r"""
@@ -1215,7 +1215,7 @@ int main() {
   assert(!win_a->empty_ntp_);
   assert(win_c == nullptr && IsTopToolbarHiddenForBrowser(browser_c) && IsViewsToolbarHiddenForBrowser(browser_c));
   assert(!g_toolbar_refreshed[browser_c] && !g_unregistered_shortcut.count(browser_c) && !g_unregistered_toast.count(browser_c));
-  return 0;
+  assert(host.report_posted == 1 && host.report_finished == 0 && host.pending_report); host.pending_report(); assert(host.report_finished == 1); return 0;
 }
 """
         )

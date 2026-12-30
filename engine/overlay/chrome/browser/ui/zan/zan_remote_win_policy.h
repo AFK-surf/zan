@@ -1,8 +1,10 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_WIN_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_WIN_POLICY_H_
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <utility>
 
 namespace zan {
 
@@ -70,6 +72,68 @@ inline constexpr bool ShouldTripWinRemoteOnGpuInfoUpdate(
     bool gpu_compositing_disabled,
     bool uses_swiftshader) {
   return gpu_compositing_disabled || uses_swiftshader;
+}
+
+// Whether a runtime circuit-breaker trip should emit a rate-limited
+// DumpWithoutCrashing() report to Sentry. Expected or explicitly requested
+// fallback modes (e.g. --disable-gpu / --disable-gpu-compositing, or
+// kDisabledBySwitch / kNone) are suppressed so intentional software fallback
+// and GPU-fallback probes do not generate spurious minidumps.
+inline constexpr bool ShouldReportWinRemoteFallbackDump(
+    WinRemoteFallbackReason reason,
+    bool gpu_disabled_by_switch) {
+  switch (reason) {
+    case WinRemoteFallbackReason::kNone:
+    case WinRemoteFallbackReason::kDisabledBySwitch:
+      return false;
+    case WinRemoteFallbackReason::kGpuCompositingUnavailable:
+      return !gpu_disabled_by_switch;
+    case WinRemoteFallbackReason::kMissingDlls:
+    case WinRemoteFallbackReason::kInvalidAdapterLuid:
+    case WinRemoteFallbackReason::kDeviceLostBudgetExceeded:
+    case WinRemoteFallbackReason::kPermanentHostFailure:
+      return true;
+  }
+  return false;
+}
+
+// Process-wide one-shot gate for fallback crash-dump reporting.
+inline bool TryAcquireWinRemoteFallbackReportSlot(
+    std::atomic<bool>& reported) {
+  return !reported.exchange(true, std::memory_order_acq_rel);
+}
+
+// By-value zero-PII diagnostic snapshot captured on the UI thread before
+// ResetGpu() and handed off to a background ThreadPool task so Crashpad /
+// DumpWithoutCrashing() can never block native fallback recovery.
+struct WinRemoteFallbackReportSnapshot {
+  WinRemoteFallbackReason reason = WinRemoteFallbackReason::kNone;
+  uint32_t surface_count = 0;
+  uint32_t consecutive_failures = 0;
+  uint32_t gpu_restarts = 0;
+
+  constexpr bool operator==(const WinRemoteFallbackReportSnapshot&) const =
+      default;
+};
+
+// Evaluates reporting gates, acquires the process-wide one-shot slot, and
+// forwards a by-value snapshot to an asynchronous poster (`post_report`).
+// Returns true iff a report task was queued.
+template <class PostReportFn>
+inline bool DispatchWinRemoteFallbackReport(
+    const WinRemoteFallbackReportSnapshot& snapshot,
+    bool gpu_disabled_by_switch,
+    std::atomic<bool>& reported,
+    PostReportFn&& post_report) {
+  if (!ShouldReportWinRemoteFallbackDump(snapshot.reason,
+                                         gpu_disabled_by_switch)) {
+    return false;
+  }
+  if (!TryAcquireWinRemoteFallbackReportSlot(reported)) {
+    return false;
+  }
+  std::forward<PostReportFn>(post_report)(snapshot);
+  return true;
 }
 
 struct WinAdapterLuid {
@@ -267,6 +331,7 @@ class WinRemoteWinPolicy {
   bool OnPresentSuccess(int64_t now_ms) {
     if (fallen_back_ || !active_)
       return false;
+    pre_reset_consecutive_failures_ = 0;
     if (consecutive_presents_ < UINT32_MAX)
       ++consecutive_presents_;
     if (config_.stable_presents_to_reset > 0 &&
@@ -297,11 +362,36 @@ class WinRemoteWinPolicy {
     return {WinRemoteAction::kDisableRemote, epoch_, fallback_reason_};
   }
 
+  void RecordTripReason(WinRemoteFallbackReason reason) {
+    if (trip_reason_ == WinRemoteFallbackReason::kNone &&
+        reason != WinRemoteFallbackReason::kNone) {
+      trip_reason_ = reason;
+    }
+  }
+
+  void NotePreResetConsecutiveFailures(uint32_t max_failures) {
+    if (max_failures > pre_reset_consecutive_failures_) {
+      pre_reset_consecutive_failures_ = max_failures;
+    }
+  }
+
+  void ClearPreResetConsecutiveFailures() {
+    pre_reset_consecutive_failures_ = 0;
+  }
+
+  uint32_t pre_reset_consecutive_failures() const {
+    return pre_reset_consecutive_failures_;
+  }
+
   uint64_t epoch() const { return epoch_; }
   WinAdapterLuid bound_luid() const { return bound_luid_; }
   bool is_active() const { return active_; }
   bool is_fallen_back() const { return fallen_back_; }
   WinRemoteFallbackReason fallback_reason() const { return fallback_reason_; }
+  WinRemoteFallbackReason trip_reason() const {
+    return trip_reason_ != WinRemoteFallbackReason::kNone ? trip_reason_
+                                                          : fallback_reason_;
+  }
   uint32_t recent_loss_count() const {
     return static_cast<uint32_t>(loss_timestamps_ms_.size());
   }
@@ -364,11 +454,13 @@ class WinRemoteWinPolicy {
   bool active_ = false;
   bool fallen_back_ = false;
   WinRemoteFallbackReason fallback_reason_ = WinRemoteFallbackReason::kNone;
+  WinRemoteFallbackReason trip_reason_ = WinRemoteFallbackReason::kNone;
   bool has_max_loss_ts_ = false;
   int64_t max_loss_ts_ms_ = 0;
   std::deque<int64_t> loss_timestamps_ms_;
   uint32_t consecutive_presents_ = 0;
   uint32_t total_recoveries_ = 0;
+  uint32_t pre_reset_consecutive_failures_ = 0;
 };
 
 }  // namespace zan
