@@ -1,0 +1,520 @@
+///| Unit tests for PDR-014 + PDR-016 Stage 2 pure core (`sync/pion/core/src/profiles.pion`).
+///| Covers strict `index.json` v1 codec & zero-redundancy tombstones & MAX_SAFE_INTEGER bounds,
+///| associative/commutative multi-device merge with fixed primary identity (no root swap on delete),
+///| cloud bucket relative paths & Windows/traversal safety, first-time linking without same-name
+///| secondary auto-merge (including tombstoned UnlinkKeepLocal and missing bound primary dir),
+///| 3-step cross-bucket Space move (full LWW upper bound, order preservation, target profile check)
+///| & authoritative ownership resolution (target content version check + stale round-trip guard),
+///| remote Profile deletion (unlink-only + explicit RejoinSync), and legacy migration classification.
+
+import "json"
+
+fn pf_ok[T](res : Result[T, String], label : String) -> T {
+  match res {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, label + ": " + e)
+      panic(label + ": " + e)
+    }
+  }
+}
+
+fn find_pf_entry(entries : Array[LwwEntry], id : String) -> Option[LwwEntry] {
+  for e in entries {
+    if e.id == id { return Some(e) }
+  }
+  None
+}
+
+fn find_resolved_space(items : Array[ResolvedSpaceOwnership], sid : String) -> Option[ResolvedSpaceOwnership] {
+  for it in items {
+    if it.space_id == sid { return Some(it) }
+  }
+  None
+}
+
+fn find_linked(items : Array[LinkedLocalProfile], dir : String) -> Option[LinkedLocalProfile] {
+  for it in items {
+    if it.local_dir == dir { return Some(it) }
+  }
+  None
+}
+
+fn find_migration(items : Array[LegacyProfileMigrationItem], dir : String) -> Option[LegacyProfileMigrationItem] {
+  for it in items {
+    if it.local_dir == dir { return Some(it) }
+  }
+  None
+}
+
+fn assert_minimal_tombstone(e : LwwEntry, label : String) -> Unit {
+  assert(e.deleted_at_ms.is_some(), label + ": must be tombstone")
+  assert(e.raw_fields.length() == 3, label + ": tombstone must have exactly 3 fields")
+  assert(j_get_str(e.raw_fields, "id") == Some(e.id), label + ": id matches")
+  assert(j_get_i64(e.raw_fields, "updated_at_ms") == Some(e.updated_at_ms), label + ": updated_at_ms matches")
+  assert(j_get_i64(e.raw_fields, "deleted_at_ms") == e.deleted_at_ms, label + ": deleted_at_ms matches")
+  assert(j_get(e.raw_fields, "name").is_none(), label + ": must not leak name")
+  assert(j_get(e.raw_fields, "profile_id").is_none(), label + ": must not leak profile_id")
+  assert(j_get(e.raw_fields, "order").is_none(), label + ": must not leak order")
+}
+
+test "profiles_index_codec_strict_v1_passthrough_and_zero_redundancy_tombstones" {
+  let raw = "{\"schema_version\":1,\"updated_at_ms\":5000,\"primary_profile_id\":\"p-main\",\"future_top\":{\"k\":1}," +
+  "\"profiles\":[" +
+  "{\"id\":\"p-main\",\"name\":\"Personal\",\"order\":0,\"updated_at_ms\":4000,\"future_prof\":\"keep\"}," +
+  "{\"id\":\"p-work\",\"name\":\"Work\",\"order\":null,\"updated_at_ms\":4500}," +
+  "{\"id\":\"p-no-order\",\"name\":\"Lab\",\"updated_at_ms\":4600}," +
+  "{\"id\":\"p-gone\",\"name\":\"Secret Profile Name\",\"order\":9,\"leak\":\"x\",\"updated_at_ms\":5000,\"deleted_at_ms\":5000}" +
+  "],\"space_owners\":[" +
+  "{\"id\":\"space-1\",\"profile_id\":\"p-main\",\"order\":0,\"updated_at_ms\":4100,\"future_so\":true}," +
+  "{\"id\":\"" + SYNC_IMPLICIT_DEFAULT_SPACE_ID + "\",\"profile_id\":\"p-main\",\"updated_at_ms\":4200}," +
+  "{\"id\":\"" + SYNC_ESCAPED_SPACE_ID_PREFIX + SYNC_IMPLICIT_DEFAULT_SPACE_ID + "\",\"profile_id\":\"p-work\",\"updated_at_ms\":4700}," +
+  "{\"id\":\"space-gone\",\"profile_id\":\"p-work\",\"order\":3,\"leak\":\"y\",\"updated_at_ms\":4900,\"deleted_at_ms\":4900}" +
+  "]}"
+
+  let doc = pf_ok(parse_profile_index_doc(raw), "parse valid index.json")
+  assert(doc.schema_version == 1, "schema_version")
+  assert(doc.updated_at_ms == 5000L, "updated_at_ms")
+  assert(doc.primary_profile_id == "p-main", "primary_profile_id")
+  assert(doc.profiles.length() == 4, "4 profiles")
+  assert(doc.space_owners.length() == 4, "4 space_owners including wire sentinel encodings")
+  assert(doc.extra.length() == 1 && doc.extra[0].key == "future_top", "top extra preserved")
+
+  // Re-encoding strips dirty tombstone fields while preserving live unknown fields and top extra.
+  let wire = stringify_profile_index_doc(doc)
+  assert(!wire.contains("Secret Profile Name"), "deleted profile name must not leak")
+  assert(!wire.contains("\"leak\""), "tombstone unknown field must not leak")
+
+  let rt = pf_ok(parse_profile_index_doc(wire), "roundtrip index.json")
+  assert(rt.extra.length() == 1 && rt.extra[0].key == "future_top", "top extra survives roundtrip")
+  let pm = match find_pf_entry(rt.profiles, "p-main") { Some(e) => e; None => panic("missing p-main") }
+  assert(j_get_str(pm.raw_fields, "future_prof") == Some("keep"), "profile extra survives roundtrip")
+  assert(j_get_i64(pm.raw_fields, "order") == Some(0L), "order preserved")
+  let pg = match find_pf_entry(rt.profiles, "p-gone") { Some(e) => e; None => panic("missing p-gone") }
+  assert_minimal_tombstone(pg, "profile tombstone")
+
+  let s1 = match find_pf_entry(rt.space_owners, "space-1") { Some(e) => e; None => panic("missing space-1") }
+  assert(j_get_str(s1.raw_fields, "profile_id") == Some("p-main"), "space_owner profile_id")
+  assert(j_get_bool(s1.raw_fields, "future_so") == Some(true), "space_owner extra survives roundtrip")
+  let sg = match find_pf_entry(rt.space_owners, "space-gone") { Some(e) => e; None => panic("missing space-gone") }
+  assert_minimal_tombstone(sg, "space_owner tombstone")
+
+  // Strict v1 rejection cases: malformed schema, unsafe profile_id/space_id, case collision, MAX_SAFE_INTEGER overflow.
+  let over_max = "9007199254740992"
+  let bad_cases = [
+    "{}",
+    "{\"schema_version\":2,\"updated_at_ms\":0,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":-1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":" + over_max + ",\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":0,\"profiles\":[],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":0,\"primary_profile_id\":\"../evil\",\"profiles\":[],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":0,\"primary_profile_id\":\"a/b\",\"profiles\":[],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":0,\"primary_profile_id\":\"a\\\\b\",\"profiles\":[],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":0,\"primary_profile_id\":\"   \",\"profiles\":[],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":0,\"primary_profile_id\":\"p\\u0001a\",\"profiles\":[],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":0,\"primary_profile_id\":\"p-main\",\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":0,\"primary_profile_id\":\"p-main\",\"profiles\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[{\"id\":\"../bad\",\"name\":\"X\",\"updated_at_ms\":1}],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[{\"id\":\"p-main\",\"updated_at_ms\":1}],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[{\"id\":\"p-main\",\"name\":\"X\",\"updated_at_ms\":-5}],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[{\"id\":\"p-main\",\"name\":\"X\",\"updated_at_ms\":" + over_max + "}],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[{\"id\":\"p-main\",\"updated_at_ms\":1,\"deleted_at_ms\":0}],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[{\"id\":\"p-main\",\"updated_at_ms\":1,\"deleted_at_ms\":" + over_max + "}],\"space_owners\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[{\"id\":\"s1\",\"profile_id\":\"../bad\",\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[{\"id\":\"s1\",\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[{\"id\":\"s1\",\"profile_id\":\"p-main\",\"updated_at_ms\":" + over_max + "}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[{\"id\":\"s1\",\"updated_at_ms\":1,\"deleted_at_ms\":" + over_max + "}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[{\"id\":\"../escape\",\"profile_id\":\"p-main\",\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[{\"id\":\"a/b\",\"profile_id\":\"p-main\",\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[{\"id\":\"a\\\\b\",\"profile_id\":\"p-main\",\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[{\"id\":\"CON\",\"profile_id\":\"p-main\",\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[{\"id\":\"s\\u0007bad\",\"profile_id\":\"p-main\",\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"primary_profile_id\":\"p-main\",\"profiles\":[],\"space_owners\":[{\"id\":\"Space-1\",\"profile_id\":\"p-main\",\"updated_at_ms\":1},{\"id\":\"space-1\",\"profile_id\":\"p-main\",\"updated_at_ms\":2}]}",
+  ]
+  for bad in bad_cases {
+    assert(parse_profile_index_doc(bad).is_err(), "must reject invalid index.json: " + bad)
+  }
+}
+
+test "profiles_merge_associative_fixed_primary_and_no_root_swap_across_rounds" {
+  // 1. Strict 3-way associativity & commutativity:
+  // A has primary `p` live at t=1; B has primary `p` tombstoned at t=3; C has primary `q` live at t=2.
+  let doc_a = ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 1L, primary_profile_id: "p",
+    profiles: [pf_ok(make_profile_live_entry("p", "Primary", Some(0L), 1L), "p@1")],
+    space_owners: [pf_ok(make_space_owner_live_entry("space-1", "p", 1L), "s1@1")],
+    extra: [],
+  }
+  let doc_b = ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 3L, primary_profile_id: "p",
+    profiles: [pf_ok(make_profile_tombstone_entry("p", 3L, 3L), "p@3 tomb")],
+    space_owners: [],
+    extra: [],
+  }
+  let doc_c = ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 2L, primary_profile_id: "q",
+    profiles: [pf_ok(make_profile_live_entry("q", "Other", Some(1L), 2L), "q@2")],
+    space_owners: [pf_ok(make_space_owner_live_entry("space-2", "q", 2L), "s2@2")],
+    extra: [],
+  }
+
+  let ab = pf_ok(merge_profile_index_docs([("dev-a", doc_a), ("dev-b", doc_b)]), "A+B")
+  let ab_c = pf_ok(merge_profile_index_docs([("dev-ab", ab), ("dev-c", doc_c)]), "(A+B)+C")
+  let bc = pf_ok(merge_profile_index_docs([("dev-b", doc_b), ("dev-c", doc_c)]), "B+C")
+  let a_bc = pf_ok(merge_profile_index_docs([("dev-a", doc_a), ("dev-bc", bc)]), "A+(B+C)")
+  let abc = pf_ok(merge_profile_index_docs([("dev-a", doc_a), ("dev-b", doc_b), ("dev-c", doc_c)]), "merge(A,B,C)")
+  let cba = pf_ok(merge_profile_index_docs([("dev-c", doc_c), ("dev-b", doc_b), ("dev-a", doc_a)]), "merge(C,B,A)")
+
+  assert(ab_c.primary_profile_id == "p", "(A+B)+C keeps p")
+  assert(a_bc.primary_profile_id == "p", "A+(B+C) keeps p")
+  assert(abc.primary_profile_id == "p", "merge(A,B,C) keeps p")
+  assert(stringify_profile_index_doc(ab_c) == stringify_profile_index_doc(a_bc), "(A+B)+C == A+(B+C)")
+  assert(stringify_profile_index_doc(ab_c) == stringify_profile_index_doc(abc), "(A+B)+C == merge(A,B,C)")
+  assert(stringify_profile_index_doc(abc) == stringify_profile_index_doc(cba), "merge(A,B,C) == merge(C,B,A)")
+
+  // 2. Two-round continuous merge: A@100 and B@200 elect primary `p-a` (immutable lex min);
+  // next round `p-a` is renamed or deleted at t=300, offline B@200 returns -> NEVER swaps root to `p-b`!
+  let r1_a = ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 100L, primary_profile_id: "p-a",
+    profiles: [pf_ok(make_profile_live_entry("p-a", "Personal", Some(0L), 100L), "pa@100")],
+    space_owners: [], extra: [],
+  }
+  let r1_b = ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 200L, primary_profile_id: "p-b",
+    profiles: [pf_ok(make_profile_live_entry("p-b", "Work", Some(1L), 200L), "pb@200")],
+    space_owners: [], extra: [],
+  }
+  let r1_merged = pf_ok(merge_profile_index_docs([("dev-a", r1_a), ("dev-b", r1_b)]), "round 1")
+  assert(r1_merged.primary_profile_id == "p-a", "round 1 elects p-a")
+
+  // Round 2a: p-a renamed at t=300, offline dev-b@200 returns.
+  let r2_renamed = ProfileIndexDoc::{
+    ..r1_merged,
+    updated_at_ms: 300L,
+    profiles: [
+      pf_ok(make_profile_live_entry("p-a", "Personal Renamed", Some(0L), 300L), "pa@300"),
+      pf_ok(make_profile_live_entry("p-b", "Work", Some(1L), 200L), "pb@200"),
+    ],
+  }
+  let r2_after_rename = pf_ok(
+    merge_profile_index_docs([("dev-a", r2_renamed), ("dev-b", r1_b)], persisted_primary_profile_id=Some(r1_merged.primary_profile_id)),
+    "round 2 rename",
+  )
+  assert(r2_after_rename.primary_profile_id == "p-a", "renaming p-a to t=300 never swaps root to p-b@200")
+
+  // Round 2b: p-a deleted at t=300, offline dev-b@200 returns -> STILL keeps p-a even without persisted hint!
+  let r2_deleted = ProfileIndexDoc::{
+    ..r1_merged,
+    updated_at_ms: 300L,
+    profiles: [
+      pf_ok(make_profile_tombstone_entry("p-a", 300L, 300L), "pa@300 tomb"),
+      pf_ok(make_profile_live_entry("p-b", "Work", Some(1L), 200L), "pb@200"),
+    ],
+  }
+  let r2_after_delete = pf_ok(merge_profile_index_docs([("dev-a", r2_deleted), ("dev-b", r1_b)]), "round 2 delete")
+  assert(r2_after_delete.primary_profile_id == "p-a", "deleting p-a at t=300 never swaps root to p-b@200")
+  assert_minimal_tombstone(r2_after_delete.profiles[0], "merged primary tombstone")
+
+  // 3. Persisted primary always wins even against a lexicographically smaller newcomer.
+  let persisted = pf_ok(
+    merge_profile_index_docs([("dev-a", r1_a), ("dev-b", r1_b)], persisted_primary_profile_id=Some("p-b")),
+    "persisted p-b",
+  )
+  assert(persisted.primary_profile_id == "p-b", "persisted primary never drifts")
+
+  // 4. Cross-document case-colliding space_id (`Space-1` vs `space-1`) MUST be rejected in both
+  // orders so merge never produces an index.json that fails its own parser; same spelling roundtrips.
+  let cc_a = ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 100L, primary_profile_id: "p-main",
+    profiles: [pf_ok(make_profile_live_entry("p-main", "Main", None, 100L), "pm")],
+    space_owners: [pf_ok(make_space_owner_live_entry("Space-1", "p-main", 100L), "Space-1")],
+    extra: [],
+  }
+  let cc_b = ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 200L, primary_profile_id: "p-main",
+    profiles: [pf_ok(make_profile_live_entry("p-main", "Main", None, 100L), "pm")],
+    space_owners: [pf_ok(make_space_owner_live_entry("space-1", "p-main", 200L), "space-1")],
+    extra: [],
+  }
+  assert(merge_profile_index_docs([("dev-a", cc_a), ("dev-b", cc_b)]).is_err(), "cross-doc A+B case collision rejected")
+  assert(merge_profile_index_docs([("dev-b", cc_b), ("dev-a", cc_a)]).is_err(), "cross-doc B+A case collision rejected")
+
+  let same_b = ProfileIndexDoc::{
+    ..cc_b,
+    space_owners: [pf_ok(make_space_owner_live_entry("Space-1", "p-main", 200L), "Space-1 newer")],
+  }
+  let same_merged = pf_ok(merge_profile_index_docs([("dev-a", cc_a), ("dev-b", same_b)]), "same spelling merges")
+  let same_rt = pf_ok(parse_profile_index_doc(stringify_profile_index_doc(same_merged)), "merged doc roundtrips cleanly")
+  assert(same_rt.space_owners.length() == 1 && same_rt.space_owners[0].id == "Space-1", "same spelling preserved")
+
+  // Empty entries recompute updated_at_ms to 0; empty source list rejected.
+  let empty_doc = ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 9999L, primary_profile_id: "p-main",
+    profiles: [], space_owners: [], extra: [],
+  }
+  assert(pf_ok(merge_profile_index_docs([("d1", empty_doc)]), "merge empty").updated_at_ms == 0L, "empty -> 0")
+  assert(merge_profile_index_docs([]).is_err(), "empty source list rejected")
+}
+
+test "profiles_bucket_rel_prefix_and_file_path_safety" {
+  assert(pf_ok(profile_bucket_rel_prefix("p-main", "p-main"), "primary") == "", "primary uses legacy root")
+  assert(
+    pf_ok(profile_bucket_rel_prefix("p-work_1", "p-main"), "secondary") == "profiles/p-work_1/",
+    "secondary uses profiles/<id>/",
+  )
+  assert(pf_ok(bucket_file_rel_path("", "spaces.json"), "root spaces") == "spaces.json", "root file")
+  assert(
+    pf_ok(bucket_file_rel_path("profiles/p-work_1/", "open_tabs.json"), "sec open_tabs") == "profiles/p-work_1/open_tabs.json",
+    "secondary file",
+  )
+  assert(
+    pf_ok(bucket_file_rel_path("profiles/p-work_1/", "history/2026-12-30T01.jsonl"), "sec history") == "profiles/p-work_1/history/2026-12-30T01.jsonl",
+    "secondary nested history file",
+  )
+
+  for bad_id in ["", ".", "..", "../etc", "a/b", "a\\b", "Work", "con", "nul.txt", ".hidden", "trail.", "p\u{0000}x"] {
+    assert(!is_safe_profile_id(bad_id), "unsafe profile_id: " + bad_id)
+    assert(profile_bucket_rel_prefix(bad_id, "p-main").is_err(), "reject bad profile_id: " + bad_id)
+    assert(profile_bucket_rel_prefix("p-main", bad_id).is_err(), "reject bad primary_id: " + bad_id)
+  }
+
+  for bad_prefix in ["/", "profiles/", "profiles/../evil/", "other/p-work/", "profiles/p-work"] {
+    assert(bucket_file_rel_path(bad_prefix, "spaces.json").is_err(), "reject bad prefix: " + bad_prefix)
+  }
+  for bad_file in [
+    "", "/", "/etc/passwd", "../secret", "history/../secret", "a//b", "a\\b", "con", "aux.json",
+    "spaces.json/", "a:b", " spaces.json", "spaces.json ", "spaces.json.", "history/a?b.json",
+    "history/a*b.json", "history/a\"b.json", "history/a<b.json", "history/a>b.json", "history/a|b.json",
+  ] {
+    assert(bucket_file_rel_path("", bad_file).is_err(), "reject bad file: " + bad_file)
+    assert(bucket_file_rel_path("profiles/p-work/", bad_file).is_err(), "reject bad sec file: " + bad_file)
+  }
+}
+
+test "profiles_first_time_linking_no_same_name_merge_unlink_tombstones_and_missing_primary" {
+  let cloud = ProfileIndexDoc::{
+    schema_version: 1,
+    updated_at_ms: 1000L,
+    primary_profile_id: "p-main",
+    profiles: [
+      pf_ok(make_profile_live_entry("p-main", "Personal", Some(0L), 100L), "p-main"),
+      pf_ok(make_profile_live_entry("p-work-a", "Work", Some(1L), 200L), "p-work-a"),
+      pf_ok(make_profile_live_entry("p-study-a", "Study", Some(2L), 300L), "p-study-a"),
+      pf_ok(make_profile_tombstone_entry("p-deleted-sec", 400L, 400L), "p-deleted-sec"),
+    ],
+    space_owners: [
+      pf_ok(make_space_owner_live_entry("space-home", "p-main", 100L), "so home"),
+      pf_ok(make_space_owner_live_entry("space-work-a", "p-work-a", 200L), "so work-a"),
+      pf_ok(make_space_owner_live_entry("space-study-a", "p-study-a", 300L), "so study-a"),
+    ],
+    extra: [],
+  }
+  let locals = [
+    LocalProfileDescriptor::{ local_dir: "Default", name: "Personal", synced_profile_id: None, is_default_dir: true },
+    LocalProfileDescriptor::{ local_dir: "Profile 1", name: "Work", synced_profile_id: None, is_default_dir: false },
+    LocalProfileDescriptor::{ local_dir: "Profile 2", name: "Study Local", synced_profile_id: Some("p-study-a"), is_default_dir: false },
+    LocalProfileDescriptor::{ local_dir: "Profile 3", name: "Old Synced", synced_profile_id: Some("p-deleted-sec"), is_default_dir: false },
+  ]
+
+  let plan = link_local_profiles(locals, cloud, None)
+  assert(plan.primary_local_dir == Some("Default") && plan.missing_bound_primary_dir.is_none(), "primary binds Default")
+  let l_def = match find_linked(plan.linked, "Default") { Some(v) => v; None => panic("missing Default") }
+  assert(l_def.kind == ProfileLinkKind::PrimaryBound && l_def.cloud_profile_id == Some("p-main"), "Default -> p-main")
+
+  // PDR-016: same-name "Work" MUST NOT auto-merge with cloud `p-work-a`!
+  let l_work = match find_linked(plan.linked, "Profile 1") { Some(v) => v; None => panic("missing Profile 1") }
+  assert(l_work.kind == ProfileLinkKind::LocalOnlyNewBucket && l_work.cloud_profile_id.is_none(), "same-name stays separate")
+
+  // Stable profile_id links even if renamed locally.
+  let l_study = match find_linked(plan.linked, "Profile 2") { Some(v) => v; None => panic("missing Profile 2") }
+  assert(l_study.kind == ProfileLinkKind::SecondaryMatchedById && l_study.cloud_profile_id == Some("p-study-a"), "matched by id")
+
+  // Tombstoned secondary yields explicit UnlinkKeepLocal (NEVER LocalOnlyNewBucket)!
+  let l_del = match find_linked(plan.linked, "Profile 3") { Some(v) => v; None => panic("missing Profile 3") }
+  assert(l_del.kind == ProfileLinkKind::UnlinkKeepLocal && l_del.cloud_profile_id == Some("p-deleted-sec"), "tombstoned sec -> UnlinkKeepLocal")
+
+  assert(plan.pending_create_profile_ids == ["p-work-a"], "only missing secondary queued for shell creation")
+  assert(plan.held_space_ids == ["space-work-a"], "holds space-work-a until shell exists")
+
+  // Persisted primary missing locally: holds primary space, NEVER creates a second primary dir!
+  let plan_missing_prim = link_local_profiles(locals, cloud, Some("Profile 9"))
+  assert(plan_missing_prim.primary_local_dir == Some("Profile 9"), "persisted primary never drifts")
+  assert(plan_missing_prim.missing_bound_primary_dir == Some("Profile 9"), "explicitly reports missing bound primary dir")
+  assert(plan_missing_prim.pending_create_profile_ids == ["p-work-a"], "MUST NOT spawn a second primary shell for p-main")
+  assert(plan_missing_prim.held_space_ids == ["space-home", "space-work-a"], "primary space stays held")
+
+  // Tombstoned primary with persisted binding yields UnlinkKeepLocal (NEVER PrimaryBound or LocalOnlyNewBucket).
+  let cloud_prim_del = ProfileIndexDoc::{
+    ..cloud,
+    profiles: [
+      pf_ok(make_profile_tombstone_entry("p-main", 500L, 500L), "p-main tomb"),
+      pf_ok(make_profile_live_entry("p-work-a", "Work", Some(1L), 200L), "p-work-a"),
+    ],
+  }
+  let plan_prim_del = link_local_profiles(locals, cloud_prim_del, Some("Default"))
+  let l_def_del = match find_linked(plan_prim_del.linked, "Default") { Some(v) => v; None => panic("missing Default") }
+  assert(l_def_del.kind == ProfileLinkKind::UnlinkKeepLocal && l_def_del.cloud_profile_id == Some("p-main"), "tombstoned primary -> UnlinkKeepLocal")
+  assert(plan_prim_del.held_space_ids == ["space-home", "space-study-a", "space-work-a"], "unlinked primary space held")
+}
+
+test "profiles_cross_bucket_space_move_and_authoritative_ownership_version_checks" {
+  let catalog = [
+    pf_ok(make_profile_live_entry("p-main", "Personal", Some(0L), 100L), "p-main"),
+    pf_ok(make_profile_live_entry("p-work", "Work", Some(1L), 100L), "p-work"),
+    pf_ok(make_profile_tombstone_entry("p-dead", 200L, 200L), "p-dead"),
+  ]
+
+  // 1. Write-side 3-step plan incorporates max(now, prev_owner_ts, src_space_lww_ts, dst_space_lww_ts) + 1 and preserves `order`.
+  let plan = pf_ok(
+    plan_cross_bucket_space_move(
+      "space-move", "p-main", "p-work", catalog, 100L, 500L,
+      src_space_lww_ts=650L, dst_space_lww_ts=720L, order=Some(4L),
+    ),
+    "move plan",
+  )
+  assert(plan.owner_updated_at_ms == 721L, "strictly dominates max(now, prev_owner, src_lww, dst_lww)")
+  assert(j_get_str(plan.owner_entry.raw_fields, "profile_id") == Some("p-work"), "owner entry targets p-work")
+  assert(j_get_i64(plan.owner_entry.raw_fields, "order") == Some(4L), "order preserved")
+  assert(plan.steps.length() == 3, "strictly 3 steps")
+  assert(plan.steps[0].kind == CrossBucketMoveStepKind::WriteTargetBucketContent && plan.steps[0].profile_id == "p-work" && plan.steps[0].timestamp_ms == 721L, "step 1 target")
+  assert(plan.steps[1].kind == CrossBucketMoveStepKind::UpdateSpaceOwnerIndex && plan.steps[1].profile_id == "p-work" && plan.steps[1].timestamp_ms == 721L, "step 2 index")
+  assert(plan.steps[2].kind == CrossBucketMoveStepKind::WriteSourceBucketTombstone && plan.steps[2].profile_id == "p-main" && plan.steps[2].timestamp_ms == 721L, "step 3 source tomb")
+
+  // Rejects deleted/missing target profiles, same profile, negative/overflowing timestamps.
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-dead", catalog, 100L, 0L).is_err(), "deleted target rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-missing", catalog, 100L, 0L).is_err(), "missing target rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-main", catalog, 100L, 0L).is_err(), "same profile rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, -1L, 0L).is_err(), "negative now rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, 100L, 0L, src_space_lww_ts=k_max_safe_ms).is_err(), "src overflow rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, 100L, 0L, dst_space_lww_ts=k_max_safe_ms).is_err(), "dst overflow rejected")
+
+  // 2. Read-side authoritative resolution:
+  // - space-active: target p-work has fresh content (ts=600 >= owner 600), stale legacy writeback in p-main -> OwnedActive.
+  // - space-half: target p-work missing content, only in p-main -> HoldPendingTarget.
+  // - space-roundtrip-stale: space moved p-work -> p-main -> p-work (owner ts=900), but p-work still only has stale old copy ts=500 -> MUST HoldPendingTarget!
+  // - space-dead-target: owner points to deleted p-dead -> TargetProfileUnavailable (never activates or falls back to p-main).
+  // - space-deleted: tombstoned in space_owners -> Tombstoned.
+  let space_owners = [
+    pf_ok(make_space_owner_live_entry("space-active", "p-work", 600L), "so active"),
+    pf_ok(make_space_owner_live_entry("space-half", "p-work", 700L), "so half"),
+    pf_ok(make_space_owner_live_entry("space-roundtrip-stale", "p-work", 900L), "so roundtrip"),
+    pf_ok(make_space_owner_live_entry("space-dead-target", "p-dead", 850L), "so dead"),
+    pf_ok(make_space_owner_tombstone_entry("space-deleted", 800L, 800L), "so del"),
+  ]
+  let make_sp = fn(id : String, ts : Int64) {
+    let f : Array[json::JsonField] = []
+    jf_s(f, "id", id); jf_s(f, "name", id); jf_i(f, "updated_at_ms", ts)
+    LwwEntry::{ id, updated_at_ms: ts, deleted_at_ms: None, raw_fields: f }
+  }
+  let buckets : Map[String, Array[LwwEntry]] = Map::new()
+  buckets.set("p-main", [
+    make_sp("space-active", 650L),
+    make_sp("space-half", 750L),
+    make_sp("space-roundtrip-stale", 850L),
+    make_sp("space-dead-target", 900L),
+    make_sp("space-deleted", 850L),
+  ])
+  buckets.set("p-work", [
+    make_sp("space-active", 600L),
+    make_sp("space-roundtrip-stale", 500L),
+  ])
+  buckets.set("p-dead", [make_sp("space-dead-target", 950L)])
+
+  let resolved = resolve_space_ownership(catalog, space_owners, buckets)
+  let r_act = match find_resolved_space(resolved, "space-active") { Some(r) => r; None => panic("missing active") }
+  assert(r_act.status == SpaceOwnershipStatus::OwnedActive && r_act.owner_profile_id == Some("p-work"), "active")
+  assert(r_act.stale_source_profile_ids == ["p-main"], "p-main stale")
+
+  let r_half = match find_resolved_space(resolved, "space-half") { Some(r) => r; None => panic("missing half") }
+  assert(r_half.status == SpaceOwnershipStatus::HoldPendingTarget && r_half.owner_profile_id == Some("p-work"), "half held")
+
+  let r_rt = match find_resolved_space(resolved, "space-roundtrip-stale") { Some(r) => r; None => panic("missing rt") }
+  assert(r_rt.status == SpaceOwnershipStatus::HoldPendingTarget && r_rt.owner_profile_id == Some("p-work"), "stale roundtrip copy MUST hold until ts >= owner.updated_at_ms")
+
+  let r_dead = match find_resolved_space(resolved, "space-dead-target") { Some(r) => r; None => panic("missing dead") }
+  assert(r_dead.status == SpaceOwnershipStatus::TargetProfileUnavailable && r_dead.owner_profile_id == Some("p-dead"), "deleted target profile never activates or falls back")
+
+  let r_del = match find_resolved_space(resolved, "space-deleted") { Some(r) => r; None => panic("missing del") }
+  assert(r_del.status == SpaceOwnershipStatus::Tombstoned && r_del.owner_profile_id.is_none(), "tombstoned")
+}
+
+test "profiles_remote_deletion_unlinks_only_and_explicit_rejoin_sync" {
+  let merged = ProfileIndexDoc::{
+    schema_version: 1,
+    updated_at_ms: 900L,
+    primary_profile_id: "p-main",
+    profiles: [
+      pf_ok(make_profile_live_entry("p-main", "Personal", Some(0L), 100L), "p-main"),
+      pf_ok(make_profile_tombstone_entry("p-work", 900L, 900L), "p-work deleted"),
+    ],
+    space_owners: [],
+    extra: [],
+  }
+
+  let d_del = classify_remote_profile_deletion("p-work", merged)
+  assert(d_del.action == RemoteProfileDeletionAction::UnlinkKeepLocal, "tombstone -> UnlinkKeepLocal")
+  assert(d_del.deleted_at_ms == Some(900L), "carries deleted_at_ms")
+  assert(!d_del.delete_local_chrome_profile && !d_del.allow_auto_resurrect, "never delete local or auto-resurrect")
+
+  let d_live = classify_remote_profile_deletion("p-main", merged)
+  assert(d_live.action == RemoteProfileDeletionAction::KeepSynced && !d_live.delete_local_chrome_profile, "live -> KeepSynced")
+
+  let d_miss = classify_remote_profile_deletion("p-unknown", merged)
+  assert(d_miss.action == RemoteProfileDeletionAction::NotInCloudCatalog && !d_miss.allow_auto_resurrect, "absent -> NotInCloudCatalog")
+
+  let rejoin = pf_ok(plan_profile_rejoin_sync("p-work-v2", "Work", Some(1L), 500L, 900L), "rejoin")
+  assert(rejoin.new_profile_id == "p-work-v2" && rejoin.entry.updated_at_ms == 901L && rejoin.entry.deleted_at_ms.is_none(), "monotonic rejoin")
+  assert(plan_profile_rejoin_sync("../bad", "Work", None, 1000L, 900L).is_err(), "unsafe rejoin id rejected")
+  assert(plan_profile_rejoin_sync("p-work-v2", "Work", None, 1000L, k_max_safe_ms).is_err(), "overflow rejected")
+}
+
+test "profiles_legacy_migration_no_guess_split_foreign_precedence_and_dup_dir_guard" {
+  let locals = [
+    LegacyLocalProfileInput::{
+      local_dir: "Default", is_default_dir: true, previous_sync_email: Some("alice@example.com"),
+      legacy_device_id: Some("dev-1"), has_mixed_legacy_root: true,
+    },
+    LegacyLocalProfileInput::{
+      local_dir: "Profile 1", is_default_dir: false, previous_sync_email: None,
+      legacy_device_id: None, has_mixed_legacy_root: false,
+    },
+    LegacyLocalProfileInput::{
+      local_dir: "Profile 2", is_default_dir: false, previous_sync_email: Some("  ALICE@EXAMPLE.COM "),
+      legacy_device_id: Some("dev-2"), has_mixed_legacy_root: false,
+    },
+    LegacyLocalProfileInput::{
+      local_dir: "Profile 3", is_default_dir: false, previous_sync_email: Some("bob@example.com"),
+      legacy_device_id: Some("dev-3"), has_mixed_legacy_root: false,
+    },
+  ]
+
+  let plan = pf_ok(plan_legacy_profile_migration(locals, Some("alice@example.com")), "plan")
+  assert(plan.primary_local_dir == Some("Default") && plan.browser_sync_email == Some("alice@example.com"), "primary Default")
+
+  let m_def = match find_migration(plan.items, "Default") { Some(v) => v; None => panic("missing Default") }
+  assert(m_def.action == LegacyMigrationAction::KeepLegacyRootPrimary && !m_def.split_legacy_root && m_def.upload_bytes_allowed, "primary")
+
+  let m_p1 = match find_migration(plan.items, "Profile 1") { Some(v) => v; None => panic("missing Profile 1") }
+  assert(m_p1.action == LegacyMigrationAction::JoinNewBucket && m_p1.upload_bytes_allowed, "unsynced -> JoinNewBucket")
+
+  let m_p2 = match find_migration(plan.items, "Profile 2") { Some(v) => v; None => panic("missing Profile 2") }
+  assert(m_p2.action == LegacyMigrationAction::CopyVerifyMarkMigrated && !m_p2.split_legacy_root, "same-account -> CopyVerifyMarkMigrated")
+
+  let m_p3 = match find_migration(plan.items, "Profile 3") { Some(v) => v; None => panic("missing Profile 3") }
+  assert(m_p3.action == LegacyMigrationAction::PauseForeignAccount && !m_p3.upload_bytes_allowed && m_p3.requires_account_switch_gate, "foreign -> 0-byte pause")
+
+  // Duplicate local_dir (including case-colliding) MUST be rejected before planning.
+  let dup_locals = [
+    LegacyLocalProfileInput::{ local_dir: "Default", is_default_dir: true, previous_sync_email: Some("alice@example.com"), legacy_device_id: None, has_mixed_legacy_root: false },
+    LegacyLocalProfileInput::{ local_dir: "default", is_default_dir: false, previous_sync_email: Some("bob@example.com"), legacy_device_id: None, has_mixed_legacy_root: false },
+  ]
+  assert(plan_legacy_profile_migration(dup_locals, Some("alice@example.com")).is_err(), "duplicate local_dir rejected")
+
+  // Foreign Default MUST pause (0 bytes uploaded) even when it is the only profile.
+  let foreign_only = [
+    LegacyLocalProfileInput::{ local_dir: "Default", is_default_dir: true, previous_sync_email: Some("bob@example.com"), legacy_device_id: Some("dev-b"), has_mixed_legacy_root: false },
+  ]
+  let plan_foreign = pf_ok(plan_legacy_profile_migration(foreign_only, Some("alice@example.com")), "foreign only")
+  assert(plan_foreign.primary_local_dir.is_none(), "foreign Default cannot become primary for alice")
+  assert(plan_foreign.items[0].action == LegacyMigrationAction::PauseForeignAccount && !plan_foreign.items[0].upload_bytes_allowed, "foreign Default paused at 0 bytes")
+}

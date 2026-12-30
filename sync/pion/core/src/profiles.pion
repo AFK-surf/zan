@@ -1,0 +1,770 @@
+///| PDR-014 + PDR-016 Stage 2 pure core: `index.json` v1 codec, multi-device entry-by-entry
+///| merge with fixed cloud primary identity, cloud bucket relative paths, first-time linking
+///| without same-name auto-merge, sequenced cross-bucket Space move & authoritative ownership
+///| resolution, remote Profile deletion (unlink-only), and legacy migration classifier.
+
+import "json"
+
+pub let PROFILE_INDEX_SCHEMA_VERSION : Int = 1
+pub let PROFILE_INDEX_FILE_NAME : String = "index.json"
+pub let PROFILES_BUCKET_DIR : String = "profiles"
+
+pub struct ProfileIndexDoc {
+  pub schema_version : Int
+  pub updated_at_ms : Int64
+  pub primary_profile_id : String
+  pub profiles : Array[LwwEntry]
+  pub space_owners : Array[LwwEntry]
+  pub extra : Array[json::JsonField]
+}
+
+pub fn is_safe_profile_id(profile_id : String) -> Bool { validate_profile_id(profile_id).is_ok() }
+pub fn profile_catalog_known() -> Array[String] { ["id", "name", "order", "updated_at_ms", "deleted_at_ms"] }
+pub fn space_owner_known() -> Array[String] { ["id", "profile_id", "order", "updated_at_ms", "deleted_at_ms"] }
+
+pub fn empty_profile_index_doc(primary_profile_id : String) -> Result[ProfileIndexDoc, String] {
+  let pid = validate_profile_id(primary_profile_id)?
+  Ok(ProfileIndexDoc::{ schema_version: PROFILE_INDEX_SCHEMA_VERSION, updated_at_ms: 0L, primary_profile_id: pid, profiles: [], space_owners: [], extra: [] })
+}
+
+fn validate_non_neg_ts(ts : Int64, label : String) -> Result[Int64, String] {
+  if ts < 0L { return Err(label + " must be non-negative") }
+  if ts > k_max_safe_ms { return Err(label + " exceeds MAX_SAFE_INTEGER") }
+  Ok(ts)
+}
+
+///| Validates an indexed `space_id`: rejects empty/edge whitespace, control chars,
+///| path traversal (`..`, `/`, `\`), and Windows reserved names while preserving valid
+///| wire encodings such as `SYNC_IMPLICIT_DEFAULT_SPACE_ID` and its escaped prefix.
+pub fn validate_index_space_id(space_id : String) -> Result[String, String] {
+  if space_id.length() == 0 || trim_ws(space_id).length() != space_id.length() {
+    return Err("space_id must be non-empty without leading/trailing whitespace")
+  }
+  if space_id == "." || space_id == ".." || space_id.contains("..") {
+    return Err("space_id must not contain path traversal")
+  }
+  let bytes = space_id.to_bytes()
+  if !is_valid_utf8_bytes(bytes) { return Err("space_id must be valid UTF-8") }
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    if b < 0x20 || b == 0x7F || b == 47 || b == 92 {
+      return Err("space_id contains forbidden character")
+    }
+  }
+  if is_win_reserved_name(ascii_lower(space_id)) {
+    return Err("space_id must not be a reserved device name")
+  }
+  Ok(space_id)
+}
+
+pub fn stamp_profile_index_ts(now_ms : Int64, prev_ts_ms : Int64) -> Result[Int64, String] {
+  if now_ms < 0L || prev_ts_ms < 0L { return Err("index.json timestamp must be non-negative") }
+  if prev_ts_ms >= k_max_safe_ms { return Err("index.json timestamp overflow: prev_ts_ms reached MAX_SAFE_INTEGER") }
+  if now_ms > k_max_safe_ms { return Err("index.json timestamp overflow: now_ms exceeds MAX_SAFE_INTEGER") }
+  let bumped = prev_ts_ms + 1L
+  Ok(if now_ms >= bumped { now_ms } else { bumped })
+}
+
+pub fn make_profile_live_entry(
+  id : String, name : String, order : Option[Int64], updated_at_ms : Int64,
+  extra : Array[json::JsonField] = [],
+) -> Result[LwwEntry, String] {
+  let pid = validate_profile_id(id)?
+  let upd = validate_non_neg_ts(updated_at_ms, "profile updated_at_ms")?
+  let f : Array[json::JsonField] = []
+  jf_s(f, "id", pid); jf_s(f, "name", name)
+  if order is Some(o) { jf_i(f, "order", o) }
+  jf_i(f, "updated_at_ms", upd)
+  j_append_extra(f, j_collect_extra(extra, profile_catalog_known()))
+  Ok(LwwEntry::{ id: pid, updated_at_ms: upd, deleted_at_ms: None, raw_fields: f })
+}
+
+///| Builds a zero-redundancy profile tombstone containing ONLY `{ id, updated_at_ms, deleted_at_ms }`.
+pub fn make_profile_tombstone_entry(id : String, updated_at_ms : Int64, deleted_at_ms : Int64) -> Result[LwwEntry, String] {
+  let pid = validate_profile_id(id)?
+  let upd = validate_non_neg_ts(updated_at_ms, "profile tombstone updated_at_ms")?
+  let del = validate_non_neg_ts(deleted_at_ms, "profile tombstone deleted_at_ms")?
+  if del <= 0L { return Err("profile tombstone deleted_at_ms must be positive") }
+  let f : Array[json::JsonField] = []
+  jf_s(f, "id", pid); jf_i(f, "updated_at_ms", upd); jf_i(f, "deleted_at_ms", del)
+  Ok(LwwEntry::{ id: pid, updated_at_ms: upd, deleted_at_ms: Some(del), raw_fields: f })
+}
+
+fn strip_minimal_tombstone(entry : LwwEntry) -> LwwEntry {
+  match entry.deleted_at_ms {
+    Some(del) => {
+      let d = if del > 0L { del } else if entry.updated_at_ms > 0L { entry.updated_at_ms } else { 1L }
+      let u = if entry.updated_at_ms >= 0L { entry.updated_at_ms } else { d }
+      let f : Array[json::JsonField] = []
+      jf_s(f, "id", entry.id); jf_i(f, "updated_at_ms", u); jf_i(f, "deleted_at_ms", d)
+      LwwEntry::{ id: entry.id, updated_at_ms: u, deleted_at_ms: Some(d), raw_fields: f }
+    }
+    None => entry
+  }
+}
+
+pub fn strip_profile_tombstone(entry : LwwEntry) -> LwwEntry { strip_minimal_tombstone(entry) }
+
+pub fn make_space_owner_live_entry(
+  space_id : String, profile_id : String, updated_at_ms : Int64,
+  order : Option[Int64] = None,
+  extra : Array[json::JsonField] = [],
+) -> Result[LwwEntry, String] {
+  let sid = validate_index_space_id(space_id)?
+  let pid = validate_profile_id(profile_id)?
+  let upd = validate_non_neg_ts(updated_at_ms, "space_owner updated_at_ms")?
+  let f : Array[json::JsonField] = []
+  jf_s(f, "id", sid); jf_s(f, "profile_id", pid)
+  if order is Some(o) { jf_i(f, "order", o) }
+  jf_i(f, "updated_at_ms", upd)
+  j_append_extra(f, j_collect_extra(extra, space_owner_known()))
+  Ok(LwwEntry::{ id: sid, updated_at_ms: upd, deleted_at_ms: None, raw_fields: f })
+}
+
+///| Builds a zero-redundancy space_owner tombstone containing ONLY `{ id, updated_at_ms, deleted_at_ms }`.
+pub fn make_space_owner_tombstone_entry(space_id : String, updated_at_ms : Int64, deleted_at_ms : Int64) -> Result[LwwEntry, String] {
+  let sid = validate_index_space_id(space_id)?
+  let upd = validate_non_neg_ts(updated_at_ms, "space_owner tombstone updated_at_ms")?
+  let del = validate_non_neg_ts(deleted_at_ms, "space_owner tombstone deleted_at_ms")?
+  if del <= 0L { return Err("space_owner tombstone deleted_at_ms must be positive") }
+  let f : Array[json::JsonField] = []
+  jf_s(f, "id", sid); jf_i(f, "updated_at_ms", upd); jf_i(f, "deleted_at_ms", del)
+  Ok(LwwEntry::{ id: sid, updated_at_ms: upd, deleted_at_ms: Some(del), raw_fields: f })
+}
+
+pub fn strip_space_owner_tombstone(entry : LwwEntry) -> LwwEntry { strip_minimal_tombstone(entry) }
+
+fn validate_index_entries_no_case_collision(
+  profiles : Array[LwwEntry],
+  space_owners : Array[LwwEntry],
+) -> Result[Unit, String] {
+  let seen_prof_ci : Map[String, String] = Map::new()
+  for p in profiles {
+    let _ = validate_profile_id(p.id)?
+    let lk = ascii_lower(p.id)
+    match seen_prof_ci.get(lk) {
+      Some(prev) if prev != p.id => return Err("index.json profiles has case-colliding profile_id: " + p.id)
+      _ => seen_prof_ci.set(lk, p.id)
+    }
+  }
+  let seen_space_ci : Map[String, String] = Map::new()
+  for so in space_owners {
+    let _ = validate_index_space_id(so.id)?
+    let lk = ascii_lower(so.id)
+    match seen_space_ci.get(lk) {
+      Some(prev) if prev != so.id => return Err("index.json space_owners has case-colliding space_id: " + so.id)
+      _ => seen_space_ci.set(lk, so.id)
+    }
+  }
+  Ok(())
+}
+
+pub fn parse_profile_index_doc_value(jval : json::JsonValue) -> Result[ProfileIndexDoc, String] {
+  let f = as_obj(jval, "index.json")?
+  let known = ["schema_version", "updated_at_ms", "primary_profile_id", "profiles", "space_owners"]
+  let schema_version_i64 = match opt_i64(f, "schema_version", "index.json")? {
+    Some(v) if v == 1L => v
+    Some(v) => return Err("index.json unsupported schema_version: " + v.to_string())
+    None => return Err("index.json missing required integer 'schema_version'")
+  }
+  let updated_at_ms = match opt_i64(f, "updated_at_ms", "index.json")? {
+    Some(v) => validate_non_neg_ts(v, "index.json updated_at_ms")?
+    None => return Err("index.json missing required integer 'updated_at_ms'")
+  }
+  let primary_profile_id = match opt_str(f, "primary_profile_id", "index.json")? {
+    Some(pid) => validate_profile_id(pid)?
+    None => return Err("index.json missing required string 'primary_profile_id'")
+  }
+  if opt_arr(f, "profiles", "index.json")?.is_none() { return Err("index.json missing required array 'profiles'") }
+  if opt_arr(f, "space_owners", "index.json")?.is_none() { return Err("index.json missing required array 'space_owners'") }
+  let profiles = parse_lww_arr(f, "profiles", "index.json")?
+  let space_owners = parse_lww_arr(f, "space_owners", "index.json")?
+  let _ = validate_index_entries_no_case_collision(profiles, space_owners)?
+  Ok(ProfileIndexDoc::{
+    schema_version: schema_version_i64.to_int(), updated_at_ms, primary_profile_id,
+    profiles, space_owners, extra: j_collect_extra(f, known),
+  })
+}
+
+pub fn parse_profile_index_doc(raw : String) -> Result[ProfileIndexDoc, String] {
+  parse_profile_index_doc_value(json::parse(raw)?)
+}
+
+fn minimal_lww_arr_json(entries : Array[LwwEntry]) -> json::JsonValue {
+  let v : Array[json::JsonValue] = []
+  for e in entries { v.push(json::JsonValue::JObj(strip_minimal_tombstone(e).raw_fields)) }
+  json::JsonValue::JArr(v)
+}
+
+pub fn profile_index_doc_to_json(d : ProfileIndexDoc) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_i(f, "schema_version", d.schema_version.to_int64())
+  jf_i(f, "updated_at_ms", d.updated_at_ms)
+  jf_s(f, "primary_profile_id", d.primary_profile_id)
+  jf_v(f, "profiles", minimal_lww_arr_json(d.profiles))
+  jf_v(f, "space_owners", minimal_lww_arr_json(d.space_owners))
+  j_append_extra(f, d.extra)
+  json::JsonValue::JObj(f)
+}
+
+pub fn stringify_profile_index_doc(d : ProfileIndexDoc) -> String { json::stringify(profile_index_doc_to_json(d)) }
+
+// 2. Multi-device index.json entry-by-entry merge with associative fixed primary identity
+
+fn resolve_primary_profile_id(
+  sources : Array[(String, ProfileIndexDoc)],
+  persisted_primary_profile_id : Option[String],
+) -> Result[String, String] {
+  if sources.is_empty() { return Err("cannot merge empty profile index sources without primary_profile_id") }
+  let mut min_pid = ""
+  for src in sources {
+    let (_, doc) = src
+    let pid = validate_profile_id(doc.primary_profile_id)?
+    if min_pid.length() == 0 || str_cmp_utf8(pid, min_pid) < 0 { min_pid = pid }
+  }
+  // Persisted cloud primary identity always wins without drifting; first-time conflict breaks
+  // ties purely on the immutable candidate `primary_profile_id` (UTF-8 min), which is strictly
+  // associative and commutative and never swaps roots when the primary profile is tombstoned.
+  match persisted_primary_profile_id {
+    Some(p) => validate_profile_id(p)
+    None => Ok(min_pid)
+  }
+}
+
+///| Merges `index.json` documents entry-by-entry via `merge_lww_entries`, preserving an
+///| associative fixed cloud `primary_profile_id` (never using mutable timestamps and never
+///| auto-promoting on primary delete) and recomputing `updated_at_ms`.
+pub fn merge_profile_index_docs(
+  sources : Array[(String, ProfileIndexDoc)],
+  persisted_primary_profile_id : Option[String] = None,
+) -> Result[ProfileIndexDoc, String] {
+  let primary_profile_id = resolve_primary_profile_id(sources, persisted_primary_profile_id)?
+  let prof_sources : Array[(String, Array[LwwEntry])] = []
+  let owner_sources : Array[(String, Array[LwwEntry])] = []
+  let ex : Array[(Int64, String, Array[json::JsonField])] = []
+  for src in sources {
+    let (dev, doc) = src
+    prof_sources.push((dev, doc.profiles))
+    owner_sources.push((dev, doc.space_owners))
+    if !doc.extra.is_empty() { ex.push((doc.updated_at_ms, dev, doc.extra)) }
+  }
+  let profiles : Array[LwwEntry] = []
+  let space_owners : Array[LwwEntry] = []
+  let mut max_ts = 0L
+  for e in merge_lww_entries(prof_sources, profile_catalog_known()) {
+    let clean = strip_profile_tombstone(e)
+    let ts = lww_ts(clean)
+    if ts > max_ts { max_ts = ts }
+    profiles.push(clean)
+  }
+  for e in merge_lww_entries(owner_sources, space_owner_known()) {
+    let clean = strip_space_owner_tombstone(e)
+    let ts = lww_ts(clean)
+    if ts > max_ts { max_ts = ts }
+    space_owners.push(clean)
+  }
+  let _ = validate_index_entries_no_case_collision(profiles, space_owners)?
+  Ok(ProfileIndexDoc::{
+    schema_version: PROFILE_INDEX_SCHEMA_VERSION, updated_at_ms: max_ts,
+    primary_profile_id, profiles, space_owners, extra: merge_top_extras(ex),
+  })
+}
+
+// 3. Cloud bucket relative path pure functions
+
+pub fn profile_bucket_rel_prefix(profile_id : String, primary_profile_id : String) -> Result[String, String] {
+  let pid = validate_profile_id(profile_id)?
+  let prim = validate_profile_id(primary_profile_id)?
+  if pid == prim { Ok("") } else { Ok(PROFILES_BUCKET_DIR + "/" + pid + "/") }
+}
+
+fn validate_bucket_prefix(prefix : String) -> Result[Unit, String] {
+  if prefix.length() == 0 { return Ok(()) }
+  let head = PROFILES_BUCKET_DIR + "/"
+  if prefix.length() <= head.length() || !prefix.starts_with(head) || !prefix.ends_with("/") {
+    return Err("invalid bucket prefix: expected '' or 'profiles/<profile_id>/'")
+  }
+  let _ = validate_profile_id(prefix.slice(head.length(), prefix.length() - 1))?
+  Ok(())
+}
+
+fn validate_rel_file_segment(seg : String) -> Result[Unit, String] {
+  if seg.length() == 0 || seg == "." || seg == ".." || seg.contains("..") {
+    return Err("invalid bucket relative path segment")
+  }
+  if trim_ws(seg).length() != seg.length() || seg.ends_with(".") || seg.ends_with(" ") {
+    return Err("bucket relative path segment has forbidden leading/trailing whitespace or dot")
+  }
+  let bytes = seg.to_bytes()
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    let bad_win = b == 34 || b == 42 || b == 58 || b == 60 || b == 62 || b == 63 || b == 92 || b == 124
+    if b < 0x20 || b == 0x7F || bad_win { return Err("bucket relative path contains forbidden character") }
+  }
+  if is_win_reserved_name(ascii_lower(seg)) { return Err("bucket relative path uses reserved device name") }
+  Ok(())
+}
+
+pub fn bucket_file_rel_path(prefix : String, file_name : String) -> Result[String, String] {
+  let _ = validate_bucket_prefix(prefix)?
+  if file_name.length() == 0 || file_name.starts_with("/") || file_name.ends_with("/") {
+    return Err("invalid bucket file_name: must be non-empty relative path")
+  }
+  let bytes = file_name.to_bytes()
+  let mut seg_start = 0
+  for i = 0; i <= bytes.length(); i = i + 1 {
+    let at_end = i == bytes.length()
+    if at_end || (bytes[i].to_int() & 0xFF) == 47 {
+      let seg_len = i - seg_start
+      let seg_bytes = Bytes::new(seg_len)
+      for k = 0; k < seg_len; k = k + 1 { seg_bytes[k] = bytes[seg_start + k] }
+      let _ = validate_rel_file_segment(seg_bytes.to_string())?
+      seg_start = i + 1
+    }
+  }
+  Ok(prefix + file_name)
+}
+
+// 4. First-time linking policy (PDR-016: NEVER auto-merge secondary by name)
+
+pub struct LocalProfileDescriptor {
+  pub local_dir : String; pub name : String; pub synced_profile_id : Option[String]; pub is_default_dir : Bool
+}
+
+#derive(Eq)
+pub enum ProfileLinkKind { PrimaryBound; SecondaryMatchedById; UnlinkKeepLocal; LocalOnlyNewBucket }
+
+pub struct LinkedLocalProfile {
+  pub local_dir : String; pub cloud_profile_id : Option[String]; pub kind : ProfileLinkKind
+}
+
+pub struct ProfileLinkPlan {
+  pub primary_local_dir : Option[String]
+  pub missing_bound_primary_dir : Option[String]
+  pub linked : Array[LinkedLocalProfile]
+  pub pending_create_profile_ids : Array[String]
+  pub held_space_ids : Array[String]
+}
+
+///| Links local profiles under PDR-016: primary binds fixed `primary_profile_id` (preferring
+///| persisted `local_bound_primary_dir` with zero drift and never spawning a second primary
+///| when missing locally), tombstoned bound primary/secondary profiles yield `UnlinkKeepLocal`,
+///| secondaries match exclusively by stable `profile_id` (never by name), and missing remote
+///| secondary profiles & unresolved Spaces are returned.
+pub fn link_local_profiles(
+  local_profiles : Array[LocalProfileDescriptor],
+  cloud_index : ProfileIndexDoc,
+  local_bound_primary_dir : Option[String],
+) -> ProfileLinkPlan {
+  let primary_id = cloud_index.primary_profile_id
+  let live_cloud : Map[String, Bool] = Map::new()
+  let tomb_cloud : Map[String, Bool] = Map::new()
+  for entry in cloud_index.profiles {
+    if entry.deleted_at_ms.is_some() { tomb_cloud.set(entry.id, true) } else { live_cloud.set(entry.id, true) }
+  }
+  let primary_is_tombstoned = tomb_cloud.get(primary_id).is_some()
+  let mut chosen_primary_dir = match local_bound_primary_dir {
+    Some(d) if trim_ws(d).length() > 0 => Some(d)
+    _ => None
+  }
+  if chosen_primary_dir.is_none() {
+    for lp in local_profiles {
+      if lp.synced_profile_id == Some(primary_id) { chosen_primary_dir = Some(lp.local_dir); break }
+    }
+    if chosen_primary_dir.is_none() && !primary_is_tombstoned {
+      for lp in local_profiles {
+        if lp.is_default_dir && lp.synced_profile_id.is_none() { chosen_primary_dir = Some(lp.local_dir); break }
+      }
+    }
+  }
+  let matched_cloud_ids : Map[String, Bool] = Map::new()
+  let linked : Array[LinkedLocalProfile] = []
+  let mut bound_primary_present = false
+  for lp in local_profiles {
+    if chosen_primary_dir == Some(lp.local_dir) {
+      bound_primary_present = true
+      if primary_is_tombstoned {
+        linked.push(LinkedLocalProfile::{ local_dir: lp.local_dir, cloud_profile_id: Some(primary_id), kind: ProfileLinkKind::UnlinkKeepLocal })
+      } else {
+        matched_cloud_ids.set(primary_id, true)
+        linked.push(LinkedLocalProfile::{ local_dir: lp.local_dir, cloud_profile_id: Some(primary_id), kind: ProfileLinkKind::PrimaryBound })
+      }
+    } else {
+      match lp.synced_profile_id {
+        Some(pid) if tomb_cloud.get(pid).is_some() => {
+          linked.push(LinkedLocalProfile::{ local_dir: lp.local_dir, cloud_profile_id: Some(pid), kind: ProfileLinkKind::UnlinkKeepLocal })
+        }
+        Some(pid) if pid != primary_id && live_cloud.get(pid).is_some() && matched_cloud_ids.get(pid).is_none() => {
+          matched_cloud_ids.set(pid, true)
+          linked.push(LinkedLocalProfile::{ local_dir: lp.local_dir, cloud_profile_id: Some(pid), kind: ProfileLinkKind::SecondaryMatchedById })
+        }
+        _ => linked.push(LinkedLocalProfile::{ local_dir: lp.local_dir, cloud_profile_id: None, kind: ProfileLinkKind::LocalOnlyNewBucket })
+      }
+    }
+  }
+  let missing_bound_primary_dir = match chosen_primary_dir {
+    Some(d) if !bound_primary_present => Some(d)
+    _ => None
+  }
+  let pending_create_profile_ids : Array[String] = []
+  for pid in live_cloud.keys() {
+    if matched_cloud_ids.get(pid).is_some() { continue }
+    if pid == primary_id && missing_bound_primary_dir.is_some() { continue }
+    pending_create_profile_ids.push(pid)
+  }
+  sort_strings(pending_create_profile_ids)
+  let held_space_ids : Array[String] = []
+  for so in cloud_index.space_owners {
+    if so.deleted_at_ms.is_some() { continue }
+    match j_get_str(so.raw_fields, "profile_id") {
+      Some(owner_pid) if matched_cloud_ids.get(owner_pid).is_some() => ()
+      _ => held_space_ids.push(so.id)
+    }
+  }
+  sort_strings(held_space_ids)
+  ProfileLinkPlan::{
+    primary_local_dir: chosen_primary_dir, missing_bound_primary_dir,
+    linked, pending_create_profile_ids, held_space_ids,
+  }
+}
+
+// 5. Cross-bucket Space move & authoritative ownership resolution
+
+#derive(Eq)
+pub enum CrossBucketMoveStepKind { WriteTargetBucketContent; UpdateSpaceOwnerIndex; WriteSourceBucketTombstone }
+
+pub struct CrossBucketMoveStep {
+  pub kind : CrossBucketMoveStepKind; pub space_id : String; pub profile_id : String; pub timestamp_ms : Int64
+}
+
+pub struct CrossBucketMovePlan {
+  pub space_id : String
+  pub from_profile_id : String
+  pub to_profile_id : String
+  pub owner_updated_at_ms : Int64
+  pub owner_entry : LwwEntry
+  pub steps : Array[CrossBucketMoveStep]
+}
+
+fn live_profile_set(profiles : Array[LwwEntry]) -> Map[String, Bool] {
+  let latest : Map[String, LwwEntry] = Map::new()
+  for e in profiles {
+    let keep = match latest.get(e.id) {
+      Some(prev) => {
+        let ta = lww_ts(e); let tb = lww_ts(prev)
+        ta > tb || (ta == tb && e.deleted_at_ms.is_some() && prev.deleted_at_ms.is_none())
+      }
+      None => true
+    }
+    if keep { latest.set(e.id, e) }
+  }
+  let live : Map[String, Bool] = Map::new()
+  for k in latest.keys() {
+    if latest.get(k) is Some(e) && e.deleted_at_ms.is_none() { live.set(k, true) }
+  }
+  live
+}
+
+fn max_i64_4(a : Int64, b : Int64, c : Int64, d : Int64) -> Int64 {
+  let ab = if a >= b { a } else { b }
+  let cd = if c >= d { c } else { d }
+  if ab >= cd { ab } else { cd }
+}
+
+///| Strict 3-step cross-bucket Space move: target content -> monotonic space_owners -> source tombstone.
+///| Rejects deleted/missing target profiles, advances timestamp strictly past
+///| `max(now_ms, prev_owner_ts, src_space_lww_ts, dst_space_lww_ts)`, and preserves `order`.
+pub fn plan_cross_bucket_space_move(
+  space_id : String, from_profile_id : String, to_profile_id : String,
+  profiles : Array[LwwEntry], now_ms : Int64, prev_owner_ts : Int64,
+  src_space_lww_ts : Int64 = 0L, dst_space_lww_ts : Int64 = 0L,
+  order : Option[Int64] = None,
+) -> Result[CrossBucketMovePlan, String] {
+  let sid = validate_index_space_id(space_id)?
+  let from_pid = validate_profile_id(from_profile_id)?
+  let to_pid = validate_profile_id(to_profile_id)?
+  if from_pid == to_pid { return Err("cross-bucket move requires distinct source and destination profile_id") }
+  let live_profs = live_profile_set(profiles)
+  if live_profs.get(to_pid).is_none() { return Err("cross-bucket move target profile is deleted or not in catalog") }
+  let _ = validate_non_neg_ts(now_ms, "cross-bucket move now_ms")?
+  let _ = validate_non_neg_ts(prev_owner_ts, "cross-bucket move prev_owner_ts")?
+  let _ = validate_non_neg_ts(src_space_lww_ts, "cross-bucket move src_space_lww_ts")?
+  let _ = validate_non_neg_ts(dst_space_lww_ts, "cross-bucket move dst_space_lww_ts")?
+  let upper = max_i64_4(now_ms, prev_owner_ts, src_space_lww_ts, dst_space_lww_ts)
+  if upper >= k_max_safe_ms { return Err("cross-bucket move timestamp overflow: reached MAX_SAFE_INTEGER") }
+  let next_ts = upper + 1L
+  let owner_entry = make_space_owner_live_entry(sid, to_pid, next_ts, order=order)?
+  let steps = [
+    CrossBucketMoveStep::{ kind: CrossBucketMoveStepKind::WriteTargetBucketContent, space_id: sid, profile_id: to_pid, timestamp_ms: next_ts },
+    CrossBucketMoveStep::{ kind: CrossBucketMoveStepKind::UpdateSpaceOwnerIndex, space_id: sid, profile_id: to_pid, timestamp_ms: next_ts },
+    CrossBucketMoveStep::{ kind: CrossBucketMoveStepKind::WriteSourceBucketTombstone, space_id: sid, profile_id: from_pid, timestamp_ms: next_ts },
+  ]
+  Ok(CrossBucketMovePlan::{ space_id: sid, from_profile_id: from_pid, to_profile_id: to_pid, owner_updated_at_ms: next_ts, owner_entry, steps })
+}
+
+#derive(Eq)
+pub enum SpaceOwnershipStatus { OwnedActive; HoldPendingTarget; TargetProfileUnavailable; Tombstoned; UnownedBucketOnly }
+
+pub struct ResolvedSpaceOwnership {
+  pub space_id : String
+  pub status : SpaceOwnershipStatus
+  pub owner_profile_id : Option[String]
+  pub owner_updated_at_ms : Int64
+  pub stale_source_profile_ids : Array[String]
+}
+
+fn mk_resolved_space(
+  space_id : String, status : SpaceOwnershipStatus, owner_profile_id : Option[String],
+  owner_updated_at_ms : Int64, stale_source_profile_ids : Array[String],
+) -> ResolvedSpaceOwnership {
+  ResolvedSpaceOwnership::{ space_id, status, owner_profile_id, owner_updated_at_ms, stale_source_profile_ids }
+}
+
+///| Resolves authoritative Space ownership from `profiles`, `space_owners`, and bucket `spaces`:
+///| - Deleted/missing target profile yields `TargetProfileUnavailable` (never activates or falls back).
+///| - Target bucket must hold a live Space entry with `target_space_ts >= owner.updated_at_ms`,
+///|   otherwise returns `HoldPendingTarget` (preventing stale round-trip leftovers or old source
+///|   writebacks from activating or flipping ownership back).
+pub fn resolve_space_ownership(
+  profiles : Array[LwwEntry],
+  space_owners : Array[LwwEntry],
+  bucket_spaces : Map[String, Array[LwwEntry]],
+) -> Array[ResolvedSpaceOwnership] {
+  let live_profs = live_profile_set(profiles)
+  let owner_map : Map[String, LwwEntry] = Map::new()
+  let all_space_ids_map : Map[String, Bool] = Map::new()
+  for oe in space_owners {
+    let keep = match owner_map.get(oe.id) {
+      Some(prev) => {
+        let ta = lww_ts(oe); let tb = lww_ts(prev)
+        ta > tb || (ta == tb && oe.deleted_at_ms.is_some() && prev.deleted_at_ms.is_none())
+      }
+      None => true
+    }
+    if keep { owner_map.set(oe.id, oe) }
+    all_space_ids_map.set(oe.id, true)
+  }
+  let bucket_pids : Array[String] = []
+  for pid in bucket_spaces.keys() { bucket_pids.push(pid) }
+  sort_strings(bucket_pids)
+  let live_buckets_by_space : Map[String, Array[(String, Int64)]] = Map::new()
+  for pid in bucket_pids {
+    let entries = match bucket_spaces.get(pid) { Some(v) => v, None => continue }
+    let per_bucket : Map[String, LwwEntry] = Map::new()
+    for sp in entries {
+      all_space_ids_map.set(sp.id, true)
+      let keep = match per_bucket.get(sp.id) {
+        Some(prev) => {
+          let ta = lww_ts(sp); let tb = lww_ts(prev)
+          ta > tb || (ta == tb && sp.deleted_at_ms.is_some() && prev.deleted_at_ms.is_none())
+        }
+        None => true
+      }
+      if keep { per_bucket.set(sp.id, sp) }
+    }
+    for sid in per_bucket.keys() {
+      if per_bucket.get(sid) is Some(sp) && sp.deleted_at_ms.is_none() {
+        let ts = lww_ts(sp)
+        match live_buckets_by_space.get(sid) {
+          Some(list) => list.push((pid, ts))
+          None => live_buckets_by_space.set(sid, [(pid, ts)])
+        }
+      }
+    }
+  }
+  let space_ids : Array[String] = []
+  for sid in all_space_ids_map.keys() { space_ids.push(sid) }
+  sort_strings(space_ids)
+  let out : Array[ResolvedSpaceOwnership] = []
+  for sid in space_ids {
+    let live_pairs = live_buckets_by_space.get(sid).unwrap_or([])
+    let all_live_pids : Array[String] = []
+    for p in live_pairs { all_live_pids.push(p.0) }
+    match owner_map.get(sid) {
+      Some(oe) if oe.deleted_at_ms.is_some() => out.push(mk_resolved_space(sid, SpaceOwnershipStatus::Tombstoned, None, lww_ts(oe), all_live_pids))
+      Some(oe) => match j_get_str(oe.raw_fields, "profile_id") {
+        Some(target_pid) => {
+          let stale : Array[String] = []
+          let mut target_ts : Option[Int64] = None
+          for p in live_pairs {
+            if p.0 == target_pid { target_ts = Some(p.1) } else { stale.push(p.0) }
+          }
+          if live_profs.get(target_pid).is_none() {
+            out.push(mk_resolved_space(sid, SpaceOwnershipStatus::TargetProfileUnavailable, Some(target_pid), lww_ts(oe), stale))
+          } else {
+            let fresh_target = match target_ts { Some(ts) if ts >= oe.updated_at_ms => true; _ => false }
+            let st = if fresh_target { SpaceOwnershipStatus::OwnedActive } else { SpaceOwnershipStatus::HoldPendingTarget }
+            out.push(mk_resolved_space(sid, st, Some(target_pid), lww_ts(oe), stale))
+          }
+        }
+        None => out.push(mk_resolved_space(sid, SpaceOwnershipStatus::TargetProfileUnavailable, None, lww_ts(oe), all_live_pids))
+      }
+      None => if all_live_pids.is_empty() {
+        out.push(mk_resolved_space(sid, SpaceOwnershipStatus::Tombstoned, None, 0L, []))
+      } else {
+        let stale : Array[String] = []
+        for i = 1; i < all_live_pids.length(); i = i + 1 { stale.push(all_live_pids[i]) }
+        out.push(mk_resolved_space(sid, SpaceOwnershipStatus::UnownedBucketOnly, Some(all_live_pids[0]), 0L, stale))
+      }
+    }
+  }
+  out
+}
+
+// 6. Remote Profile deletion = unlink & stop sync only (never delete local)
+
+#derive(Eq)
+pub enum RemoteProfileDeletionAction { KeepSynced; UnlinkKeepLocal; NotInCloudCatalog }
+
+pub struct RemoteProfileDeletionDecision {
+  pub profile_id : String
+  pub action : RemoteProfileDeletionAction
+  pub deleted_at_ms : Option[Int64]
+  pub delete_local_chrome_profile : Bool
+  pub allow_auto_resurrect : Bool
+}
+
+fn mk_del_decision(
+  profile_id : String, action : RemoteProfileDeletionAction,
+  deleted_at_ms : Option[Int64], allow_auto_resurrect : Bool,
+) -> RemoteProfileDeletionDecision {
+  RemoteProfileDeletionDecision::{ profile_id, action, deleted_at_ms, delete_local_chrome_profile: false, allow_auto_resurrect }
+}
+
+///| Remote Profile deletion always unlinks sync membership only (`delete_local_chrome_profile = false`).
+pub fn classify_remote_profile_deletion(
+  local_synced_id : String, merged_index : ProfileIndexDoc,
+) -> RemoteProfileDeletionDecision {
+  for entry in merged_index.profiles {
+    if entry.id == local_synced_id {
+      return match entry.deleted_at_ms {
+        Some(del) => mk_del_decision(local_synced_id, RemoteProfileDeletionAction::UnlinkKeepLocal, Some(del), false)
+        None => mk_del_decision(local_synced_id, RemoteProfileDeletionAction::KeepSynced, None, true)
+      }
+    }
+  }
+  mk_del_decision(local_synced_id, RemoteProfileDeletionAction::NotInCloudCatalog, None, false)
+}
+
+pub struct RejoinSyncPlan {
+  pub new_profile_id : String; pub entry : LwwEntry; pub previous_tombstone_ts_ms : Int64
+}
+
+pub fn plan_profile_rejoin_sync(
+  new_profile_id : String, display_name : String, order : Option[Int64],
+  now_ms : Int64, previous_tombstone_ts_ms : Int64,
+) -> Result[RejoinSyncPlan, String] {
+  let pid = validate_profile_id(new_profile_id)?
+  let next_ts = stamp_profile_index_ts(now_ms, previous_tombstone_ts_ms)?
+  let entry = make_profile_live_entry(pid, display_name, order, next_ts)?
+  Ok(RejoinSyncPlan::{ new_profile_id: pid, entry, previous_tombstone_ts_ms })
+}
+
+// 7. Legacy data migration classifier (no guess-splitting + foreign pause)
+
+pub struct LegacyLocalProfileInput {
+  pub local_dir : String
+  pub is_default_dir : Bool
+  pub previous_sync_email : Option[String]
+  pub legacy_device_id : Option[String]
+  pub has_mixed_legacy_root : Bool
+}
+
+#derive(Eq)
+pub enum LegacyMigrationAction { KeepLegacyRootPrimary; JoinNewBucket; CopyVerifyMarkMigrated; PauseForeignAccount }
+
+pub struct LegacyProfileMigrationItem {
+  pub local_dir : String
+  pub action : LegacyMigrationAction
+  pub upload_bytes_allowed : Bool
+  pub requires_account_switch_gate : Bool
+  pub split_legacy_root : Bool
+  pub legacy_device_id : Option[String]
+}
+
+pub struct LegacyMigrationPlan {
+  pub primary_local_dir : Option[String]
+  pub browser_sync_email : Option[String]
+  pub items : Array[LegacyProfileMigrationItem]
+}
+
+fn normalize_opt_email(raw : Option[String]) -> Option[String] {
+  match raw {
+    Some(s) => { let t = ascii_lower(trim_ws(s)); if t.length() > 0 { Some(t) } else { None } }
+    None => None
+  }
+}
+
+fn mk_mig_item(
+  local_dir : String, action : LegacyMigrationAction, upload_bytes_allowed : Bool,
+  requires_account_switch_gate : Bool, legacy_device_id : Option[String],
+) -> LegacyProfileMigrationItem {
+  LegacyProfileMigrationItem::{
+    local_dir, action, upload_bytes_allowed, requires_account_switch_gate,
+    split_legacy_root: false, legacy_device_id,
+  }
+}
+
+///| Classifies local profiles for single-account migration: rejects duplicate/empty `local_dir`s,
+///| prioritizes `PauseForeignAccount` (0 bytes uploaded) before primary selection, never
+///| guess-splits mixed legacy roots, and routes same-account secondaries via `CopyVerifyMarkMigrated`.
+pub fn plan_legacy_profile_migration(
+  local_profiles : Array[LegacyLocalProfileInput],
+  browser_sync_email : Option[String],
+) -> Result[LegacyMigrationPlan, String] {
+  let seen_dirs : Map[String, Bool] = Map::new()
+  for lp in local_profiles {
+    let key = ascii_lower(trim_ws(lp.local_dir))
+    if key.length() == 0 { return Err("legacy migration local_dir must be non-empty") }
+    if seen_dirs.get(key).is_some() { return Err("duplicate local_dir in legacy migration input: " + lp.local_dir) }
+    seen_dirs.set(key, true)
+  }
+  let mut target_email = normalize_opt_email(browser_sync_email)
+  if target_email.is_none() {
+    for lp in local_profiles {
+      if lp.is_default_dir && normalize_opt_email(lp.previous_sync_email) is Some(e) { target_email = Some(e); break }
+    }
+    if target_email.is_none() {
+      for lp in local_profiles {
+        if normalize_opt_email(lp.previous_sync_email) is Some(e) { target_email = Some(e); break }
+      }
+    }
+  }
+  let mut primary_dir : Option[String] = None
+  if target_email is Some(te) {
+    for lp in local_profiles {
+      if lp.is_default_dir && normalize_opt_email(lp.previous_sync_email) == Some(te) { primary_dir = Some(lp.local_dir); break }
+    }
+    if primary_dir.is_none() {
+      for lp in local_profiles {
+        if normalize_opt_email(lp.previous_sync_email) == Some(te) { primary_dir = Some(lp.local_dir); break }
+      }
+    }
+  }
+  if primary_dir.is_none() {
+    for lp in local_profiles {
+      if lp.is_default_dir && normalize_opt_email(lp.previous_sync_email).is_none() { primary_dir = Some(lp.local_dir); break }
+    }
+  }
+  if primary_dir.is_none() {
+    for lp in local_profiles {
+      if normalize_opt_email(lp.previous_sync_email).is_none() { primary_dir = Some(lp.local_dir); break }
+    }
+  }
+  let items : Array[LegacyProfileMigrationItem] = []
+  for lp in local_profiles {
+    let prev = normalize_opt_email(lp.previous_sync_email)
+    // Foreign-account check takes strict precedence over primary/secondary classification.
+    if prev is Some(pe) && target_email != Some(pe) {
+      items.push(mk_mig_item(lp.local_dir, LegacyMigrationAction::PauseForeignAccount, false, true, lp.legacy_device_id))
+    } else if primary_dir == Some(lp.local_dir) {
+      items.push(mk_mig_item(lp.local_dir, LegacyMigrationAction::KeepLegacyRootPrimary, true, false, lp.legacy_device_id))
+    } else {
+      match prev {
+        None => items.push(mk_mig_item(lp.local_dir, LegacyMigrationAction::JoinNewBucket, true, false, lp.legacy_device_id))
+        Some(_) => items.push(mk_mig_item(lp.local_dir, LegacyMigrationAction::CopyVerifyMarkMigrated, true, false, lp.legacy_device_id))
+      }
+    }
+  }
+  Ok(LegacyMigrationPlan::{ primary_local_dir: primary_dir, browser_sync_email: target_email, items })
+}
