@@ -329,7 +329,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void ScheduleCoalescedSnapshot();
   bool HasPendingSnapshot() const {
     return snapshot_coalesce_timer_.IsRunning() ||
-           snapshot_gate_.pending_coalesced || snapshot_batch_.due;
+           snapshot_gate_.pending_coalesced ||
+           snapshot_coalesce_policy_.HasPending() || snapshot_batch_.due;
   }
   static base::DictValue BuildOverlayPayloadDict(
       const base::DictValue& overlay_request,
@@ -776,6 +777,20 @@ class ZanInvarSidebar : public TabStripModelObserver,
                      const base::Value& value);
   void SyncTopToolbar(const base::DictValue& snapshot);
   base::DictValue BuildSnapshot() const;
+  base::DictValue BuildSnapshot(
+      std::vector<std::pair<uintptr_t, uint8_t>>* out_audio_bits) const {
+    auto prev = std::exchange(audio_baseline_capture_, std::nullopt);
+    if (out_audio_bits) {
+      audio_baseline_capture_.emplace();
+    }
+    base::DictValue snap = BuildSnapshot();
+    auto captured = std::exchange(audio_baseline_capture_, std::move(prev));
+    if (out_audio_bits) {
+      *out_audio_bits = captured ? std::move(*captured)
+                                 : std::vector<std::pair<uintptr_t, uint8_t>>{};
+    }
+    return snap;
+  }
   std::optional<int> FindTabIndexById(TabStripModel* model, int tab_id) const;
   // The sidebar's batch actions (`batchTabs`): the whole target checked once
   // against the window as the sidebar draws it, then the single actions'
@@ -1346,6 +1361,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ActiveZoomObserver> active_zoom_observer_;
   base::flat_map<uintptr_t, std::unique_ptr<TabMediaSessionObserver>>
       tab_media_observers_;
+  base::flat_map<uintptr_t, uint8_t> tab_audio_bits_;
+  mutable std::optional<std::vector<std::pair<uintptr_t, uint8_t>>>
+      audio_baseline_capture_;
   std::set<std::string> restoring_archive_ids_;
   std::unique_ptr<ZanFaviconFetcher> favicon_fetcher_;
   std::unique_ptr<ZanOmniboxSession> omnibox_session_;
@@ -1391,9 +1409,40 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::RepeatingTimer update_status_poll_timer_;
   base::OneShotTimer auto_archive_startup_timer_;
   base::RepeatingTimer auto_archive_sweep_timer_;
+  bool RecordTabAudioChanged(const void* wc, bool audible, bool muted) {
+    return UpdateTabAudioBits(tab_audio_bits_[reinterpret_cast<uintptr_t>(wc)],
+                              audible, muted);
+  }
+  void CommitTabAudioBaseline(
+      const std::vector<std::pair<uintptr_t, uint8_t>>& live_entries) {
+    ReplaceTabAudioBaseline(tab_audio_bits_, live_entries);
+  }
+  void ClearPendingSnapshot() {
+    snapshot_coalesce_timer_.Stop();
+    snapshot_gate_.ClearPending();
+    snapshot_coalesce_policy_.ClearPending();
+  }
+  void ScheduleCoalescedSnapshotWithTier(SidebarSnapshotCoalesceTier tier) {
+    const auto action = snapshot_coalesce_policy_.RequestSchedule(
+        tier, base::TimeTicks::Now().since_origin().InMilliseconds());
+    if (action == SidebarSnapshotScheduleAction::kNoOp) {
+      return;
+    }
+    snapshot_gate_.pending_coalesced = true;
+    const int64_t delay_ms =
+        action == SidebarSnapshotScheduleAction::kArmBackground
+            ? kSidebarBackgroundTabCoalesceWindowMs
+            : kSidebarSnapshotCoalesceWindowMs;
+    snapshot_coalesce_timer_.Start(
+        FROM_HERE, base::Milliseconds(delay_ms),
+        base::BindOnce(&ZanInvarSidebar::PushSnapshot,
+                       weak_factory_.GetWeakPtr()));
+  }
   void ResetSnapshotGate() {
+    snapshot_coalesce_timer_.Stop();
     snapshot_gate_.Reset();
     snapshot_coalesce_policy_.Reset();
+    tab_audio_bits_.clear();
   }
   void SyncSurfaceBridges(bool prefetch_favicons) {
     SyncAllOpenTabFavicons();

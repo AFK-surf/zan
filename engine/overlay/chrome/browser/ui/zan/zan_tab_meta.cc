@@ -47,8 +47,36 @@ constexpr size_t kMaxCachedFaviconEntries = 512;
 struct FaviconSourceGen {
   std::string cache_key;
   uint32_t gen_id = 0;
+  uint32_t target_px = 0;
   std::string hash_hex;
 };
+
+// Scans only already-materialized ImageSkiaRep entries to peek the best
+// SkBitmap generation ID without triggering EnsureRepsForSupportedScales()
+// or copying bitmaps. Returns 0 when `image` has no materialized Skia
+// representation yet so callers fall through to ExtractBestFaviconBitmap().
+uint32_t PeekMaterializedFaviconGenId(const gfx::Image& image) {
+  if (image.IsEmpty() || !image.HasRepresentation(gfx::Image::kImageRepSkia)) {
+    return 0;
+  }
+  const gfx::ImageSkia skia = image.AsImageSkia();
+  if (skia.isNull()) {
+    return 0;
+  }
+  uint32_t best_gen = 0;
+  FaviconRepCandidate best_cand;
+  for (const gfx::ImageSkiaRep& rep : skia.image_reps()) {
+    if (rep.is_null()) continue;
+    const SkBitmap& bmp = rep.GetBitmap();
+    if (bmp.drawsNothing() || bmp.width() <= 0 || bmp.height() <= 0) continue;
+    const FaviconRepCandidate cand{rep.scale(), bmp.width(), bmp.height()};
+    if (best_gen == 0 || IsBetterFaviconRep(cand, best_cand)) {
+      best_gen = bmp.getGenerationID();
+      best_cand = cand;
+    }
+  }
+  return best_gen;
+}
 
 struct FaviconPushCache {
   FaviconFifoMap pushed;
@@ -236,7 +264,8 @@ bool PushFaviconBitmapIfChanged(const std::string& scope,
         !cache.last_gen_by_source.contains(source_key)) {
       cache.last_gen_by_source.clear();
     }
-    cache.last_gen_by_source[source_key] = FaviconSourceGen{cache_key, gen_id, hash_hex};
+    cache.last_gen_by_source[source_key] =
+        FaviconSourceGen{cache_key, gen_id, target_px, hash_hex};
   }
   if (!cache.pushed.RecordAndShouldPush(cache_key, hash_hex, overwrite_existing,
                                         target_px,
@@ -391,8 +420,26 @@ bool SyncFaviconForWebContents(content::WebContents* wc, const std::string& scop
   const std::string hk = NormalizeFaviconHostKey(url.spec());
   if (hk.empty()) return false;
   if (driver && driver->FaviconIsValid()) {
-    if (const gfx::Image img = driver->GetFavicon(); !img.IsEmpty())
-      return PushFaviconBitmapIfChanged(scope, hk, ExtractBestFaviconBitmap(img), reinterpret_cast<uintptr_t>(wc), true);
+    if (const gfx::Image img = driver->GetFavicon(); !img.IsEmpty()) {
+      const uintptr_t source_key = reinterpret_cast<uintptr_t>(wc);
+      const std::string cache_key = MakeScopedFaviconKey(scope, hk);
+      if (!cache_key.empty()) {
+        auto& cache = GetFaviconPushCache();
+        if (auto it = cache.last_gen_by_source.find(source_key);
+            it != cache.last_gen_by_source.end() &&
+            it->second.cache_key == cache_key && it->second.gen_id != 0 &&
+            cache.pushed.Matches(cache_key, it->second.hash_hex)) {
+          const uint32_t gen_id = PeekMaterializedFaviconGenId(img);
+          if (gen_id != 0 && gen_id == it->second.gen_id &&
+              !ZanFaviconDiskCache::GetInstance()->NeedsWrite(
+                  scope, hk, it->second.hash_hex, it->second.target_px,
+                  /*overwrite_existing=*/true)) {
+            return false;
+          }
+        }
+      }
+      return PushFaviconBitmapIfChanged(scope, hk, ExtractBestFaviconBitmap(img), source_key, true);
+    }
   }
   if (url.SchemeIs("chrome-extension"))
     RequestExtensionFaviconAsync(wc->GetBrowserContext(), scope, hk, std::move(on_async_pushed));

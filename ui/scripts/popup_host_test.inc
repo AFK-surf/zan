@@ -217,7 +217,7 @@ struct Sidebar {
   zan::SnapshotCounters snapshot_counters_;
   zan::ZanSnapshotGate snapshot_gate_;
   WeakFactory weak_factory_;
-  base::DictValue BuildSnapshot() const { return {}; }
+  base::DictValue BuildSnapshot(const void* = nullptr) const { return {}; } void CommitTabAudioBaseline(const std::vector<std::pair<uintptr_t, uint8_t>>&) {}
   void* NativePopupOpenerView(bool require_drawn=true) const;
   bool PointerStartedInSidebar(bool) const;
   void FinishPopupPointer(const PopupOrigin&,bool);
