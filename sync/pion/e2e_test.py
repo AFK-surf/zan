@@ -3179,6 +3179,435 @@ def run_all_tests(bin_path):
 
             print("[PASS] 14. Part 2b --bucket bidirectional bindings, remote bucket routing, Dev2 primary normalization, content-before-ownership replay, and monotonic index.json")
 
+            # 15) PDR-015 Today bidirectional open_tabs.json helper wiring (--open-tabs):
+            #     default-off zero side effects, 2-device bidirectional open/close + Other Devices filtering,
+            #     21-day offline returning device pull-before-push (no resurrection + archive_locally + offline edit),
+            #     primary/work bucket isolation, warm peer_cache 0-GET hit & invalidation, and corrupt remote fail-closed.
+            ot_email = "pdr015_ot@example.com"
+            with state.lock:
+                state.about_email = ot_email
+            ot_now_ms = int(time.time() * 1000)
+
+            def make_ot_tab(tid, url, title, space_id="sp_main", order=0, ts=None):
+                t = ts if ts is not None else ot_now_ms
+                return {
+                    "id": tid,
+                    "url": url,
+                    "title": title,
+                    "space_id": space_id,
+                    "order": order,
+                    "last_active_ms": t,
+                    "updated_at_ms": t,
+                }
+
+            def make_ot_tombstone(tid, ts):
+                return {"id": tid, "updated_at_ms": ts, "deleted_at_ms": ts}
+
+            # (15a) Non-sync subcommands reject --open-tabs with 0 Drive calls
+            ot_a_dir = os.path.join(tmp, "ot_dev_a")
+            ot_a_kr = os.path.join(tmp, "ot_dev_a_kr")
+            ot_b_dir = os.path.join(tmp, "ot_dev_b")
+            ot_b_kr = os.path.join(tmp, "ot_dev_b_kr")
+            assert do_inst_login(ot_a_dir, ot_a_kr, profile="default", confirm=False)[0] == 0
+            assert do_inst_login(ot_b_dir, ot_b_kr, profile="default", confirm=False)[0] == 0
+
+            with state.lock:
+                state.drive_requests.clear()
+            for bad_sub in (["status"], ["logout"], ["delete-remote", "--confirm"]):
+                r_bad_ot = run_cli(
+                    bin_path,
+                    bad_sub + ["--data-dir", ot_a_dir, "--install-dir", ot_a_dir, "--profile", "default", "--keyring-file", ot_a_kr, "--open-tabs"],
+                    env=sync_env,
+                )
+                assert r_bad_ot.returncode != 0 and "--open-tabs" in r_bad_ot.stderr, f"{bad_sub}: {r_bad_ot.stderr}"
+            with state.lock:
+                assert len(state.drive_requests) == 0, "rejected --open-tabs on non-sync must make 0 Drive calls"
+
+            # (15b) Default OFF (no --open-tabs) & scope-gated (--enabled-scopes tabs without spaces): 0 open_tabs.json reads/writes
+            state.add_file(
+                "v1/devices/peer_v069/meta.json",
+                json.dumps({"schema_version": 1, "device_id": "peer_v069", "device_name": "Old069", "platform": "macos", "app_version": "0.6.9", "updated_at_ms": ot_now_ms - 5000}).encode("utf-8"),
+                email=ot_email,
+            )
+            state.add_file(
+                "v1/devices/peer_v069/tabs.json",
+                json.dumps({"platform": "macos", "updated_at_ms": ot_now_ms - 5000, "tabs": [{"title": "LegacyTab", "url": "https://legacy.example.com", "updated_at_ms": ot_now_ms - 5000}]}).encode("utf-8"),
+                email=ot_email,
+            )
+            os.makedirs(pdir(ot_a_dir, "default"), exist_ok=True)
+            json.dump({
+                "account_email": ot_email,
+                "meta": {"schema_version": 1, "device_name": "DevA", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": ot_now_ms - 1000},
+                "tabs": {"platform": "macos", "updated_at_ms": ot_now_ms - 1000, "tabs": [{"title": "Alpha", "url": "https://alpha.example.com", "updated_at_ms": ot_now_ms - 1000}]},
+                "spaces": {"updated_at_ms": ot_now_ms - 1000, "spaces": [{"id": "sp_main", "name": "Main", "updated_at_ms": ot_now_ms - 1000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "open_tabs": {"schema_version": 1, "updated_at_ms": ot_now_ms - 1000, "openTabs": [make_ot_tab("t1", "https://alpha.example.com", "Alpha", ts=ot_now_ms - 1000)]},
+            }, open(os.path.join(pdir(ot_a_dir, "default"), "outbox.json"), "w"))
+
+            r_ot_off = sync_bucket(ot_a_dir, ot_a_kr, "default", "primary")
+            assert r_ot_off.returncode == 0, r_ot_off.stderr
+            with state.lock:
+                assert not any(f["name"].endswith("open_tabs.json") for f in state.account_files(ot_email).values()), "default sync without --open-tabs must NOT upload open_tabs.json"
+            in_a_off = json.load(open(os.path.join(pdir(ot_a_dir, "default"), "inbox.json")))
+            assert "open_tabs" not in in_a_off and "open_tabs" not in in_a_off["synced_scopes"], in_a_off
+
+            r_ot_nospace = sync_bucket(ot_a_dir, ot_a_kr, "default", "primary", extra_args=["--open-tabs", "--enabled-scopes", "tabs"])
+            assert r_ot_nospace.returncode == 0, r_ot_nospace.stderr
+            with state.lock:
+                assert not any(f["name"].endswith("open_tabs.json") for f in state.account_files(ot_email).values()), "--open-tabs without spaces scope must NOT upload open_tabs.json"
+
+            # (15c) Two-device bidirectional open/close propagation + Other Devices hides open_tabs peers while keeping v0.6.9
+            r_a1 = sync_bucket(ot_a_dir, ot_a_kr, "default", "primary", extra_args=["--open-tabs"])
+            assert r_a1.returncode == 0, r_a1.stderr
+            dev_a_id = json.load(open(os.path.join(ot_a_dir, "sync", "install_state.json")))["device_id"]
+            in_a1 = json.load(open(os.path.join(pdir(ot_a_dir, "default"), "inbox.json")))
+            assert "open_tabs" in in_a1["synced_scopes"]
+            assert [e["id"] for e in in_a1["open_tabs"]["openTabs"]] == ["t1"], in_a1["open_tabs"]
+
+            os.makedirs(pdir(ot_b_dir, "default"), exist_ok=True)
+            json.dump({
+                "account_email": ot_email,
+                "meta": {"schema_version": 1, "device_name": "DevB", "platform": "windows", "app_version": "0.7.0", "updated_at_ms": ot_now_ms - 500},
+                "tabs": {"platform": "windows", "updated_at_ms": ot_now_ms - 500, "tabs": [{"title": "Beta", "url": "https://beta.example.com", "updated_at_ms": ot_now_ms - 500}]},
+                "spaces": {"updated_at_ms": ot_now_ms - 500, "spaces": [{"id": "sp_main", "name": "Main", "updated_at_ms": ot_now_ms - 500}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "open_tabs": {"schema_version": 1, "updated_at_ms": ot_now_ms - 500, "openTabs": [make_ot_tab("t2", "https://beta.example.com", "Beta", order=1, ts=ot_now_ms - 500)]},
+            }, open(os.path.join(pdir(ot_b_dir, "default"), "outbox.json"), "w"))
+
+            r_b1 = sync_bucket(ot_b_dir, ot_b_kr, "default", "primary", extra_args=["--open-tabs"])
+            assert r_b1.returncode == 0, r_b1.stderr
+            dev_b_id = json.load(open(os.path.join(ot_b_dir, "sync", "install_state.json")))["device_id"]
+            in_b1 = json.load(open(os.path.join(pdir(ot_b_dir, "default"), "inbox.json")))
+            b1_ids = sorted(e["id"] for e in in_b1["open_tabs"]["openTabs"] if "deleted_at_ms" not in e)
+            assert b1_ids == ["t1", "t2"], f"DevB must merge T1 from DevA and T2 from local: {in_b1['open_tabs']}"
+            other_dev_ids_b1 = [d["device_id"] for d in in_b1["other_devices"]]
+            assert "peer_v069" in other_dev_ids_b1 and dev_a_id not in other_dev_ids_b1, f"Other Devices must keep v0.6.9 and hide open_tabs peer DevA: {other_dev_ids_b1}"
+
+            # DevA closes T1 (zero-PII tombstone) and syncs; DevB syncs and receives T1 tombstone without resurrecting T1
+            close_ts = ot_now_ms + 100
+            json.dump({
+                "account_email": ot_email,
+                "meta": {"schema_version": 1, "device_name": "DevA", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": close_ts},
+                "spaces": {"updated_at_ms": ot_now_ms - 1000, "spaces": [{"id": "sp_main", "name": "Main", "updated_at_ms": ot_now_ms - 1000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "open_tabs": {"schema_version": 1, "updated_at_ms": close_ts, "openTabs": [make_ot_tombstone("t1", close_ts), make_ot_tab("t2", "https://beta.example.com", "Beta", order=1, ts=ot_now_ms - 500)]},
+            }, open(os.path.join(pdir(ot_a_dir, "default"), "outbox.json"), "w"))
+            assert sync_bucket(ot_a_dir, ot_a_kr, "default", "primary", extra_args=["--open-tabs"]).returncode == 0
+            assert sync_bucket(ot_b_dir, ot_b_kr, "default", "primary", extra_args=["--open-tabs"]).returncode == 0
+            in_b2 = json.load(open(os.path.join(pdir(ot_b_dir, "default"), "inbox.json")))
+            b2_by_id = {e["id"]: e for e in in_b2["open_tabs"]["openTabs"]}
+            assert b2_by_id["t1"].get("deleted_at_ms") == close_ts and "url" not in b2_by_id["t1"] and "title" not in b2_by_id["t1"], b2_by_id["t1"]
+            assert "deleted_at_ms" not in b2_by_id["t2"], b2_by_id["t2"]
+            with state.lock:
+                dev_b_ot_file = next(f for f in state.account_files(ot_email).values() if f["name"] == f"v1/devices/{dev_b_id}/open_tabs.json")
+                dev_b_ot_doc = json.loads(dev_b_ot_file["content"].decode("utf-8"))
+            dev_b_ot_by_id = {e["id"]: e for e in dev_b_ot_doc["openTabs"]}
+            assert dev_b_ot_by_id["t1"].get("deleted_at_ms") == close_ts, "DevB uploaded open_tabs.json must NOT resurrect closed T1"
+
+            # (15d) Warm peer_cache hit (0 GET for unchanged peer open_tabs.json, 0 PATCH for unchanged own) + invalidation
+            # First sync DevA once after DevB's update to populate DevA's peer_cache with DevB's latest version
+            assert sync_bucket(ot_a_dir, ot_a_kr, "default", "primary", extra_args=["--open-tabs"]).returncode == 0
+            with state.lock:
+                fid_to_name_ot = {fid: rec["name"] for fid, rec in state.account_files(ot_email).items()}
+                state.drive_requests.clear()
+            assert sync_bucket(ot_a_dir, ot_a_kr, "default", "primary", extra_args=["--open-tabs"]).returncode == 0
+            with state.lock:
+                a_warm_gets = peer_get_paths(state.drive_requests, fid_to_name_ot)
+                a_warm_writes = [(m, p) for (m, p) in state.drive_requests if m in ("POST", "PATCH")]
+            assert f"v1/devices/{dev_b_id}/open_tabs.json" not in a_warm_gets, f"warm peer_cache must skip GET for unchanged peer open_tabs.json: {a_warm_gets}"
+            assert len(a_warm_writes) == 0, f"steady-state round must make 0 POST/PATCH writes: {a_warm_writes}"
+
+            # Update peer DevB's open_tabs.json on Drive (bump version) -> DevA cache invalidates and pulls T3
+            t3_ts = ot_now_ms + 200
+            with state.lock:
+                b_rec = next(f for f in state.account_files(ot_email).values() if f["name"] == f"v1/devices/{dev_b_id}/open_tabs.json")
+                b_rec["content"] = json.dumps({
+                    "schema_version": 1,
+                    "updated_at_ms": t3_ts,
+                    "openTabs": [make_ot_tombstone("t1", close_ts), make_ot_tab("t2", "https://beta.example.com", "Beta", order=1, ts=ot_now_ms - 500), make_ot_tab("t3", "https://gamma.example.com", "Gamma", order=2, ts=t3_ts)],
+                }).encode("utf-8")
+                b_rec["version"] = str(int(b_rec["version"]) + 1)
+            assert sync_bucket(ot_a_dir, ot_a_kr, "default", "primary", extra_args=["--open-tabs"]).returncode == 0
+            in_a_upd = json.load(open(os.path.join(pdir(ot_a_dir, "default"), "inbox.json")))
+            assert any(e["id"] == "t3" and "deleted_at_ms" not in e for e in in_a_upd["open_tabs"]["openTabs"]), in_a_upd["open_tabs"]
+
+            # (15e) 21-day offline returning device (pull-before-push, deferred meta.json, per-bucket last_open_tabs_sync_ms,
+            #       idempotent retry, and missing-outbox non-wipe):
+            #       DevB offline 22 days with remote open_tabs.json STILL containing t_old and stale remote meta.json;
+            #       DevA closed t_old long ago (tombstone already pruned) and opened t_fresh_a.
+            stale_old_ms = ot_now_ms - 22 * 86400 * 1000
+            with state.lock:
+                # Set DevA's remote open_tabs.json to ONLY t_fresh_a (t_old tombstone already pruned)
+                a_ot_rec = next(f for f in state.account_files(ot_email).values() if f["name"] == f"v1/devices/{dev_a_id}/open_tabs.json")
+                a_ot_rec["content"] = json.dumps({
+                    "schema_version": 1,
+                    "updated_at_ms": ot_now_ms - 1000,
+                    "openTabs": [make_ot_tab("t_fresh_a", "https://fresh-a.example.com", "FreshA", ts=ot_now_ms - 1000)],
+                }).encode("utf-8")
+                a_ot_rec["version"] = str(int(a_ot_rec["version"]) + 1)
+                a_meta_rec = next(f for f in state.account_files(ot_email).values() if f["name"] == f"v1/devices/{dev_a_id}/meta.json")
+                a_meta_rec["content"] = json.dumps({
+                    "schema_version": 1, "device_id": dev_a_id, "device_name": "DevA", "platform": "macos", "app_version": "0.7.0",
+                    "updated_at_ms": ot_now_ms - 1000, "open_tabs_bucket_heartbeat_ms": {"": ot_now_ms - 1000},
+                }).encode("utf-8")
+                a_meta_rec["version"] = str(int(a_meta_rec["version"]) + 1)
+                # Set DevB's remote open_tabs.json to stale [t_old] and DevB's remote meta.json to 22 days ago
+                b_ot_stale_rec = next(f for f in state.account_files(ot_email).values() if f["name"] == f"v1/devices/{dev_b_id}/open_tabs.json")
+                b_ot_stale_content = json.dumps({
+                    "schema_version": 1,
+                    "updated_at_ms": stale_old_ms - 500,
+                    "openTabs": [make_ot_tab("t_old", "https://old-closed.example.com", "OldClosed", ts=stale_old_ms - 500)],
+                }).encode("utf-8")
+                b_ot_stale_rec["content"] = b_ot_stale_content
+                b_ot_stale_rec["version"] = str(int(b_ot_stale_rec["version"]) + 1)
+                b_meta_stale_rec = next(f for f in state.account_files(ot_email).values() if f["name"] == f"v1/devices/{dev_b_id}/meta.json")
+                b_meta_stale_rec["content"] = json.dumps({
+                    "schema_version": 1, "device_id": dev_b_id, "device_name": "DevB", "platform": "windows", "app_version": "0.7.0",
+                    "updated_at_ms": stale_old_ms, "open_tabs_bucket_heartbeat_ms": {"": stale_old_ms, "profiles/work/": stale_old_ms},
+                }).encode("utf-8")
+                b_meta_stale_rec["version"] = str(int(b_meta_stale_rec["version"]) + 1)
+            # Also seed DevB's stale remote `work` bucket open_tabs.json with `t_work_old`
+            state.add_file(
+                f"v1/devices/{dev_b_id}/profiles/work/open_tabs.json",
+                json.dumps({
+                    "schema_version": 1,
+                    "updated_at_ms": stale_old_ms - 500,
+                    "openTabs": [make_ot_tab("t_work_old", "https://work-old.example.com", "WorkOld", space_id="sp_work", ts=stale_old_ms - 500)],
+                }).encode("utf-8"),
+                email=ot_email,
+            )
+            # Backdate DevB's state.json to 22 days ago (per-bucket last_open_tabs_sync_ms + baseline)
+            st_b_path = os.path.join(pdir(ot_b_dir, "default"), "state.json")
+            st_b = json.load(open(st_b_path))
+            st_b["last_sync_ms"] = stale_old_ms
+            st_b["last_open_tabs_sync_ms"] = stale_old_ms
+            st_b["open_tabs_synced_ts"] = {"t_old": stale_old_ms - 500, "t_inuse": stale_old_ms - 500}
+            json.dump(st_b, open(st_b_path, "w"))
+
+            # (15e-1) P1 #3: Missing local open_tabs in outbox during stale return must NOT wipe remote open_tabs.json
+            #         AND must NOT refresh meta.json (so DevA still excludes DevB's stale t_old!)
+            json.dump({
+                "account_email": ot_email,
+                "meta": {"schema_version": 1, "device_name": "DevB", "platform": "windows", "app_version": "0.7.0", "updated_at_ms": ot_now_ms},
+                "spaces": {"updated_at_ms": ot_now_ms, "spaces": [{"id": "sp_main", "name": "Main", "updated_at_ms": ot_now_ms}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            }, open(os.path.join(pdir(ot_b_dir, "default"), "outbox.json"), "w"))
+            r_b_no_ot = sync_bucket(ot_b_dir, ot_b_kr, "default", "primary", extra_args=["--open-tabs"])
+            assert r_b_no_ot.returncode == 0, r_b_no_ot.stderr
+            with state.lock:
+                assert b_ot_stale_rec["content"] == b_ot_stale_content, "missing local open_tabs must NOT wipe remote open_tabs.json"
+                assert json.loads(b_meta_stale_rec["content"].decode("utf-8"))["updated_at_ms"] == stale_old_ms, "missing local open_tabs during stale return must NOT mark meta.json active"
+            assert json.load(open(st_b_path))["last_open_tabs_sync_ms"] == stale_old_ms, "last_open_tabs_sync_ms must stay stale until local open_tabs reconciles"
+
+            # (15e-2) P1 #1: Mid-return failure on DevB's open_tabs.json upload must leave DevB's meta.json stale
+            #         so DevA syncing right after does NOT resurrect t_old!
+            b_ret_outbox = {
+                "account_email": ot_email,
+                "meta": {"schema_version": 1, "device_name": "DevB", "platform": "windows", "app_version": "0.7.0", "updated_at_ms": ot_now_ms},
+                "spaces": {"updated_at_ms": ot_now_ms, "spaces": [{"id": "sp_main", "name": "Main", "updated_at_ms": ot_now_ms}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "open_tabs": {
+                    "schema_version": 1,
+                    "updated_at_ms": stale_old_ms + 50000,
+                    "openTabs": [
+                        make_ot_tab("t_old", "https://old-closed.example.com", "OldClosed", ts=stale_old_ms - 500),
+                        make_ot_tab("t_inuse", "https://inuse-edited.example.com", "InUseEdited", order=1, ts=stale_old_ms + 50000),
+                    ],
+                },
+            }
+            json.dump(b_ret_outbox, open(os.path.join(pdir(ot_b_dir, "default"), "outbox.json"), "w"))
+            with state.lock:
+                state.force_patch_500_name = f"v1/devices/{dev_b_id}/open_tabs.json"
+            try:
+                r_b_midfail = sync_bucket(ot_b_dir, ot_b_kr, "default", "primary", extra_args=["--open-tabs"])
+                assert r_b_midfail.returncode != 0, "forced open_tabs PATCH failure must fail sync"
+            finally:
+                with state.lock:
+                    state.force_patch_500_name = None
+            with state.lock:
+                assert json.loads(b_meta_stale_rec["content"].decode("utf-8"))["updated_at_ms"] == stale_old_ms, "failed open_tabs publish must NOT have published fresh meta.json"
+            # DevA syncs while DevB's return failed -> DevA must NOT resurrect t_old!
+            json.dump({
+                "account_email": ot_email,
+                "meta": {"schema_version": 1, "device_name": "DevA", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": ot_now_ms},
+                "spaces": {"updated_at_ms": ot_now_ms, "spaces": [{"id": "sp_main", "name": "Main", "updated_at_ms": ot_now_ms}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "open_tabs": {"schema_version": 1, "updated_at_ms": ot_now_ms - 1000, "openTabs": [make_ot_tab("t_fresh_a", "https://fresh-a.example.com", "FreshA", ts=ot_now_ms - 1000)]},
+            }, open(os.path.join(pdir(ot_a_dir, "default"), "outbox.json"), "w"))
+            assert sync_bucket(ot_a_dir, ot_a_kr, "default", "primary", extra_args=["--open-tabs"]).returncode == 0
+            in_a_mid = json.load(open(os.path.join(pdir(ot_a_dir, "default"), "inbox.json")))
+            assert [e["id"] for e in in_a_mid["open_tabs"]["openTabs"]] == ["t_fresh_a"], f"DevA must NOT resurrect DevB's stale t_old: {in_a_mid['open_tabs']}"
+
+            # (15e-3) P1 #1 + P1 #2: Running ordinary primary sync WITHOUT --open-tabs at CURRENT time:
+            #         first verify corrupt existing remote meta.json (device_name as number) fails closed
+            #         without overwriting remote meta.json; then with valid remote meta.json, plain sync
+            #         succeeds (ignoring malformed local open_tabs), preserves `open_tabs_bucket_heartbeat_ms`,
+            #         does NOT advance `last_open_tabs_sync_ms`, and DevA syncing `work` does NOT resurrect `t_work_old`!
+            json.dump({
+                "account_email": ot_email,
+                "meta": {"schema_version": 1, "device_name": "DevB", "platform": "windows", "app_version": "0.7.0", "updated_at_ms": ot_now_ms},
+                "spaces": {"updated_at_ms": ot_now_ms, "spaces": [{"id": "sp_main", "name": "Main", "updated_at_ms": ot_now_ms}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "open_tabs": {"schema_version": 999, "openTabs": "corrupt_ignored_when_off"},
+            }, open(os.path.join(pdir(ot_b_dir, "default"), "outbox.json"), "w"))
+            with state.lock:
+                orig_b_meta_bytes = b_meta_stale_rec["content"]
+                bad_b_meta_bytes = json.dumps({
+                    "schema_version": 1, "device_id": dev_b_id, "device_name": 12345, "platform": "windows", "app_version": "0.7.0",
+                    "updated_at_ms": stale_old_ms, "open_tabs_bucket_heartbeat_ms": {"": stale_old_ms, "profiles/work/": stale_old_ms},
+                }).encode("utf-8")
+                b_meta_stale_rec["content"] = bad_b_meta_bytes
+                b_meta_stale_rec["version"] = str(int(b_meta_stale_rec["version"]) + 1)
+            r_b_bad_meta = sync_bucket(ot_b_dir, ot_b_kr, "default", "primary")
+            assert r_b_bad_meta.returncode != 0 and "invalid remote" in r_b_bad_meta.stderr.lower(), r_b_bad_meta.stderr
+            with state.lock:
+                assert b_meta_stale_rec["content"] == bad_b_meta_bytes, "corrupt remote meta.json must NOT be overwritten"
+                b_meta_stale_rec["content"] = orig_b_meta_bytes
+                b_meta_stale_rec["version"] = str(int(b_meta_stale_rec["version"]) + 1)
+            r_b_plain = sync_bucket(ot_b_dir, ot_b_kr, "default", "primary")
+            assert r_b_plain.returncode == 0, f"plain sync without --open-tabs must ignore bad open_tabs: {r_b_plain.stderr}"
+            st_b_after_plain = json.load(open(st_b_path))
+            assert st_b_after_plain["last_sync_ms"] > stale_old_ms and st_b_after_plain["last_open_tabs_sync_ms"] == stale_old_ms, st_b_after_plain
+            with state.lock:
+                b_meta_after_plain = json.loads(b_meta_stale_rec["content"].decode("utf-8"))
+            assert b_meta_after_plain.get("open_tabs_bucket_heartbeat_ms", {}).get("profiles/work/") == stale_old_ms, f"plain primary sync must preserve stale work heartbeat: {b_meta_after_plain}"
+
+            # DevA syncs `work` before DevB reconciles `work` -> must NOT resurrect DevB's stale `t_work_old`!
+            os.makedirs(pdir(ot_a_dir, "work"), exist_ok=True)
+            json.dump({
+                "account_email": ot_email,
+                "meta": {"schema_version": 1, "device_name": "DevA", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": ot_now_ms + 500},
+                "spaces": {"updated_at_ms": ot_now_ms + 500, "spaces": [{"id": "sp_work", "name": "Work", "updated_at_ms": ot_now_ms + 500}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "open_tabs": {"schema_version": 1, "updated_at_ms": ot_now_ms + 500, "openTabs": [make_ot_tab("t_work_only", "https://work.example.com", "WorkTab", space_id="sp_work", ts=ot_now_ms + 500)]},
+            }, open(os.path.join(pdir(ot_a_dir, "work"), "outbox.json"), "w"))
+            r_work_ot = sync_bucket(ot_a_dir, ot_a_kr, "work", "work", extra_args=["--open-tabs"])
+            assert r_work_ot.returncode == 0, r_work_ot.stderr
+            in_work_ot = json.load(open(os.path.join(pdir(ot_a_dir, "work"), "inbox.json")))
+            assert [e["id"] for e in in_work_ot["open_tabs"]["openTabs"]] == ["t_work_only"], f"DevA work must NOT resurrect DevB's stale t_work_old: {in_work_ot['open_tabs']}"
+
+            # (15e-4) Now DevB runs --open-tabs with its real outbox -> archives t_old locally, pulls t_fresh_a, keeps t_inuse;
+            #         AND running a SECOND time with the exact same unconsumed outbox is idempotent (no resurrection, archive preserved)!
+            json.dump(b_ret_outbox, open(os.path.join(pdir(ot_b_dir, "default"), "outbox.json"), "w"))
+            r_b_ret = sync_bucket(ot_b_dir, ot_b_kr, "default", "primary", extra_args=["--open-tabs"])
+            assert r_b_ret.returncode == 0, r_b_ret.stderr
+            in_b_ret = json.load(open(os.path.join(pdir(ot_b_dir, "default"), "inbox.json")))
+            ret_live_ids = sorted(e["id"] for e in in_b_ret["open_tabs"]["openTabs"] if "deleted_at_ms" not in e)
+            ret_arch_ids = [e["id"] for e in in_b_ret.get("open_tabs_archive_locally", [])]
+            assert ret_live_ids == ["t_fresh_a", "t_inuse"], f"21d return must pull t_fresh_a, keep offline-edited t_inuse, and exclude t_old: {ret_live_ids}"
+            assert ret_arch_ids == ["t_old"], f"21d return must archive unchanged t_old locally: {ret_arch_ids}"
+            with state.lock:
+                dev_b_ret_file = next(f for f in state.account_files(ot_email).values() if f["name"] == f"v1/devices/{dev_b_id}/open_tabs.json")
+                dev_b_ret_ids = [e["id"] for e in json.loads(dev_b_ret_file["content"].decode("utf-8"))["openTabs"]]
+            assert "t_old" not in dev_b_ret_ids and "t_fresh_a" in dev_b_ret_ids and "t_inuse" in dev_b_ret_ids, dev_b_ret_ids
+
+            # Second run with same unconsumed outbox (host hasn't consumed inbox.json yet):
+            r_b_ret2 = sync_bucket(ot_b_dir, ot_b_kr, "default", "primary", extra_args=["--open-tabs"])
+            assert r_b_ret2.returncode == 0, r_b_ret2.stderr
+            in_b_ret2 = json.load(open(os.path.join(pdir(ot_b_dir, "default"), "inbox.json")))
+            assert [e["id"] for e in in_b_ret2.get("open_tabs_archive_locally", [])] == ["t_old"], "idempotent retry must preserve open_tabs_archive_locally"
+            assert all(e["id"] != "t_old" for e in in_b_ret2["open_tabs"]["openTabs"]), "idempotent retry must NOT resurrect t_old"
+            with state.lock:
+                dev_b_ret2_ids = [e["id"] for e in json.loads(dev_b_ret_file["content"].decode("utf-8"))["openTabs"]]
+            assert "t_old" not in dev_b_ret2_ids, "idempotent retry must NOT upload t_old to Drive"
+
+            # (15f) Dual-bucket primary + work isolation: 0 cross-bucket writes, 0 cross-bucket visibility
+            with state.lock:
+                work_hits = [f["name"] for f in state.account_files(ot_email).values() if b"t_work_only" in f["content"]]
+                root_ot_rec = next(f for f in state.account_files(ot_email).values() if f["name"] == f"v1/devices/{dev_a_id}/open_tabs.json")
+            assert work_hits == [f"v1/devices/{dev_a_id}/profiles/work/open_tabs.json"], f"work open_tabs must ONLY write to profiles/work/: {work_hits}"
+            assert b"t_work_only" not in root_ot_rec["content"], "work open_tabs must NEVER leak into primary root open_tabs.json"
+            assert sync_bucket(ot_a_dir, ot_a_kr, "default", "primary", extra_args=["--open-tabs"]).returncode == 0
+            in_prim_ot = json.load(open(os.path.join(pdir(ot_a_dir, "default"), "inbox.json")))
+            assert all(e["id"] != "t_work_only" for e in in_prim_ot["open_tabs"]["openTabs"]), "primary inbox must see 0 work Today tabs"
+
+            # (15g) Own duplicate open_tabs.json copies:
+            #       (1) newer corrupt copy + older valid copy -> fail-closed with 0 deletes (older valid copy preserved!);
+            #       (2) two valid copies with missing local outbox.open_tabs -> strictly 0 writes and 0 deletes;
+            #       (3) two valid copies (X & Y) with local outbox containing X -> merges BOTH X & Y, publishes, then deletes obsolete dup!
+            work_ot_name = f"v1/devices/{dev_a_id}/profiles/work/open_tabs.json"
+            corrupt_dup_fid = state.add_file(work_ot_name, b"{corrupt newer dup", modified_time="2026-12-30T23:59:59.000Z", email=ot_email)
+            r_dup_bad = sync_bucket(ot_a_dir, ot_a_kr, "work", "work", extra_args=["--open-tabs"])
+            assert r_dup_bad.returncode != 0 and "invalid remote" in r_dup_bad.stderr.lower(), r_dup_bad.stderr
+            with state.lock:
+                work_dups_after_bad = [fid for fid, f in state.account_files(ot_email).items() if f["name"] == work_ot_name]
+            assert len(work_dups_after_bad) == 2, f"corrupt newer dup must NOT delete older valid copy: {work_dups_after_bad}"
+            # Replace corrupt dup with a valid second copy containing t_work_dup2 (Y)
+            with state.lock:
+                state.account_files(ot_email)[corrupt_dup_fid]["content"] = json.dumps({
+                    "schema_version": 1,
+                    "updated_at_ms": ot_now_ms + 600,
+                    "openTabs": [make_ot_tab("t_work_dup2", "https://work2.example.com", "WorkTab2", space_id="sp_work", order=1, ts=ot_now_ms + 600)],
+                }).encode("utf-8")
+            # Without local outbox.open_tabs: strictly 0 writes (no POST/PATCH/DELETE on work_ot_name) and 0 duplicate deletes
+            json.dump({
+                "account_email": ot_email,
+                "meta": {"schema_version": 1, "device_name": "DevA", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": ot_now_ms + 600},
+                "spaces": {"updated_at_ms": ot_now_ms + 500, "spaces": [{"id": "sp_work", "name": "Work", "updated_at_ms": ot_now_ms + 500}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            }, open(os.path.join(pdir(ot_a_dir, "work"), "outbox.json"), "w"))
+            with state.lock:
+                dup_snap_before = {fid: (f["version"], f["content"]) for fid, f in state.account_files(ot_email).items() if f["name"] == work_ot_name}
+                state.drive_requests.clear()
+            assert sync_bucket(ot_a_dir, ot_a_kr, "work", "work", extra_args=["--open-tabs"]).returncode == 0
+            with state.lock:
+                dup_snap_after = {fid: (f["version"], f["content"]) for fid, f in state.account_files(ot_email).items() if f["name"] == work_ot_name}
+                ot_mut_reqs = [(m, p) for (m, p) in state.drive_requests if m in ("PATCH", "DELETE") and any(fid in p for fid in dup_snap_before)]
+            assert dup_snap_after == dup_snap_before and len(dup_snap_after) == 2 and len(ot_mut_reqs) == 0, f"missing local open_tabs must make 0 writes/deletes on own open_tabs: {ot_mut_reqs}"
+            # With local outbox.open_tabs containing X (t_work_only): merges BOTH X and Y, publishes, then deletes obsolete dup!
+            work_outbox_x_only = {
+                "account_email": ot_email,
+                "meta": {"schema_version": 1, "device_name": "DevA", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": ot_now_ms + 650},
+                "spaces": {"updated_at_ms": ot_now_ms + 500, "spaces": [{"id": "sp_work", "name": "Work", "updated_at_ms": ot_now_ms + 500}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                "open_tabs": {"schema_version": 1, "updated_at_ms": ot_now_ms + 500, "openTabs": [make_ot_tab("t_work_only", "https://work.example.com", "WorkTab", space_id="sp_work", ts=ot_now_ms + 500)]},
+            }
+            json.dump(work_outbox_x_only, open(os.path.join(pdir(ot_a_dir, "work"), "outbox.json"), "w"))
+            r_dup_ok = sync_bucket(ot_a_dir, ot_a_kr, "work", "work", extra_args=["--open-tabs"])
+            assert r_dup_ok.returncode == 0, r_dup_ok.stderr
+            with state.lock:
+                work_dups_after_ok = [f for f in state.account_files(ot_email).values() if f["name"] == work_ot_name]
+            assert len(work_dups_after_ok) == 1, f"valid own duplicates must collapse to 1 copy after publish: {len(work_dups_after_ok)}"
+            merged_dup_ids = sorted(e["id"] for e in json.loads(work_dups_after_ok[0]["content"].decode("utf-8"))["openTabs"])
+            assert merged_dup_ids == ["t_work_dup2", "t_work_only"], merged_dup_ids
+            # (15g-1) Unconsumed inbox retry with same X-only outbox (single remote own copy): MUST retain both X and Y!
+            assert sync_bucket(ot_a_dir, ot_a_kr, "work", "work", extra_args=["--open-tabs"]).returncode == 0
+            with state.lock:
+                work_after_retry = [f for f in state.account_files(ot_email).values() if f["name"] == work_ot_name]
+            retry_cloud_ids = sorted(e["id"] for e in json.loads(work_after_retry[0]["content"].decode("utf-8"))["openTabs"])
+            retry_inbox_ids = sorted(e["id"] for e in json.load(open(os.path.join(pdir(ot_a_dir, "work"), "inbox.json")))["open_tabs"]["openTabs"])
+            assert retry_cloud_ids == ["t_work_dup2", "t_work_only"] and retry_inbox_ids == ["t_work_dup2", "t_work_only"], (retry_cloud_ids, retry_inbox_ids)
+            # (15g-2) Mid-sync failure on meta.json AFTER dedup publish, then retry with same X-only outbox: MUST retain X, Y, and Z!
+            state.add_file(
+                work_ot_name,
+                json.dumps({
+                    "schema_version": 1,
+                    "updated_at_ms": ot_now_ms + 700,
+                    "openTabs": [make_ot_tab("t_work_dup3", "https://work3.example.com", "WorkTab3", space_id="sp_work", order=2, ts=ot_now_ms + 700)],
+                }).encode("utf-8"),
+                modified_time="2026-12-30T23:59:58.000Z",
+                email=ot_email,
+            )
+            work_outbox_x_only["meta"]["updated_at_ms"] = ot_now_ms + 750
+            json.dump(work_outbox_x_only, open(os.path.join(pdir(ot_a_dir, "work"), "outbox.json"), "w"))
+            with state.lock:
+                state.force_patch_500_name = f"v1/devices/{dev_a_id}/meta.json"
+            try:
+                r_meta_fail = sync_bucket(ot_a_dir, ot_a_kr, "work", "work", extra_args=["--open-tabs"])
+                assert r_meta_fail.returncode != 0, "forced meta.json PATCH failure must fail sync"
+            finally:
+                with state.lock:
+                    state.force_patch_500_name = None
+            assert sync_bucket(ot_a_dir, ot_a_kr, "work", "work", extra_args=["--open-tabs"]).returncode == 0
+            with state.lock:
+                work_after_meta_retry = [f for f in state.account_files(ot_email).values() if f["name"] == work_ot_name]
+            assert len(work_after_meta_retry) == 1
+            meta_retry_cloud_ids = sorted(e["id"] for e in json.loads(work_after_meta_retry[0]["content"].decode("utf-8"))["openTabs"])
+            meta_retry_inbox_ids = sorted(e["id"] for e in json.load(open(os.path.join(pdir(ot_a_dir, "work"), "inbox.json")))["open_tabs"]["openTabs"])
+            assert meta_retry_cloud_ids == ["t_work_dup2", "t_work_dup3", "t_work_only"] and meta_retry_inbox_ids == ["t_work_dup2", "t_work_dup3", "t_work_only"], (meta_retry_cloud_ids, meta_retry_inbox_ids)
+
+            # (15h) Corrupt remote peer open_tabs.json fails closed without wiping previous valid local inbox.json
+            prev_inbox_raw = open(os.path.join(pdir(ot_a_dir, "default"), "inbox.json")).read()
+            with state.lock:
+                b_rec2 = next(f for f in state.account_files(ot_email).values() if f["name"] == f"v1/devices/{dev_b_id}/open_tabs.json")
+                b_rec2["content"] = b"{corrupt json"
+                b_rec2["version"] = str(int(b_rec2["version"]) + 1)
+            r_corrupt_ot = sync_bucket(ot_a_dir, ot_a_kr, "default", "primary", extra_args=["--open-tabs"])
+            assert r_corrupt_ot.returncode != 0 and "invalid remote" in r_corrupt_ot.stderr.lower(), r_corrupt_ot.stderr
+            assert open(os.path.join(pdir(ot_a_dir, "default"), "inbox.json")).read() == prev_inbox_raw, "corrupt remote open_tabs.json must NOT wipe local inbox.json"
+
+            print("[PASS] 15. PDR-015 --open-tabs bidirectional sync, deferred meta.json, per-bucket last_open_tabs_sync_ms + idempotent retry, safe own-dup merge, bucket isolation, peer_cache, and fail-closed corrupt guard")
+
     finally:
         server.shutdown()
         server.server_close()

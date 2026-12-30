@@ -340,7 +340,7 @@ fn validate_lww_known_fields(
       let _ = opt_null_str(fields, "parent_id", ctx)?
       let _ = opt_null_i64(fields, "order", ctx)?
     }
-    "openTabs" => {
+    "openTabs" | "open_tabs_archive_locally" | "pending_open_tabs_archive" => {
       match opt_i64(fields, "updated_at_ms", ctx)? {
         Some(v) if v >= 0L => ()
         _ => return Err(ctx + " missing required non-negative integer 'updated_at_ms'")
@@ -583,19 +583,25 @@ pub struct SyncStateDoc {
   pub next_retry_ms : Int64
   pub consecutive_failures : Int
   pub managed_bucket_id : Option[String]
+  pub last_open_tabs_sync_ms : Int64
+  pub open_tabs_synced_ts : Option[Map[String, Int64]]
+  pub pending_open_tabs_archive : Array[LwwEntry]
 }
 
 pub fn empty_sync_state_doc(device_id : String) -> SyncStateDoc {
   SyncStateDoc::{
     device_id, account_email: None, file_ids: Map::new(), history_cursors: Map::new(),
     history_cursor_fids: Map::new(), last_sync_ms: 0L, content_hashes: Map::new(), next_retry_ms: 0L,
-    consecutive_failures: 0, managed_bucket_id: None,
+    consecutive_failures: 0, managed_bucket_id: None, last_open_tabs_sync_ms: 0L,
+    open_tabs_synced_ts: None, pending_open_tabs_archive: [],
   }
 }
 
 pub fn has_sync_state(st : SyncStateDoc) -> Bool {
   st.last_sync_ms > 0L || st.file_ids.length() > 0 || st.history_cursors.length() > 0 ||
-  st.history_cursor_fids.length() > 0 || st.content_hashes.length() > 0
+  st.history_cursor_fids.length() > 0 || st.content_hashes.length() > 0 ||
+  st.last_open_tabs_sync_ms > 0L || st.open_tabs_synced_ts.is_some() ||
+  !st.pending_open_tabs_archive.is_empty()
 }
 
 pub fn content_cache_entry(file_id : String, version : String, sha256 : String) -> String {
@@ -658,6 +664,12 @@ pub fn parse_sync_state_doc(raw : String) -> Result[SyncStateDoc, String] {
       Some(b) if b.length() > 0 => Some(b)
       _ => None
     },
+    last_open_tabs_sync_ms: opt_i64(f, "last_open_tabs_sync_ms", "state.json")?.unwrap_or(0L),
+    open_tabs_synced_ts: match j_get_unique(f, "open_tabs_synced_ts", "state.json")? {
+      None | Some(json::JsonValue::JNull) => None
+      Some(_) => Some(parse_i64_map_strict(f, "open_tabs_synced_ts", "state.json")?)
+    },
+    pending_open_tabs_archive: parse_lww_arr(f, "pending_open_tabs_archive", "state.json")?,
   })
 }
 
@@ -691,6 +703,11 @@ pub fn sync_state_doc_to_json(st : SyncStateDoc) -> json::JsonValue {
   jf_i(f, "next_retry_ms", st.next_retry_ms)
   jf_i(f, "consecutive_failures", st.consecutive_failures.to_int64())
   if st.managed_bucket_id is Some(mb) && mb.length() > 0 { jf_s(f, "managed_bucket_id", mb) }
+  if st.last_open_tabs_sync_ms > 0L { jf_i(f, "last_open_tabs_sync_ms", st.last_open_tabs_sync_ms) }
+  if st.open_tabs_synced_ts is Some(ots) { jf_v(f, "open_tabs_synced_ts", i64_map_json(ots)) }
+  if !st.pending_open_tabs_archive.is_empty() {
+    jf_v(f, "pending_open_tabs_archive", open_tabs_arr_json(st.pending_open_tabs_archive))
+  }
   json::JsonValue::JObj(f)
 }
 
@@ -704,9 +721,10 @@ pub struct OutboxDoc {
   pub bookmarks : Option[BookmarksDoc]
   pub extensions : Option[ExtensionsDoc]
   pub profile_index : Option[ProfileIndexDoc]
+  pub open_tabs : Option[OpenTabsDoc]
 }
 
-pub fn parse_outbox_doc(raw : String) -> Result[OutboxDoc, String] {
+pub fn parse_outbox_doc(raw : String, parse_open_tabs : Bool = true) -> Result[OutboxDoc, String] {
   let f = parse_obj(raw, "outbox.json")?
   let account_email = opt_str(f, "account_email", "outbox.json")?
   let hv : Array[HistoryVisit] = []
@@ -740,6 +758,14 @@ pub fn parse_outbox_doc(raw : String) -> Result[OutboxDoc, String] {
     profile_index: match j_get_unique(f, "profile_index", "outbox.json")? {
       None | Some(json::JsonValue::JNull) => None
       Some(v) => Some(parse_profile_index_doc_value(v)?)
+    },
+    open_tabs: if parse_open_tabs {
+      match j_get_unique(f, "open_tabs", "outbox.json")? {
+        None | Some(json::JsonValue::JNull) => None
+        Some(v) => Some(parse_open_tabs_doc_value(v)?)
+      }
+    } else {
+      None
     },
   })
 }
@@ -793,6 +819,8 @@ pub struct InboxDoc {
   pub bookmarks : BookmarksDoc
   pub extensions : ExtensionsDoc
   pub profile_index : Option[ProfileIndexDoc]
+  pub open_tabs : Option[OpenTabsDoc]
+  pub open_tabs_archive_locally : Array[LwwEntry]
 }
 
 fn req_str_ctx(fields : Array[json::JsonField], key : String, ctx : String) -> Result[String, String] {
@@ -892,7 +920,7 @@ fn parse_inbox_extensions(jval : json::JsonValue) -> Result[ExtensionsDoc, Strin
   parse_extensions_doc_value(jval)
 }
 
-pub fn parse_inbox_doc(raw : String) -> Result[InboxDoc, String] {
+pub fn parse_inbox_doc(raw : String, parse_open_tabs : Bool = true) -> Result[InboxDoc, String] {
   let f = parse_obj(raw, "inbox.json")?
   let updated_at_ms = req_i64_ctx(f, "updated_at_ms", "inbox.json")?
   let synced_scopes : Array[String] = []
@@ -920,6 +948,25 @@ pub fn parse_inbox_doc(raw : String) -> Result[InboxDoc, String] {
     profile_index: match j_get_unique(f, "profile_index", "inbox.json")? {
       None | Some(json::JsonValue::JNull) => None
       Some(v) => Some(parse_profile_index_doc_value(v)?)
+    },
+    open_tabs: if parse_open_tabs {
+      match j_get_unique(f, "open_tabs", "inbox.json")? {
+        None | Some(json::JsonValue::JNull) => None
+        Some(v) => Some(parse_open_tabs_doc_value(v)?)
+      }
+    } else {
+      match j_get_unique(f, "open_tabs", "inbox.json") {
+        Ok(Some(v)) => match parse_open_tabs_doc_value(v) { Ok(d) => Some(d), Err(_) => None }
+        _ => None
+      }
+    },
+    open_tabs_archive_locally: if parse_open_tabs {
+      parse_lww_arr(f, "open_tabs_archive_locally", "inbox.json")?
+    } else {
+      match parse_lww_arr(f, "open_tabs_archive_locally", "inbox.json") {
+        Ok(a) => a
+        Err(_) => []
+      }
     },
   })
 }
@@ -954,6 +1001,10 @@ pub fn inbox_doc_to_json(doc : InboxDoc) -> json::JsonValue {
   jf_v(f, "bookmarks", bookmarks_doc_to_json(doc.bookmarks))
   jf_v(f, "extensions", extensions_doc_to_json(doc.extensions))
   if doc.profile_index is Some(pi) { jf_v(f, "profile_index", profile_index_doc_to_json(pi)) }
+  if doc.open_tabs is Some(ot) { jf_v(f, "open_tabs", open_tabs_doc_to_json(ot)) }
+  if !doc.open_tabs_archive_locally.is_empty() {
+    jf_v(f, "open_tabs_archive_locally", open_tabs_arr_json(doc.open_tabs_archive_locally))
+  }
   json::JsonValue::JObj(f)
 }
 

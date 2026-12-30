@@ -299,7 +299,7 @@ fn outbox_explicitly_matches_email(w : World, cfg : SyncCliConfig, target_email 
     _ => return false
   }
   match read_optional_text(w, sync_path(cfg, "outbox.json")) {
-    Ok(Some(raw)) => match zan_sync_core::parse_outbox_doc(raw) {
+    Ok(Some(raw)) => match zan_sync_core::parse_outbox_doc(raw, parse_open_tabs=false) {
       Ok(ob) => match ob.account_email {
         Some(oe) if oe.length() > 0 => emails_equal_ci(oe, te)
         _ => false
