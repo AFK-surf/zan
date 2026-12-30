@@ -79,10 +79,22 @@
 
 namespace zan {
 
+void PrepareLittleZanExternalOpenWindow();
+void RegisterLittleZanWindow(NSWindow* window);
 void PresentLittleZanWindow(NSWindow* window, bool from_outside);
 void ReleaseLittleZanFrontWindow(NSWindow* window);
 
 bool DismissLittleZanWindow(NSWindow* window, void (^done)());
+
+void PrepareLittleZanExternalOpen() {
+  PrepareLittleZanExternalOpenWindow();
+}
+
+void RegisterLittleZan(views::Widget* widget) {
+  if (widget) {
+    RegisterLittleZanWindow(widget->GetNativeWindow().GetNativeNSWindow());
+  }
+}
 
 bool DismissLittleZan(views::Widget* widget, base::RepeatingClosure done) {
   return DismissLittleZanWindow(widget->GetNativeWindow().GetNativeNSWindow(),

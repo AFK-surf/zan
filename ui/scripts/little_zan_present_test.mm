@@ -733,7 +733,200 @@ int main(int argc, char** argv) {
                   : "Little Zan alone over the other app (the link, then active)");
         Check(browser.visible && !browser.miniaturized,
               "the browser window is behind, not hidden");
-        [opened close];
+        // Verify return-to-origin is recorded for the other app's PID and
+        // closing Little Zan leaves `browser` behind `other` instead of
+        // letting AppKit raise `browser` over `other`.
+        ZanLittleReturn* ret =
+            objc_getAssociatedObject(opened, &kLittleReturnKey);
+        Check(ret != nil && ret.originPid == app.processIdentifier &&
+                  !ret.released,
+              "origin app PID is recorded for return on close");
+        __block bool dismissed = false;
+        Check(zan::DismissLittleZanWindow(opened, ^{
+                [opened close];
+                dismissed = true;
+              }),
+              "dismissing Little Zan opened from another app runs handoff");
+        const CFTimeInterval close_guard = CACurrentMediaTime() + 5.0;
+        while (!dismissed && CACurrentMediaTime() < close_guard) {
+          Spin(0.02);
+        }
+        Check(dismissed, "dismiss completed and closed Little Zan");
+        Spin(0.15);
+        Check(Above(other, browser.windowNumber),
+              "closing Little Zan leaves the browser window behind the other app");
+      }
+      // PrepareLittleZanExternalOpenWindow pushes the browser window behind
+      // the other app synchronously before Little Zan is even created.
+      {
+        [browser orderFrontRegardless];
+        for (int i = 0; i < 20 && !Above(browser.windowNumber, other); ++i) {
+          Spin(0.05);
+        }
+        Check(Above(browser.windowNumber, other),
+              "browser starts above other app before external open prepare");
+        g_app_active = true;
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:NSApplicationDidBecomeActiveNotification
+                          object:NSApp];
+        g_pending_origin_pid = 0;
+        zan::PrepareLittleZanExternalOpenWindow();
+        Check(g_pending_origin_pid == app.processIdentifier,
+              "PrepareLittleZanExternalOpenWindow records origin app synchronously");
+        for (int i = 0; i < 20 && !Above(other, browser.windowNumber); ++i) {
+          Spin(0.05);
+        }
+        Check(Above(other, browser.windowNumber),
+              "PrepareLittleZanExternalOpenWindow pushes browser behind other app without waiting for Little Zan");
+      }
+      // Releasing the front hold (e.g. Promote / OAuth popup) disarms
+      // return-to-origin and prevents any queued async pass from recreating it.
+      {
+        NSWindow* promoted = link(/*active_first=*/true);
+        ZanLittleReturn* ret =
+            objc_getAssociatedObject(promoted, &kLittleReturnKey);
+        Check(ret != nil && ret.originPid == app.processIdentifier,
+              "promoted candidate recorded origin before release");
+        zan::ReleaseLittleZanFrontWindow(promoted);
+        Spin(0.05);
+        ZanLittleReturn* after =
+            objc_getAssociatedObject(promoted, &kLittleReturnKey);
+        Check(after != nil && after.released && after.originPid == 0 &&
+                  ResolveOriginAppToReturn(promoted) == nil,
+              "ReleaseLittleZanFrontWindow keeps return-to-origin disarmed across async pass");
+        [promoted close];
+        Spin(0.1);
+      }
+      // Two Little Zan windows opened in the same external batch before
+      // activation both stay above the origin app and both record
+      // return-to-origin; dismissing them in reverse order (L2 then L1)
+      // returns focus to the origin app only when the last window closes.
+      {
+        g_app_active = false;
+        g_pending_origin_pid = 0;
+        g_pending_origin_from_workspace = false;
+        NSWindow* first = MakeWindow(asked, true);
+        zan::RegisterLittleZanWindow(first);
+        [first orderFrontRegardless];
+        zan::PresentLittleZanWindow(first, /*from_outside=*/true);
+
+        NSWindow* second = MakeWindow(asked, true);
+        zan::RegisterLittleZanWindow(second);
+        [second orderFrontRegardless];
+        zan::PresentLittleZanWindow(second, /*from_outside=*/true);
+
+        [browser orderFrontRegardless];
+        for (int i = 0; i < 20 && !Above(browser.windowNumber, other); ++i) {
+          Spin(0.05);
+        }
+        Check(Above(browser.windowNumber, other),
+              "browser came above other app on activation before batch handoff");
+        g_app_active = true;
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:NSApplicationDidBecomeActiveNotification
+                          object:NSApp];
+        for (int i = 0;
+             i < 40 && !(Above(first.windowNumber, other) &&
+                         Above(second.windowNumber, other) &&
+                         Above(other, browser.windowNumber));
+             ++i) {
+          Spin(0.05);
+        }
+        Check(Above(first.windowNumber, other) &&
+                  Above(second.windowNumber, other) &&
+                  Above(other, browser.windowNumber),
+              "batch-opened Little Zan windows stay above the origin app while browser stays behind");
+        // Drain main queue so both ZanLittleReturn observers are armed, then
+        // verify making `second` (already registered via RegisterLittleZanWindow)
+        // main does NOT disarm `first`'s return-to-origin.
+        Spin(0.05);
+        ZanLittleReturn* ret1 =
+            objc_getAssociatedObject(first, &kLittleReturnKey);
+        ZanLittleReturn* ret2 =
+            objc_getAssociatedObject(second, &kLittleReturnKey);
+        Check(ret1 != nil && ret1.armed &&
+                  ret1.originPid == app.processIdentifier && !ret1.released &&
+                  ret2 != nil && ret2.armed &&
+                  ret2.originPid == app.processIdentifier && !ret2.released,
+              "both batch-opened windows record and arm return-to-origin after a single activation");
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:NSWindowDidBecomeMainNotification
+                          object:second];
+        Check(!ret1.released,
+              "making another registered Little Zan window main does not disarm return-to-origin");
+        // Dismiss second (L2) first: L1 is still open, so L2 must not return
+        // focus yet (ResolveOriginAppToReturn returns nil while L1 is above).
+        Check(ResolveOriginAppToReturn(second) == nil,
+              "closing second window while first is open defers return-to-origin");
+        __block bool second_closed = false;
+        if (!zan::DismissLittleZanWindow(second, ^{
+              [second close];
+              second_closed = true;
+            })) {
+          [second close];
+          second_closed = true;
+        }
+        const CFTimeInterval guard2 = CACurrentMediaTime() + 5.0;
+        while (!second_closed && CACurrentMediaTime() < guard2) {
+          Spin(0.02);
+        }
+        Check(second_closed && first.visible &&
+                  Above(first.windowNumber, other) &&
+                  Above(other, browser.windowNumber),
+              "closing second leaves first above origin and browser behind");
+        // Now dismiss first (L1): last Little Zan closes and returns to origin.
+        Check(ResolveOriginAppToReturn(first) != nil,
+              "closing last Little Zan window resolves origin app for return");
+        __block bool first_closed = false;
+        Check(zan::DismissLittleZanWindow(first, ^{
+                [first close];
+                first_closed = true;
+              }),
+              "dismissing last Little Zan window runs return handoff");
+        const CFTimeInterval guard1 = CACurrentMediaTime() + 5.0;
+        while (!first_closed && CACurrentMediaTime() < guard1) {
+          Spin(0.02);
+        }
+        Check(first_closed, "last Little Zan window closed");
+        Spin(0.15);
+        Check(Above(other, browser.windowNumber),
+              "closing last batch-opened Little Zan leaves browser behind origin app");
+      }
+      // Closing mid-shrink (e.g. Cmd+Q) must not leak the window or motion
+      // via an ARC retain cycle through `_done`.
+      if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        __weak NSWindow* weak_aborted = nil;
+        __weak ZanLittleMotion* weak_motion = nil;
+        @autoreleasepool {
+          NSWindow* aborted = MakeWindow(asked, true);
+          weak_aborted = aborted;
+          weak_motion = MotionOf(aborted);
+          [aborted makeKeyAndOrderFront:nil];
+          Check(zan::DismissLittleZanWindow(aborted, ^{
+                }),
+                "mid-shrink abort test starts shrink");
+          [aborted close];
+        }
+        Spin(0.05);
+        Check(weak_aborted == nil && weak_motion == nil,
+              "closing mid-shrink clears _done and releases window and motion");
+      }
+      // Explicitly focusing the browser window while Little Zan is open
+      // disarms return-to-origin so closing Little Zan stays in Zan.
+      {
+        NSWindow* focused_away = link(/*active_first=*/true);
+        // Drain main queue so PutOthersBackSoon arms ZanLittleReturn.
+        Spin(0.05);
+        ZanLittleReturn* ret =
+            objc_getAssociatedObject(focused_away, &kLittleReturnKey);
+        Check(ret != nil && ret.armed && !ret.released,
+              "return-to-origin is armed after initial open settles");
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:NSWindowDidBecomeMainNotification
+                          object:browser];
+        Check(ret.released,
+              "focusing another Zan window disarms return-to-origin");
+        [focused_away close];
         Spin(0.1);
       }
       // The app was the active one already (a launcher's panel over it): its

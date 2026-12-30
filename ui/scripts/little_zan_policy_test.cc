@@ -56,6 +56,15 @@ int main() {
       !zan::LittleZanActivatedByLink(-zan::kLittleZanActivationMs - 1));
   static_assert(!zan::LittleZanActivatedByLink(3600e3));
 
+  // Closing a Little Zan opened over another app yields activation back to it
+  // only while Zan is active, no other Little Zan sits above it, and the user
+  // has not promoted or switched to another Zan window.
+  static_assert(zan::LittleZanShouldReturnToOrigin(true, true, false, false));
+  static_assert(!zan::LittleZanShouldReturnToOrigin(false, true, false, false));
+  static_assert(!zan::LittleZanShouldReturnToOrigin(true, false, false, false));
+  static_assert(!zan::LittleZanShouldReturnToOrigin(true, true, true, false));
+  static_assert(!zan::LittleZanShouldReturnToOrigin(true, true, false, true));
+
   // OpenURLFromTab routing: current tab loads in place without needing a
   // gesture; new tab/window links load in place on user gesture; popups open
   // in a real popup window on user gesture; other dispositions are denied.

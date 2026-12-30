@@ -137,6 +137,8 @@ views::NativeWidget* CreateLittleZanNativeWidget(
     views::Widget*,
     base::RepeatingClosure on_fullscreen_complete);
 std::pair<int, int> LittleZanCaptionInsets(views::Widget*);
+void PrepareLittleZanExternalOpen();
+void RegisterLittleZan(views::Widget*);
 void PresentLittleZan(views::Widget*, bool from_outside);
 void ReleaseLittleZanFront(views::Widget*);
 // Shrinks the window back into the link it came from, then runs `done`; false
@@ -542,17 +544,22 @@ class LittleZan final : public views::WidgetDelegate,
     contents_->GetController().LoadURLWithParams(params);
     if (self) {
       Push();
+#if BUILDFLAG(IS_MAC)
+      RegisterLittleZan(widget_.get());
+#endif
       widget_->Show();
     }
 #if BUILDFLAG(IS_MAC)
     if (self) {
       PresentLittleZan(widget_.get(), from_outside);
+      Layout();
     }
-#endif
+#else
     if (self) {
       Layout();
       widget_->Activate();
     }
+#endif
   }
 
  private:
@@ -1502,6 +1509,9 @@ class LittleZan final : public views::WidgetDelegate,
     auto promoted = contents_->GetWeakPtr();
     standalone_host_.DetachForPromoteOrDestroy(/*for_promote=*/true);
     contents_->SetDelegate(nullptr);
+#if BUILDFLAG(IS_MAC)
+    ReleaseLittleZanFront(widget_.get());
+#endif
     weak_target->GetTabStripModel()->AppendWebContents(std::move(contents_),
                                                        true);
     if (window && window->GetWindow() && window->GetWindow()->IsMinimized()) {
@@ -2025,6 +2035,11 @@ bool Open(Profile* profile,
   if (!keep) {
     return false;
   }
+#if BUILDFLAG(IS_MAC)
+  if (from_outside) {
+    PrepareLittleZanExternalOpen();
+  }
+#endif
   auto window = std::make_unique<LittleZan>(profile, std::move(keep));
   if (!window->Init()) {
     return false;
