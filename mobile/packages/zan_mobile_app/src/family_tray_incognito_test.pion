@@ -1,0 +1,81 @@
+///| Deterministic Page sheet tests comparing Incognito vs Regular modes across Regular and Tactile styles.
+
+import "mobile_core"
+
+fn tray_test_tab_space(state : MobileAppState, tab_id : String) -> Option[String] {
+  for t in state.manager.v.tabs {
+    if t.id == tab_id {
+      return t.space_id
+    }
+  }
+  None
+}
+
+test "family tray: incognito Page sheet shows actionable Find in Page and omits Move to Another Space (Regular & Tactile, iOS & Android)" {
+  for style in [mobile_core::UiStyle::Family, mobile_core::UiStyle::Tactile] {
+    for android in [false, true] {
+      let tag = (if style == mobile_core::UiStyle::Tactile { "tactile" } else { "regular" }) +
+      (if android { "/android" } else { "/ios" })
+      let r = family_rig(android~, boot=fn(state) { state.set_ui_style(style) })
+      family_open(r.t, r.state, "https://private.example.com/sheet", "Private Page", incognito=true)
+      r.rest()
+      debug_assert(r.state.is_incognito(), tag + ": active tab is incognito")
+      let nv = find_active_nv(r.state)
+      debug_assert(!r.t.browser_persistent(nv.id()), tag + ": incognito browser is non-persistent")
+
+      r.go("tap More\nwait 700")
+      debug_assert(r.shows("Page"), tag + ": Page sheet opened")
+      debug_assert(r.shows("Find in Page"), tag + ": Find in Page visible in incognito Page sheet")
+      debug_assert(!r.shows("Move to Another Space"), tag + ": Move to Another Space omitted in incognito Page sheet")
+
+      r.press("Find in Page")
+      debug_assert(r.state.find_open() && r.shows("Close find"), tag + ": Find in Page opens find bar in incognito")
+      r.state.find_field.v.set("private-needle")
+      r.rest()
+      debug_assert(r.t.browser_finds(nv.id()) == ["fprivate-needle"], tag + ": incognito find drives native browser_finds")
+      r.press("Close find")
+      debug_assert(!r.state.find_open() && r.t.browser_finds(nv.id()) == ["fprivate-needle", ""], tag + ": closing find clears native find")
+
+      r.t.dispose()
+    }
+  }
+}
+
+test "family tray: regular Page sheet shows actionable Find in Page and Move to Another Space (Regular & Tactile, iOS & Android)" {
+  for style in [mobile_core::UiStyle::Family, mobile_core::UiStyle::Tactile] {
+    for android in [false, true] {
+      let tag = (if style == mobile_core::UiStyle::Tactile { "tactile" } else { "regular" }) +
+      (if android { "/android" } else { "/ios" })
+      let r = family_rig(android~, boot=fn(state) { state.set_ui_style(style) })
+      debug_assert(!r.state.is_incognito(), tag + ": active tab is regular")
+      let tab_id = match r.state.active_tab_id() { Some(id) => id; None => panic(tag + ": missing active tab") }
+      let nv = find_active_nv(r.state)
+      let initial_space = tray_test_tab_space(r.state, tab_id)
+      debug_assert(initial_space == Some("space-work"), tag + ": tab starts in Work space")
+
+      r.go("tap More\nwait 700")
+      debug_assert(r.shows("Page"), tag + ": Page sheet opened")
+      debug_assert(r.shows("Find in Page"), tag + ": Find in Page visible in regular Page sheet")
+      debug_assert(r.shows("Move to Another Space"), tag + ": Move to Another Space visible in regular Page sheet")
+
+      // 1. Find in Page callback opens find bar and drives native find.
+      r.press("Find in Page")
+      debug_assert(r.state.find_open() && r.shows("Close find"), tag + ": Find in Page opens find bar")
+      r.state.find_field.v.set("harbour")
+      r.rest()
+      debug_assert(r.t.browser_finds(nv.id()) == ["fharbour"], tag + ": regular find drives native browser_finds")
+      r.press("Close find")
+      debug_assert(!r.state.find_open() && r.t.browser_finds(nv.id()) == ["fharbour", ""], tag + ": closing find clears native find")
+
+      // 2. Move to Another Space callback pushes Move to Space step and moves tab to Design.
+      r.go("tap More\nwait 700")
+      r.press("Move to Another Space")
+      debug_assert(r.shows("Move to Space") && r.shows("Design"), tag + ": Move to Space step opened with target Space")
+      r.go("wait 400\ntap Design\nwait 700")
+      debug_assert(r.shows("Moved to Design"), tag + ": moved confirmation shown")
+      debug_assert(tray_test_tab_space(r.state, tab_id) == Some("space-design"), tag + ": tab moved to Design space")
+
+      r.t.dispose()
+    }
+  }
+}
