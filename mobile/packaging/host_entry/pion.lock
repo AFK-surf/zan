@@ -4,8 +4,8 @@ version = 1
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
-rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/base64"
 
 [[package]]
@@ -32,15 +32,15 @@ subdir = "packages/color"
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
-rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/crypto"
 
 [[package]]
 name = "dal"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
-rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/dal"
 
 [[package]]
@@ -186,8 +186,8 @@ subdir = "packages/png"
 [[package]]
 name = "seep_webdav"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
-rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/seep_webdav"
 
 [[package]]
@@ -221,8 +221,8 @@ subdir = "packages/thumbhash"
 [[package]]
 name = "time"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
-rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/time"
 
 [[package]]
@@ -249,8 +249,8 @@ subdir = "packages/unicode_props"
 [[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
-rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/url"
 
 [[package]]

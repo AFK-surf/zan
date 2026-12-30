@@ -8,13 +8,13 @@ allow_deps = ["keyring"]
 
 [dependencies]
 zan_sync_core = { path = "./core" }
-dal = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/dal" }
-seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/seep_webdav" }
+dal = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/dal" }
+seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/seep_webdav" }
 keyring = { git = "https://github.com/AFK-surf/pion-native.git", tag = "keyring-v0.3.2", subdir = "packages/keyring" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/base64" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/crypto" }
-time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/time" }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/url" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/crypto" }
+time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/time" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/url" }
 fetch = { std = true }
 json = { std = true }
 fs = { std = true }

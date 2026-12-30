@@ -4,9 +4,9 @@ version = "0.1.0"
 license = "MIT"
 
 [dependencies]
-dal = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/dal" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/base64" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/crypto" }
-time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/time" }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/url" }
+dal = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/dal" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/crypto" }
+time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/time" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/url" }
 json = { std = true }

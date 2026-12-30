@@ -9,8 +9,8 @@ members = [
 mobile_core = { path = "packages/mobile_core" }
 zan_mobile_app = { path = "packages/zan_mobile_app" }
 zan_sync_core = { path = "../sync/pion/core" }
-dal = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/dal" }
-seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3dfdf67730085c9fa40acb82e1ec5a56fa7eaf6d", subdir = "packages/seep_webdav" }
+dal = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/dal" }
+seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/seep_webdav" }
 mobile_ui = { git = "https://github.com/AFK-surf/invar-ui.git", rev = "a015be19dcb8645901500a226c783fe5303d8e12", subdir = "packages/mobile_ui" }
 mobile_tokens = { git = "https://github.com/AFK-surf/invar-ui.git", rev = "a015be19dcb8645901500a226c783fe5303d8e12", subdir = "packages/mobile_tokens" }
 mobile_audit = { git = "https://github.com/AFK-surf/invar-ui.git", rev = "a015be19dcb8645901500a226c783fe5303d8e12", subdir = "packages/mobile_audit" }

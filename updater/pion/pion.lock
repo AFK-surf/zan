@@ -4,29 +4,29 @@ version = 1
 [[package]]
 name = "argp"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/argp"
 
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/base64"
 
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/crypto"
 
 [[package]]
 name = "flate"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/flate"
 
 [[package]]
@@ -39,29 +39,29 @@ subdir = "packages/fs_ops"
 [[package]]
 name = "strs"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/strs"
 
 [[package]]
 name = "tar"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/tar"
 
 [[package]]
 name = "time"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/time"
 
 [[package]]
 name = "updater"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/updater"
 
 [[package]]
@@ -74,13 +74,13 @@ subdir = "packages/win_ops"
 [[package]]
 name = "zip"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/zip"
 
 [[package]]
 name = "zstd"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:be8b36c5da37a14d6da730afa6694f20276e3104"
-rev = "be8b36c5da37a14d6da730afa6694f20276e3104"
+ref = "rev:75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/zstd"
