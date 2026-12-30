@@ -71,13 +71,18 @@ fn setup_machine_locked(
   result
 }
 
+fn setup_machine_transaction_finalize(engine : SetupEngine, result : Result[Unit, String]) -> Result[Unit, String] {
+  // Only pre-swap cancellation that rolled back and cleaned up cleanly exits 1;
+  // never overwrite a swap/commit or rollback/cleanup failure (e.g. 15) back to 1.
+  if result.is_err() && engine.pipe.cancelled() && !engine.failure_locked { engine.code = 1 }
+  result
+}
+
 fn setup_machine_transaction(
   w : World, engine : SetupEngine, exe : String, uninstall : Bool, requested : String,
 ) -> Result[Unit, String] {
   let result = setup_machine_attempt(w, engine, exe, uninstall, requested)
-  // A cancelled Setup abandoned its stage, at whatever step: exit 1, as Go's.
-  if result.is_err() && engine.pipe.cancelled() { engine.code = 1 }
-  result
+  setup_machine_transaction_finalize(engine, result)
 }
 
 fn setup_machine_attempt(
@@ -199,7 +204,7 @@ fn setup_windows_engine[Info](
   SetupEngine::{
     idle_wait_ms, mutex_wait_ms,
     root, machine, pipe, silent: opts.silent && !opts.install_pipe, desktop: !opts.no_desktop,
-    code: if machine { 15 } else { 1 },
+    code: if machine { 15 } else { 1 }, failure_locked: false,
     retire: fn() -> Result[Unit, String] { setup_retire(w, exe, root, win_result(host.system_directory())?, machine) },
     open_shell: fn(e : SetupEngine) -> Result[SetupShell, String] { setup_windows_shell(w, host, e) },
     grant: fn(stage : String) -> Result[Unit, String] {
@@ -208,6 +213,15 @@ fn setup_windows_engine[Info](
       Ok(())
     },
   }
+}
+
+fn setup_windows_report_error[Info](
+  w : World, host : SetupHost[Info], pipe : SetupPipe, opts : SetupOptions, engine : SetupEngine, reason : String,
+) -> Int {
+  if !opts.install_pipe { return setup_report(w, host, opts, engine.code, reason) }
+  // Preserve locked failure exit codes (e.g. 15/16) even if the pipe is already closed.
+  let _ = setup_emit(pipe, SetupEvent::Error(reason))
+  engine.code
 }
 
 fn setup_windows[Info](
@@ -222,9 +236,7 @@ fn setup_windows[Info](
     idle_wait_ms=idle_wait_ms, mutex_wait_ms=mutex_wait_ms)
   let defaults = fn() -> Unit { let _ = host.shell_open("ms-settings:defaultapps") }
   if setup_transaction(w, engine, exe, opts, path_join(local, "Zan/User Data"), defaults=Some(defaults)) is Err(reason) {
-    if !opts.install_pipe { return Ok(setup_report(w, host, opts, engine.code, reason)) }
-    setup_emit(pipe, SetupEvent::Error(reason))?
-    return Ok(engine.code)
+    return Ok(setup_windows_report_error(w, host, pipe, opts, engine, reason))
   }
   Ok(0)
 }

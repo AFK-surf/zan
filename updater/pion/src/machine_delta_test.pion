@@ -353,70 +353,82 @@ test "machine_swap_files uses dedicated undo_file so rollback retries ignore for
   let _ = fs::remove_all(w, root)
 }
 
-fn build_win_lock_holder(w : World, dir : String) -> String {
+fn build_win_lock_holder_result(w : World, dir : String) -> Result[String, String] {
   let source = path_join(dir, "lock_holder.c")
   let helper = path_join(dir, "lock_holder.exe")
-  write_fake(w, source, "#define WIN32_LEAN_AND_MEAN\n" +
-    "#include <windows.h>\n" +
-    "#include <string.h>\n" +
-    "int main(int argc, char **argv) {\n" +
-    "  if (argc != 4) return 2;\n" +
-    "  int is_mutex = strcmp(argv[1], \"mutex\") == 0;\n" +
-    "  int is_file = strcmp(argv[1], \"file\") == 0;\n" +
-    "  if (!is_mutex && !is_file) return 3;\n" +
-    "  HANDLE h = INVALID_HANDLE_VALUE;\n" +
-    "  if (is_file) {\n" +
-    "    h = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);\n" +
-    "    if (h == INVALID_HANDLE_VALUE) return 4;\n" +
-    "  } else {\n" +
-    "    h = CreateMutexA(NULL, FALSE, argv[2]);\n" +
-    "    if (!h) return 5;\n" +
-    "    DWORD wr = WaitForSingleObject(h, 0);\n" +
-    "    if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) { CloseHandle(h); return 6; }\n" +
-    "  }\n" +
-    "  HANDLE ready = CreateFileA(argv[3], GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);\n" +
-    "  if (ready == INVALID_HANDLE_VALUE) {\n" +
-    "    if (is_mutex) ReleaseMutex(h);\n" +
-    "    CloseHandle(h);\n" +
-    "    return 7;\n" +
-    "  }\n" +
-    "  CloseHandle(ready);\n" +
-    "  HANDLE in = GetStdHandle(STD_INPUT_HANDLE);\n" +
-    "  char buf[64];\n" +
-    "  DWORD n = 0;\n" +
-    "  while (ReadFile(in, buf, (DWORD)sizeof(buf), &n, NULL) && n > 0) {}\n" +
-    "  if (is_mutex) ReleaseMutex(h);\n" +
-    "  CloseHandle(h);\n" +
-    "  return 0;\n" +
-    "}\n")
-  let _ = must_ok(run_updater_tool(w, [env_get(w, "CC").unwrap_or("clang"), source, "-o", helper]))
-  helper
+  io_result(fs::create_dir_all(w, dir))?
+  let code = "#define WIN32_LEAN_AND_MEAN\n" +
+  "#include <windows.h>\n" +
+  "#include <string.h>\n" +
+  "int main(int argc, char **argv) {\n" +
+  "  if (argc != 4) return 2;\n" +
+  "  int is_mutex = strcmp(argv[1], \"mutex\") == 0;\n" +
+  "  int is_file = strcmp(argv[1], \"file\") == 0;\n" +
+  "  if (!is_mutex && !is_file) return 3;\n" +
+  "  HANDLE h = INVALID_HANDLE_VALUE;\n" +
+  "  if (is_file) {\n" +
+  "    h = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);\n" +
+  "    if (h == INVALID_HANDLE_VALUE) return 4;\n" +
+  "  } else {\n" +
+  "    h = CreateMutexA(NULL, FALSE, argv[2]);\n" +
+  "    if (!h) return 5;\n" +
+  "    DWORD wr = WaitForSingleObject(h, 0);\n" +
+  "    if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) { CloseHandle(h); return 6; }\n" +
+  "  }\n" +
+  "  HANDLE ready = CreateFileA(argv[3], GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);\n" +
+  "  if (ready == INVALID_HANDLE_VALUE) {\n" +
+  "    if (is_mutex) ReleaseMutex(h);\n" +
+  "    CloseHandle(h);\n" +
+  "    return 7;\n" +
+  "  }\n" +
+  "  CloseHandle(ready);\n" +
+  "  HANDLE in = GetStdHandle(STD_INPUT_HANDLE);\n" +
+  "  char buf[64];\n" +
+  "  DWORD n = 0;\n" +
+  "  while (ReadFile(in, buf, (DWORD)sizeof(buf), &n, NULL) && n > 0) {}\n" +
+  "  if (is_mutex) ReleaseMutex(h);\n" +
+  "  CloseHandle(h);\n" +
+  "  return 0;\n" +
+  "}\n"
+  io_result(fs::write_file(w, source, code.to_bytes()))?
+  let _ = run_updater_tool(w, [env_get(w, "CC").unwrap_or("clang"), source, "-o", helper])?
+  Ok(helper)
 }
 
-fn start_win_lock_holder(
+fn build_win_lock_holder(w : World, dir : String) -> String {
+  must_ok(build_win_lock_holder_result(w, dir))
+}
+
+fn start_win_lock_holder_result(
   w : World, helper : String, mode : String, target : String, ready : String,
-) -> proc::Child {
-  let child = must_ok(io_result(proc::start(w, [helper, mode, target, ready],
-    proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Pipe })))
+) -> Result[proc::Child, String] {
+  let child = io_result(proc::start(w, [helper, mode, target, ready],
+    proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Pipe }))?
   let deadline = proc::monotonic_ms(w) + 30000L
   while fs::lstat(w, ready).is_err() {
     match proc::child_wait_timeout(w, child, 10) {
       Ok(Some(status)) => {
         proc::child_close(w, child)
-        panic("lock holder exited before ready (" + mode + "): code=" + status.code().unwrap_or(-1).to_string())
+        return Err("lock holder exited before ready (" + mode + "): code=" + status.code().unwrap_or(-1).to_string())
       }
       _ => ()
     }
     if proc::monotonic_ms(w) >= deadline {
       let _ = proc::child_terminate(w, child, 500)
       proc::child_close(w, child)
-      panic("timed out waiting for lock holder ready (" + mode + ")")
+      return Err("timed out waiting for lock holder ready (" + mode + ")")
     }
   }
-  child
+  Ok(child)
 }
 
-fn release_win_lock_holder(w : World, child : proc::Child) -> Unit {
+fn start_win_lock_holder(
+  w : World, helper : String, mode : String, target : String, ready : String,
+) -> proc::Child {
+  must_ok(start_win_lock_holder_result(w, helper, mode, target, ready))
+}
+
+fn release_win_lock_holder_result(w : World, child : proc::Child) -> Result[Unit, String] {
   proc::child_close_stdin(w, child)
   let ok = match proc::child_wait_timeout(w, child, 15000) {
     Ok(Some(status)) => status.success()
@@ -426,7 +438,11 @@ fn release_win_lock_holder(w : World, child : proc::Child) -> Unit {
     }
   }
   proc::child_close(w, child)
-  debug_assert(ok, "lock holder exited cleanly on release")
+  if ok { Ok(()) } else { Err("lock holder did not exit cleanly on release") }
+}
+
+fn release_win_lock_holder(w : World, child : proc::Child) -> Unit {
+  must_ok(release_win_lock_holder_result(w, child))
 }
 
 test "Windows retries transient busy file, app idle and mutex locks" (w : World) {

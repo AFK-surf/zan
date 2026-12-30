@@ -25,6 +25,7 @@ struct SetupEngine {
   open_shell : (SetupEngine) -> Result[SetupShell, String]
   grant : (String) -> Result[Unit, String]
   mut code : Int
+  mut failure_locked : Bool
 }
 
 fn setup_fail(engine : SetupEngine, code : Int, reason : String) -> Result[Unit, String] {
@@ -280,22 +281,39 @@ fn setup_install_open(
     }
   }
   if result is Err((restored, reason)) {
-    if restored && swapping && engine.machine && !engine.pipe.cancelled() &&
-    (swap_busy || win_app_busy(w, app_dir)) { engine.code = 3 }
     let failure_stage = if prepared_stage != "" { prepared_stage } else if swapping { "swap" } else { "setup" }
     // A failed undo needs its original backups and staging marker for repair.
-    if restored && abandon() is Err(e) {
-      if engine.code == 3 { engine.code = 15 }
+    if !restored {
+      if engine.machine { engine.code = 15 }
+      engine.failure_locked = true
+      if record_stage { machine_write_failure_stage(root, failure_stage, engine.code, t.version) }
+      return Err(reason)
+    }
+    if abandon() is Err(e) {
+      if engine.machine { engine.code = 15 }
+      engine.failure_locked = true
       if record_stage { machine_write_failure_stage(root, failure_stage, engine.code, t.version) }
       return Err(reason + ", cleanup failed: " + e)
     }
-    if record_stage && engine.code != 3 {
+    if !swapping && engine.pipe.cancelled() {
+      engine.code = 1
+    } else if swapping {
+      if engine.machine && !engine.pipe.cancelled() && (swap_busy || win_app_busy(w, app_dir)) {
+        engine.code = 3
+      } else {
+        engine.failure_locked = true
+      }
+    }
+    if record_stage {
       machine_write_failure_stage(root, failure_stage, engine.code, t.version)
     }
     return Err(reason)
   }
   if engine.machine {
-    if setup_remove(w, marker) is Err(e) { return setup_fail(engine, 16, e) }
+    if setup_remove(w, marker) is Err(e) {
+      engine.failure_locked = true
+      return setup_fail(engine, 16, e)
+    }
     let _ = setup_remove(w, marker + ".tmp")
     let is_real_root = os::is_windows() && machine_root() is Ok(expected) && eq_ignore_ascii_case(clean_path(root), expected)
     if is_real_root {

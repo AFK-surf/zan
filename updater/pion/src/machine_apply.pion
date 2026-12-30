@@ -44,11 +44,11 @@ fn is_valid_failure_stage(stage : String) -> Bool {
 }
 
 fn machine_write_failure_stage(root : String, stage : String, code : Int, version : String) -> Unit {
-  // Never write to the installation directory when Zan is running (3), the
-  // installer mutex was not acquired (4), or ACL guard failed (12/13);
-  // those stages derive from exit code.
-  if root == "" || version == "" || !is_valid_failure_stage(stage) || code <= 0 ||
-  code == 3 || code == 4 || code == 12 || code == 13 { return }
+  // Only apply/swap/marker failures (15/16) may persist updater-status.json in
+  // the installation directory. All refusal/pre-flight/cancellation exits
+  // (1, 2, 3, 4, 5, 11, 12, 13, 14, 17, 1223, etc.) derive their stage from
+  // the exit code and must leave the installation tree byte-for-byte unchanged.
+  if root == "" || version == "" || !is_valid_failure_stage(stage) || (code != 15 && code != 16) { return }
   let fields : Array[json::JsonField] = []
   jf_s(fields, "stage", stage)
   jf_i(fields, "code", code.to_int64())
