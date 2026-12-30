@@ -199,6 +199,9 @@ def collect_hash_inputs(root: Path, *, gpu_native_dir: Path) -> list[tuple[str, 
         invar_host / "remote" / "iv_gpu.h",
         invar_host / "remote" / "iv_d3d11.cpp",
     ]
+    budget_hdr = root / "ui" / "native" / "zan_win_gpu_budget.h"
+    if budget_hdr.is_file():
+        repo_files.append(budget_hdr)
     native_dir = invar_host / "native"
     if native_dir.is_dir():
         repo_files.extend(sorted(native_dir.glob("*.h")))

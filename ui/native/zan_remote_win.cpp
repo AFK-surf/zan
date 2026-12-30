@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,14 @@
 #include "iv_webview.h"
 #include "zan_remote_win_api.h"
 #include "zan_remote_win_attach_policy.h"
+#include "zan_win_gpu_budget.h"
+
+static_assert(kZanWinGpuLiveBytes >= static_cast<uint64_t>(IV_GPU_LIVE_BYTES) &&
+                  kZanWinGpuLiveBytes <= static_cast<uint64_t>(IV_GPU_LIVE_BYTES_MAX),
+              "Windows remote sink live_bytes budget must stay within [IV_GPU_LIVE_BYTES, IV_GPU_LIVE_BYTES_MAX]");
+static_assert(sizeof(iv_remote_sink) >=
+                  offsetof(iv_remote_sink, live_bytes) + sizeof(iv_remote_sink::live_bytes),
+              "iv_remote_sink.struct_size must cover live_bytes");
 
 #define ZAN_REMOTE
 extern "C" {
@@ -93,17 +102,19 @@ int win_start(void* ctx, void (*wake)(void*), ZanRemoteWinPacket send, uint64_t 
   const bool reports = (kinds & ZAN_REMOTE_DEVICE_REPORTS) != 0;
   kinds &= ~ZAN_REMOTE_DEVICE_REPORTS;
   if (!kinds || !send) return 0;
-  iv_remote_sink sink = {
-      sizeof(sink),
-      reports ? static_cast<uint32_t>(IV_WIRE_V2) : static_cast<uint32_t>(IV_WIRE_V1),
-      ctx,
-      wake,
-      win_packet,
-      nullptr,
-      reports ? static_cast<uint32_t>(IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D) : 0u,
-      0,
-      0,
-  };
+  iv_remote_sink sink = {};
+  sink.struct_size = sizeof(sink);
+  sink.abi_version =
+      reports ? static_cast<uint32_t>(IV_WIRE_V2) : static_cast<uint32_t>(IV_WIRE_V1);
+  sink.context = ctx;
+  sink.wake = wake;
+  sink.packet = win_packet;
+  sink.hit = nullptr;
+  sink.capabilities =
+      reports ? static_cast<uint32_t>(IV_CAP_SHADER | IV_CAP_LAYER | IV_CAP_MESH | IV_CAP_GPU3D)
+              : 0u;
+  sink.gpu3d_caps = 0;
+  sink.live_bytes = kZanWinGpuLiveBytes;
   if (iv_remote_configure(&sink, epoch) != IV_OK) return 0;
   g_submit = send;
   g_allowed = kinds;

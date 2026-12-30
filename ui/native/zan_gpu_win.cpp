@@ -4,17 +4,25 @@
 #endif
 #include <windows.h>
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 #include "iv_gpu.h"
 #include "pion_gpu_host.h"
 #include "zan_gpu_win_api.h"
+#include "zan_win_gpu_budget.h"
 
 static_assert(static_cast<size_t>(ZAN_MAX_FRAME) == static_cast<size_t>(IV_MAX_BYTES),
               "wire limits must match");
 static_assert(static_cast<size_t>(ZAN_MAX_REPORT) == static_cast<size_t>(IV_REPORT_MAX),
               "report limits must match");
+static_assert(kZanWinGpuLiveBytes >= static_cast<uint64_t>(IV_GPU_LIVE_BYTES) &&
+                  kZanWinGpuLiveBytes <= static_cast<uint64_t>(IV_GPU_LIVE_BYTES_MAX),
+              "Windows GPU live_bytes budget must stay within [IV_GPU_LIVE_BYTES, IV_GPU_LIVE_BYTES_MAX]");
+static_assert(sizeof(iv_gpu_device) >=
+                  offsetof(iv_gpu_device, live_bytes) + sizeof(iv_gpu_device::live_bytes),
+              "iv_gpu_device.struct_size must cover live_bytes");
 
 #ifdef IV_D3D11_TEST
 extern "C" void iv_d3d11_test_fault(int at, long hr);
@@ -64,6 +72,22 @@ bool should_log_error(ZanWinGpu* w, bool always) {
   return always || n <= 16u || (n % 64u) == 0u;
 }
 
+#ifdef IV_D3D11_TEST
+uint64_t resolve_test_live_bytes() {
+  char buf[32] = {};
+  const DWORD n = GetEnvironmentVariableA("ZAN_GPU_TEST_LIVE_BYTES", buf, sizeof(buf));
+  if (n == 0 || n >= sizeof(buf)) {
+    return kZanWinGpuLiveBytes;
+  }
+  char* end = nullptr;
+  const unsigned long long val = strtoull(buf, &end, 10);
+  if (end == buf || *end != '\0') {
+    return kZanWinGpuLiveBytes;
+  }
+  return static_cast<uint64_t>(val);
+}
+#endif
+
 void* win_create_device(void* device,
                         void* queue,
                         uint64_t epoch,
@@ -82,7 +106,11 @@ void* win_create_device(void* device,
   d.native.d3d11.device = device;
   d.native.d3d11.context = queue;
   d.gpu3d_api = gpu3d_api;
-  d.live_bytes = 0;
+#ifdef IV_D3D11_TEST
+  d.live_bytes = resolve_test_live_bytes();
+#else
+  d.live_bytes = kZanWinGpuLiveBytes;
+#endif
 
   iv_gpu* gpu = nullptr;
   const iv_result create_rc = iv_gpu_create(&d, &gpu);
@@ -218,6 +246,9 @@ bool win_encode(void* handle,
               static_cast<unsigned long long>(key.serial),
               static_cast<unsigned>(key.slot), length);
     }
+#ifdef IV_D3D11_TEST
+    SetLastError(static_cast<DWORD>(kZanGpuTestLastRcMask) | static_cast<DWORD>(rc));
+#endif
     return false;
   }
   if (actual.serial != key.serial || actual.epoch != key.epoch ||
