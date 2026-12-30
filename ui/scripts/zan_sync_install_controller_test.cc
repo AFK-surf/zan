@@ -1,0 +1,1985 @@
+#include "chrome/browser/ui/zan/zan_sync_install_controller_policy.h"
+#include "chrome/browser/ui/zan/zan_sync_scheduler.h"
+
+#include <cstdlib>
+#include <deque>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool cond, const char* expr, int line) {
+  if (!cond) {
+    std::cerr << "FAIL line " << line << ": " << expr << "\n";
+    ++g_failures;
+  }
+}
+
+#define CHECK(expr) Check((expr), #expr, __LINE__)
+
+struct AsyncGlobalWriter {
+  struct InFlight {
+    zan::InstallSyncConfig candidate;
+    zan::InstallSyncControllerCore::PersistDoneCallback done;
+  };
+  std::deque<InFlight> pending;
+  std::vector<zan::InstallSyncConfig> committed_log;
+  size_t max_concurrent_observed = 0;
+
+  zan::InstallSyncControllerCore::PersistFn MakePersistFn() {
+    return [this](const zan::InstallSyncConfig& cand,
+                  zan::InstallSyncControllerCore::PersistDoneCallback done) {
+      pending.push_back(InFlight{cand, std::move(done)});
+      if (pending.size() > max_concurrent_observed) {
+        max_concurrent_observed = pending.size();
+      }
+    };
+  }
+
+  void CompleteNext(bool ok, std::string err = {}) {
+    CHECK(!pending.empty());
+    if (pending.empty()) return;
+    InFlight cur = std::move(pending.front());
+    pending.pop_front();
+    if (ok) committed_log.push_back(cur.candidate);
+    if (cur.done) cur.done(ok, std::move(err));
+  }
+
+  void DrainAllOk() {
+    while (!pending.empty()) CompleteNext(true);
+  }
+};
+
+// 1. Strict single-writer FIFO queue + failure isolation.
+void TestSingleWriterFifoQueueAndFailureIsolation() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.primary_profile_slug = "default";
+  CHECK(ctrl.HydrateFromGlobal(init, true).kind ==
+        zan::InstallDecisionKind::kAccept);
+
+  zan::InstallSyncConfig bogus;
+  bogus.auth_generation = 999;
+  CHECK(ctrl.HydrateFromGlobal(bogus, true).reason == "already_hydrated");
+  CHECK(ctrl.config().auth_generation == 0);
+
+  std::vector<std::string> completion_order;
+  ctrl.EnqueueConfigCommit(
+      [](zan::InstallSyncConfig& c) {
+        c.account_email = "alice@example.com";
+        c.auth_generation = 1;
+        return true;
+      },
+      [&](bool ok, std::string) {
+        CHECK(ok);
+        completion_order.push_back("w1_account");
+      });
+  ctrl.EnqueueConfigCommit(
+      [](zan::InstallSyncConfig& c) {
+        return zan::ResolveOrAssignSyncBucket(c, "Default").has_value();
+      },
+      [&](bool ok, std::string) {
+        CHECK(ok);
+        completion_order.push_back("w2_default_bucket");
+      });
+  ctrl.EnqueueConfigCommit(
+      [](zan::InstallSyncConfig& c) {
+        c.tabs = c.spaces = true;
+        c.has_explicit_scopes = true;
+        return true;
+      },
+      [&](bool ok, std::string) {
+        CHECK(ok);
+        completion_order.push_back("w3_scopes");
+      });
+
+  CHECK(ctrl.write_in_flight());
+  CHECK(writer.pending.size() == 1);
+  CHECK(ctrl.pending_write_count() == 2);
+
+  writer.DrainAllOk();
+  CHECK(writer.max_concurrent_observed == 1);
+  CHECK(completion_order.size() == 3);
+  CHECK(completion_order[0] == "w1_account");
+  CHECK(completion_order[1] == "w2_default_bucket");
+  CHECK(completion_order[2] == "w3_scopes");
+  CHECK(ctrl.config().account_email == "alice@example.com");
+  CHECK(zan::FindBucketIdForLocalProfile(ctrl.config(), "Default") ==
+        "primary");
+  CHECK(ctrl.config().tabs && ctrl.config().spaces);
+  CHECK(ctrl.persisted_write_count() == 3);
+
+  bool fail_seen = false, next_ok = false;
+  ctrl.EnqueueConfigCommit(
+      [](zan::InstallSyncConfig& c) {
+        c.account_email = "corrupt@example.com";
+        return true;
+      },
+      [&](bool ok, std::string err) { fail_seen = !ok && err == "disk_full"; });
+  ctrl.EnqueueConfigCommit(
+      [](zan::InstallSyncConfig& c) {
+        return zan::ResolveOrAssignSyncBucket(c, "Profile 1",
+                                              "p_1111222233334444")
+            .has_value();
+      },
+      [&](bool ok, std::string) { next_ok = ok; });
+  writer.CompleteNext(false, "disk_full");
+  CHECK(fail_seen);
+  CHECK(ctrl.config().account_email == "alice@example.com");
+  writer.CompleteNext(true);
+  CHECK(next_ok);
+  CHECK(ctrl.config().account_email == "alice@example.com");
+  CHECK(zan::FindBucketIdForLocalProfile(ctrl.config(), "Profile 1") ==
+        "p_1111222233334444");
+}
+
+// 2. Complete scan BEFORE bucketing (`Default` arrives late).
+void TestCompleteScanBeforeBucketingDefaultArrivesLate() {
+  {
+    zan::InstallSyncControllerCore ctrl;
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    (void)ctrl.HydrateFromGlobal(init, true);
+
+    const auto scan_id = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    const uint64_t scan_gen = ctrl.effective_auth_generation();
+    CHECK(scan_id.has_value());
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kInProgress);
+
+    const auto r1 = ctrl.ReportProfileScanObservation(
+        *scan_id, scan_gen,
+        zan::ProfileScanObservation{"Profile 1", "alice@example.com", false});
+    CHECK(r1.kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kInProgress);
+
+    const auto b_early = ctrl.ResolveOrAssignBucketForProfile(
+        "Profile 1", "p_aaaa1111bbbb2222");
+    CHECK(b_early.kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+    CHECK(!b_early.state_mutated && !b_early.allow_upload);
+    CHECK(ctrl.persisted_write_count() == 0);
+    CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+
+    const auto r2 = ctrl.ReportProfileScanObservation(
+        *scan_id, scan_gen,
+        zan::ProfileScanObservation{"Default", "alice@example.com", true});
+    CHECK(r2.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kComplete);
+    CHECK(ctrl.config().primary_profile_slug == "default");
+
+    const auto b_p1 = ctrl.ResolveOrAssignBucketForProfile(
+        "Profile 1", "p_aaaa1111bbbb2222");
+    CHECK(b_p1.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(b_p1.bucket_id == "p_aaaa1111bbbb2222");
+    CHECK(b_p1.allow_upload);
+
+    const auto b_def =
+        ctrl.ResolveOrAssignBucketForProfile("Default", "p_ignored00000000");
+    CHECK(b_def.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(b_def.bucket_id == "primary");
+    CHECK(b_def.allow_upload);
+
+    // Idempotent re-scan after explicit BeginProfileScan preserves state.
+    const auto sid2 = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid2.has_value());
+    const uint64_t g2 = ctrl.effective_auth_generation();
+    const auto rescan = ctrl.CompleteProfileScan(
+        *sid2, g2,
+        {zan::ProfileScanObservation{"Profile 1", "alice@example.com", false},
+         zan::ProfileScanObservation{"Default", "alice@example.com", true}});
+    CHECK(rescan.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(!rescan.state_mutated);
+    CHECK(ctrl.config().primary_profile_slug == "default");
+  }
+
+  // Competing legacy roots: Profile 1 arrives before Default -> Default wins.
+  {
+    zan::InstallSyncControllerCore ctrl;
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    (void)ctrl.HydrateFromGlobal(init, true);
+
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    const uint64_t gen = ctrl.effective_auth_generation();
+    CHECK(ctrl.ReportProfileScanObservation(
+                  *sid, gen, zan::ProfileScanObservation{"Profile 1", "", true})
+              .kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+    CHECK(ctrl.ResolveOrAssignBucketForProfile("Profile 1",
+                                               "p_1234567890abcdef")
+              .kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+
+    CHECK(ctrl.ReportProfileScanObservation(
+                  *sid, gen, zan::ProfileScanObservation{"Default", "", true})
+              .kind == zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.config().primary_profile_slug == "default");
+
+    const auto b_p1 = ctrl.ResolveOrAssignBucketForProfile(
+        "Profile 1", "p_1234567890abcdef");
+    CHECK(b_p1.kind == zan::InstallDecisionKind::kPauseLegacyConflict);
+    CHECK(!b_p1.allow_upload);
+    CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+
+    const auto b_def = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+    CHECK(b_def.kind == zan::InstallDecisionKind::kAccept);
+    CHECK(b_def.bucket_id == "primary");
+  }
+}
+
+// 3. Generation gate BEFORE everything (`gen9 -> bind -> gen7`).
+void TestGenerationGateBeforeEverything() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  zan::HelperInstallStateSnapshot gen9;
+  gen9.valid = true;
+  gen9.auth_generation = 9;
+  gen9.account_email = "alice@example.com";
+  gen9.device_id = "dev-9";
+  gen9.primary_root_slug = "default";
+  gen9.paused_foreign_dirs = {"profile-1"};
+  CHECK(ctrl.ApplyHelperSnapshot(gen9).kind ==
+        zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.write_in_flight());
+
+  zan::HelperInstallStateSnapshot stale7;
+  stale7.valid = true;
+  stale7.auth_generation = 7;
+  stale7.account_email = "stale7@example.com";
+  stale7.device_id = "dev-7";
+  stale7.primary_root_slug = "profile-1";
+  stale7.signed_out = true;
+  const auto d7_inflight = ctrl.ApplyHelperSnapshot(stale7);
+  CHECK(d7_inflight.kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(!d7_inflight.state_mutated && !d7_inflight.should_persist);
+
+  writer.DrainAllOk();
+  CHECK(ctrl.config().auth_generation == 9);
+  CHECK(ctrl.config().primary_profile_slug == "default");
+  CHECK(ctrl.config().account_email == "alice@example.com");
+
+  const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+  CHECK(sid.has_value());
+  const uint64_t sg = ctrl.effective_auth_generation();
+  CHECK(sg == 9);
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, sg,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             true},
+                 zan::ProfileScanObservation{"Profile 1", "", false}})
+            .kind == zan::InstallDecisionKind::kAccept);
+  writer.DrainAllOk();
+
+  // Async persist-before-deliver: first call defers until persisted.
+  const auto b_def_pending = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+  CHECK(b_def_pending.kind == zan::InstallDecisionKind::kDeferWritePending);
+  CHECK(!b_def_pending.allow_upload && b_def_pending.bucket_id.empty());
+  writer.DrainAllOk();
+
+  const auto b_def = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+  CHECK(b_def.kind == zan::InstallDecisionKind::kAccept);
+  CHECK(b_def.bucket_id == "primary" && b_def.allow_upload);
+
+  const uint64_t writes_before_stale = ctrl.persisted_write_count();
+  const auto d7_after = ctrl.ApplyHelperSnapshot(stale7);
+  CHECK(d7_after.kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(ctrl.persisted_write_count() == writes_before_stale);
+  CHECK(ctrl.config().auth_generation == 9);
+
+  const auto b_p1 = ctrl.ResolveOrAssignBucketForProfile(
+      "Profile 1", "p_5555666677778888");
+  CHECK(b_p1.kind == zan::InstallDecisionKind::kPauseForeignAccount);
+  CHECK(!b_p1.allow_upload);
+
+  const auto s7 = ctrl.CompleteProfileScan(
+      *sid, 7, {zan::ProfileScanObservation{"Profile 1", "", true}});
+  CHECK(s7.kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(ctrl.persisted_write_count() == writes_before_stale);
+}
+
+// 4. Foreign account forced pause + Cancel zero upload.
+void TestForeignAccountForcedPauseAndCancelZeroUpload() {
+  zan::InstallSyncControllerCore ctrl;
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.auth_generation = 4;
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+  CHECK(sid.has_value());
+  const uint64_t sg = ctrl.effective_auth_generation();
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, sg,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             true},
+                 zan::ProfileScanObservation{"Profile 1", "bob@example.com",
+                                             false}})
+            .kind == zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.config().primary_profile_slug == "default");
+
+  const auto b_def = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+  CHECK(b_def.kind == zan::InstallDecisionKind::kAccept);
+  CHECK(b_def.bucket_id == "primary" && b_def.allow_upload);
+
+  const uint64_t writes_before_p1 = ctrl.persisted_write_count();
+  const auto b_p1 = ctrl.ResolveOrAssignBucketForProfile(
+      "Profile 1", "p_fedcba9876543210", "bob@example.com");
+  CHECK(b_p1.kind == zan::InstallDecisionKind::kPauseForeignAccount);
+  CHECK(b_p1.reason == "paused_mismatch");
+  CHECK(!b_p1.state_mutated && !b_p1.allow_upload);
+  CHECK(ctrl.persisted_write_count() == writes_before_p1);
+  CHECK(zan::FindProfileBucketBinding(ctrl.config(), "Profile 1") == nullptr);
+  CHECK(ctrl.ShouldBlockUpload("Profile 1", "bob@example.com"));
+
+  const auto cancel = ctrl.CancelForeignAccount("Profile 1");
+  CHECK(cancel.kind == zan::InstallDecisionKind::kCancelZeroUpload);
+  CHECK(!cancel.state_mutated && !cancel.should_persist && !cancel.allow_upload);
+  CHECK(ctrl.persisted_write_count() == writes_before_p1);
+  CHECK(ctrl.ShouldBlockUpload("Profile 1", "bob@example.com"));
+
+  CHECK(ctrl.ConfirmForeignAccount("Profile 1", 3).kind ==
+        zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(ctrl.ConfirmForeignAccount("Profile 1", 4).kind ==
+        zan::InstallDecisionKind::kAccept);
+
+  const auto b_p1_after = ctrl.ResolveOrAssignBucketForProfile(
+      "Profile 1", "p_fedcba9876543210", "alice@example.com");
+  CHECK(b_p1_after.kind == zan::InstallDecisionKind::kAccept);
+  CHECK(b_p1_after.bucket_id == "p_fedcba9876543210" && b_p1_after.allow_upload);
+}
+
+// 5. Browser-wide sign-out + remote delete unlink.
+void TestBrowserWideSignOutAndRemoteDeleteUnlink() {
+  zan::InstallSyncControllerCore ctrl;
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.auth_generation = 5;
+  init.primary_profile_slug = "default";
+  (void)ctrl.HydrateFromGlobal(init, true);
+  const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+  CHECK(sid.has_value());
+  const uint64_t sg = ctrl.effective_auth_generation();
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, sg,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             false},
+                 zan::ProfileScanObservation{"Profile 1",
+                                             "alice@example.com", false}})
+            .kind == zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.ResolveOrAssignBucketForProfile("Default", "").kind ==
+        zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.ResolveOrAssignBucketForProfile("Profile 1", "p_9999888877776666")
+            .kind == zan::InstallDecisionKind::kAccept);
+
+  CHECK(ctrl.UnlinkRemoteDeletedBucket("p_9999888877776666", 4).kind ==
+        zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(ctrl.UnlinkRemoteDeletedBucket("p_9999888877776666", 5).kind ==
+        zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+  CHECK(!ctrl.ShouldBlockUpload("Default"));
+
+  const auto plan = ctrl.SignOutBrowserWide();
+  CHECK(plan.new_auth_generation == 6);
+  CHECK(ctrl.config().auth_generation == 6);
+  CHECK(ctrl.config().account_email.empty());
+  CHECK(ctrl.ShouldBlockUpload("Default"));
+
+  zan::HelperInstallStateSnapshot stale5;
+  stale5.valid = true;
+  stale5.auth_generation = 5;
+  stale5.account_email = "alice@example.com";
+  CHECK(ctrl.ApplyHelperSnapshot(stale5).kind ==
+        zan::InstallDecisionKind::kRejectStaleGeneration);
+}
+
+// 6. R2 P1 #1a: Write failure NEVER rolls back high-water generation, and
+//    SignOut locks target_generation = 10 even if earlier gen9 write fails.
+void TestHighWaterGenerationNoRollbackAndLockedSignOutTarget() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.auth_generation = 5;
+  init.primary_profile_slug = "default";
+  (void)ctrl.HydrateFromGlobal(init, true);
+  const auto sid = ctrl.BeginProfileScan({"Default"});
+  CHECK(sid.has_value());
+  const uint64_t sg = ctrl.effective_auth_generation();
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, sg,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             false}})
+            .kind == zan::InstallDecisionKind::kAccept);
+
+  // gen9 snapshot in flight.
+  zan::HelperInstallStateSnapshot gen9;
+  gen9.valid = true;
+  gen9.auth_generation = 9;
+  gen9.account_email = "bob@example.com";
+  CHECK(ctrl.ApplyHelperSnapshot(gen9).kind ==
+        zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.write_in_flight());
+
+  // SignOut queued behind gen9 -> locks target_generation = 10.
+  const auto plan = ctrl.SignOutBrowserWide();
+  CHECK(plan.new_auth_generation == 10);
+  CHECK(ctrl.effective_auth_generation() == 10);
+
+  // First write (gen9) FAILS -> high-water generation MUST stay 10!
+  writer.CompleteNext(false, "io_err");
+  CHECK(ctrl.effective_auth_generation() == 10);
+  CHECK(ctrl.config().auth_generation == 5);
+
+  // Late scan7 & helper7 MUST be rejected while SignOut (gen10) is in flight.
+  zan::HelperInstallStateSnapshot snap7;
+  snap7.valid = true;
+  snap7.auth_generation = 7;
+  snap7.account_email = "alice@example.com";
+  CHECK(ctrl.ApplyHelperSnapshot(snap7).kind ==
+        zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, 7,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             false}})
+            .kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+
+  // SignOut commits at exact locked target gen10 (NOT 5+1=6!).
+  writer.CompleteNext(true);
+  CHECK(ctrl.config().auth_generation == 10);
+  CHECK(ctrl.config().account_email.empty());
+  CHECK(!ctrl.config().enabled);
+
+  // After queue drains, gen7 / old email MUST still be rejected.
+  CHECK(ctrl.ApplyHelperSnapshot(snap7).kind ==
+        zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(ctrl.ShouldBlockUpload("Default", "alice@example.com"));
+}
+
+// 7. R2 P1 #1b: gen5 two binding writes + gen9 queued -> first write fails ->
+//    during second write, Report7 / Complete7 / Apply7 / Confirm5 all rejected.
+void TestQueuedGen9SurvivesFirstBindingFailure() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.auth_generation = 5;
+  init.primary_profile_slug = "default";
+  (void)ctrl.HydrateFromGlobal(init, true);
+  const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+  CHECK(sid.has_value());
+  const uint64_t sg = ctrl.effective_auth_generation();
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, sg,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             false},
+                 zan::ProfileScanObservation{"Profile 1",
+                                             "alice@example.com", false}})
+            .kind == zan::InstallDecisionKind::kAccept);
+
+  // Two binding writes queued at gen5.
+  CHECK(ctrl.ResolveOrAssignBucketForProfile("Default", "").kind ==
+        zan::InstallDecisionKind::kDeferWritePending);
+  CHECK(ctrl.ResolveOrAssignBucketForProfile("Profile 1", "p_1111aaaa2222bbbb")
+            .kind == zan::InstallDecisionKind::kDeferWritePending);
+
+  // gen9 snapshot queued behind them.
+  zan::HelperInstallStateSnapshot gen9;
+  gen9.valid = true;
+  gen9.auth_generation = 9;
+  gen9.account_email = "bob@example.com";
+  CHECK(ctrl.ApplyHelperSnapshot(gen9).kind ==
+        zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.effective_auth_generation() == 9);
+
+  // First binding write FAILS; second binding write is now in flight.
+  writer.CompleteNext(false, "transient_io");
+  CHECK(ctrl.write_in_flight());
+  CHECK(ctrl.effective_auth_generation() == 9);
+
+  // During second write: Report7, Complete7, Apply7, Confirm5 MUST ALL reject.
+  zan::HelperInstallStateSnapshot snap7;
+  snap7.valid = true;
+  snap7.auth_generation = 7;
+  snap7.account_email = "stale@example.com";
+  CHECK(ctrl.ReportProfileScanObservation(
+                *sid, 7, zan::ProfileScanObservation{"Default", "", false})
+            .kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, 7, {zan::ProfileScanObservation{"Default", "", false}})
+            .kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(ctrl.ApplyHelperSnapshot(snap7).kind ==
+        zan::InstallDecisionKind::kRejectStaleGeneration);
+  CHECK(ctrl.ConfirmForeignAccount("Profile 1", 5).kind ==
+        zan::InstallDecisionKind::kRejectStaleGeneration);
+
+  writer.DrainAllOk();
+  CHECK(ctrl.config().auth_generation == 9);
+  CHECK(ctrl.config().account_email == "bob@example.com");
+}
+
+// 8. R2 P1 #2: Existing primary/binding still requires complete scan; no
+//    Report/Complete without BeginProfileScan; dynamic conflict blocks existing
+//    bindings after scan.
+void TestScanGateForExistingBindingsAndStrictBeginInvariant() {
+  zan::InstallSyncControllerCore ctrl;
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.primary_profile_slug = "default";
+  init.bucket_bindings.push_back(
+      {"Default", "primary", "", true, false, false, false});
+  init.bucket_bindings.push_back(
+      {"Profile 1", "p_1234abcd5678ef00", "", false, false, false, false});
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  // Even with existing primary & binding, scan_state != kComplete MUST defer.
+  const auto pre_def = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+  CHECK(pre_def.kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+  CHECK(!pre_def.allow_upload);
+  CHECK(ctrl.ShouldBlockUpload("Default"));
+
+  // Report/Complete without BeginProfileScan MUST be rejected.
+  CHECK(ctrl.ReportProfileScanObservation(
+                1, 0, zan::ProfileScanObservation{"Profile 1", "", true})
+            .kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+  CHECK(ctrl.CompleteProfileScan(
+                1, 0, {zan::ProfileScanObservation{"Profile 1", "", true}})
+            .kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kNotStarted);
+
+  // BeginProfileScan with empty expected list MUST be rejected (stays kNotStarted).
+  CHECK(!ctrl.BeginProfileScan({}).has_value());
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kNotStarted);
+  CHECK(ctrl.ReportProfileScanObservation(
+                1, 0, zan::ProfileScanObservation{"Profile 1", "", true})
+            .kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kNotStarted);
+
+  // Valid BeginProfileScan with both profiles; missing Default in batch Complete
+  // MUST be rejected (P1 #3).
+  const auto sid_both = ctrl.BeginProfileScan({"Default", "Profile 1"});
+  CHECK(sid_both.has_value());
+  const uint64_t g_both = ctrl.effective_auth_generation();
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kInProgress);
+  CHECK(ctrl.CompleteProfileScan(*sid_both, g_both, {}).kind ==
+        zan::InstallDecisionKind::kDeferScanIncomplete);
+  CHECK(ctrl.CompleteProfileScan(
+                *sid_both, g_both,
+                {zan::ProfileScanObservation{"Profile 1", "", true}})
+            .kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kInProgress);
+
+  // Complete scan with all expected profiles (normalized slug match) discovers
+  // legacy root conflict on existing Profile 1 binding.
+  CHECK(ctrl.CompleteProfileScan(
+                *sid_both, g_both,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             true},
+                 zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                             true}})
+            .kind == zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kComplete);
+
+  // Existing Profile 1 binding MUST now be blocked by legacy_root_conflict.
+  const auto p1_after = ctrl.ResolveOrAssignBucketForProfile("Profile 1", "");
+  CHECK(p1_after.kind == zan::InstallDecisionKind::kPauseLegacyConflict);
+  CHECK(!p1_after.allow_upload);
+  CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+
+  const auto def_after = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+  CHECK(def_after.kind == zan::InstallDecisionKind::kAccept);
+  CHECK(def_after.bucket_id == "primary" && def_after.allow_upload);
+}
+
+// 9. R2 P1 #3: Persist-before-deliver, per-profile coalescing, and adopting
+//    existing helper `dir_bindings`.
+void TestPersistBeforeDeliverCoalescingAndAdoptHelperBindings() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.auth_generation = 2;
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  // Helper already bound profile-2 -> p_known12345678.
+  zan::HelperInstallStateSnapshot snap;
+  snap.valid = true;
+  snap.auth_generation = 2;
+  snap.account_email = "alice@example.com";
+  snap.primary_root_slug = "default";
+  snap.dir_bindings = {{"profile-2", "p_known12345678"}};
+  CHECK(ctrl.ApplyHelperSnapshot(snap).kind ==
+        zan::InstallDecisionKind::kAccept);
+  writer.DrainAllOk();
+
+  const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1", "Profile 2"});
+  CHECK(sid.has_value());
+  const uint64_t sg = ctrl.effective_auth_generation();
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, sg,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             false},
+                 zan::ProfileScanObservation{"Profile 1",
+                                             "alice@example.com", false},
+                 zan::ProfileScanObservation{"Profile 2",
+                                             "alice@example.com", false}})
+            .kind == zan::InstallDecisionKind::kAccept);
+  writer.DrainAllOk();
+
+  // Two rapid calls for Profile 1 coalesce into ONE write (p_a) and NEVER hand
+  // out p_a or p_b before disk commit succeeds.
+  int cb1_called = 0, cb2_called = 0;
+  const auto r1 = ctrl.ResolveOrAssignBucketForProfile(
+      "Profile 1", "p_aaaa1111aaaa1111", "",
+      [&](bool ok, std::string) { cb1_called += ok ? 1 : -1; });
+  const auto r2 = ctrl.ResolveOrAssignBucketForProfile(
+      "Profile 1", "p_bbbb2222bbbb2222", "",
+      [&](bool ok, std::string) { cb2_called += ok ? 1 : -1; });
+  CHECK(r1.kind == zan::InstallDecisionKind::kDeferWritePending);
+  CHECK(r2.kind == zan::InstallDecisionKind::kDeferWritePending);
+  CHECK(!r1.allow_upload && r1.bucket_id.empty());
+  CHECK(!r2.allow_upload && r2.bucket_id.empty());
+  CHECK(writer.pending.size() == 1);
+  CHECK(ctrl.pending_write_count() == 0);
+
+  // If first write FAILS, neither caller got a bucket; next retry persists.
+  writer.CompleteNext(false, "disk_busy");
+  CHECK(cb1_called == -1 && cb2_called == -1);
+  CHECK(zan::FindProfileBucketBinding(ctrl.config(), "Profile 1") == nullptr);
+
+  const auto r3 = ctrl.ResolveOrAssignBucketForProfile(
+      "Profile 1", "p_cccc3333cccc3333");
+  CHECK(r3.kind == zan::InstallDecisionKind::kDeferWritePending);
+  writer.DrainAllOk();
+
+  const auto r4 = ctrl.ResolveOrAssignBucketForProfile(
+      "Profile 1", "p_dddd4444dddd4444");
+  CHECK(r4.kind == zan::InstallDecisionKind::kAccept);
+  CHECK(r4.bucket_id == "p_cccc3333cccc3333" && r4.allow_upload);
+
+  // Profile 2 MUST adopt helper's existing `p_known12345678`, NOT random ID.
+  CHECK(ctrl.ResolveOrAssignBucketForProfile("Profile 2", "p_random99999999")
+            .kind == zan::InstallDecisionKind::kDeferWritePending);
+  writer.DrainAllOk();
+  const auto p2 = ctrl.ResolveOrAssignBucketForProfile("Profile 2",
+                                                       "p_other88888888");
+  CHECK(p2.kind == zan::InstallDecisionKind::kAccept);
+  CHECK(p2.bucket_id == "p_known12345678" && p2.allow_upload);
+}
+
+// 10. R2 P1 #4: Projected-state dedup (same-gen pause->unpause), failed pause
+//     leaves no ghost block, and in-flight auth/signout blocks all uploads.
+void TestProjectedStateDedupFailureRollbackAndInFlightAuthBlock() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.auth_generation = 4;
+  init.primary_profile_slug = "default";
+  init.bucket_bindings.push_back(
+      {"Default", "primary", "", true, false, false, false});
+  init.bucket_bindings.push_back(
+      {"Profile 1", "p_4444555566667777", "", false, false, false, false});
+  (void)ctrl.HydrateFromGlobal(init, true);
+  const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+  CHECK(sid.has_value());
+  const uint64_t sg = ctrl.effective_auth_generation();
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, sg,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             false},
+                 zan::ProfileScanObservation{"Profile 1",
+                                             "alice@example.com", false}})
+            .kind == zan::InstallDecisionKind::kAccept);
+
+  // 10a. Same-gen pause in flight, followed immediately by same-gen unpause:
+  //      unpause MUST NOT be dropped against old committed_cfg.
+  zan::HelperInstallStateSnapshot pause_snap;
+  pause_snap.valid = true;
+  pause_snap.auth_generation = 4;
+  pause_snap.account_email = "alice@example.com";
+  pause_snap.paused_foreign_dirs = {"profile-1"};
+  CHECK(ctrl.ApplyHelperSnapshot(pause_snap).kind ==
+        zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.write_in_flight());
+
+  zan::HelperInstallStateSnapshot unpause_snap = pause_snap;
+  unpause_snap.paused_foreign_dirs.clear();
+  const auto d_unpause = ctrl.ApplyHelperSnapshot(unpause_snap);
+  CHECK(d_unpause.kind == zan::InstallDecisionKind::kAccept);
+  CHECK(d_unpause.state_mutated && d_unpause.should_persist);
+  CHECK(ctrl.pending_write_count() == 1);
+
+  writer.DrainAllOk();
+  CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+  const auto p1_ok = ctrl.ResolveOrAssignBucketForProfile("Profile 1", "");
+  CHECK(p1_ok.kind == zan::InstallDecisionKind::kAccept && p1_ok.allow_upload);
+
+  // 10b. Failed pause write MUST NOT leave a ghost memory block.
+  CHECK(ctrl.ApplyHelperSnapshot(pause_snap).kind ==
+        zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+  writer.CompleteNext(false, "write_failed");
+  CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+  const auto p1_after_fail =
+      ctrl.ResolveOrAssignBucketForProfile("Profile 1", "");
+  CHECK(p1_after_fail.kind == zan::InstallDecisionKind::kAccept &&
+        p1_after_fail.allow_upload);
+
+  // 10c. In-flight gen9 account B switch blocks ALL profiles (even Default!).
+  zan::HelperInstallStateSnapshot gen9_bob;
+  gen9_bob.valid = true;
+  gen9_bob.auth_generation = 9;
+  gen9_bob.account_email = "bob@example.com";
+  CHECK(ctrl.ApplyHelperSnapshot(gen9_bob).kind ==
+        zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.write_in_flight());
+  CHECK(ctrl.ShouldBlockUpload("Default"));
+  const auto def_during_switch =
+      ctrl.ResolveOrAssignBucketForProfile("Default", "");
+  CHECK(def_during_switch.kind == zan::InstallDecisionKind::kDeferWritePending);
+  CHECK(!def_during_switch.allow_upload);
+  writer.DrainAllOk();
+
+  // 10d. In-flight SignOut blocks ALL profiles before commit.
+  (void)ctrl.SignOutBrowserWide();
+  CHECK(ctrl.write_in_flight());
+  CHECK(ctrl.ShouldBlockUpload("Default"));
+  const auto def_during_signout =
+      ctrl.ResolveOrAssignBucketForProfile("Default", "");
+  CHECK(!def_during_signout.allow_upload);
+  writer.DrainAllOk();
+  CHECK(ctrl.ShouldBlockUpload("Default"));
+}
+
+// 11. R3 P1 #2/#4: Dequeue-time evaluation against real committed_cfg_:
+//     (a) gen5/A -> two gen9/B -> first fails -> second MUST persist gen9/B;
+//     (b) A->B->A in-flight never hands out old bucket while writes pending;
+//     (c) Profile 2 writing + same-gen pause Profile 1 + request Profile 1 ->
+//         0 dirty binding written, cancel leaves 0 residue;
+//     (d) ConfirmForeignAccount does NOT sticky-override later same-gen pause.
+void TestDequeueTimeEvaluationAndNonStickyConfirm() {
+  // 11a + 11b: Duplicate gen9/B survives first failure + A->B->A defer.
+  {
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Default", "primary", "", true, false, false, false});
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    const uint64_t sg = ctrl.effective_auth_generation();
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, sg,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+
+    zan::HelperInstallStateSnapshot gen9_b;
+    gen9_b.valid = true;
+    gen9_b.auth_generation = 9;
+    gen9_b.account_email = "bob@example.com";
+    CHECK(ctrl.ApplyHelperSnapshot(gen9_b).kind ==
+          zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.ApplyHelperSnapshot(gen9_b).kind ==
+          zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.write_in_flight() && ctrl.pending_write_count() == 1);
+
+    // First gen9/B write fails -> second gen9/B MUST evaluate against real
+    // committed gen5/A and genuinely persist gen9/B!
+    writer.CompleteNext(false, "io_err");
+    CHECK(ctrl.config().auth_generation == 5);
+    CHECK(ctrl.write_in_flight());
+    writer.CompleteNext(true);
+    CHECK(ctrl.config().auth_generation == 9);
+    CHECK(ctrl.config().account_email == "bob@example.com");
+
+    // A->B->A in-flight: while gen10/A and gen11/B are pending, existing
+    // Default binding MUST defer (kDeferWritePending, allow_upload=false).
+    zan::HelperInstallStateSnapshot gen10_a = gen9_b;
+    gen10_a.auth_generation = 10;
+    gen10_a.account_email = "alice@example.com";
+    zan::HelperInstallStateSnapshot gen11_b = gen9_b;
+    gen11_b.auth_generation = 11;
+    gen11_b.account_email = "bob@example.com";
+    CHECK(ctrl.ApplyHelperSnapshot(gen10_a).kind ==
+          zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.ApplyHelperSnapshot(gen11_b).kind ==
+          zan::InstallDecisionKind::kAccept);
+    const auto d_aba = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+    CHECK(d_aba.kind == zan::InstallDecisionKind::kDeferWritePending);
+    CHECK(!d_aba.allow_upload && d_aba.bucket_id.empty());
+    writer.DrainAllOk();
+  }
+
+  // 11c: Profile 2 writing + same-gen pause Profile 1 + request Profile 1 ->
+  //      BindBucket dequeues AFTER ApplyHelper pause and rejects with 0 dirty
+  //      binding!
+  {
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 6;
+    init.primary_profile_slug = "default";
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid =
+        ctrl.BeginProfileScan({"Default", "Profile 1", "Profile 2"});
+    CHECK(sid.has_value());
+    const uint64_t sg = ctrl.effective_auth_generation();
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, sg,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false},
+                   zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                               false},
+                   zan::ProfileScanObservation{"Profile 2", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+
+    // Profile 2 starts writing.
+    CHECK(ctrl.ResolveOrAssignBucketForProfile("Profile 2",
+                                               "p_2222222222222222")
+              .kind == zan::InstallDecisionKind::kDeferWritePending);
+    CHECK(ctrl.write_in_flight());
+
+    // Same-gen helper pauses Profile 1.
+    zan::HelperInstallStateSnapshot pause_p1;
+    pause_p1.valid = true;
+    pause_p1.auth_generation = 6;
+    pause_p1.account_email = "alice@example.com";
+    pause_p1.paused_foreign_dirs = {"profile-1"};
+    CHECK(ctrl.ApplyHelperSnapshot(pause_p1).kind ==
+          zan::InstallDecisionKind::kAccept);
+
+    // Profile 1 requests binding while Profile 2 + pause_p1 are queued.
+    bool p1_bind_rejected = false;
+    const auto d_p1 = ctrl.ResolveOrAssignBucketForProfile(
+        "Profile 1", "p_1111111111111111", "",
+        [&](bool ok, std::string err) {
+          p1_bind_rejected = !ok && err == "paused_mismatch";
+        });
+    CHECK(d_p1.kind == zan::InstallDecisionKind::kDeferWritePending);
+    CHECK(!d_p1.allow_upload && d_p1.bucket_id.empty());
+
+    writer.DrainAllOk();
+    CHECK(p1_bind_rejected);
+    CHECK(zan::FindProfileBucketBinding(ctrl.config(), "Profile 2") != nullptr);
+    CHECK(zan::FindProfileBucketBinding(ctrl.config(), "Profile 1") == nullptr);
+    CHECK(ctrl.CancelForeignAccount("Profile 1").kind ==
+          zan::InstallDecisionKind::kCancelZeroUpload);
+    CHECK(zan::FindProfileBucketBinding(ctrl.config(), "Profile 1") == nullptr);
+
+    // 11d: Confirm clears current pause, but a LATER same-gen snapshot listing
+    //      profile-1 in paused_foreign_dirs MUST re-pause it (no sticky cache).
+    CHECK(ctrl.ConfirmForeignAccount("Profile 1", 6).kind ==
+          zan::InstallDecisionKind::kAccept);
+    CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+    CHECK(ctrl.ApplyHelperSnapshot(pause_p1).kind ==
+          zan::InstallDecisionKind::kAccept);
+    writer.DrainAllOk();
+    CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+    CHECK(ctrl.ResolveOrAssignBucketForProfile("Profile 1",
+                                               "p_1111111111111111")
+              .kind == zan::InstallDecisionKind::kPauseForeignAccount);
+  }
+}
+
+// 12. R3 P1 #1: Main-bucket scan write failure (`disk_full`) reverts scan_state
+//     to kNotStarted; neither Default nor Profile 1 can get a bucket until a
+//     fresh scan succeeds.
+void TestScanWriteFailureRevertsScanStateAndBlocksBucketing() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  const auto sid = ctrl.BeginProfileScan({"Profile 1"});
+  CHECK(sid.has_value());
+  const uint64_t sg = ctrl.effective_auth_generation();
+  const auto comp = ctrl.CompleteProfileScan(
+      *sid, sg,
+      {zan::ProfileScanObservation{"Profile 1", "alice@example.com", true}});
+  CHECK(comp.kind == zan::InstallDecisionKind::kDeferWritePending);
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kInProgress);
+
+  // Main-bucket persistence fails with disk_full.
+  writer.CompleteNext(false, "disk_full");
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kNotStarted);
+  CHECK(ctrl.config().primary_profile_slug.empty());
+
+  // Both Default and Profile 1 MUST defer with allow_upload=false & empty bucket.
+  const auto d_def = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+  const auto d_p1 =
+      ctrl.ResolveOrAssignBucketForProfile("Profile 1", "p_1111222233334444");
+  CHECK(d_def.kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+  CHECK(!d_def.allow_upload && d_def.bucket_id.empty());
+  CHECK(d_p1.kind == zan::InstallDecisionKind::kDeferScanIncomplete);
+  CHECK(!d_p1.allow_upload && d_p1.bucket_id.empty());
+
+  // Fresh re-scan succeeds and commits profile-1 as primary.
+  const auto sid2 = ctrl.BeginProfileScan({"Profile 1"});
+  CHECK(sid2.has_value());
+  const uint64_t sg2 = ctrl.effective_auth_generation();
+  CHECK(ctrl.CompleteProfileScan(
+                *sid2, sg2,
+                {zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                             true}})
+            .kind == zan::InstallDecisionKind::kDeferWritePending);
+  writer.DrainAllOk();
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kComplete);
+  CHECK(ctrl.config().primary_profile_slug == "profile-1");
+}
+
+// 13. R3/R4 P1: Real SyncScheduler 0-spin on deferral, orthogonal
+//     `install_paused_` recovery on controller change, and OAuth `paused_reauth`
+//     isolation control group.
+void TestRealSyncSchedulerZeroSpinAndOrthogonalInstallPauseRecovery() {
+  // 13a. Transient deferral -> controlled backoff (next_due > now, 0ms spin = 0).
+  {
+    zan::SyncScheduler sched;
+    int64_t now = 1000000;
+    sched.OnSessionActivated(now, /*schedule_startup_pull=*/false);
+    sched.MarkDirty(zan::SyncDirtyKind::kStructural, now);
+    for (int i = 0; i < 100; ++i) {
+      const auto next = sched.NextDueMs(now);
+      CHECK(next.has_value());
+      if (!next.has_value()) break;
+      now = *next;
+      CHECK(sched.PollDue(now).has_value());
+      const uint64_t epoch = sched.OnSyncStarted();
+      const zan::InstallDecision defer{
+          zan::InstallDecisionKind::kDeferWritePending, false, false, false, {},
+          "write_pending"};
+      CHECK(zan::IsTransientInstallDeferral(defer));
+      CHECK(sched.OnSyncFailure(epoch, now, /*auth_expired=*/false, false));
+      const auto after = sched.NextDueMs(now);
+      CHECK(after.has_value() && *after > now);
+    }
+  }
+
+  // 13b. Orthogonal `install_paused_` recovery:
+  //      bound P -> same-gen pause (dirty=1, 0 spin, !is_paused_reauth) ->
+  //      subsequent unpause snapshot -> change notification clears
+  //      install_paused_ -> NextDueMs recovers and OnSyncStarted() > 0!
+  {
+    zan::InstallSyncControllerCore ctrl;
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 4;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Profile 1", "p_1234567890abcdef", "", false, false, false, false});
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    const uint64_t sg = ctrl.effective_auth_generation();
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, sg,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false},
+                   zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+
+    zan::SyncScheduler sched;
+    bool install_paused = false;
+    int64_t now = 2000000;
+    sched.OnSessionActivated(now, /*schedule_startup_pull=*/false);
+    sched.MarkDirty(zan::SyncDirtyKind::kStructural, now);
+    now = *sched.NextDueMs(now);
+    CHECK(sched.PollDue(now).has_value());
+    const uint64_t epoch1 = sched.OnSyncStarted();
+
+    // Same-gen helper pauses Profile 1.
+    zan::HelperInstallStateSnapshot pause_snap;
+    pause_snap.valid = true;
+    pause_snap.auth_generation = 4;
+    pause_snap.account_email = "alice@example.com";
+    pause_snap.paused_foreign_dirs = {"profile-1"};
+    CHECK(ctrl.ApplyHelperSnapshot(pause_snap).kind ==
+          zan::InstallDecisionKind::kAccept);
+
+    const auto dec = ctrl.ResolveOrAssignBucketForProfile("Profile 1", "");
+    CHECK(dec.kind == zan::InstallDecisionKind::kPauseForeignAccount);
+    CHECK(!zan::IsTransientInstallDeferral(dec));
+    install_paused = true;
+    CHECK(sched.CancelInFlightSync(epoch1));
+    CHECK(!sched.is_paused_reauth());  // Must NOT pollute OAuth paused_reauth!
+    CHECK(sched.ShouldFlushOnShutdown());  // Dirty preserved!
+
+    // Subsequent same-gen snapshot unpauses Profile 1 -> notification recovers.
+    zan::HelperInstallStateSnapshot unpause_snap = pause_snap;
+    unpause_snap.paused_foreign_dirs.clear();
+    CHECK(ctrl.ApplyHelperSnapshot(unpause_snap).kind ==
+          zan::InstallDecisionKind::kAccept);
+    if (install_paused && !ctrl.ShouldBlockUpload("Profile 1")) {
+      install_paused = false;
+    }
+    CHECK(!install_paused);
+    const auto recovered_due = sched.NextDueMs(now);
+    CHECK(recovered_due.has_value());
+    CHECK(sched.PollDue(*recovered_due).has_value());
+    CHECK(sched.OnSyncStarted() > 0);
+  }
+
+  // 13c. Control group: true OAuth `paused_reauth=true` MUST NOT be cleared by
+  //      install controller recovery notification!
+  {
+    zan::SyncScheduler sched;
+    bool install_paused = true;
+    const int64_t now = 3000000;
+    sched.OnSessionActivated(now, /*schedule_startup_pull=*/false);
+    sched.MarkDirty(zan::SyncDirtyKind::kStructural, now);
+    sched.OnAuthExpired();
+    CHECK(sched.is_paused_reauth());
+    // Install controller unpauses -> clears install_paused only, NEVER OAuth.
+    install_paused = false;
+    CHECK(!install_paused);
+    CHECK(sched.is_paused_reauth());
+    CHECK(!sched.NextDueMs(now).has_value());
+  }
+}
+
+// 14. R4 Invariants 1 & 2:
+//     (a) Atomic Scan + Helper failure leaves high_water=9 > committed=5 ->
+//         old A gets allow=0 and cannot bind p_x/p_2;
+//     (b) After failure, Confirm(P, 9) return value and callback agree on fail;
+//     (c) Single-flight BeginProfileScan rejects concurrent Begin(Default)
+//         while scan commit is in flight; original profile-1 still wins primary.
+void TestAtomicScanHelperFailureHighWaterGateAndSingleFlightScan() {
+  // 14a + 14b: gen5/A bound + atomic scan with gen9 signed_out/paused fails
+  //            with disk_full -> high_water=9 > committed=5 blocks everything.
+  {
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Default", "primary", "", true, false, false, false});
+    (void)ctrl.HydrateFromGlobal(init, true);
+
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    const uint64_t sg = ctrl.effective_auth_generation();
+    CHECK(sg == 5);
+    zan::HelperInstallStateSnapshot gen9_out;
+    gen9_out.valid = true;
+    gen9_out.auth_generation = 9;
+    gen9_out.signed_out = true;
+    gen9_out.paused_foreign_dirs = {"profile-1"};
+    const auto comp = ctrl.CompleteProfileScanWithHelper(
+        *sid, 9,
+        {zan::ProfileScanObservation{"Default", "alice@example.com", true},
+         zan::ProfileScanObservation{"Profile 1", "bob@example.com", false}},
+        gen9_out);
+    CHECK(comp.kind == zan::InstallDecisionKind::kDeferWritePending);
+    CHECK(writer.pending.size() == 1);  // Single atomic WriteGlobal!
+
+    // Atomic write fails with disk_full -> scan rolls back, high_water stays 9!
+    writer.CompleteNext(false, "disk_full");
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kNotStarted);
+    CHECK(ctrl.config().auth_generation == 5);
+    CHECK(ctrl.effective_auth_generation() == 9);
+    CHECK(ctrl.has_uncommitted_high_water_generation());
+
+    // Old account A MUST get allow_upload=0 and MUST NOT bind Profile 2.
+    CHECK(ctrl.ShouldBlockUpload("Default"));
+    const auto d_def = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+    CHECK(!d_def.allow_upload && d_def.bucket_id.empty());
+    const auto d_p2 = ctrl.ResolveOrAssignBucketForProfile(
+        "Profile 2", "p_2222333344445555");
+    CHECK(!d_p2.allow_upload && d_p2.bucket_id.empty());
+    CHECK(zan::FindProfileBucketBinding(ctrl.config(), "Profile 2") == nullptr);
+
+    // Confirm(Profile 1, 9) return value AND callback MUST both fail!
+    bool cb_called = false, cb_ok = true;
+    std::string cb_err;
+    const auto d_conf = ctrl.ConfirmForeignAccount(
+        "Profile 1", 9, [&](bool ok, std::string err) {
+          cb_called = true; cb_ok = ok; cb_err = std::move(err);
+        });
+    CHECK(d_conf.kind == zan::InstallDecisionKind::kRejectStaleGeneration);
+    CHECK(!d_conf.allow_upload);
+    CHECK(cb_called && !cb_ok && cb_err == "generation_pending");
+  }
+
+  // 14c: Begin(Profile 1) -> helper write in flight -> scan commit queued ->
+  //      concurrent Begin(Default) rejected & does NOT pollute original scan ->
+  //      profile-1 still wins primary!
+  {
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 2;
+    (void)ctrl.HydrateFromGlobal(init, true);
+
+    const auto sid = ctrl.BeginProfileScan({"Profile 1"});
+    CHECK(sid.has_value());
+    const uint64_t sg = ctrl.effective_auth_generation();
+    CHECK(sg == 2);
+
+    // Helper write in flight.
+    zan::HelperInstallStateSnapshot h2;
+    h2.valid = true;
+    h2.auth_generation = 2;
+    h2.account_email = "alice@example.com";
+    h2.device_id = "dev-2";
+    CHECK(ctrl.ApplyHelperSnapshot(h2).kind ==
+          zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.write_in_flight());
+
+    // Queue scan completion behind helper write.
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, 2,
+                  {zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                               true}})
+              .kind == zan::InstallDecisionKind::kDeferWritePending);
+
+    // Concurrent Begin(Default) while scan commit is pending MUST be rejected!
+    CHECK(!ctrl.BeginProfileScan({"Default"}).has_value());
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kInProgress);
+
+    // Stale/wrong scan_id MUST NOT cancel or complete active scan.
+    ctrl.CancelProfileScan(*sid + 99);
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kInProgress);
+
+    // Drain both writes -> original scan commits with profile-1 winning primary!
+    writer.DrainAllOk();
+    CHECK(ctrl.scan_state() == zan::ScanCompleteness::kComplete);
+    CHECK(ctrl.config().primary_profile_slug == "profile-1");
+  }
+}
+
+// 15. R5 P1 #1: When scan=kComplete and ApplyHelperSnapshot(9, A) fails with
+//     disk_full, ResolveOrAssignBucketForProfile returns "generation_pending"
+//     with idle write queue -> backoff retry triggers helper re-read/re-apply ->
+//     commits gen9 and restores allow_upload=true.
+void TestHighWaterFailureRecoveryWhenScanAlreadyComplete() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.auth_generation = 5;
+  init.primary_profile_slug = "default";
+  init.bucket_bindings.push_back(
+      {"Default", "primary", "", true, false, false, false});
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  const auto sid = ctrl.BeginProfileScan({"Default"});
+  CHECK(sid.has_value());
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, ctrl.effective_auth_generation(),
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             false}})
+            .kind == zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kComplete);
+
+  zan::HelperInstallStateSnapshot gen9;
+  gen9.valid = true;
+  gen9.auth_generation = 9;
+  gen9.account_email = "alice@example.com";
+  gen9.primary_root_slug = "default";
+  CHECK(ctrl.ApplyHelperSnapshot(gen9).kind ==
+        zan::InstallDecisionKind::kAccept);
+  writer.CompleteNext(false, "disk_full");
+
+  // Still kComplete, write queue idle, high_water=9 > committed=5.
+  CHECK(ctrl.scan_state() == zan::ScanCompleteness::kComplete);
+  CHECK(!ctrl.has_pending_writes());
+  CHECK(ctrl.has_uncommitted_high_water_generation());
+
+  const auto blocked = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+  CHECK(blocked.kind == zan::InstallDecisionKind::kDeferWritePending);
+  CHECK(blocked.reason == "generation_pending");
+  CHECK(!blocked.allow_upload && blocked.bucket_id.empty());
+
+  // Disk recovers; backoff retry triggers helper refresh & re-applies gen9.
+  CHECK(ctrl.ApplyHelperSnapshot(gen9).kind ==
+        zan::InstallDecisionKind::kAccept);
+  writer.DrainAllOk();
+  CHECK(!ctrl.has_uncommitted_high_water_generation());
+  CHECK(ctrl.config().auth_generation == 9);
+
+  const auto recovered = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+  CHECK(recovered.kind == zan::InstallDecisionKind::kAccept);
+  CHECK(recovered.allow_upload && recovered.bucket_id == "primary");
+}
+
+// 16. R5 P1 #2 + scan_id mismatch: Queue drain fires notification even when the
+//     last write FAILS (P unpause succeeds -> Q bind fails -> queue drains ->
+//     broadcast clears install_paused_ and ArmTimer fires once, while true OAuth
+//     paused_reauth stays blocked).
+void TestQueueDrainBroadcastOnTrailingFailureAndScanIdValidation() {
+  AsyncGlobalWriter writer;
+  zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+  zan::InstallSyncConfig init;
+  init.feature_enabled = init.enabled = true;
+  init.account_email = "alice@example.com";
+  init.auth_generation = 5;
+  init.primary_profile_slug = "default";
+  init.bucket_bindings.push_back(
+      {"Profile 1", "p_1111222233334444", "", false, true, false, false});
+  (void)ctrl.HydrateFromGlobal(init, true);
+
+  const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1", "Profile 2"});
+  CHECK(sid.has_value());
+  // Wrong scan_id MUST be rejected before touching scan state.
+  const auto bad_scan = ctrl.CompleteProfileScan(
+      *sid + 1, 5,
+      {zan::ProfileScanObservation{"Default", "alice@example.com", false},
+       zan::ProfileScanObservation{"Profile 1", "alice@example.com", false},
+       zan::ProfileScanObservation{"Profile 2", "alice@example.com", false}});
+  CHECK(bad_scan.kind == zan::InstallDecisionKind::kDeferScanIncomplete &&
+        bad_scan.reason == "scan_not_in_progress");
+  CHECK(ctrl.CompleteProfileScan(
+                *sid, 5,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             false},
+                 zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                             false},
+                 zan::ProfileScanObservation{"Profile 2", "alice@example.com",
+                                             false}})
+            .kind == zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+
+  zan::SyncScheduler sched_p;
+  zan::SyncScheduler sched_oauth;
+  bool install_paused_p = true;
+  int arm_timer_count = 0;
+  int drain_notify_count = 0;
+  int64_t now = 5000000;
+  sched_p.OnSessionActivated(now, /*schedule_startup_pull=*/false);
+  sched_p.MarkDirty(zan::SyncDirtyKind::kStructural, now);
+  sched_oauth.OnSessionActivated(now, /*schedule_startup_pull=*/false);
+  sched_oauth.MarkDirty(zan::SyncDirtyKind::kStructural, now);
+  sched_oauth.OnAuthExpired();
+
+  ctrl.SetQueueDrainedCallback([&]() {
+    ++drain_notify_count;
+    if (install_paused_p && !ctrl.ShouldBlockUpload("Profile 1")) {
+      install_paused_p = false;
+      if (sched_p.NextDueMs(now).has_value()) ++arm_timer_count;
+    }
+  });
+
+  // Unpause P in-flight, while Q requests binding right behind it.
+  zan::HelperInstallStateSnapshot unpause_p;
+  unpause_p.valid = true;
+  unpause_p.auth_generation = 5;
+  unpause_p.account_email = "alice@example.com";
+  CHECK(ctrl.ApplyHelperSnapshot(unpause_p).kind ==
+        zan::InstallDecisionKind::kAccept);
+  CHECK(ctrl.ResolveOrAssignBucketForProfile("Profile 2", "p_2222333344445555")
+            .kind == zan::InstallDecisionKind::kDeferWritePending);
+
+  // P succeeds, Q fails -> queue drains -> broadcast MUST still fire!
+  writer.CompleteNext(true);
+  CHECK(drain_notify_count == 0);  // Q still in flight.
+  writer.CompleteNext(false, "disk_full");
+  CHECK(!ctrl.has_pending_writes());
+  CHECK(drain_notify_count == 1);
+  CHECK(!install_paused_p);
+  CHECK(arm_timer_count == 1);
+  CHECK(sched_oauth.is_paused_reauth());
+  CHECK(!sched_oauth.NextDueMs(now).has_value());
+}
+
+// 17. R6 P1: Single-flight helper refresh coalescing (`force_rerun=true` vs
+//     backoff `force_rerun=false`) + single-source NotifyChanged==1 + sync
+//     PersistFn failure queue drain.
+void TestSingleFlightRefreshCoalescingAndSingleSourceNotify() {
+  // 17a: A/gen5 read in-flight -> another profile signs out writing gen6
+  //      signed_out with force_rerun=true -> deliver gen5 -> auto 1 follow-up
+  //      read commits gen6 -> 0/10 uploads allowed during & after!
+  {
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Default", "primary", "", true, false, false, false});
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, 5,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+
+    int notify_count = 0;
+    ctrl.SetQueueDrainedCallback([&]() { ++notify_count; });
+
+    // Start initial read (e.g., backoff poll).
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+    // Backoff poll while in-flight is deduplicated (does NOT set rerun).
+    CHECK(!ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+    CHECK(!ctrl.helper_refresh_rerun_needed());
+
+    // Another profile finishes logout (gen6 signed_out) -> force_rerun=true!
+    CHECK(!ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    CHECK(ctrl.helper_refresh_rerun_needed());
+
+    int allowed_uploads = 0;
+    // Check 5 attempts while first read is in flight.
+    for (int i = 0; i < 5; ++i) {
+      const auto d = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+      if (d.allow_upload) ++allowed_uploads;
+      CHECK(d.kind == zan::InstallDecisionKind::kDeferWritePending);
+      CHECK(d.reason == "refresh_pending");
+    }
+
+    // Deliver stale gen5 read -> MUST request 1 coalesced follow-up read and
+    // NOT fire NotifyChanged yet!
+    zan::HelperInstallStateSnapshot gen5;
+    gen5.valid = true;
+    gen5.auth_generation = 5;
+    gen5.account_email = "alice@example.com";
+    CHECK(ctrl.FinishHelperRefresh(gen5).action ==
+          zan::HelperRefreshAction::kDispatchNow);
+    CHECK(notify_count == 0);
+    CHECK(ctrl.helper_refresh_in_flight());
+
+    // Check 3 attempts while follow-up read is in flight -> STILL blocked!
+    for (int i = 0; i < 3; ++i) {
+      const auto d = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+      if (d.allow_upload) ++allowed_uploads;
+      CHECK(d.kind == zan::InstallDecisionKind::kDeferWritePending);
+    }
+
+    // Deliver follow-up read (gen6 signed_out) -> commits gen6, notifies ONCE!
+    zan::HelperInstallStateSnapshot gen6_out;
+    gen6_out.valid = true;
+    gen6_out.auth_generation = 6;
+    gen6_out.signed_out = true;
+    CHECK(ctrl.FinishHelperRefresh(gen6_out).action ==
+          zan::HelperRefreshAction::kNone);
+    writer.DrainAllOk();
+    CHECK(notify_count == 1);
+    CHECK(ctrl.config().auth_generation == 6);
+    CHECK(!ctrl.config().enabled);
+
+    // Check 2 attempts after gen6 signed_out -> STILL blocked! Total 0/10!
+    for (int i = 0; i < 2; ++i) {
+      if (ctrl.ResolveOrAssignBucketForProfile("Default", "").allow_upload) {
+        ++allowed_uploads;
+      }
+    }
+    CHECK(allowed_uploads == 0);
+  }
+
+  // 17b: Old gen5 paused read in-flight -> gen6 unpause triggers
+  //      force_rerun=true -> 1 coalesced follow-up read -> install_paused_=0,
+  //      ArmTimer=1, NotifyChanged==1!
+  {
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Profile 1", "p_1111222233334444", "", false, true, false, false});
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, 5,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false},
+                   zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+
+    zan::SyncScheduler sched;
+    int64_t now = 6000000;
+    sched.OnSessionActivated(now, /*schedule_startup_pull=*/false);
+    sched.MarkDirty(zan::SyncDirtyKind::kStructural, now);
+    bool install_paused = true;
+    int arm_timer_count = 0;
+    int notify_count = 0;
+    ctrl.SetQueueDrainedCallback([&]() {
+      ++notify_count;
+      if (install_paused && !ctrl.ShouldBlockUpload("Profile 1")) {
+        install_paused = false;
+        if (sched.NextDueMs(now).has_value()) ++arm_timer_count;
+      }
+    });
+
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+    CHECK(!ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+
+    zan::HelperInstallStateSnapshot gen5_paused;
+    gen5_paused.valid = true;
+    gen5_paused.auth_generation = 5;
+    gen5_paused.account_email = "alice@example.com";
+    gen5_paused.paused_foreign_dirs = {"profile-1"};
+    CHECK(ctrl.FinishHelperRefresh(gen5_paused).action ==
+          zan::HelperRefreshAction::kDispatchNow);
+    CHECK(notify_count == 0 && install_paused);
+
+    zan::HelperInstallStateSnapshot gen6_unpaused;
+    gen6_unpaused.valid = true;
+    gen6_unpaused.auth_generation = 6;
+    gen6_unpaused.account_email = "alice@example.com";
+    CHECK(ctrl.FinishHelperRefresh(gen6_unpaused).action ==
+          zan::HelperRefreshAction::kNone);
+    writer.DrainAllOk();
+    CHECK(notify_count == 1);
+    CHECK(!install_paused);
+    CHECK(arm_timer_count == 1);
+
+    // Unchanged valid helper snapshot fires NotifyChanged exactly ONCE.
+    notify_count = 0;
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+    CHECK(ctrl.FinishHelperRefresh(gen6_unpaused).action ==
+          zan::HelperRefreshAction::kNone);
+    CHECK(notify_count == 1);
+  }
+
+  // 17c: Synchronous failure in PersistFn (e.g. store_root_unavailable) MUST
+  //      still fire on_queue_drained_ exactly once when queue drains!
+  {
+    int notify_count = 0;
+    zan::InstallSyncControllerCore ctrl(
+        [](const zan::InstallSyncConfig&,
+           zan::InstallSyncControllerCore::PersistDoneCallback done) {
+          done(false, "store_root_unavailable");
+        });
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    (void)ctrl.HydrateFromGlobal(init, true);
+    ctrl.SetQueueDrainedCallback([&]() { ++notify_count; });
+
+    zan::HelperInstallStateSnapshot gen6;
+    gen6.valid = true;
+    gen6.auth_generation = 6;
+    gen6.account_email = "bob@example.com";
+    CHECK(ctrl.ApplyHelperSnapshot(gen6).kind ==
+          zan::InstallDecisionKind::kAccept);
+    CHECK(!ctrl.has_pending_writes());
+    CHECK(notify_count == 1);
+  }
+}
+
+// 18. R7 Orthogonal Refresh Verification Epoch Model:
+//     (a) Idle first `force_rerun=true` immediately blocks before read returns
+//         (ShouldBlockUpload=true, Resolve=0/10 "refresh_pending", Q cannot
+//         bind, ConfirmForeignAccount rejected);
+//     (b) Decisive 3-branch matrix: P/gen5 paused -> gen6 unpause in-flight ->
+//         another profile signs out (force_rerun=true) -> gen6 commit does NOT
+//         notify or unpause -> Branch A (valid gen7 signed_out) vs Branch B
+//         (I/O fail snap.valid=false) vs Branch C (stale gen5): B/C stay
+//         blocked (0/10 uploads, 0 notify, Q blocked, exponential backoff
+//         kScheduleRetry) until valid retry recovers with NotifyChanged==1;
+//     (c) All profiles paused + async kApplyHelper disk_full -> triggers
+//         on_refresh_retry_needed_ backoff, 0 false wakeup, recovers on retry;
+//     (d) 100 non-forced polls never block/rerun; 100 forced events coalesce
+//         into exactly 1 follow-up read.
+void TestOrthogonalRefreshVerificationEpochModel() {
+  // 18a: Idle first force_rerun=true blocks immediately before read returns.
+  {
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Default", "primary", "", true, false, false, false});
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, 5,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false},
+                   zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+
+    CHECK(!ctrl.helper_refresh_in_flight());
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    CHECK(ctrl.needs_helper_verification());
+    CHECK(ctrl.ShouldBlockUpload("Default"));
+    int allowed = 0;
+    for (int i = 0; i < 10; ++i) {
+      const auto d = ctrl.ResolveOrAssignBucketForProfile("Default", "");
+      if (d.allow_upload) ++allowed;
+      CHECK(d.kind == zan::InstallDecisionKind::kDeferWritePending &&
+            d.reason == "refresh_pending");
+    }
+    CHECK(allowed == 0);
+    // Q cannot bind & ConfirmForeignAccount rejected while unverified.
+    CHECK(ctrl.ResolveOrAssignBucketForProfile("Profile 1", "p_1111222233334444")
+              .reason == "refresh_pending");
+    CHECK(zan::FindProfileBucketBinding(ctrl.config(), "Profile 1") == nullptr);
+    CHECK(ctrl.ConfirmForeignAccount("Profile 1", 5).reason ==
+          "refresh_pending");
+
+    // 100 forced events while in-flight coalesce to exactly 1 follow-up read.
+    for (int i = 0; i < 100; ++i) {
+      CHECK(!ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    }
+    zan::HelperInstallStateSnapshot gen5;
+    gen5.valid = true;
+    gen5.auth_generation = 5;
+    gen5.account_email = "alice@example.com";
+    CHECK(ctrl.FinishHelperRefresh(gen5).action ==
+          zan::HelperRefreshAction::kDispatchNow);
+    CHECK(ctrl.FinishHelperRefresh(gen5).action ==
+          zan::HelperRefreshAction::kNone);
+    CHECK(!ctrl.needs_helper_verification());
+    CHECK(!ctrl.ShouldBlockUpload("Default"));
+
+    // 100 non-forced polls never block and never schedule rerun.
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+    for (int i = 0; i < 100; ++i) {
+      CHECK(!ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+    }
+    CHECK(!ctrl.needs_helper_verification());
+    CHECK(!ctrl.helper_refresh_rerun_needed());
+    CHECK(!ctrl.ShouldBlockUpload("Default"));
+    CHECK(ctrl.FinishHelperRefresh(gen5).action ==
+          zan::HelperRefreshAction::kNone);
+  }
+
+  // 18b: Decisive 3-branch matrix (A=valid gen7 signed_out, B=I/O invalid,
+  //      C=stale gen5).
+  auto run_branch = [](int branch) {
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Profile 1", "p_1111222233334444", "", false, true, false, false});
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1", "Profile 2"});
+    CHECK(sid.has_value());
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, 5,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false},
+                   zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                               false},
+                   zan::ProfileScanObservation{"Profile 2", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+
+    int notify_count = 0;
+    ctrl.SetQueueDrainedCallback([&]() { ++notify_count; });
+
+    // Start gen6 unpause read + commit in flight, then another profile signs
+    // out (force_rerun=true) while gen6 write is pending.
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+    zan::HelperInstallStateSnapshot gen6_unpaused;
+    gen6_unpaused.valid = true;
+    gen6_unpaused.auth_generation = 6;
+    gen6_unpaused.account_email = "alice@example.com";
+    CHECK(ctrl.FinishHelperRefresh(gen6_unpaused).action ==
+          zan::HelperRefreshAction::kNone);
+    CHECK(ctrl.write_in_flight());
+
+    // Another profile signs out -> force_rerun=true starts new read.
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    // gen6 unpause write completes -> MUST NOT broadcast or allow upload!
+    writer.CompleteNext(true);
+    CHECK(notify_count == 0);
+    CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+
+    if (branch == 0) {
+      // Branch A: valid gen7 signed_out commits and notifies once.
+      zan::HelperInstallStateSnapshot gen7_out;
+      gen7_out.valid = true;
+      gen7_out.auth_generation = 7;
+      gen7_out.signed_out = true;
+      CHECK(ctrl.FinishHelperRefresh(gen7_out).action ==
+            zan::HelperRefreshAction::kNone);
+      writer.DrainAllOk();
+      CHECK(notify_count == 1);
+      CHECK(!ctrl.config().enabled && ctrl.ShouldBlockUpload("Profile 1"));
+    } else {
+      // Branch B (snap.valid=false) or Branch C (stale gen5):
+      zan::HelperInstallStateSnapshot bad_snap;
+      if (branch == 2) {
+        bad_snap.valid = true;
+        bad_snap.auth_generation = 5;
+        bad_snap.account_email = "alice@example.com";
+      }
+      const auto step1 = ctrl.FinishHelperRefresh(bad_snap);
+      CHECK(step1.action == zan::HelperRefreshAction::kScheduleRetry);
+      CHECK(step1.retry_delay_ms == 500);
+      CHECK(notify_count == 0);
+      CHECK(ctrl.needs_helper_verification());
+      CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+      int allowed = 0;
+      for (int i = 0; i < 10; ++i) {
+        if (ctrl.ResolveOrAssignBucketForProfile("Profile 1", "").allow_upload)
+          ++allowed;
+      }
+      CHECK(allowed == 0);
+      // New profile Q MUST NOT bind while unverified.
+      CHECK(ctrl.ResolveOrAssignBucketForProfile("Profile 2",
+                                                 "p_2222333344445555")
+                .reason == "refresh_pending");
+      CHECK(zan::FindProfileBucketBinding(ctrl.config(), "Profile 2") ==
+            nullptr);
+
+      // Second consecutive failure backs off to 1000ms.
+      CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+      const auto step2 = ctrl.FinishHelperRefresh(bad_snap);
+      CHECK(step2.action == zan::HelperRefreshAction::kScheduleRetry);
+      CHECK(step2.retry_delay_ms == 1000);
+      CHECK(notify_count == 0);
+
+      // Third retry returns valid gen6 unpaused -> recovers & notifies ONCE!
+      CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+      const auto step3 = ctrl.FinishHelperRefresh(gen6_unpaused);
+      CHECK(step3.action == zan::HelperRefreshAction::kNone);
+      CHECK(!ctrl.needs_helper_verification());
+      CHECK(notify_count == 1);
+      CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+    }
+  };
+  run_branch(0);
+  run_branch(1);
+  run_branch(2);
+
+  // 18c: All profiles paused + async kApplyHelper disk_full -> triggers
+  //      on_refresh_retry_needed_ backoff, 0 false wakeup, recovers on retry.
+  {
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Profile 1", "p_1111222233334444", "", false, true, false, false});
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, 5,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false},
+                   zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+
+    int notify_count = 0;
+    std::vector<int64_t> retry_delays;
+    ctrl.SetQueueDrainedCallback([&]() { ++notify_count; });
+    ctrl.SetRefreshRetryCallback([&](int64_t ms) { retry_delays.push_back(ms); });
+
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    zan::HelperInstallStateSnapshot gen6;
+    gen6.valid = true;
+    gen6.auth_generation = 6;
+    gen6.account_email = "alice@example.com";
+    CHECK(ctrl.FinishHelperRefresh(gen6).action ==
+          zan::HelperRefreshAction::kNone);
+    CHECK(ctrl.write_in_flight());
+
+    // Async disk_full -> MUST schedule backoff retry & MUST NOT wake up!
+    writer.CompleteNext(false, "disk_full");
+    CHECK(notify_count == 0);
+    CHECK(ctrl.needs_helper_verification());
+    CHECK(retry_delays.size() == 1 && retry_delays[0] == 500);
+
+    // Timer fires retry -> disk recovered -> commits gen6 & notifies ONCE!
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+    CHECK(ctrl.FinishHelperRefresh(gen6).action ==
+          zan::HelperRefreshAction::kNone);
+    writer.DrainAllOk();
+    CHECK(!ctrl.needs_helper_verification());
+    CHECK(!ctrl.has_uncommitted_high_water_generation());
+    CHECK(notify_count == 1);
+    CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+  }
+}
+
+// 19. R8 Unified Post-Drain Retry & Sync Persist Failure Dedup:
+//     (a) Read fails FIRST (invalid or stale gen5) while gen6 write is in
+//         flight, THEN gen6 write SUCCEEDS -> triggers exactly 1 500ms retry,
+//         0 notify, 0/10 uploads; recovers on valid retry (both direct
+//         force_rerun=true and in-flight coalesced refresh);
+//     (b) Sync PersistFn failure emits exactly ONE 500ms retry (never double
+//         500ms + 1000ms).
+void TestReadFailBeforeWriteSuccessAndSyncPersistRetryDedup() {
+  // 19a: Read fails first (invalid vs stale gen5) -> gen6 write succeeds.
+  for (int mode = 0; mode < 4; ++mode) {
+    // mode 0: direct force_rerun + invalid snap
+    // mode 1: direct force_rerun + stale gen5 snap
+    // mode 2: coalesced force_rerun + invalid snap
+    // mode 3: coalesced force_rerun + stale gen5 snap
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Profile 1", "p_1111222233334444", "", false, true, false, false});
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, 5,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false},
+                   zan::ProfileScanObservation{"Profile 1", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+
+    int notify_count = 0;
+    std::vector<int64_t> retries;
+    ctrl.SetQueueDrainedCallback([&]() { ++notify_count; });
+    ctrl.SetRefreshRetryCallback([&](int64_t ms) { retries.push_back(ms); });
+
+    zan::HelperInstallStateSnapshot gen6_unpaused;
+    gen6_unpaused.valid = true;
+    gen6_unpaused.auth_generation = 6;
+    gen6_unpaused.account_email = "alice@example.com";
+
+    // Put gen6 unpause write in flight.
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+    if (mode >= 2) {
+      // Coalesced force_rerun arrives while initial read is in flight.
+      CHECK(!ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+      CHECK(ctrl.FinishHelperRefresh(gen6_unpaused).action ==
+            zan::HelperRefreshAction::kDispatchNow);
+      CHECK(ctrl.write_in_flight());
+    } else {
+      CHECK(ctrl.FinishHelperRefresh(gen6_unpaused).action ==
+            zan::HelperRefreshAction::kNone);
+      CHECK(ctrl.write_in_flight());
+      // Direct force_rerun starts follow-up read while gen6 write is in flight.
+      CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    }
+
+    // Follow-up read FAILS BEFORE gen6 write completes!
+    zan::HelperInstallStateSnapshot bad_snap;
+    if (mode % 2 == 1) {
+      bad_snap.valid = true;
+      bad_snap.auth_generation = 5;
+      bad_snap.account_email = "alice@example.com";
+    }
+    CHECK(ctrl.FinishHelperRefresh(bad_snap).action ==
+          zan::HelperRefreshAction::kNone);
+    CHECK(!ctrl.helper_refresh_in_flight());
+    CHECK(retries.empty() && notify_count == 0);
+
+    // NOW gen6 write SUCCEEDS (ok=true) -> queue drains -> MUST emit exactly
+    // ONE 500ms retry, 0 notify, 0/10 uploads!
+    writer.CompleteNext(true);
+    CHECK(retries.size() == 1 && retries[0] == 500);
+    CHECK(notify_count == 0);
+    CHECK(ctrl.needs_helper_verification());
+    int allowed = 0;
+    for (int i = 0; i < 10; ++i) {
+      if (ctrl.ResolveOrAssignBucketForProfile("Profile 1", "").allow_upload)
+        ++allowed;
+    }
+    CHECK(allowed == 0);
+
+    // Retry timer fires -> valid gen6 read -> recovers & notifies ONCE!
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
+    CHECK(ctrl.FinishHelperRefresh(gen6_unpaused).action ==
+          zan::HelperRefreshAction::kNone);
+    CHECK(!ctrl.needs_helper_verification());
+    CHECK(notify_count == 1);
+    CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+  }
+
+  // 19b: Sync PersistFn failure inside FinishHelperRefresh MUST emit only ONE
+  //      500ms retry (never double 500ms + 1000ms).
+  {
+    std::vector<int64_t> retries;
+    zan::InstallSyncControllerCore ctrl(
+        [](const zan::InstallSyncConfig&,
+           zan::InstallSyncControllerCore::PersistDoneCallback done) {
+          done(false, "store_root_unavailable");
+        });
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    (void)ctrl.HydrateFromGlobal(init, true);
+    ctrl.SetRefreshRetryCallback([&](int64_t ms) { retries.push_back(ms); });
+
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    zan::HelperInstallStateSnapshot gen6;
+    gen6.valid = true;
+    gen6.auth_generation = 6;
+    gen6.account_email = "alice@example.com";
+    const auto step = ctrl.FinishHelperRefresh(gen6);
+    CHECK(step.action == zan::HelperRefreshAction::kNone);
+    CHECK(retries.size() == 1 && retries[0] == 500);
+  }
+}
+
+// 20. R9 P2: 100 forced refresh events during an in-flight read returning
+//     unchanged gen5 MUST NOT fire a premature retry timer; total_reads==2,
+//     notify==1, retry_starts==0; if follow-up read fails/stale, first retry
+//     delay is strictly 500ms (NOT 1000ms).
+void TestForcedBurstCoalescingZeroSpuriousRetryTimer() {
+  for (int scenario = 0; scenario < 4; ++scenario) {
+    // 0: normal initial + 100 forced -> follow-up valid unchanged gen5
+    // 1: forced initial + 100 forced -> follow-up valid gen7 signed_out
+    // 2: normal initial + 100 forced -> follow-up invalid snap -> first retry 500ms
+    // 3: forced initial + 100 forced -> follow-up stale gen4 -> first retry 500ms
+    AsyncGlobalWriter writer;
+    zan::InstallSyncControllerCore ctrl(writer.MakePersistFn());
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Default", "primary", "", true, false, false, false});
+    (void)ctrl.HydrateFromGlobal(init, true);
+    const auto sid = ctrl.BeginProfileScan({"Default"});
+    CHECK(sid.has_value());
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, 5,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                               false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+
+    int notify_count = 0;
+    int total_reads = 0;
+    std::vector<int64_t> timer_starts;
+    ctrl.SetQueueDrainedCallback([&]() { ++notify_count; });
+    ctrl.SetRefreshRetryCallback([&](int64_t ms) { timer_starts.push_back(ms); });
+
+    const bool initial_forced = (scenario == 1 || scenario == 3);
+    if (ctrl.BeginHelperRefresh(initial_forced)) ++total_reads;
+    CHECK(total_reads == 1);
+
+    for (int i = 0; i < 100; ++i) {
+      CHECK(!ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    }
+
+    zan::HelperInstallStateSnapshot gen5;
+    gen5.valid = true;
+    gen5.auth_generation = 5;
+    gen5.account_email = "alice@example.com";
+
+    // First read returns unchanged valid gen5 -> MUST dispatch 1 follow-up
+    // read immediately with ZERO retry timer starts and ZERO notifies!
+    const auto step1 = ctrl.FinishHelperRefresh(gen5);
+    CHECK(step1.action == zan::HelperRefreshAction::kDispatchNow);
+    ++total_reads;
+    CHECK(timer_starts.empty());
+    CHECK(notify_count == 0);
+
+    if (scenario == 0) {
+      const auto step2 = ctrl.FinishHelperRefresh(gen5);
+      CHECK(step2.action == zan::HelperRefreshAction::kNone);
+      CHECK(total_reads == 2);
+      CHECK(notify_count == 1);
+      CHECK(timer_starts.empty());
+    } else if (scenario == 1) {
+      zan::HelperInstallStateSnapshot gen7_out;
+      gen7_out.valid = true;
+      gen7_out.auth_generation = 7;
+      gen7_out.signed_out = true;
+      const auto step2 = ctrl.FinishHelperRefresh(gen7_out);
+      CHECK(step2.action == zan::HelperRefreshAction::kNone);
+      writer.DrainAllOk();
+      CHECK(total_reads == 2);
+      CHECK(notify_count == 1);
+      CHECK(timer_starts.empty());
+      CHECK(!ctrl.config().enabled);
+    } else {
+      zan::HelperInstallStateSnapshot bad;
+      if (scenario == 3) {
+        bad.valid = true;
+        bad.auth_generation = 4;
+        bad.account_email = "stale@example.com";
+      }
+      const auto step2 = ctrl.FinishHelperRefresh(bad);
+      CHECK(step2.action == zan::HelperRefreshAction::kScheduleRetry);
+      CHECK(step2.retry_delay_ms == 500);
+      CHECK(timer_starts.empty());  // Scheduled via returned step only, once!
+      CHECK(notify_count == 0);
+    }
+  }
+}
+
+}  // namespace
+
+int main() {
+  TestSingleWriterFifoQueueAndFailureIsolation();
+  TestCompleteScanBeforeBucketingDefaultArrivesLate();
+  TestGenerationGateBeforeEverything();
+  TestForeignAccountForcedPauseAndCancelZeroUpload();
+  TestBrowserWideSignOutAndRemoteDeleteUnlink();
+  TestHighWaterGenerationNoRollbackAndLockedSignOutTarget();
+  TestQueuedGen9SurvivesFirstBindingFailure();
+  TestScanGateForExistingBindingsAndStrictBeginInvariant();
+  TestPersistBeforeDeliverCoalescingAndAdoptHelperBindings();
+  TestProjectedStateDedupFailureRollbackAndInFlightAuthBlock();
+  TestDequeueTimeEvaluationAndNonStickyConfirm();
+  TestScanWriteFailureRevertsScanStateAndBlocksBucketing();
+  TestRealSyncSchedulerZeroSpinAndOrthogonalInstallPauseRecovery();
+  TestAtomicScanHelperFailureHighWaterGateAndSingleFlightScan();
+  TestHighWaterFailureRecoveryWhenScanAlreadyComplete();
+  TestQueueDrainBroadcastOnTrailingFailureAndScanIdValidation();
+  TestSingleFlightRefreshCoalescingAndSingleSourceNotify();
+  TestOrthogonalRefreshVerificationEpochModel();
+  TestReadFailBeforeWriteSuccessAndSyncPersistRetryDedup();
+  TestForcedBurstCoalescingZeroSpuriousRetryTimer();
+  if (g_failures != 0) {
+    std::cerr << g_failures << " test(s) failed\n";
+    return EXIT_FAILURE;
+  }
+  std::cout << "zan_sync_install_controller_test: ALL PASSED\n";
+  return EXIT_SUCCESS;
+}

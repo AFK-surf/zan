@@ -284,6 +284,7 @@ class ZanSyncCoordinator
                        std::optional<base::Value> payload = std::nullopt);
   void OnSharedStoreChanged(uintptr_t origin_id,
                             const base::DictValue& payload);
+  void OnInstallControllerChanged();
   bool IsPermanentlyDeleted() const;
   void HaltForProfileDeletion();
   bool HaltIfProfileDeleted();
@@ -308,6 +309,7 @@ class ZanSyncCoordinator
   bool pref_write_in_flight_ = false;
   bool runtime_feature_halted_ = false;
   bool runtime_enabled_halted_ = false;
+  bool install_paused_ = false;
   uint64_t feature_intent_seq_ = 0;
   uint64_t dirty_seq_ = 1;
   uint64_t outbox_built_dirty_seq_ = 0;
@@ -349,6 +351,7 @@ class ZanSyncCoordinator
 
   base::RepeatingClosureList change_callbacks_;
   base::CallbackListSubscription shared_store_subscription_;
+  base::CallbackListSubscription install_controller_subscription_;
   base::ScopedObservation<Profile, ProfileObserver> profile_observation_{this};
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
       browser_collection_observation_{this};

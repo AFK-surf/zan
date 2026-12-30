@@ -1,0 +1,81 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_SYNC_INSTALL_CONTROLLER_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_SYNC_INSTALL_CONTROLLER_H_
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "base/callback_list.h"
+#include "base/files/file_path.h"
+#include "base/functional/callback.h"
+#include "base/memory/weak_ptr.h"
+#include "base/no_destructor.h"
+#include "base/timer/timer.h"
+#include "base/values.h"
+#include "chrome/browser/ui/zan/zan_sync_install_controller_policy.h"
+
+namespace zan {
+
+// Process-wide single-writer coordinator for PDR-014/016 browser-wide single
+// sync account and per-profile bucket bindings (persisted in `global.json`).
+class ZanSyncInstallController {
+ public:
+  using PersistCallback = base::OnceCallback<void(bool ok, std::string error)>;
+
+  static ZanSyncInstallController* GetInstance();
+  ZanSyncInstallController(const ZanSyncInstallController&) = delete;
+  ZanSyncInstallController& operator=(const ZanSyncInstallController&) = delete;
+
+  base::CallbackListSubscription RegisterChangeCallback(base::RepeatingClosure callback);
+  const InstallSyncConfig& config() const { return core_.config(); }
+  bool hydrated() const { return core_.hydrated(); }
+  ScanCompleteness scan_state() const { return core_.scan_state(); }
+
+  void HydrateFromGlobalDict(const base::DictValue* global_dict, bool readable);
+  void EnsureInitialized(const base::FilePath& user_data_dir, std::string_view requesting_profile_dir);
+  InstallDecision ResolveInstallArgsForCommand(const base::FilePath& user_data_dir, std::string_view subcommand,
+                                               std::string_view local_profile_dir, std::string_view observed_profile_email,
+                                               SyncInstallArgs* out_args);
+  bool ShouldBlockUpload(std::string_view local_profile_dir, std::string_view observed_profile_email = {}) const;
+  void RefreshHelperSnapshotAsync(const base::FilePath& user_data_dir, bool force_rerun = false);
+  void ConfirmForeignAccount(std::string_view local_profile_dir, PersistCallback callback = {});
+  InstallDecision CancelForeignAccount(std::string_view local_profile_dir);
+  void SignOutBrowserWide(PersistCallback callback = {});
+  static InstallSyncConfig InstallSyncConfigFromDict(const base::DictValue* install_dict);
+  static base::DictValue InstallSyncConfigToDict(const InstallSyncConfig& cfg);
+  static HelperInstallStateSnapshot ParseHelperInstallStateJson(std::string_view raw_json);
+ private:
+  friend class base::NoDestructor<ZanSyncInstallController>;
+  struct DiskScanBundle {
+    DiskScanBundle(); DiskScanBundle(DiskScanBundle&&);
+    DiskScanBundle& operator=(DiskScanBundle&&); ~DiskScanBundle();
+    bool scan_ok = true;
+    HelperInstallStateSnapshot helper_snapshot;
+    std::vector<ProfileScanObservation> observations;
+  };
+  ZanSyncInstallController(); ~ZanSyncInstallController();
+  static DiskScanBundle ScanInstallDiskBlocking(base::FilePath user_data_dir, std::string requesting_profile_dir);
+  static HelperInstallStateSnapshot ReadHelperInstallStateBlocking(base::FilePath user_data_dir);
+  static std::string GenerateSecondaryBucketId();
+  void OnInitialStoreRead(base::FilePath user_data_dir, std::string requesting_profile_dir, base::DictValue state);
+  void StartDiskScanIfNeeded(const base::FilePath& user_data_dir, const std::string& requesting_profile_dir);
+  void OnDiskScanCompleted(uint64_t scan_id, uint64_t scan_gen, DiskScanBundle bundle);
+  void OnHelperSnapshotLoaded(base::FilePath user_data_dir, HelperInstallStateSnapshot snap);
+  void DispatchHelperSnapshotRead(const base::FilePath& user_data_dir);
+  void ScheduleHelperRefreshRetry(const base::FilePath& user_data_dir, int64_t delay_ms);
+  void OnHelperRefreshRetryTimer(base::FilePath user_data_dir);
+  void PersistInstallConfig(const InstallSyncConfig& candidate, InstallSyncControllerCore::PersistDoneCallback done);
+  void NotifyChanged();
+
+  InstallSyncControllerCore core_;
+  bool init_in_flight_ = false, scan_in_flight_ = false;
+  base::FilePath last_user_data_dir_;
+  base::OneShotTimer helper_refresh_retry_timer_;
+  base::RepeatingClosureList change_callbacks_;
+  base::WeakPtrFactory<ZanSyncInstallController> weak_factory_{this};
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_SYNC_INSTALL_CONTROLLER_H_
