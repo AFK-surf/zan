@@ -32,6 +32,7 @@ struct SessionCfg {
   confirm : Bool
   once : Bool
   expected_email : Option[String]
+  open_tabs : Bool
 }
 
 fn freeze_cli_config(c : SyncCliConfig) -> SessionCfg {
@@ -53,6 +54,7 @@ fn freeze_cli_config(c : SyncCliConfig) -> SessionCfg {
     confirm: c.confirm,
     once: c.once,
     expected_email: c.expected_email,
+    open_tabs: c.open_tabs,
   }
 }
 
@@ -75,6 +77,7 @@ fn thaw_cli_config(c : SessionCfg) -> SyncCliConfig {
     confirm: c.confirm,
     once: c.once,
     expected_email: c.expected_email,
+    open_tabs: c.open_tabs,
   }
 }
 
@@ -184,6 +187,7 @@ enum ParsedDoc {
   Bookmarks(String, zan_sync_core::BookmarksDoc)
   Extensions(String, zan_sync_core::ExtensionsDoc)
   ProfileIndex(String, zan_sync_core::ProfileIndexDoc)
+  OpenTabs(String, zan_sync_core::OpenTabsDoc)
 }
 
 enum DriveCallErr {
@@ -594,14 +598,214 @@ fn group_by_path(items : Array[(String, dal::GdrivePathEntry)]) -> Map[String, A
   g
 }
 
-fn own_rel_in_scope(rel : String, sc : zan_sync_core::SyncScopes) -> Bool {
+let OPEN_TABS_BUCKET_HEARTBEAT_KEY : String = "open_tabs_bucket_heartbeat_ms"
+
+pub fn open_tabs_scope_active(cfg : SyncCliConfig) -> Bool {
+  cfg.open_tabs && cfg.enabled_scopes.tabs && cfg.enabled_scopes.spaces
+}
+
+pub fn own_rel_in_scope(rel : String, sc : zan_sync_core::SyncScopes, open_tabs_enabled : Bool = false) -> Bool {
   if rel == "meta.json" { true }
   else if rel == "tabs.json" { sc.tabs }
+  else if rel == zan_sync_core::OPEN_TABS_FILE_NAME { open_tabs_enabled }
   else if rel == "deletes.jsonl" || is_hour_bucket_rel_path(rel) { sc.history }
   else if rel == "spaces.json" { sc.spaces }
   else if rel == "bookmarks.json" { sc.bookmarks }
   else if rel == "extensions.json" { sc.extensions }
   else { false }
+}
+
+///| Extract the effective `open_tabs` heartbeat timestamp for `bucket_prefix` from a device's
+///| `meta.json`. Uses the per-bucket `open_tabs_bucket_heartbeat_ms` map when present (so
+///| refreshing another bucket never marks a stale bucket active), falling back to
+///| `meta.updated_at_ms` when absent (backward compatible with single-bucket / mobile peers).
+pub fn extract_open_tabs_meta_ts(meta : zan_sync_core::DeviceMeta, bucket_prefix : String) -> Int64 {
+  match zan_sync_core::j_get(meta.extra, OPEN_TABS_BUCKET_HEARTBEAT_KEY) {
+    Some(json::JsonValue::JObj(fields)) =>
+    match zan_sync_core::j_get_i64(fields, bucket_prefix) {
+      Some(ts) => ts
+      None => -1L
+    }
+    _ => meta.updated_at_ms
+  }
+}
+
+///| Preserve any existing `open_tabs_bucket_heartbeat_ms` map from `existing_own_meta` onto `meta.extra`
+///| without modifying or advancing any bucket's heartbeat (used on non-open-tabs `meta.json` writes).
+pub fn preserve_open_tabs_bucket_heartbeat(
+  meta : zan_sync_core::DeviceMeta,
+  existing_own_meta : zan_sync_core::DeviceMeta,
+) -> zan_sync_core::DeviceMeta {
+  match zan_sync_core::j_get(existing_own_meta.extra, OPEN_TABS_BUCKET_HEARTBEAT_KEY) {
+    Some(hb_val) => {
+      let next_extra : Array[json::JsonField] = []
+      for f in meta.extra {
+        if f.key == OPEN_TABS_BUCKET_HEARTBEAT_KEY { continue }
+        next_extra.push(f)
+      }
+      next_extra.push(json::JsonField::{ key: OPEN_TABS_BUCKET_HEARTBEAT_KEY, value: hb_val })
+      zan_sync_core::DeviceMeta::{ ..meta, extra: next_extra }
+    }
+    None => meta
+  }
+}
+
+///| Attach/update `open_tabs_bucket_heartbeat_ms[bucket_prefix] = ts` on `meta.extra`,
+///| preserving all other buckets' heartbeats from `existing_own_meta`.
+pub fn with_open_tabs_bucket_heartbeat(
+  meta : zan_sync_core::DeviceMeta,
+  existing_own_meta : Option[zan_sync_core::DeviceMeta],
+  bucket_prefix : String,
+  heartbeat_ms : Int64,
+) -> zan_sync_core::DeviceMeta {
+  let hb : Map[String, Int64] = Map::new()
+  if existing_own_meta is Some(ex) {
+    if zan_sync_core::j_get(ex.extra, OPEN_TABS_BUCKET_HEARTBEAT_KEY) is Some(json::JsonValue::JObj(fields)) {
+      for f in fields {
+        if f.value is json::JsonValue::JInt(v) { hb.set(f.key, v) }
+      }
+    }
+  }
+  hb.set(bucket_prefix, heartbeat_ms)
+  let keys : Array[String] = []
+  for k in hb.keys() { keys.push(k) }
+  zan_sync_core::sort_strings(keys)
+  let hb_fields : Array[json::JsonField] = []
+  for k in keys {
+    if hb.get(k) is Some(v) {
+      hb_fields.push(json::JsonField::{ key: k, value: json::JsonValue::JInt(v) })
+    }
+  }
+  let next_extra : Array[json::JsonField] = []
+  for f in meta.extra {
+    if f.key == OPEN_TABS_BUCKET_HEARTBEAT_KEY { continue }
+    next_extra.push(f)
+  }
+  next_extra.push(json::JsonField::{ key: OPEN_TABS_BUCKET_HEARTBEAT_KEY, value: json::JsonValue::JObj(hb_fields) })
+  zan_sync_core::DeviceMeta::{ ..meta, extra: next_extra }
+}
+
+///| Idempotent retry filter for unconsumed `pending_open_tabs_archive` entries:
+///| while `outbox.json` still holds an unchanged live entry with `lww_ts <= archived_ts`,
+///| suppress it from outbound merge and keep it in the pending archive list; once the host
+///| removes, tombstones, or edits it (`lww_ts > archived_ts`), drop it from pending archive.
+pub fn filter_pending_open_tabs_archive(
+  local_outbox_ot : Option[zan_sync_core::OpenTabsDoc],
+  pending_archive : Array[zan_sync_core::LwwEntry],
+) -> (Option[zan_sync_core::OpenTabsDoc], Array[zan_sync_core::LwwEntry]) {
+  if pending_archive.is_empty() { return (local_outbox_ot, []) }
+  let doc = match local_outbox_ot {
+    Some(d) => d
+    None => return (None, pending_archive)
+  }
+  let pend_by_id : Map[String, zan_sync_core::LwwEntry] = Map::new()
+  for pa in pending_archive { pend_by_id.set(pa.id, pa) }
+  let kept_entries : Array[zan_sync_core::LwwEntry] = []
+  let still_pending : Array[zan_sync_core::LwwEntry] = []
+  let seen_pending : Map[String, Bool] = Map::new()
+  for e in doc.open_tabs {
+    match pend_by_id.get(e.id) {
+      Some(pa) if e.deleted_at_ms.is_none() && lww_entry_ts(e) <= lww_entry_ts(pa) => {
+        if seen_pending.get(pa.id).is_none() {
+          seen_pending.set(pa.id, true)
+          still_pending.push(pa)
+        }
+      }
+      _ => kept_entries.push(e)
+    }
+  }
+  (Some(zan_sync_core::OpenTabsDoc::{ ..doc, open_tabs: kept_entries }), still_pending)
+}
+
+///| Pure pull-before-push reconciliation for PDR-015 `open_tabs.json`:
+///| delegates 100% of 21-day staleness, return archive classification, LWW merge, bounds
+///| compaction, and outbound sanitization to `sync/pion/core/src/open_tabs.pion`.
+pub fn reconcile_open_tabs_round(
+  local_device_id : String,
+  local_outbox_ot : Option[zan_sync_core::OpenTabsDoc],
+  own_remote_ot : Option[zan_sync_core::OpenTabsDoc],
+  peer_ot_inputs : Array[zan_sync_core::DeviceOpenTabsInput],
+  last_open_tabs_sync_ms : Int64,
+  last_synced_entry_ts : Option[Map[String, Int64]],
+  pending_archive : Array[zan_sync_core::LwwEntry],
+  now_ms : Int64,
+  incognito_space_ids : Map[String, Bool],
+) -> (zan_sync_core::OpenTabsDoc, Array[zan_sync_core::LwwEntry]) {
+  let (filtered_outbox, carried_archive) = filter_pending_open_tabs_archive(local_outbox_ot, pending_archive)
+  let mut has_active_peer = false
+  for inp in peer_ot_inputs {
+    if inp.device_id != local_device_id && !zan_sync_core::is_device_stale(inp.meta_updated_at_ms, now_ms) {
+      has_active_peer = true
+      break
+    }
+  }
+  let is_returning_stale = last_open_tabs_sync_ms > 0L && zan_sync_core::is_device_stale(last_open_tabs_sync_ms, now_ms)
+  let (merged_raw, stale_archive) = if is_returning_stale && has_active_peer {
+    let local_entries : Array[zan_sync_core::LwwEntry] = match (filtered_outbox, own_remote_ot) {
+      (Some(d), Some(rem)) => {
+        let comb = zan_sync_core::merge_open_tabs_docs(
+          [
+            zan_sync_core::DeviceOpenTabsInput::{ device_id: local_device_id, meta_updated_at_ms: now_ms, doc: rem },
+            zan_sync_core::DeviceOpenTabsInput::{ device_id: local_device_id, meta_updated_at_ms: now_ms, doc: d },
+          ],
+          now_ms,
+          incognito_space_ids=incognito_space_ids,
+        )
+        let (comb_filtered, _) = filter_pending_open_tabs_archive(Some(comb), pending_archive)
+        match comb_filtered { Some(cf) => cf.open_tabs, None => [] }
+      }
+      (Some(d), None) => d.open_tabs
+      (None, _) => []
+    }
+    let sr = zan_sync_core::reconcile_returning_stale_device(
+      local_entries,
+      peer_ot_inputs,
+      last_open_tabs_sync_ms,
+      local_device_id,
+      now_ms,
+      incognito_space_ids=incognito_space_ids,
+      last_synced_entry_ts=last_synced_entry_ts,
+    )
+    (sr.merged_doc, sr.archive_locally)
+  } else {
+    let all_inputs : Array[zan_sync_core::DeviceOpenTabsInput] = []
+    for inp in peer_ot_inputs { all_inputs.push(inp) }
+    if own_remote_ot is Some(rem_ot) {
+      let (rem_filtered, _) = filter_pending_open_tabs_archive(Some(rem_ot), pending_archive)
+      if rem_filtered is Some(rf) {
+        all_inputs.push(zan_sync_core::DeviceOpenTabsInput::{
+          device_id: local_device_id,
+          meta_updated_at_ms: now_ms,
+          doc: rf,
+        })
+      }
+    }
+    if filtered_outbox is Some(local_ot) {
+      all_inputs.push(zan_sync_core::DeviceOpenTabsInput::{
+        device_id: local_device_id,
+        meta_updated_at_ms: now_ms,
+        doc: local_ot,
+      })
+    }
+    (zan_sync_core::merge_open_tabs_docs(all_inputs, now_ms, incognito_space_ids=incognito_space_ids), [])
+  }
+  let compacted = zan_sync_core::enforce_open_tabs_bounds(merged_raw.open_tabs, now_ms)
+  let archive_locally : Array[zan_sync_core::LwwEntry] = []
+  let seen_arch : Map[String, Bool] = Map::new()
+  for a in carried_archive {
+    if seen_arch.get(a.id).is_none() { seen_arch.set(a.id, true); archive_locally.push(a) }
+  }
+  for a in stale_archive {
+    if seen_arch.get(a.id).is_none() { seen_arch.set(a.id, true); archive_locally.push(a) }
+  }
+  for a in compacted.to_archive {
+    if seen_arch.get(a.id).is_none() { seen_arch.set(a.id, true); archive_locally.push(a) }
+  }
+  let final_doc = zan_sync_core::prepare_outbound_open_tabs_doc(
+    zan_sync_core::OpenTabsDoc::{ ..merged_raw, open_tabs: compacted.kept },
+    incognito_space_ids,
+  )
+  (final_doc, archive_locally)
 }
 
 pub fn split_device_path(p : String) -> Option[(String, String)] {
@@ -990,6 +1194,7 @@ fn upload_all_outbox(
   own_dev_pfx : String,
   bucket_prefix : String,
   ob : zan_sync_core::OutboxDoc,
+  defer_meta : Bool = false,
 ) -> Result[Step2Cache, DriveCallErr] {
   let sc = cfg.enabled_scopes
   let plat = os::os_name()
@@ -997,27 +1202,57 @@ fn upload_all_outbox(
   let tasks : Array[UploadTask] = []
   let own_pfx = own_dev_pfx + bucket_prefix
 
-  let meta = match ob.meta {
+  let mut meta = match ob.meta {
     Some(m) => zan_sync_core::DeviceMeta::{ ..m, device_id: st.device_id, platform: if m.platform.length() > 0 { m.platform } else { plat } }
     None => zan_sync_core::DeviceMeta::{ schema_version: 1, device_id: st.device_id, device_name: "Zan", platform: plat, app_version: "0.0.0", updated_at_ms: clock_now_ms(sess.w), extra: [] }
   }
-  let meta_path = own_dev_pfx + "meta.json"
-  let meta_str = zan_sync_core::stringify_device_meta(meta)
-  let meta_bytes = meta_str.to_bytes()
-  if zan_sync_core::check_jsonl_size_limit(meta_bytes.length()) is Err(e) {
-    return Err(DriveCallErr::Other("snapshot " + meta_path + ": " + e))
-  }
-  let meta_digest = crypto::sha256_hex(meta_bytes)
-  let mut meta_cached = false
-  if remote.get(meta_path) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
-    let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, meta_digest)
-    if st.content_hashes.get(meta_path) is Some(c) && c == expected {
-      cache.own_meta = Some((meta_path, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: meta_bytes.length().to_int64() }, meta))
-      meta_cached = true
+  if !defer_meta {
+    let meta_path = own_dev_pfx + "meta.json"
+    let mut meta_str = zan_sync_core::stringify_device_meta(meta)
+    let mut meta_bytes = meta_str.to_bytes()
+    if zan_sync_core::check_jsonl_size_limit(meta_bytes.length()) is Err(e) {
+      return Err(DriveCallErr::Other("snapshot " + meta_path + ": " + e))
     }
-  }
-  if !meta_cached {
-    tasks.push(UploadTask::Snap(meta_path, meta_str, meta_digest, st.file_ids.get(meta_path), 0))
+    let mut meta_digest = crypto::sha256_hex(meta_bytes)
+    let mut meta_cached = false
+    if remote.get(meta_path) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+      let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, meta_digest)
+      if st.content_hashes.get(meta_path) is Some(c) && c == expected {
+        cache.own_meta = Some((meta_path, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: meta_bytes.length().to_int64() }, meta))
+        meta_cached = true
+      }
+    }
+    // Preserve any existing `open_tabs_bucket_heartbeat_ms` on remote `meta.json` so non-open-tabs
+    // or other-bucket syncs NEVER erase per-bucket Today staleness heartbeats.
+    if !meta_cached && remote.get(meta_path) is Some(entry) {
+      match read_bytes(sess, entry.file_id, None) {
+        Ok(rr) => {
+          let rem_meta = match zan_sync_core::parse_device_meta(rr.data.to_string()) {
+            Ok(m) => m
+            Err(pe) => return Err(DriveCallErr::Other("invalid remote " + meta_path + ": " + pe))
+          }
+          meta = preserve_open_tabs_bucket_heartbeat(meta, rem_meta)
+          meta_str = zan_sync_core::stringify_device_meta(meta)
+          meta_bytes = meta_str.to_bytes()
+          if zan_sync_core::check_jsonl_size_limit(meta_bytes.length()) is Err(e) {
+            return Err(DriveCallErr::Other("snapshot " + meta_path + ": " + e))
+          }
+          meta_digest = crypto::sha256_hex(meta_bytes)
+          if entry.version is Some(ver) && ver.length() > 0 {
+            let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, meta_digest)
+            if st.content_hashes.get(meta_path) is Some(c) && c == expected {
+              cache.own_meta = Some((meta_path, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: meta_bytes.length().to_int64() }, meta))
+              meta_cached = true
+            }
+          }
+        }
+        Err(DriveCallErr::NotFound(_)) => ()
+        Err(e) => return Err(e)
+      }
+    }
+    if !meta_cached {
+      tasks.push(UploadTask::Snap(meta_path, meta_str, meta_digest, st.file_ids.get(meta_path), 0))
+    }
   }
 
   if sc.tabs && ob.tabs is Some(t) {
@@ -1655,11 +1890,14 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     Err(e) => return Err(fail_local(w, cfg, st, tokens.account_email, e, cmd="sync", stage="inbox", start_mono_ms=start_mono))
   }
 
+  let sc = cfg.enabled_scopes
+  let open_tabs_enabled = open_tabs_scope_active(cfg)
+
   // Load previous inbox before Drive calls: reuse cursors only if inbox.updated_at_ms == st.last_sync_ms > 0.
   let (prev_inbox, init_cursors, init_fids) = match read_optional_text(w, inbox_path) {
     Ok(None) => (None, Map::new(), Map::new())
     Ok(Some(raw)) =>
-    match zan_sync_core::parse_inbox_doc(raw) {
+    match zan_sync_core::parse_inbox_doc(raw, parse_open_tabs=open_tabs_enabled) {
       Ok(doc) =>
       if st.last_sync_ms > 0L && doc.updated_at_ms == st.last_sync_ms {
         (Some(doc), zan_sync_core::clone_i64_map(st.history_cursors), zan_sync_core::clone_str_map(st.history_cursor_fids))
@@ -1690,7 +1928,6 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   }
 
   // 0) Read, strictly validate, and parse local outbox.json BEFORE any Drive mutations (including dup cleanup).
-  let sc = cfg.enabled_scopes
   let parsed_outbox : Option[zan_sync_core::OutboxDoc] = match read_optional_text(w, sync_path(cfg, "outbox.json")) {
     Ok(Some(oraw)) => {
       if sc.history {
@@ -1698,7 +1935,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
           return Err(fail_local(w, cfg, st, sess_email(sess), "invalid outbox.json: " + e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
         }
       }
-      match zan_sync_core::parse_outbox_doc(oraw) {
+      match zan_sync_core::parse_outbox_doc(oraw, parse_open_tabs=open_tabs_enabled) {
         Ok(v) => {
           if zan_sync_core::check_outbox_account_email(v, sess_email(sess)) is Err(e) {
             return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
@@ -1808,18 +2045,24 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   }
 
   // Deduplicate enabled own files in appDataFolder (merge unique JSONL before deleting obs;
-  // own duplicate index.json copies are NEVER deleted here — merged & written first in Step 2b).
+  // own duplicate index.json & open_tabs.json copies are NEVER deleted here — validated,
+  // merged, and published first in Steps 2b / 3b).
   let own_bucket_pfx = own_dev_pfx + bucket_prefix
+  let own_ot_path = own_bucket_pfx + zan_sync_core::OPEN_TABS_FILE_NAME
   for p in remote_paths {
     if grouped.get(p) is Some(arr) && zan_sync_core::resolve_duplicate_gdrive_entries(arr) is Some((win, obs)) {
       if p == own_index_path {
         if eff_bucket.is_some() { st.file_ids.set(p, win.file_id) }
         continue
       }
+      if p == own_ot_path {
+        if open_tabs_enabled { st.file_ids.set(p, win.file_id) }
+        continue
+      }
       let is_own_dev_file = p == own_dev_pfx + "meta.json"
       let bucket_rel_opt : Option[String] = if p.starts_with(own_bucket_pfx) {
         let br = p.slice(own_bucket_pfx.length(), p.length())
-        if bucket_prefix.length() > 0 && br == "meta.json" { None } else if own_rel_in_scope(br, sc) { Some(br) } else { None }
+        if bucket_prefix.length() > 0 && br == "meta.json" { None } else if own_rel_in_scope(br, sc, open_tabs_enabled=open_tabs_enabled) { Some(br) } else { None }
       } else { None }
       if is_own_dev_file || bucket_rel_opt.is_some() {
         st.file_ids.set(p, win.file_id)
@@ -1841,8 +2084,10 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   }
 
   // 2) Upload local outbox changes for enabled scopes (bounded concurrency + incremental checkpoints).
+  //    When `open_tabs_enabled`, defer `meta.json` upload until AFTER Step 3b `open_tabs.json`
+  //    reconciliation & publish succeeds so a stale returning device never marks itself active early.
   let step2_cache = match parsed_outbox {
-    Some(ob) => try_drive(sess, cfg, st, upload_all_outbox(sess, cfg, st, remote_canonical, own_dev_pfx, bucket_prefix, ob))?
+    Some(ob) => try_drive(sess, cfg, st, upload_all_outbox(sess, cfg, st, remote_canonical, own_dev_pfx, bucket_prefix, ob, defer_meta=open_tabs_enabled))?
     None => new_step2_cache()
   }
 
@@ -1921,6 +2166,8 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let bm_src : Array[(String, zan_sync_core::BookmarksDoc)] = []
   let ex_src : Array[(String, zan_sync_core::ExtensionsDoc)] = []
   let idx_src : Array[(String, zan_sync_core::ProfileIndexDoc)] = []
+  let ot_peer_docs : Map[String, zan_sync_core::OpenTabsDoc] = Map::new()
+  let mut own_remote_ot : Option[zan_sync_core::OpenTabsDoc] = None
 
   // Read history hour buckets first (with automatic single clean rebuild on any cursor invalidation).
   let (all_visits, staged_cursors, staged_fids) = if sc.history {
@@ -2042,6 +2289,16 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
         slot_docs[slot] = Some(ParsedDoc::Extensions(dev, doc))
       } else {
         doc_tasks.push((slot, p, dev, entry, 5))
+      }
+    } else if rel == zan_sync_core::OPEN_TABS_FILE_NAME && open_tabs_enabled {
+      if dev != st.device_id {
+        let slot = slot_docs.length()
+        slot_docs.push(None)
+        if read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) && zan_sync_core::parse_open_tabs_doc(craw) is Ok(doc) {
+          slot_docs[slot] = Some(ParsedDoc::OpenTabs(dev, doc))
+        } else {
+          doc_tasks.push((slot, p, dev, entry, 7))
+        }
       }
     }
   }
@@ -2171,6 +2428,11 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
           Ok(v) => slot_docs[slot] = Some(ParsedDoc::ProfileIndex(dev, v))
           Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
         }
+      } else if kind == 7 {
+        match zan_sync_core::parse_open_tabs_doc(raw_text) {
+          Ok(v) => slot_docs[slot] = Some(ParsedDoc::OpenTabs(dev, v))
+          Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="download", start_mono_ms=start_mono))
+        }
       }
       if dev != st.device_id {
         put_peer_cache_raw(w, cfg, peer_cache, p, entry, raw_text, is_jsonl=kind == 2)
@@ -2187,8 +2449,158 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       Some(ParsedDoc::Bookmarks(dev, v)) => bm_src.push((dev, v))
       Some(ParsedDoc::Extensions(dev, v)) => ex_src.push((dev, v))
       Some(ParsedDoc::ProfileIndex(dev, v)) => idx_src.push((dev, v))
+      Some(ParsedDoc::OpenTabs(dev, v)) => {
+        if dev == st.device_id { own_remote_ot = Some(v) } else { ot_peer_docs.set(dev, v) }
+      }
       None => ()
     }
+  }
+
+  // 3b) Pull-before-push for PDR-015 `open_tabs.json`:
+  //     validate all own duplicate copies (fail-closed, 0 deletes before publish), merge active
+  //     remote peers + local outbox (with per-bucket `last_open_tabs_sync_ms`, idempotent
+  //     `pending_open_tabs_archive`, and 500-live/2000-tombstone/30d-TTL bounds), publish
+  //     `open_tabs.json`, delete obsolete own duplicates, and ONLY THEN publish deferred `meta.json`.
+  let mut merged_open_tabs : Option[zan_sync_core::OpenTabsDoc] = match prev_inbox { Some(p) => p.open_tabs, None => None }
+  let mut open_tabs_archive_locally : Array[zan_sync_core::LwwEntry] = []
+  let mut staged_last_open_tabs_sync_ms : Int64 = st.last_open_tabs_sync_ms
+  let mut staged_open_tabs_synced_ts : Option[Map[String, Int64]] = st.open_tabs_synced_ts
+  let mut staged_pending_open_tabs_archive : Array[zan_sync_core::LwwEntry] = st.pending_open_tabs_archive
+  if open_tabs_enabled {
+    let local_outbox_ot : Option[zan_sync_core::OpenTabsDoc] = match parsed_outbox {
+      Some(ob) => ob.open_tabs
+      None => None
+    }
+    let own_ot_obs_fids : Array[String] = []
+    let own_ot_copies : Array[zan_sync_core::OpenTabsDoc] = []
+    if fg.get(own_ot_path) is Some(arr) && zan_sync_core::resolve_duplicate_gdrive_entries(arr) is Some((win, obs)) {
+      st.file_ids.set(own_ot_path, win.file_id)
+      for oid in obs { own_ot_obs_fids.push(oid) }
+      for e in arr {
+        if e.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
+          return Err(fail_local(w, cfg, st, sess_email(sess), "remote " + own_ot_path + " exceeds 32 MiB limit", cmd="sync", stage="open_tabs", start_mono_ms=start_mono))
+        }
+        let rr = try_drive(sess, cfg, st, read_bytes(sess, e.file_id, None), stage="open_tabs")?
+        let doc = match zan_sync_core::parse_open_tabs_doc(rr.data.to_string()) {
+          Ok(d) => d
+          Err(pe) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + own_ot_path + ": " + pe, cmd="sync", stage="open_tabs", start_mono_ms=start_mono))
+        }
+        own_ot_copies.push(doc)
+      }
+    }
+    let all_spaces_docs : Array[zan_sync_core::SpacesDoc] = []
+    for pair in sp_src { all_spaces_docs.push(pair.1) }
+    let incog_ids = zan_sync_core::collect_incognito_space_ids_from_spaces(all_spaces_docs)
+    let ot_now_ms = clock_now_ms(w)
+    if !own_ot_copies.is_empty() {
+      let own_inputs : Array[zan_sync_core::DeviceOpenTabsInput] = []
+      for doc in own_ot_copies {
+        own_inputs.push(zan_sync_core::DeviceOpenTabsInput::{
+          device_id: st.device_id,
+          meta_updated_at_ms: ot_now_ms,
+          doc,
+        })
+      }
+      own_remote_ot = Some(zan_sync_core::merge_open_tabs_docs(own_inputs, ot_now_ms, incognito_space_ids=incog_ids))
+    }
+    let peer_ot_devs : Array[String] = []
+    for k in ot_peer_docs.keys() { peer_ot_devs.push(k) }
+    zan_sync_core::sort_strings(peer_ot_devs)
+    let peer_ot_inputs : Array[zan_sync_core::DeviceOpenTabsInput] = []
+    let mut has_active_peer_ot = false
+    for dev in peer_ot_devs {
+      if ot_peer_docs.get(dev) is Some(doc) {
+        let meta_ts = match metas.get(dev) {
+          Some(m) => extract_open_tabs_meta_ts(m, bucket_prefix)
+          None => -1L
+        }
+        if !zan_sync_core::is_device_stale(meta_ts, ot_now_ms) { has_active_peer_ot = true }
+        peer_ot_inputs.push(zan_sync_core::DeviceOpenTabsInput::{ device_id: dev, meta_updated_at_ms: meta_ts, doc })
+      }
+    }
+    let is_returning_stale_ot = st.last_open_tabs_sync_ms > 0L && zan_sync_core::is_device_stale(st.last_open_tabs_sync_ms, ot_now_ms)
+    let (final_ot, arch_local) = reconcile_open_tabs_round(
+      st.device_id,
+      local_outbox_ot,
+      own_remote_ot,
+      peer_ot_inputs,
+      st.last_open_tabs_sync_ms,
+      st.open_tabs_synced_ts,
+      st.pending_open_tabs_archive,
+      ot_now_ms,
+      incog_ids,
+    )
+    let has_local_ot_input = local_outbox_ot.is_some()
+    let stale_missing_outbox = is_returning_stale_ot && has_active_peer_ot && !has_local_ot_input
+    // Strictly require local `open_tabs` outbox before writing back or deleting own duplicates.
+    if has_local_ot_input {
+      let ot_str = zan_sync_core::stringify_open_tabs_doc(final_ot)
+      let ot_bytes = ot_str.to_bytes()
+      if zan_sync_core::check_jsonl_size_limit(ot_bytes.length()) is Err(e) {
+        return Err(fail_local(w, cfg, st, sess_email(sess), "snapshot " + own_ot_path + ": " + e, cmd="sync", stage="open_tabs", start_mono_ms=start_mono))
+      }
+      let ot_digest = crypto::sha256_hex(ot_bytes)
+      let mut ot_cached = false
+      if own_ot_obs_fids.is_empty() {
+        if active.get(own_ot_path) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+          let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, ot_digest)
+          if st.content_hashes.get(own_ot_path) is Some(c) && c == expected { ot_cached = true }
+        }
+      }
+      if !ot_cached {
+        let (nfid, ver_opt) = try_drive(sess, cfg, st, write_remote_bytes(sess, st, own_ot_path, ot_bytes), stage="open_tabs")?
+        match ver_opt {
+          Some(ver) if ver.length() > 0 => st.content_hashes.set(own_ot_path, zan_sync_core::content_cache_entry(nfid, ver, ot_digest))
+          _ => { let _ = st.content_hashes.remove(own_ot_path) }
+        }
+      }
+      for oid in own_ot_obs_fids {
+        try_drive(sess, cfg, st, delete_remote_file(sess, oid), stage="open_tabs")?
+      }
+    }
+    // Deferred `meta.json` publish: ONLY AFTER `open_tabs.json` reconciliation & upload succeeds!
+    // If stale returning device has an active peer but no local `open_tabs` outbox yet, keep
+    // `meta.json` untouched so peers continue excluding its stale remote `open_tabs.json`.
+    if !stale_missing_outbox {
+      let plat = os::os_name()
+      let base_meta = match parsed_outbox {
+        Some(ob) if ob.meta is Some(m) =>
+        zan_sync_core::DeviceMeta::{ ..m, device_id: st.device_id, platform: if m.platform.length() > 0 { m.platform } else { plat } }
+        _ =>
+        zan_sync_core::DeviceMeta::{ schema_version: 1, device_id: st.device_id, device_name: "Zan", platform: plat, app_version: "0.0.0", updated_at_ms: ot_now_ms, extra: [] }
+      }
+      let existing_own_meta = metas.get(st.device_id)
+      let hb_ts = if base_meta.updated_at_ms > 0L { base_meta.updated_at_ms } else { ot_now_ms }
+      let meta_to_pub = with_open_tabs_bucket_heartbeat(base_meta, existing_own_meta, bucket_prefix, hb_ts)
+      let meta_path = own_dev_pfx + "meta.json"
+      let meta_str = zan_sync_core::stringify_device_meta(meta_to_pub)
+      let meta_bytes = meta_str.to_bytes()
+      if zan_sync_core::check_jsonl_size_limit(meta_bytes.length()) is Err(e) {
+        return Err(fail_local(w, cfg, st, sess_email(sess), "snapshot " + meta_path + ": " + e, cmd="sync", stage="meta", start_mono_ms=start_mono))
+      }
+      let meta_digest = crypto::sha256_hex(meta_bytes)
+      let mut meta_cached = false
+      if active.get(meta_path) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
+        let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, meta_digest)
+        if st.content_hashes.get(meta_path) is Some(c) && c == expected { meta_cached = true }
+      }
+      if !meta_cached {
+        let (nfid, ver_opt) = try_drive(sess, cfg, st, write_remote_bytes(sess, st, meta_path, meta_bytes), stage="meta")?
+        match ver_opt {
+          Some(ver) if ver.length() > 0 => st.content_hashes.set(meta_path, zan_sync_core::content_cache_entry(nfid, ver, meta_digest))
+          _ => { let _ = st.content_hashes.remove(meta_path) }
+        }
+      }
+      let next_ot_ts : Map[String, Int64] = Map::new()
+      for e in final_ot.open_tabs {
+        next_ot_ts.set(e.id, lww_entry_ts(e))
+      }
+      staged_last_open_tabs_sync_ms = ot_now_ms
+      staged_open_tabs_synced_ts = Some(next_ot_ts)
+    }
+    merged_open_tabs = Some(final_ot)
+    open_tabs_archive_locally = arch_local
+    staged_pending_open_tabs_archive = arch_local
   }
 
   let others : Array[zan_sync_core::OtherDeviceTabs] = if sc.tabs {
@@ -2197,6 +2609,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     for k in tabs_map.keys() { oids.push(k) }
     zan_sync_core::sort_strings(oids)
     for dev in oids {
+      if open_tabs_enabled && ot_peer_docs.get(dev).is_some() { continue }
       if tabs_map.get(dev) is Some(td) {
         let (dname, plat) = match metas.get(dev) {
           Some(m) => (m.device_name, if td.platform.length() > 0 { td.platform } else { m.platform })
@@ -2220,10 +2633,12 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   }
 
   let done_ms = clock_now_ms(w)
+  let inbox_scopes = zan_sync_core::scopes_to_names(sc)
+  if open_tabs_enabled { inbox_scopes.push("open_tabs") }
   let inbox_j = zan_sync_core::inbox_doc_to_json(
     zan_sync_core::InboxDoc::{
       updated_at_ms: done_ms,
-      synced_scopes: zan_sync_core::scopes_to_names(sc),
+      synced_scopes: inbox_scopes,
       other_devices: others,
       history_visits: if sc.history { zan_sync_core::filter_history_visits(all_visits, all_deletes) } else { match prev_inbox { Some(p) => zan_sync_core::filter_history_visits(p.history_visits, []), None => [] } },
       history_deletes: if sc.history { zan_sync_core::filter_history_deletes(all_deletes) } else { match prev_inbox { Some(p) => zan_sync_core::filter_history_deletes(p.history_deletes), None => [] } },
@@ -2231,6 +2646,8 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       bookmarks: if sc.bookmarks { zan_sync_core::merge_bookmarks_docs(bm_src) } else { match prev_inbox { Some(p) => p.bookmarks, None => zan_sync_core::empty_bookmarks_doc() } },
       extensions: if sc.extensions { zan_sync_core::merge_extensions_docs(ex_src) } else { match prev_inbox { Some(p) => p.extensions, None => zan_sync_core::empty_extensions_doc() } },
       profile_index: merged_profile_index,
+      open_tabs: merged_open_tabs,
+      open_tabs_archive_locally,
     },
   )
   if zan_sync_core::json_contains_secret_keys(inbox_j) {
@@ -2247,6 +2664,9 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     last_sync_ms: done_ms,
     next_retry_ms: 0L,
     consecutive_failures: 0,
+    last_open_tabs_sync_ms: staged_last_open_tabs_sync_ms,
+    open_tabs_synced_ts: staged_open_tabs_synced_ts,
+    pending_open_tabs_archive: staged_pending_open_tabs_archive,
   }
   if save_state_file(w, cfg, committed) is Err(e) {
     return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="commit", start_mono_ms=start_mono))

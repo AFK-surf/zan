@@ -627,3 +627,185 @@ test "bucket_flag_validation_bidirectional_bindings_and_path_routing" (w : World
   }
   assert(r_def_prim.logical_bucket == "default" && r_def_prim.bucket_prefix == "" && r_def_prim.primary_profile_id == Some("default"), "internal primary_profile_id='default' supported via 'primary' alias")
 }
+
+test "open_tabs_flag_gating_pull_before_push_stale_return_and_bucket_isolation" (w : World) {
+  // 1. CLI flag: default false, sync-only in dispatch, gated on both tabs & spaces scopes
+  let def_cfg = match parse_cli_flags(w, ["zan-sync", "sync", "--data-dir", "/tmp/x"], 2) {
+    Ok(c) => c
+    Err(e) => { assert(false, "default sync flags failed: " + e); default_cli_config() }
+  }
+  assert(!def_cfg.open_tabs && !open_tabs_scope_active(def_cfg), "--open-tabs defaults to false")
+  assert(!own_rel_in_scope("open_tabs.json", def_cfg.enabled_scopes, open_tabs_enabled=false), "open_tabs.json excluded when disabled")
+  assert(own_rel_in_scope("open_tabs.json", def_cfg.enabled_scopes, open_tabs_enabled=true), "open_tabs.json included when enabled")
+
+  let ot_cfg = match parse_cli_flags(w, ["zan-sync", "sync", "--data-dir", "/tmp/x", "--open-tabs"], 2) {
+    Ok(c) => c
+    Err(e) => { assert(false, "--open-tabs sync flags failed: " + e); default_cli_config() }
+  }
+  assert(ot_cfg.open_tabs && open_tabs_scope_active(ot_cfg), "--open-tabs active with default scopes (tabs+spaces)")
+
+  let tabs_only_cfg = match parse_cli_flags(w, ["zan-sync", "sync", "--data-dir", "/tmp/x", "--open-tabs", "--enabled-scopes", "tabs"], 2) {
+    Ok(c) => c
+    Err(e) => { assert(false, "tabs-only flags failed: " + e); default_cli_config() }
+  }
+  assert(!open_tabs_scope_active(tabs_only_cfg), "--open-tabs inactive when spaces scope is off")
+
+  let spaces_only_cfg = match parse_cli_flags(w, ["zan-sync", "sync", "--data-dir", "/tmp/x", "--open-tabs", "--enabled-scopes", "spaces"], 2) {
+    Ok(c) => c
+    Err(e) => { assert(false, "spaces-only flags failed: " + e); default_cli_config() }
+  }
+  assert(!open_tabs_scope_active(spaces_only_cfg), "--open-tabs inactive when tabs scope is off")
+
+  for sub in ["status", "login", "logout", "delete-remote"] {
+    let dr = dispatch(w, ["zan-sync", sub, "--data-dir", "/tmp/x", "--open-tabs", "--confirm"])
+    assert(dr.is_err(), "dispatch must reject --open-tabs on " + sub)
+  }
+
+  // 2. Bucket path routing & peer_cache isolation for open_tabs.json
+  assert(strip_bucket_prefix("open_tabs.json", "") == Some("open_tabs.json"), "primary bucket routes root open_tabs.json")
+  assert(strip_bucket_prefix("profiles/work/open_tabs.json", "").is_none(), "primary bucket ignores secondary open_tabs.json")
+  assert(strip_bucket_prefix("open_tabs.json", "profiles/work/").is_none(), "secondary bucket ignores root open_tabs.json")
+  assert(strip_bucket_prefix("profiles/work/open_tabs.json", "profiles/work/") == Some("open_tabs.json"), "secondary bucket matches own open_tabs.json")
+  assert(peer_blob_name("v1/devices/d1/open_tabs.json") != peer_blob_name("v1/devices/d1/profiles/work/open_tabs.json"), "peer_cache isolates primary vs secondary open_tabs.json")
+
+  // 3. 21-day offline returning device reconciliation:
+  //    Device B offline 22d; Device A closed T1 (tombstone pruned!) and opened T2;
+  //    Device B also edited T3 offline (in-use / protected).
+  let now_ms = 1798640000000L
+  let old_sync_ms = now_ms - zan_sync_core::OPEN_TABS_STALE_DEVICE_MS - 86400000L
+  let t1_stale = zan_sync_core::make_open_tab_live_entry("t1", "https://closed.example.com", "Closed", "sp1", 0L, old_sync_ms - 100L, None, old_sync_ms - 100L)
+  let t3_inuse = zan_sync_core::make_open_tab_live_entry("t3", "https://inuse.example.com", "InUse", "sp1", 1L, old_sync_ms + 5000L, None, old_sync_ms + 5000L)
+  let t2_remote = zan_sync_core::make_open_tab_live_entry("t2", "https://new.example.com", "New", "sp1", 0L, now_ms - 1000L, None, now_ms - 1000L)
+  let local_doc = zan_sync_core::OpenTabsDoc::{ schema_version: 1, updated_at_ms: old_sync_ms + 5000L, open_tabs: [t1_stale, t3_inuse], extra: [] }
+  let peer_a_doc = zan_sync_core::OpenTabsDoc::{ schema_version: 1, updated_at_ms: now_ms - 1000L, open_tabs: [t2_remote], extra: [] }
+  let baseline : Map[String, Int64] = Map::new()
+  baseline.set("t1", old_sync_ms - 100L)
+  baseline.set("t3", old_sync_ms - 100L)
+
+  let (merged_ret, arch_ret) = reconcile_open_tabs_round(
+    "dev_b",
+    Some(local_doc),
+    None,
+    [zan_sync_core::DeviceOpenTabsInput::{ device_id: "dev_a", meta_updated_at_ms: now_ms - 500L, doc: peer_a_doc }],
+    old_sync_ms,
+    Some(baseline),
+    [],
+    now_ms,
+    Map::new(),
+  )
+  assert(arch_ret.length() == 1 && arch_ret[0].id == "t1", "unchanged t1 archived locally instead of resurrected")
+  let mut saw_t1 = false
+  let mut saw_t2 = false
+  let mut saw_t3 = false
+  for e in merged_ret.open_tabs {
+    if e.id == "t1" { saw_t1 = true }
+    if e.id == "t2" && e.deleted_at_ms.is_none() { saw_t2 = true }
+    if e.id == "t3" && e.deleted_at_ms.is_none() { saw_t3 = true }
+  }
+  assert(!saw_t1 && saw_t2 && saw_t3, "t1 excluded from upload, t2 pulled from A, offline-edited t3 preserved")
+
+  // 3b. Idempotent retry with unconsumed outbox preserves archive_locally and never resurrects t1
+  let (merged_retry, arch_retry) = reconcile_open_tabs_round(
+    "dev_b",
+    Some(local_doc),
+    None,
+    [zan_sync_core::DeviceOpenTabsInput::{ device_id: "dev_a", meta_updated_at_ms: now_ms - 500L, doc: peer_a_doc }],
+    now_ms,
+    Some(baseline),
+    arch_ret,
+    now_ms + 100L,
+    Map::new(),
+  )
+  assert(arch_retry.length() == 1 && arch_retry[0].id == "t1", "retry with unconsumed outbox keeps t1 in archive_locally")
+  let mut retry_saw_t1 = false
+  for e in merged_retry.open_tabs {
+    if e.id == "t1" { retry_saw_t1 = true }
+  }
+  assert(!retry_saw_t1, "retry with unconsumed outbox must NOT resurrect t1")
+
+  // 3c. Empty baseline Some({}) vs None: clock-rolled-back offline-new tab is KEPT when baseline is Some({})
+  let rollback_new = zan_sync_core::make_open_tab_live_entry("t_rb", "https://rb.example.com", "RB", "sp1", 0L, old_sync_ms - 50L, None, old_sync_ms - 50L)
+  let rb_doc = zan_sync_core::OpenTabsDoc::{ schema_version: 1, updated_at_ms: old_sync_ms - 50L, open_tabs: [rollback_new], extra: [] }
+  let (rb_empty_base, rb_empty_arch) = reconcile_open_tabs_round(
+    "dev_b",
+    Some(rb_doc),
+    None,
+    [zan_sync_core::DeviceOpenTabsInput::{ device_id: "dev_a", meta_updated_at_ms: now_ms - 500L, doc: peer_a_doc }],
+    old_sync_ms,
+    Some(Map::new()),
+    [],
+    now_ms,
+    Map::new(),
+  )
+  let mut rb_saw_new = false
+  for e in rb_empty_base.open_tabs {
+    if e.id == "t_rb" { rb_saw_new = true }
+  }
+  assert(rb_empty_arch.is_empty() && rb_saw_new, "Some({}) baseline keeps clock-rolled-back new offline tab")
+
+  // 3d. Per-bucket open_tabs heartbeat in meta.json isolates primary vs work staleness
+  //     and preserve_open_tabs_bucket_heartbeat keeps heartbeats across non-open-tabs writes
+  let raw_meta = zan_sync_core::DeviceMeta::{ schema_version: 1, device_id: "dev_b", device_name: "B", platform: "macos", app_version: "0.7.0", updated_at_ms: now_ms, extra: [] }
+  assert(extract_open_tabs_meta_ts(raw_meta, "") == now_ms, "legacy meta without heartbeat falls back to updated_at_ms")
+  let meta_with_work_old = with_open_tabs_bucket_heartbeat(raw_meta, None, "profiles/work/", old_sync_ms)
+  let meta_after_primary = with_open_tabs_bucket_heartbeat(raw_meta, Some(meta_with_work_old), "", now_ms)
+  assert(extract_open_tabs_meta_ts(meta_after_primary, "") == now_ms, "primary heartbeat updated to now")
+  assert(extract_open_tabs_meta_ts(meta_after_primary, "profiles/work/") == old_sync_ms, "work heartbeat preserved as stale")
+  assert(extract_open_tabs_meta_ts(meta_after_primary, "profiles/other/") == -1L, "unseen bucket treated as stale")
+  let plain_meta = zan_sync_core::DeviceMeta::{ ..raw_meta, updated_at_ms: now_ms + 5000L }
+  let preserved_meta = preserve_open_tabs_bucket_heartbeat(plain_meta, meta_after_primary)
+  assert(extract_open_tabs_meta_ts(preserved_meta, "profiles/work/") == old_sync_ms, "non-open-tabs meta write preserves stale work heartbeat")
+
+  // 3e. Non-open-tabs mode ignores malformed local open_tabs field in outbox.json AND install-mode
+  //     brand-new profile isolation check does not misclassify matching email + bad open_tabs as foreign
+  let bad_ot_outbox = "{\"account_email\":\"lin@example.com\",\"open_tabs\":{\"schema_version\":999,\"openTabs\":\"broken\"}}"
+  assert(zan_sync_core::parse_outbox_doc(bad_ot_outbox, parse_open_tabs=true).is_err(), "strict mode rejects bad open_tabs")
+  assert(zan_sync_core::parse_outbox_doc(bad_ot_outbox, parse_open_tabs=false).is_ok(), "non-open-tabs mode ignores bad open_tabs")
+  let iso_suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "isot" }
+  let iso_dir = path_join(fs::temp_dir(w), "zan-sync-ot-iso-" + iso_suffix)
+  let iso_cfg = SyncCliConfig::{ ..default_cli_config(), data_dir: iso_dir, install_dir: iso_dir, profile: "fresh_p" }
+  assert(atomic_write_text(w, sync_path(iso_cfg, "outbox.json"), bad_ot_outbox).is_ok(), "write fresh outbox with bad open_tabs")
+  let iso_ist = InstallStateDoc::{ ..empty_install_state_doc("dev_iso"), account_email: Some("lin@example.com"), migrated: true }
+  let needs_iso = match profile_needs_isolation(w, iso_cfg, zan_sync_core::empty_sync_state_doc(""), iso_ist, Some("lin@example.com")) {
+    Ok(b) => b
+    Err(e) => { assert(false, "profile_needs_isolation failed: " + e); true }
+  }
+  assert(!needs_iso, "brand-new profile with matching email + bad open_tabs must NOT be misclassified as foreign")
+  let _ = fs::remove_all(w, iso_dir)
+
+  // 3f. Active outbox (X) + own duplicate remote copy (Y) keeps BOTH X and Y
+  let tx = zan_sync_core::make_open_tab_live_entry("tx", "https://x.example.com", "X", "sp1", 0L, now_ms - 200L, None, now_ms - 200L)
+  let ty = zan_sync_core::make_open_tab_live_entry("ty", "https://y.example.com", "Y", "sp1", 1L, now_ms - 100L, None, now_ms - 100L)
+  let (dup_merged, _) = reconcile_open_tabs_round(
+    "dev_dup",
+    Some(zan_sync_core::OpenTabsDoc::{ schema_version: 1, updated_at_ms: now_ms - 200L, open_tabs: [tx], extra: [] }),
+    Some(zan_sync_core::OpenTabsDoc::{ schema_version: 1, updated_at_ms: now_ms - 100L, open_tabs: [ty], extra: [] }),
+    [],
+    now_ms - 1000L,
+    Some(Map::new()),
+    [],
+    now_ms,
+    Map::new(),
+  )
+  let mut saw_tx = false
+  let mut saw_ty = false
+  for e in dup_merged.open_tabs {
+    if e.id == "tx" { saw_tx = true }
+    if e.id == "ty" { saw_ty = true }
+  }
+  assert(saw_tx && saw_ty, "reconcile_open_tabs_round must merge own duplicate remote (Y) with local outbox (X)")
+
+  // 4. Single-device returning after >21d with NO active peers must NOT archive its own tabs
+  let (single_doc, single_arch) = reconcile_open_tabs_round(
+    "dev_solo",
+    Some(local_doc),
+    None,
+    [],
+    old_sync_ms,
+    Some(baseline),
+    [],
+    now_ms,
+    Map::new(),
+  )
+  assert(single_arch.is_empty() && single_doc.open_tabs.length() == 2, "single-device return with 0 active peers keeps its own tabs")
+}
