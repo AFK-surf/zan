@@ -2258,6 +2258,8 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
     fn() {
       if store.is_off_the_record.get() {
         "Profile switching, renaming, and deletion are unavailable in Guest or Incognito windows."
+      } else if store.confirm_delete_profile_id.get() != "" && sync_is_signed_in(store.sync_status.get()) && store.sync_status.get().multi_profile_capable {
+        "Other devices stop syncing this profile and keep their copy."
       } else {
         "Each profile keeps its own cookies, history, bookmarks and Favorites."
       }
@@ -4313,9 +4315,13 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       })
     }),
     on_escape=Some(fn() -> Bool {
-      // 0. If the Auto-Archive dropdown or Sync cloud-delete confirm dialog is open over Settings, Escape closes it first.
+      // 0. If the Auto-Archive dropdown, Sync cloud-delete, or Sync account/profile switch confirm dialog is open over Settings, Escape closes it first.
       if store.auto_archive_menu_open.untracked() {
         store.auto_archive_menu_open.set(false)
+        return true
+      }
+      if sync_switch_dialog_open_untracked(store) {
+        sync_cancel_switch_dialog(store)
         return true
       }
       if store.sync_confirm_delete_open.untracked() {
@@ -4485,8 +4491,9 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
   })
   // 7. A Space's or a folder's deletion asked again (delete_dialog.pion), where the Command Bar would be.
   build_zan_delete_dialog(root, store, model.dark)
-  // 7b. Sync cloud data deletion confirmation dialog (sync_ui.pion), mounted over Settings.
+  // 7b. Sync cloud data deletion & account/profile switch confirmation dialogs (sync_ui.pion), mounted over Settings.
   build_zan_sync_delete_dialog(root, store, model.dark)
+  build_zan_sync_switch_dialog(root, store, model.dark)
   sync_avatar_keep(root, store)
   // 7c. Auto-Archive Tabs floating dropdown menu, mounted over Settings so it is never clipped by cards or scroll view.
   build_zan_auto_archive_menu(root, store, model.dark)

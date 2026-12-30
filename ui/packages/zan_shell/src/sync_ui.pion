@@ -30,6 +30,44 @@ pub fn SyncScopesState::empty() -> SyncScopesState {
 }
 
 #derive(Eq)
+pub enum SyncProfileState {
+  Synced
+  Syncing
+  SyncsWhenOpened
+  LocalOnly
+  PausedMismatch
+  DeletedRemotely
+}
+
+#derive(Eq)
+pub struct SyncProfileStatusItem {
+  pub profile_id : String
+  pub name : String
+  pub state : SyncProfileState
+  pub paused_email : String
+}
+
+#derive(Eq)
+pub enum SyncProbeState {
+  Checking
+  HasData
+  Empty
+  Failed
+}
+
+#derive(Eq)
+pub struct SyncAccountSwitchState {
+  pub kind : String
+  pub from_email : String
+  pub to_email : String
+  pub profile_id : String
+  pub profile_name : String
+  pub probe : SyncProbeState
+  pub device_count : Int
+  pub has_matching_profile : Bool
+}
+
+#derive(Eq)
 pub struct SyncStatusState {
   pub configured : Bool
   pub feature_enabled : Bool
@@ -37,6 +75,7 @@ pub struct SyncStatusState {
   pub state : String
   pub message : String
   pub account_email : String
+  pub last_account_email : String
   pub last_sync_ms : Int64
   pub next_retry_ms : Int64
   pub consecutive_failures : Int
@@ -44,14 +83,19 @@ pub struct SyncStatusState {
   pub pending_changes : Bool
   pub synced_scopes : Array[String]
   pub scopes : SyncScopesState
+  pub scopes_present : Bool
   // The account's own picture, as the host has it cached: its bytes' SHA-256 (64 lowercase hex digits) and the bytes
   // in base64; both empty where there is none to show.
   pub avatar_sha256 : String
   pub avatar_data_base64 : String
+  // PDR-014/016 installation-level per-profile sync statuses and pending account/profile switch confirmation.
+  pub multi_profile_capable : Bool
+  pub profile_states : Array[SyncProfileStatusItem]
+  pub pending_switch : Option[SyncAccountSwitchState]
 }
 
 pub fn SyncStatusState::empty() -> SyncStatusState {
-  SyncStatusState::{ configured: false, feature_enabled: false, enabled: false, state: "signed_out", message: "", account_email: "", last_sync_ms: 0L, next_retry_ms: 0L, consecutive_failures: 0, device_id: "", pending_changes: false, synced_scopes: [], scopes: SyncScopesState::empty(), avatar_sha256: "", avatar_data_base64: "" }
+  SyncStatusState::{ configured: false, feature_enabled: false, enabled: false, state: "signed_out", message: "", account_email: "", last_account_email: "", last_sync_ms: 0L, next_retry_ms: 0L, consecutive_failures: 0, device_id: "", pending_changes: false, synced_scopes: [], scopes: SyncScopesState::empty(), scopes_present: false, avatar_sha256: "", avatar_data_base64: "", multi_profile_capable: false, profile_states: [], pending_switch: None }
 }
 
 #derive(Eq)
@@ -122,7 +166,7 @@ pub fn sync_is_signed_in(s : SyncStatusState) -> Bool {
 }
 
 pub fn sync_can_delete_cloud(s : SyncStatusState) -> Bool {
-  s.configured && s.feature_enabled && s.enabled && s.state == "synced" && s.account_email.trim() != ""
+  s.configured && s.feature_enabled && s.enabled && s.state == "synced" && s.last_sync_ms > 0L && s.account_email.trim() != ""
 }
 
 ///| Whether an account is still signed in here though Sync is switched off. A host started with Sync off reads no
@@ -247,24 +291,65 @@ pub fn sync_face_title(f : SyncFace) -> String {
   }
 }
 
-///| The line under the title: what happens next, then when this device last synced where that is what is in doubt.
-///| Never the host's own `message` (it is for logs).
+///| The line under the R2 `Sync` title: one calm status sentence, never leaking raw host error strings.
 pub fn sync_face_detail(f : SyncFace, s : SyncStatusState, now_ms~ : Double = ui::wall_ms()) -> String {
   let last = sync_last_synced(s.last_sync_ms, now_ms)
   let then_last = fn(lead : String) -> String { if last == "" { lead } else { lead + " " + last + "." } }
   match f {
     SyncFace::Unavailable => "Google sign-in is unavailable in this version."
-    SyncFace::Off => "Keep tabs, history, Spaces, and bookmarks in step across your devices."
+    SyncFace::Off => {
+      let le = s.last_account_email.trim()
+      if le != "" { "Last synced with " + le }
+      else { "Keep tabs, history, Spaces, and bookmarks in step across your devices." }
+    }
     SyncFace::SignInFailed => "Sign-in wasn't completed. Try again when you're ready."
     SyncFace::SigningIn => "Finish signing in with Google in your browser."
     SyncFace::PausedWaiting => "Finish signing in with Google in your browser."
-    SyncFace::DeviceOff => "Nothing syncs while this is off. Turn it on to pick up where you left off."
-    SyncFace::Syncing => if last == "" { "Getting this device in step." } else { last }
+    SyncFace::DeviceOff => "Nothing syncs while this is off."
+    SyncFace::Syncing => "Syncing…"
     SyncFace::NotYetSynced => "This device hasn't synced yet."
     SyncFace::Synced => last
-    SyncFace::Paused => then_last("Sign in again to keep syncing.")
-    SyncFace::Failing => then_last("Zan will try again on its own.")
+    SyncFace::Paused => "Paused. Sign in again to keep syncing."
+    SyncFace::Failing => then_last("Couldn't sync. Zan will keep trying.")
   }
+}
+
+///| Builds the `Covers` footnote dynamically from `sc` so existing users who previously disabled a scope
+///| never have their stored preference silently overridden or misrepresented.
+///| When all 5 scopes are enabled (or omitted by an older host), produces the exact §3 wording verbatim;
+///| when the host explicitly sends all 5 scopes as `false`, honestly reports no enabled sync categories.
+pub fn sync_covers_footnote(sc : SyncScopesState, scopes_present~ : Bool = true) -> String {
+  let all_on = sc.tabs && sc.history && sc.spaces && sc.bookmarks && sc.extensions
+  let none_on = !sc.tabs && !sc.history && !sc.spaces && !sc.bookmarks && !sc.extensions
+  if !scopes_present || all_on {
+    return "Sync covers your tabs, history, Spaces, bookmarks, and extension list, kept in your own Google Drive. Passwords and passkeys are never synced."
+  }
+  if none_on {
+    return "No sync categories are currently enabled. Passwords and passkeys are never synced."
+  }
+  let parts : Array[String] = []
+  if sc.tabs { parts.push("tabs") }
+  if sc.history { parts.push("history") }
+  if sc.spaces { parts.push("Spaces") }
+  if sc.bookmarks { parts.push("bookmarks") }
+  if sc.extensions { parts.push("extension list") }
+  let joined = if parts.length() == 1 {
+    parts[0]
+  } else if parts.length() == 2 {
+    parts[0] + " and " + parts[1]
+  } else {
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < parts.length() {
+      if i > 0 {
+        if i == parts.length() - 1 { sb.write_string(", and ") } else { sb.write_string(", ") }
+      }
+      sb.write_string(parts[i])
+      i += 1
+    }
+    sb.to_string()
+  }
+  "Sync covers your " + joined + ", kept in your own Google Drive. Passwords and passkeys are never synced."
 }
 
 ///| The face in a word, beside `Sync settings` in About.
@@ -299,7 +384,7 @@ pub fn sync_face_warns(f : SyncFace) -> Bool {
   f == SyncFace::Paused || f == SyncFace::Failing
 }
 
-///| The status row's one action: "google" (sign in), "waiting", "reauth", "retry", "now" (Sync Now), or "" for none.
+///| The R2 trailing slot's single control: "toggle", "google", "reauth", "waiting", or "" (none).
 pub fn sync_face_action(f : SyncFace) -> String {
   match f {
     SyncFace::Off => "google"
@@ -307,17 +392,18 @@ pub fn sync_face_action(f : SyncFace) -> String {
     SyncFace::SigningIn => "waiting"
     SyncFace::PausedWaiting => "waiting"
     SyncFace::Paused => "reauth"
-    SyncFace::Failing => "retry"
-    SyncFace::Syncing => "now"
-    SyncFace::NotYetSynced => "now"
-    SyncFace::Synced => "now"
-    _ => ""
+    SyncFace::Synced => "toggle"
+    SyncFace::Syncing => "toggle"
+    SyncFace::NotYetSynced => "toggle"
+    SyncFace::Failing => "toggle"
+    SyncFace::DeviceOff => "toggle"
+    SyncFace::Unavailable => ""
   }
 }
 
-fn sj_parse_sync_scopes(j : SnapJson) -> SyncScopesState {
+fn sj_parse_sync_scopes(j : SnapJson) -> (Bool, SyncScopesState) {
   if !sj_begin_object(j) {
-    return SyncScopesState::empty()
+    return (false, SyncScopesState::empty())
   }
   let mut tabs = false
   let mut history = false
@@ -332,7 +418,78 @@ fn sj_parse_sync_scopes(j : SnapJson) -> SyncScopesState {
     else if sj_key_eq(j, "extensions") { extensions = sj_read_bool(j, false) }
     else { sj_skip(j) }
   }
-  SyncScopesState::{ tabs, history, spaces, bookmarks, extensions }
+  (true, SyncScopesState::{ tabs, history, spaces, bookmarks, extensions })
+}
+
+fn sj_parse_sync_profile_state(raw : String) -> SyncProfileState {
+  if raw == "synced" { SyncProfileState::Synced }
+  else if raw == "syncing" { SyncProfileState::Syncing }
+  else if raw == "inactive" || raw == "not_opened" || raw == "syncs_when_opened" { SyncProfileState::SyncsWhenOpened }
+  else if raw == "paused_mismatch" || raw == "paused_other_account" { SyncProfileState::PausedMismatch }
+  else if raw == "deleted_remotely" || raw == "remote_deleted" { SyncProfileState::DeletedRemotely }
+  else { SyncProfileState::LocalOnly }
+}
+
+fn sj_parse_sync_profiles(j : SnapJson) -> Array[SyncProfileStatusItem] {
+  let out : Array[SyncProfileStatusItem] = []
+  if !sj_begin_array(j) { return out }
+  while sj_next_elem(j) {
+    if sj_begin_object(j) {
+      let mut profile_id = ""
+      let mut name = ""
+      let mut state = SyncProfileState::LocalOnly
+      let mut paused_email = ""
+      while sj_next_key(j) {
+        if sj_key_eq(j, "profileId") { profile_id = sj_read_str(j, "") }
+        else if sj_key_eq(j, "name") { name = sj_read_str(j, "") }
+        else if sj_key_eq(j, "state") { state = sj_parse_sync_profile_state(sj_read_str(j, "")) }
+        else if sj_key_eq(j, "pausedEmail") || sj_key_eq(j, "previousEmail") { paused_email = sj_read_str(j, "") }
+        else { sj_skip(j) }
+      }
+      if profile_id != "" || name != "" {
+        out.push(SyncProfileStatusItem::{ profile_id, name: if name != "" { name } else { profile_id }, state, paused_email })
+      }
+    }
+  }
+  out
+}
+
+fn sj_parse_sync_probe_state(raw : String) -> SyncProbeState {
+  if raw == "has_data" { SyncProbeState::HasData }
+  else if raw == "empty" { SyncProbeState::Empty }
+  else if raw == "failed" { SyncProbeState::Failed }
+  else { SyncProbeState::Checking }
+}
+
+fn sj_parse_sync_pending_switch(j : SnapJson) -> Option[SyncAccountSwitchState] {
+  if !sj_begin_object(j) { return None }
+  let mut kind = "account"
+  let mut from_email = ""
+  let mut to_email = ""
+  let mut profile_id = ""
+  let mut profile_name = ""
+  let mut probe = SyncProbeState::Checking
+  let mut device_count = 0
+  let mut has_matching_profile = false
+  while sj_next_key(j) {
+    if sj_key_eq(j, "kind") {
+      let k = sj_read_str(j, "account")
+      kind = if k == "profile" { "profile" } else { "account" }
+    }
+    else if sj_key_eq(j, "fromEmail") { from_email = sj_read_str(j, "") }
+    else if sj_key_eq(j, "toEmail") { to_email = sj_read_str(j, "") }
+    else if sj_key_eq(j, "profileId") { profile_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "profileName") { profile_name = sj_read_str(j, "") }
+    else if sj_key_eq(j, "probe") { probe = sj_parse_sync_probe_state(sj_read_str(j, "checking")) }
+    else if sj_key_eq(j, "deviceCount") {
+      let n = sj_read_int(j, 0)
+      device_count = if n < 0 { 0 } else { n }
+    }
+    else if sj_key_eq(j, "hasMatchingProfile") { has_matching_profile = sj_read_bool(j, false) }
+    else { sj_skip(j) }
+  }
+  if to_email.trim() == "" { return None }
+  Some(SyncAccountSwitchState::{ kind, from_email, to_email, profile_id, profile_name, probe, device_count, has_matching_profile })
 }
 
 fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
@@ -345,6 +502,7 @@ fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
   let mut state = "signed_out"
   let mut message = ""
   let mut account_email = ""
+  let mut last_account_email = ""
   let mut last_sync_ms = 0L
   let mut next_retry_ms = 0L
   let mut consecutive_failures = 0
@@ -352,8 +510,12 @@ fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
   let mut pending_changes = false
   let synced_scopes : Array[String] = []
   let mut scopes = SyncScopesState::empty()
+  let mut scopes_present = false
   let mut avatar_sha256 = ""
   let mut avatar_data_base64 = ""
+  let mut multi_profile_capable = false
+  let mut profile_states : Array[SyncProfileStatusItem] = []
+  let mut pending_switch : Option[SyncAccountSwitchState] = None
   while sj_next_key(j) {
     if sj_key_eq(j, "configured") { configured = sj_read_bool(j, false) }
     else if sj_key_eq(j, "featureEnabled") { feature_enabled = sj_read_bool(j, false) }
@@ -361,6 +523,10 @@ fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
     else if sj_key_eq(j, "state") { state = sync_normalize_state(sj_read_str(j, "error")) }
     else if sj_key_eq(j, "message") { message = sj_read_str(j, "") }
     else if sj_key_eq(j, "accountEmail") { account_email = sj_read_str(j, "") }
+    else if sj_key_eq(j, "lastAccountEmail") {
+      multi_profile_capable = true
+      last_account_email = sj_read_str(j, "")
+    }
     else if sj_key_eq(j, "lastSyncMs") { last_sync_ms = sj_read_int64(j, 0L) }
     else if sj_key_eq(j, "nextRetryMs") { next_retry_ms = sj_read_int64(j, 0L) }
     else if sj_key_eq(j, "consecutiveFailures") {
@@ -377,9 +543,23 @@ fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
         }
       }
     }
-    else if sj_key_eq(j, "scopes") { scopes = sj_parse_sync_scopes(j) }
+    else if sj_key_eq(j, "scopes") {
+      let (ok_sc, parsed_sc) = sj_parse_sync_scopes(j)
+      if ok_sc {
+        scopes_present = true
+        scopes = parsed_sc
+      }
+    }
     else if sj_key_eq(j, "avatarSha256") { avatar_sha256 = sj_read_str(j, "") }
     else if sj_key_eq(j, "avatarDataBase64") { avatar_data_base64 = sj_read_str(j, "") }
+    else if sj_key_eq(j, "profiles") {
+      multi_profile_capable = true
+      profile_states = sj_parse_sync_profiles(j)
+    }
+    else if sj_key_eq(j, "pendingSwitch") {
+      multi_profile_capable = true
+      pending_switch = sj_parse_sync_pending_switch(j)
+    }
     else { sj_skip(j) }
   }
   // (a picture is its name and its bytes, both or neither)
@@ -387,7 +567,7 @@ fn sj_parse_sync_status(j : SnapJson) -> (Bool, SyncStatusState) {
     avatar_sha256 = ""
     avatar_data_base64 = ""
   }
-  (true, SyncStatusState::{ configured, feature_enabled, enabled, state, message, account_email, last_sync_ms, next_retry_ms, consecutive_failures, device_id, pending_changes, synced_scopes, scopes, avatar_sha256, avatar_data_base64 })
+  (true, SyncStatusState::{ configured, feature_enabled, enabled, state, message, account_email, last_account_email, last_sync_ms, next_retry_ms, consecutive_failures, device_id, pending_changes, synced_scopes, scopes, scopes_present, avatar_sha256, avatar_data_base64, multi_profile_capable, profile_states, pending_switch })
 }
 
 fn sj_parse_other_devices(j : SnapJson) -> Array[OtherDeviceItem] {
@@ -452,7 +632,7 @@ fn json_obj_sync_set_scope(scope_name : String, enabled : Bool) -> String {
   jw_end(sb)
 }
 
-let ov_kw_sync : String = "sync google account drive sign in out sign out sync on this device on off pause status open tabs history spaces pinned folders bookmarks extension list devices delete data"
+let ov_kw_sync : String = "sync on this device off not syncing start syncing sync again synced data google account drive sign in out sign out profiles combine rejoin pause status open tabs history spaces pinned folders bookmarks extension list devices delete data"
 let ov_kw_about_sync : String = "early access sync google drive other devices settings"
 
 fn ov_sync_has_match(q : String) -> Bool {
@@ -731,27 +911,78 @@ fn sync_row(
   })
 }
 
-///| Builds `Settings → Sync` (`PDR-012`). Its first card answers, top down, the three things asked of sync: is it on
-///| (the account's row and its switch), is it working (the status row: a mark, the state in words, when it last
-///| synced, and the one action that state calls for), and, below, what is synced and how to leave.
-///| Signed out, the card is the status row alone with Google's sign-in button; switched off, the account's row alone.
+///| Whether this signed-out state remembers a previously signed-in account (Design §2.2 returning sign-in card).
+pub fn sync_is_returning_signed_out(s : SyncStatusState, f : SyncFace) -> Bool {
+  s.configured && !sync_is_signed_in(s) && !sync_is_device_off(s) && f != SyncFace::SigningIn && s.last_account_email.trim() != ""
+}
+
+///| Whether a profile item requires user attention on Settings → Sync (all normal profiles stay invisible).
+pub fn sync_profile_is_exception(st : SyncProfileState) -> Bool {
+  st == SyncProfileState::PausedMismatch || st == SyncProfileState::DeletedRemotely
+}
+
+///| One row inside the on-demand `Not syncing` exception card (Design §3):
+///| neutral `sync_mark("user")`, profile name, calm reason sentence, and a single secondary button.
+fn sync_exception_row(
+  g : view::View,
+  store : SidebarStore,
+  item_by : () -> SyncProfileStatusItem,
+) -> Unit {
+  let is_paused = fn() -> Bool { item_by().state == SyncProfileState::PausedMismatch }
+  sync_row(
+    g,
+    fn(lw : view::View) -> Unit { sync_mark(lw, fn() { "user" }, fn() { false }) },
+    fn() { item_by().name },
+    fn() {
+      let it = item_by()
+      if it.state == SyncProfileState::PausedMismatch {
+        let em = it.paused_email.trim()
+        if em != "" { "Last synced with " + em } else { "Last synced with another account" }
+      } else {
+        "Removed from sync on another device"
+      }
+    },
+    fn(tr : view::View) -> Unit {
+      tr.pick(is_paused, at_once=true, fn(slot : view::View, paused : Bool) -> Unit {
+        if paused {
+          let _ = shell_ui::sk_button(
+            slot,
+            fn() { "Start Syncing " + item_by().name },
+            fn() { sync_open_profile_combine(store, signals::untracked(item_by)) },
+            kind=shell_ui::SkButton::Secondary,
+            text_by=fn() { "Start Syncing…" },
+          )
+        } else {
+          let _ = shell_ui::sk_button(
+            slot,
+            fn() { "Sync Again " + item_by().name },
+            fn() { (store.invoke)("syncRejoinProfile", json_obj_str("profileId", signals::untracked(item_by).profile_id)) },
+            kind=shell_ui::SkButton::Secondary,
+            text_by=fn() { "Sync Again" },
+          )
+        }
+      })
+    },
+    stacked=fn() { false },
+  )
+}
+
+///| Builds `Settings → Sync` (Arc-minimal design):
+///|   1. Main card: R1 account row (44pt, avatar/email + Sign Out when signed in) + R2 Sync row (56pt, single trailing control) + Covers/Privacy footnote
+///|   2. On-demand `Not syncing` exception card (0 nodes when 0 abnormal profiles)
+///|   3. G3 `Synced data in Google Drive` row (`Delete…`, footnote only when disabled)
 pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
   let shown = fn() -> Bool { ov_sync_has_match(q()) }
-  let stacked = fn() -> Bool {
+  let narrow = fn() -> Bool {
     let _ = parent.laid_size_told()
     let ww = parent.window_w()
     ww > 96.0 && ww < 560.0
   }
   let status = fn() -> SyncStatusState { store.sync_status.get() }
-  // What this page has asked for and not yet heard back about: a sign-in, a sign-in again, a sync. Each lasts until
-  // the host answers that very request (it answers a refusal at once, and changes nothing else; an older request's
-  // late answer is not it), until the sync status moves on, or until the person turns Sync off, signs out or changes
-  // Profile; none may outlive all three, or its button never comes back.
   let sign_in_clicked = signals::signal(false)
   let reauth_waiting = signals::signal(false)
   let reauth_saw_syncing = signals::signal(false)
   let reauth_click_msg : signals::Ref[String] = ui::ref_new("")
-  let sync_asked = signals::signal(false)
   let no_sign_in_asked = fn() -> Unit {
     sign_in_clicked.set(false)
     reauth_waiting.set(false)
@@ -759,20 +990,11 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
   }
   let nothing_asked = fn() -> Unit {
     no_sign_in_asked()
-    sync_asked.set(false)
     store.sync_sign_in_req.set(0L)
     store.sync_now_req.set(0L)
   }
-  let seen : signals::Ref[SyncStatusState] = ui::ref_new(store.sync_status.untracked())
   parent.reacts(status, fn(st : SyncStatusState) -> Unit {
-    let was = seen.v
-    seen.v = st
     sign_in_clicked.set(false)
-    // (a snapshot that only says which scopes sync is no news of the sync that was asked for)
-    if st.state != was.state || st.last_sync_ms != was.last_sync_ms || st.message != was.message ||
-        st.feature_enabled != was.feature_enabled || st.enabled != was.enabled || st.account_email != was.account_email {
-      sync_asked.set(false)
-    }
     if reauth_waiting.untracked() {
       if st.state == "syncing" && st.feature_enabled {
         reauth_saw_syncing.set(true)
@@ -782,59 +1004,131 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
       }
     }
   }, at_start=false)
-  // (0: that request was answered, or the Profile it was asked in is no longer the one shown)
   parent.reacts(fn() { store.sync_sign_in_req.get() }, fn(req : Int64) -> Unit { if req == 0L { no_sign_in_asked() } }, at_start=false)
-  parent.reacts(fn() { store.sync_now_req.get() }, fn(req : Int64) -> Unit { if req == 0L { sync_asked.set(false) } }, at_start=false)
-  let face = fn() -> SyncFace { sync_face(status(), sign_in_clicked=sign_in_clicked.get(), reauth_waiting=reauth_waiting.get()) }
-  let device_off = fn() -> Bool { face() == SyncFace::DeviceOff }
-  let has_account = fn() -> Bool { sync_is_signed_in(status()) || device_off() }
-  let email = fn() -> String { status().account_email.trim() }
-  let sync_now = fn() -> Unit {
-    if !sync_asked.get() {
-      sync_asked.set(true)
-      (store.invoke)("syncNow", "{}")
+  let face_sig : signals::Signal[SyncFace] = signals::signal(sync_face(store.sync_status.untracked()))
+  let email_sig : signals::Signal[String] = signals::signal(store.sync_status.untracked().account_email.trim())
+  let last_email_sig : signals::Signal[String] = signals::signal(store.sync_status.untracked().last_account_email.trim())
+  let scopes_sig : signals::Signal[SyncScopesState] = signals::signal(store.sync_status.untracked().scopes)
+  let scopes_present_sig : signals::Signal[Bool] = signals::signal(store.sync_status.untracked().scopes_present)
+  let feature_on_sig : signals::Signal[Bool] = signals::signal(store.sync_status.untracked().feature_enabled)
+  let has_exceptions_sig : signals::Signal[Bool] = signals::signal(false)
+  let configured_sig : signals::Signal[Bool] = signals::signal(store.sync_status.untracked().configured)
+  let can_delete_sig : signals::Signal[Bool] = signals::signal(sync_can_delete_cloud(store.sync_status.untracked()))
+  let status_detail_sig : signals::Signal[String] = signals::signal("")
+  let has_account_sig : signals::Signal[Bool] = signals::signal(false)
+  parent.reacts(fn() { (status(), sign_in_clicked.get(), reauth_waiting.get()) }, fn(triple : (SyncStatusState, Bool, Bool)) -> Unit {
+    let (st, sic, rw) = triple
+    let f = sync_face(st, sign_in_clicked=sic, reauth_waiting=rw)
+    if face_sig.untracked() != f { face_sig.set(f) }
+    let em = st.account_email.trim()
+    if email_sig.untracked() != em { email_sig.set(em) }
+    let lem = st.last_account_email.trim()
+    if last_email_sig.untracked() != lem { last_email_sig.set(lem) }
+    if scopes_sig.untracked() != st.scopes { scopes_sig.set(st.scopes) }
+    if scopes_present_sig.untracked() != st.scopes_present { scopes_present_sig.set(st.scopes_present) }
+    if feature_on_sig.untracked() != st.feature_enabled { feature_on_sig.set(st.feature_enabled) }
+    let mut has_exc = false
+    for p in st.profile_states {
+      if sync_profile_is_exception(p.state) {
+        has_exc = true
+        break
+      }
     }
-  }
-  let set_scope = fn(scope_name : String, on : Bool) -> Unit {
-    (store.invoke)("syncSetScope", json_obj_sync_set_scope(scope_name, on))
+    if has_exceptions_sig.untracked() != has_exc { has_exceptions_sig.set(has_exc) }
+    if configured_sig.untracked() != st.configured { configured_sig.set(st.configured) }
+    let cd = sync_can_delete_cloud(st)
+    if can_delete_sig.untracked() != cd { can_delete_sig.set(cd) }
+    let det = sync_face_detail(f, st)
+    if status_detail_sig.untracked() != det { status_detail_sig.set(det) }
+    let ha = sync_is_signed_in(st) || f == SyncFace::DeviceOff
+    if has_account_sig.untracked() != ha { has_account_sig.set(ha) }
+  }, at_start=true)
+  let face = fn() -> SyncFace { face_sig.get() }
+  let device_off = fn() -> Bool { face() == SyncFace::DeviceOff }
+  let has_account = fn() -> Bool { has_account_sig.get() }
+  let email = fn() -> String { email_sig.get() }
+  let last_email = fn() -> String { last_email_sig.get() }
+  let r2_stacked = fn() -> Bool {
+    if !narrow() { return false }
+    let a = sync_face_action(face())
+    a == "google" || a == "reauth" || a == "waiting"
   }
 
   parent.show(shown, at_once=true, fn(wrap : view::View) -> Unit {
     let _ = wrap.gap(view::Live::Is(shell_ui::SP_24))
 
-    // 1. Is it on, and is it working.
-    let top_note = fn() -> String {
-      if device_off() { sync_face_detail(SyncFace::DeviceOff, status()) }
-      else if status().configured && !has_account() { SYNC_PRIVACY_NOTE }
+    // 1. Main card: R1 account row (when signed in) + R2 Sync toggle/sign-in row + Covers / Privacy footnote.
+    let g1_note = fn() -> String {
+      if has_account() { sync_covers_footnote(scopes_sig.get(), scopes_present=scopes_present_sig.get()) }
+      else if configured_sig.get() { SYNC_PRIVACY_NOTE }
       else { "" }
     }
-    shell_ui::shell_settings_group_dyn(wrap, "", top_note, fn() { true }, fn(g : view::View) -> Unit {
+    shell_ui::shell_settings_group_dyn(wrap, "", g1_note, fn() { true }, fn(g : view::View) -> Unit {
+      // R1: Account row (44pt, stays single-line at 520pt).
       g.show(has_account, at_once=true, fn(slot : view::View) -> Unit {
-        sync_row(slot, fn(lw : view::View) -> Unit {
-          // (a host started with Sync off knows an account is signed in, not which: no letter to draw, no address to say)
-          lw.pick(fn() { email() != "" }, at_once=true, fn(at : view::View, known : Bool) -> Unit {
-            if known {
-              // (their own picture where the host has one; their letter till it is decoded, and where there is none)
-              let photo = sync_avatar_photo(at, store)
-              let _ = shell_ui::sk_avatar(at, email, fn() { shell_ui::sk_avatar_ground(email()) }, size=SYNC_MARK, photo_by=fn() { photo.get() })
-            }
-            else { sync_mark(at, fn() { "user" }, fn() { false }) }
+        let _ = slot.box(fn(row : view::View) -> Unit {
+          let _ = row
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .min_height(view::Live::Is(Some(shell_ui::SP_40 + shell_ui::SP_4)))
+          .padding(view::Live::Is((shell_ui::SP_16, shell_ui::SP_8, shell_ui::SP_16, shell_ui::SP_8)))
+          .gap(view::Live::Is(shell_ui::SP_12))
+          let _ = row.box(fn(head : view::View) -> Unit {
+            let _ = head
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(shell_ui::SP_8))
+            .grow(view::Live::Is(1.0))
+            .basis(view::Live::Is(Some(shell_ui::SP_0)))
+            .min_width(view::Live::Is(Some(shell_ui::SP_0)))
+            head.pick(fn() { email() != "" }, at_once=true, fn(at : view::View, known : Bool) -> Unit {
+              if known {
+                let photo = sync_avatar_photo(at, store)
+                let _ = shell_ui::sk_avatar(at, email, fn() { shell_ui::sk_avatar_ground(email()) }, size=SYNC_MARK, photo_by=fn() { photo.get() })
+              } else {
+                sync_mark(at, fn() { "user" }, fn() { false })
+              }
+            })
+            let _ = head.box(fn(ew : view::View) -> Unit {
+              let _ = ew.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(shell_ui::SP_0))).min_width(view::Live::Is(Some(shell_ui::SP_0)))
+              let _ = <ui::Text in={ew} size={shell_ui::TX_BODY} weight={500} lines={1} color_by=>{lg::surface_in(ew).ink} text_by=>{
+                if email() != "" { email() } else { "Signed in with Google" }
+              } />.allow_ellipsis(view::Live::Is(true))
+            })
           })
-        }, fn() { "Sync on this device" }, fn() { if email() != "" { "Signed in as " + email() } else { "Signed in with Google" } }, fn(tr : view::View) -> Unit {
-          let _ = shell_ui::shell_settings_toggle(tr, fn() { status().feature_enabled }, fn(on) {
-            nothing_asked()
-            sync_set_feature(store, on)
-          }, fn() { "Sync on this device" })
+          let _ = row.box(fn(tr : view::View) -> Unit {
+            let _ = tr.shrink(view::Live::Is(0.0))
+            let _ = shell_ui::sk_button(tr, fn() { "Sign Out" }, fn() {
+              nothing_asked()
+              (store.invoke)("syncDisconnect", "{}")
+            }, kind=shell_ui::SkButton::Secondary)
+          })
         })
-        slot.show(fn() { !device_off() }, at_once=true, fn(line : view::View) -> Unit { shell_ui::shell_settings_rule(line) })
+        shell_ui::shell_settings_rule(slot)
       })
-      g.show(fn() { !device_off() }, at_once=true, fn(slot : view::View) -> Unit {
-        sync_row(slot, fn(lw : view::View) -> Unit { sync_mark(lw, fn() { sync_face_icon(face()) }, fn() { sync_face_warns(face()) }) }, fn() { sync_face_title(face()) }, fn() { sync_face_detail(face(), status()) }, fn(act : view::View) -> Unit {
+
+      // R2: Sync row (56pt, always title "Sync", one status sentence, one trailing control).
+      sync_row(
+        g,
+        fn(lw : view::View) -> Unit { sync_mark(lw, fn() { sync_face_icon(face()) }, fn() { sync_face_warns(face()) }) },
+        fn() { "Sync" },
+        fn() { status_detail_sig.get() },
+        fn(act : view::View) -> Unit {
           act.pick(fn() { sync_face_action(face()) }, at_once=true, fn(at : view::View, kind : String) -> Unit {
-            if kind == "google" {
+            if kind == "toggle" {
+              let _ = shell_ui::shell_settings_toggle(at, fn() { feature_on_sig.get() }, fn(on) {
+                nothing_asked()
+                sync_set_feature(store, on)
+              }, fn() { "Sync" })
+            } else if kind == "google" {
               sync_sign_in_button(at, fn() {
                 sign_in_clicked.set(true)
-                (store.invoke)("syncSignIn", "{}")
+                let le = signals::untracked(last_email)
+                if le != "" {
+                  (store.invoke)("syncSignIn", json_obj_str("loginHint", le))
+                } else {
+                  (store.invoke)("syncSignIn", "{}")
+                }
               })
             } else if kind == "waiting" {
               let _ = shell_ui::sk_button(at, fn() { "Waiting…" }, fn() { () }, kind=shell_ui::SkButton::Secondary, disabled=fn() { true })
@@ -845,45 +1139,68 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
                 reauth_waiting.set(true)
                 (store.invoke)("syncSignIn", "{}")
               }, kind=shell_ui::SkButton::Primary)
-            } else if kind == "retry" {
-              let _ = shell_ui::sk_button(at, fn() { "Retry" }, sync_now, kind=shell_ui::SkButton::Secondary, disabled=fn() { sync_asked.get() })
-            } else if kind == "now" {
-              let _ = shell_ui::sk_button(at, fn() { "Sync Now" }, sync_now, kind=shell_ui::SkButton::Secondary, disabled=fn() { sync_asked.get() || face() == SyncFace::Syncing })
             }
           })
-        }, stacked=stacked)
-      })
+        },
+        stacked=r2_stacked,
+      )
     })
 
-    // 2. What is synced: only while sync is on (switched off, the host takes no scope changes).
-    shell_ui::shell_settings_group(wrap, "What to sync", "Passwords and passkeys are never synced.", fn() { has_account() && !device_off() }, fn(g : view::View) -> Unit {
-      sync_scope_row(g, shell_ui::ICON_TAB, "Open tabs", fn() { status().scopes.tabs }, fn(on) { set_scope("tabs", on) })
-      shell_ui::shell_settings_rule(g)
-      sync_scope_row(g, shell_ui::ICON_CLOCK, "History", fn() { status().scopes.history }, fn(on) { set_scope("history", on) })
-      shell_ui::shell_settings_rule(g)
-      sync_scope_row(g, shell_ui::ICON_LAYERS, "Spaces, pinned tabs & folders", fn() { status().scopes.spaces }, fn(on) { set_scope("spaces", on) })
-      shell_ui::shell_settings_rule(g)
-      sync_scope_row(g, shell_ui::ICON_BOOKMARK, "Bookmarks", fn() { status().scopes.bookmarks }, fn(on) { set_scope("bookmarks", on) })
-      shell_ui::shell_settings_rule(g)
-      sync_scope_row(g, shell_ui::ICON_EXTENSION_ROW, "Extension list", fn() { status().scopes.extensions }, fn(on) { set_scope("extensions", on) })
-    })
+    // 2. On-demand `Not syncing` exception card (0 nodes & 0 gap when all profiles are normal).
+    shell_ui::shell_settings_group_dyn(
+      wrap,
+      "Not syncing",
+      fn() { "These profiles and everything in them stay on this device. To delete one, go to Profiles." },
+      fn() { has_account() && !device_off() && has_exceptions_sig.get() },
+      fn(g : view::View) -> Unit {
+        // Per-exception `(item, is_first)` signals keep fan-out strictly O(1) without broadcast exemption.
+        let row_sigs : Map[String, signals::Signal[(SyncProfileStatusItem, Bool)]] = Map::new()
+        let ids_sig : signals::Signal[Array[String]] = signals::signal([])
+        let get_row_sig = fn(pid : String) -> signals::Signal[(SyncProfileStatusItem, Bool)] {
+          match row_sigs.get(pid) {
+            Some(s) => s
+            None => {
+              let init = (SyncProfileStatusItem::{ profile_id: pid, name: pid, state: SyncProfileState::DeletedRemotely, paused_email: "" }, false)
+              let s = signals::signal(init)
+              row_sigs[pid] = s
+              s
+            }
+          }
+        }
+        g.reacts(fn() { status().profile_states }, fn(ps : Array[SyncProfileStatusItem]) -> Unit {
+          let next_ids : Array[String] = []
+          let mut idx = 0
+          for p in ps {
+            if sync_profile_is_exception(p.state) {
+              next_ids.push(p.profile_id)
+              let is_first = idx == 0
+              let s = get_row_sig(p.profile_id)
+              let next_val = (p, is_first)
+              if s.untracked() != next_val { s.set(next_val) }
+              idx += 1
+            }
+          }
+          if ids_sig.untracked() != next_ids { ids_sig.set(next_ids) }
+        }, at_start=true)
+        g.each(fn() { ids_sig.get() }, fn(pid : String) { pid }, fn(slot : view::View, pid_sig : signals::Signal[String]) -> Unit {
+          let row_by = fn() -> (SyncProfileStatusItem, Bool) { get_row_sig(pid_sig.get()).get() }
+          slot.show(fn() { !row_by().1 }, at_once=true, fn(line : view::View) -> Unit {
+            shell_ui::shell_settings_rule(line)
+          })
+          sync_exception_row(slot, store, fn() { row_by().0 })
+        }, at_once=true)
+      },
+    )
 
-    // 3. How to leave: sign out here, or delete what is in Drive (only once that is known to be whole).
-    let leave_note = fn() -> String {
-      if sync_can_delete_cloud(status()) { "Signing out or deleting keeps everything on this device." }
-      else if device_off() { "Signing out keeps everything on this device. To delete what's in Drive, turn sync on first." }
-      else { "Signing out keeps everything on this device. Deleting is available once sync is up to date." }
+    // 3. G3: Delete synced cloud data (footnote only when disabled).
+    let cloud_note = fn() -> String {
+      if can_delete_sig.get() { "" }
+      else if device_off() { "Turn sync on to delete what's in Google Drive." }
+      else { "Available once sync is up to date." }
     }
-    shell_ui::shell_settings_group_dyn(wrap, "", leave_note, has_account, fn(g : view::View) -> Unit {
-      shell_ui::shell_settings_row(g, "laptop", "This device", fn(tr : view::View) -> Unit {
-        let _ = shell_ui::sk_button(tr, fn() { "Sign Out" }, fn() {
-          nothing_asked()
-          (store.invoke)("syncDisconnect", "{}")
-        }, kind=shell_ui::SkButton::Secondary)
-      })
-      shell_ui::shell_settings_rule(g)
-      shell_ui::shell_settings_row(g, "cloud", "Data in Google Drive", fn(tr : view::View) -> Unit {
-        let _ = shell_ui::sk_button(tr, fn() { "Delete…" }, fn() { sync_open_delete_confirm(store) }, kind=shell_ui::SkButton::Secondary, disabled=fn() { !sync_can_delete_cloud(status()) })
+    shell_ui::shell_settings_group_dyn(wrap, "", cloud_note, has_account, fn(g : view::View) -> Unit {
+      shell_ui::shell_settings_row(g, "cloud", "Synced data in Google Drive", fn(tr : view::View) -> Unit {
+        let _ = shell_ui::sk_button(tr, fn() { "Delete…" }, fn() { sync_open_delete_confirm(store) }, kind=shell_ui::SkButton::Secondary, disabled=fn() { !can_delete_sig.get() })
       })
     })
   })
@@ -891,7 +1208,7 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
 
 pub fn sync_open_delete_confirm(store : SidebarStore) -> Unit {
   let st = store.sync_status.untracked()
-  if !store.sync_supported.untracked() || !sync_can_delete_cloud(st) { return }
+  if !store.sync_supported.untracked() || !sync_can_delete_cloud(st) || sync_switch_dialog_open_untracked(store) { return }
   store.sync_confirm_delete_target.v = (store.snapshot.untracked().active_profile_id, st.account_email, store.sync_session_gen.v)
   store.sync_confirm_delete_open.set(true)
 }
@@ -899,6 +1216,24 @@ pub fn sync_open_delete_confirm(store : SidebarStore) -> Unit {
 pub fn sync_close_delete_confirm(store : SidebarStore) -> Unit {
   store.sync_confirm_delete_target.v = ("", "", -1)
   if store.sync_confirm_delete_open.untracked() { store.sync_confirm_delete_open.set(false) }
+}
+
+pub fn sync_clear_local_combine(store : SidebarStore) -> Unit {
+  if store.sync_profile_combine_target.untracked() is Some(_) {
+    store.sync_profile_combine_target.set(None)
+  }
+  if store.sync_probe_req.untracked() != 0L {
+    store.sync_probe_req.set(0L)
+  }
+}
+
+pub fn sync_mark_local_probe_failed(store : SidebarStore) -> Unit {
+  match store.sync_profile_combine_target.untracked() {
+    Some(sw) if sw.probe == SyncProbeState::Checking => {
+      store.sync_profile_combine_target.set(Some(SyncAccountSwitchState::{ ..sw, probe: SyncProbeState::Failed }))
+    }
+    _ => ()
+  }
 }
 
 pub fn sync_invalidate_delete_confirm(store : SidebarStore) -> Unit {
@@ -921,15 +1256,292 @@ pub fn sync_confirm_delete_now(store : SidebarStore) -> Unit {
   }
 }
 
-///| Confirmation dialog for `Delete…`, mounted above Settings in the overlay surface.
+///| Confirmation dialog for `Delete…`, mounted above Settings in the overlay surface (§4.3).
 pub fn build_zan_sync_delete_dialog(root : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
-  let is_open = fn() { store.sync_confirm_delete_open.get() && store.sync_supported.get() && ov_is_settings(store) && sync_can_delete_cloud(store.sync_status.get()) }
+  let is_open = fn() { store.sync_confirm_delete_open.get() && store.sync_supported.get() && ov_is_settings(store) && sync_can_delete_cloud(store.sync_status.get()) && !sync_switch_dialog_open(store) }
   shell_ui::shell_confirm_dialog(
     root, is_open, fn() { "Delete synced data?" },
-    fn() { "Zan's data in the Google Drive of " + store.sync_status.get().account_email.trim() + " will be removed, and this device will sign out. Everything on this device stays." },
+    fn() { "Zan's data in the Google Drive of " + store.sync_status.get().account_email.trim() + " will be removed, and this device will sign out. Nothing is removed from your devices." },
     fn() { "Delete synced data" }, fn() { sync_confirm_delete_now(store) }, fn() { sync_close_delete_confirm(store) },
     dark_by=dark_by, act_words=fn() { "Delete" }, danger=fn() { true }, cancel_label=fn() { "Cancel" },
   )
+}
+
+///| Stable request signature identifying one switch/combine target (independent of probe progress).
+pub fn sync_switch_sig(sw : SyncAccountSwitchState) -> String {
+  sw.kind + "|" + sw.from_email.trim() + "|" + sw.to_email.trim() + "|" + sw.profile_id
+}
+
+///| Active account-switch or paused-profile combine confirmation state (host-driven `pending_switch` takes precedence;
+///| hides any request already resolved locally until the host clears it or sends a new target).
+pub fn sync_active_switch(store : SidebarStore) -> Option[SyncAccountSwitchState] {
+  let resolved = store.sync_switch_resolved_sig.get()
+  match store.sync_status.get().pending_switch {
+    Some(sw) => if resolved != "" && sync_switch_sig(sw) == resolved { None } else { Some(sw) }
+    None => match store.sync_profile_combine_target.get() {
+      Some(sw) => if resolved != "" && sync_switch_sig(sw) == resolved { None } else { Some(sw) }
+      None => None
+    }
+  }
+}
+
+fn sync_active_switch_untracked(store : SidebarStore) -> Option[SyncAccountSwitchState] {
+  let resolved = store.sync_switch_resolved_sig.untracked()
+  match store.sync_status.untracked().pending_switch {
+    Some(sw) => if resolved != "" && sync_switch_sig(sw) == resolved { None } else { Some(sw) }
+    None => match store.sync_profile_combine_target.untracked() {
+      Some(sw) => if resolved != "" && sync_switch_sig(sw) == resolved { None } else { Some(sw) }
+      None => None
+    }
+  }
+}
+
+pub fn sync_switch_dialog_open(store : SidebarStore) -> Bool {
+  store.sync_supported.get() && ov_is_settings(store) && sync_active_switch(store) is Some(_)
+}
+
+pub fn sync_switch_dialog_open_untracked(store : SidebarStore) -> Bool {
+  store.sync_supported.untracked() && ov_is_settings(store) && sync_active_switch_untracked(store) is Some(_)
+}
+
+pub fn sync_open_profile_combine(store : SidebarStore, item : SyncProfileStatusItem) -> Unit {
+  let st = store.sync_status.untracked()
+  if !store.sync_supported.untracked() || !sync_is_signed_in(st) { return }
+  let to_email = st.account_email.trim()
+  if to_email == "" { return }
+  let next_sw = SyncAccountSwitchState::{
+    kind: "profile",
+    from_email: item.paused_email.trim(),
+    to_email,
+    profile_id: item.profile_id,
+    profile_name: item.name,
+    probe: SyncProbeState::Checking,
+    device_count: 0,
+    has_matching_profile: false,
+  }
+  let next_sig = sync_switch_sig(next_sw)
+  // Block any new local Start while a cancel/confirm RPC is in flight so we never overwrite the sole `action_req` guard
+  // or allow an interleaved Cancel to unmask a late `has_data` snapshot from the first target.
+  if store.sync_switch_action_req.untracked() != 0L {
+    return
+  }
+  // Also block re-entry for the same target while the host still holds a resolved `pendingSwitch`
+  // so we never clear `resolved` or resurrect a stale `has_data` result.
+  let host_matches = match st.pending_switch {
+    Some(host_sw) => sync_switch_sig(host_sw) == next_sig
+    None => false
+  }
+  if store.sync_switch_resolved_sig.untracked() == next_sig && host_matches {
+    return
+  }
+  sync_close_delete_confirm(store)
+  if store.sync_switch_resolved_sig.untracked() == next_sig {
+    store.sync_switch_resolved_sig.set("")
+    store.sync_switch_seen_host.v = false
+  }
+  store.sync_profile_combine_target.set(Some(next_sw))
+  (store.invoke)("syncProbeProfileCombine", json_obj_str("profileId", item.profile_id))
+}
+
+pub fn sync_cancel_switch_dialog(store : SidebarStore) -> Unit {
+  match sync_active_switch_untracked(store) {
+    Some(sw) => {
+      let sig = sync_switch_sig(sw)
+      if store.sync_switch_resolved_sig.untracked() == sig { return }
+      // Lock & close immediately so repeated clicks/Enter before host clears `pendingSwitch` never emit duplicate or opposite RPCs.
+      store.sync_switch_seen_host.v = match store.sync_status.untracked().pending_switch {
+        Some(host_sw) => sync_switch_sig(host_sw) == sig
+        None => false
+      }
+      store.sync_switch_resolved_sig.set(sig)
+      sync_clear_local_combine(store)
+      if sw.kind == "profile" {
+        (store.invoke)("syncCancelProfileCombine", json_obj_str("profileId", sw.profile_id))
+      } else {
+        (store.invoke)("syncCancelAccountSwitch", "{}")
+      }
+    }
+    None => ()
+  }
+}
+
+pub fn sync_confirm_switch_dialog(store : SidebarStore) -> Unit {
+  match sync_active_switch_untracked(store) {
+    Some(sw) => {
+      if sw.probe == SyncProbeState::Checking || sw.probe == SyncProbeState::Failed { return }
+      let sig = sync_switch_sig(sw)
+      if store.sync_switch_resolved_sig.untracked() == sig { return }
+      store.sync_switch_seen_host.v = match store.sync_status.untracked().pending_switch {
+        Some(host_sw) => sync_switch_sig(host_sw) == sig
+        None => false
+      }
+      store.sync_switch_resolved_sig.set(sig)
+      sync_clear_local_combine(store)
+      if sw.kind == "profile" {
+        let sb = StringBuilder()
+        jw_field(sb, "confirm", true)
+        jw_field(sb, "profileId", sw.profile_id)
+        jw_field(sb, "expectedEmail", sw.to_email)
+        (store.invoke)("syncConfirmProfileCombine", jw_end(sb))
+      } else {
+        let sb = StringBuilder()
+        jw_field(sb, "confirm", true)
+        jw_field(sb, "fromEmail", sw.from_email)
+        jw_field(sb, "toEmail", sw.to_email)
+        (store.invoke)("syncConfirmAccountSwitch", jw_end(sb))
+      }
+    }
+    None => ()
+  }
+}
+
+pub fn sync_retry_switch_probe(store : SidebarStore) -> Unit {
+  match sync_active_switch_untracked(store) {
+    Some(sw) => {
+      if sw.kind == "profile" {
+        if store.sync_profile_combine_target.untracked() is Some(loc) && loc.profile_id == sw.profile_id {
+          store.sync_profile_combine_target.set(Some(SyncAccountSwitchState::{ ..loc, probe: SyncProbeState::Checking }))
+        }
+        (store.invoke)("syncProbeProfileCombine", json_obj_str("profileId", sw.profile_id))
+      } else {
+        (store.invoke)("syncRetryAccountProbe", "{}")
+      }
+    }
+    None => ()
+  }
+}
+
+///| Live probe line for the safe-default switch/combine confirmation dialog (§4.1 & §4.2).
+pub fn sync_probe_detail(sw : SyncAccountSwitchState) -> String {
+  if sw.kind == "profile" {
+    match sw.probe {
+      SyncProbeState::Checking => "Checking…"
+      SyncProbeState::HasData => "It stays its own profile and isn't merged into any other."
+      SyncProbeState::Empty => "It stays its own profile and isn't merged into any other."
+      SyncProbeState::Failed => "Couldn't check your account."
+    }
+  } else {
+    match sw.probe {
+      SyncProbeState::Checking => "Checking the new account for Zan data…"
+      SyncProbeState::HasData =>
+        if sw.device_count == 1 { "The new account already has Zan data from 1 device." }
+        else if sw.device_count > 1 { "The new account already has Zan data from " + sw.device_count.to_string() + " devices." }
+        else { "The new account already has Zan data." }
+      SyncProbeState::Empty => "The new account has no Zan data yet."
+      SyncProbeState::Failed => "Couldn't check the new account."
+    }
+  }
+}
+
+///| Safe-default confirmation dialog for switching Google accounts (§4.1) or combining a paused Profile (§4.2).
+///| Keyed by `sync_switch_sig` so probe updates never flicker while switching targets (A→B) remounts and resets focus to `Cancel`.
+pub fn build_zan_sync_switch_dialog(root : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
+  let empty_sw = SyncAccountSwitchState::{ kind: "account", from_email: "", to_email: "", profile_id: "", profile_name: "", probe: SyncProbeState::Checking, device_count: 0, has_matching_profile: false }
+  let sw_sig : signals::Signal[SyncAccountSwitchState] = signals::signal(empty_sw)
+  let target_sig : signals::Signal[String] = signals::signal("")
+  root.reacts(fn() { (store.sync_supported.get(), ov_is_settings(store), sync_active_switch(store)) }, fn(t : (Bool, Bool, Option[SyncAccountSwitchState])) -> Unit {
+    let (sup, in_set, sw_opt) = t
+    match sw_opt {
+      Some(sw) if sup && in_set => {
+        if sw_sig.untracked() != sw { sw_sig.set(sw) }
+        let sig = sync_switch_sig(sw)
+        if target_sig.untracked() != sig { target_sig.set(sig) }
+      }
+      _ => {
+        if target_sig.untracked() != "" { target_sig.set("") }
+      }
+    }
+  }, at_start=true)
+  let sw_by = fn() -> SyncAccountSwitchState { sw_sig.get() }
+  let title_by = fn() -> String {
+    let s = sw_by()
+    if s.kind == "profile" {
+      "Sync “" + s.profile_name + "” with " + s.to_email.trim() + "?"
+    } else {
+      "Sync with " + s.to_email.trim() + "?"
+    }
+  }
+  let risk_text = fn() -> String {
+    let s = sw_by()
+    let from = s.from_email.trim()
+    if s.kind == "profile" {
+      let lead = if from != "" { "This profile last synced with " + from + ". " } else { "This profile last synced with another account. " }
+      lead + "Its Spaces, tabs, bookmarks, and history will be added to your account, and that can't be undone. Nothing is deleted, here or in the old account."
+    } else {
+      let lead = if from != "" { "This device last synced with " + from + ". " } else { "" }
+      lead + "Everything synced here will be combined into the new account, and that can't be undone. Nothing is deleted, here or in the old account."
+    }
+  }
+  let confirm_disabled = fn() -> Bool {
+    let p = sw_by().probe
+    p == SyncProbeState::Checking || p == SyncProbeState::Failed
+  }
+  root.pick(fn() { target_sig.get() }, at_once=true, fn(slot : view::View, active_sig : String) -> Unit {
+    if active_sig == "" { return }
+    shell_ui::shell_confirm_dialog(
+      slot,
+      fn() { target_sig.get() == active_sig },
+      title_by,
+      risk_text,
+      fn() { "Combine and Sync" },
+      fn() { sync_confirm_switch_dialog(store) },
+      fn() { sync_cancel_switch_dialog(store) },
+      dark_by=dark_by,
+      act_words=fn() { "Combine and Sync" },
+      danger=fn() { false },
+      cancel_label=fn() { "Cancel" },
+      safe_default=true,
+      confirm_disabled=confirm_disabled,
+      body_content=fn(card : view::View) -> Unit {
+        // 1. Body paragraph (up to 4 lines, fixed wording across all probe states).
+        let _ = <ui::Text in={card} size={shell_ui::TX_BODY} lines={4} wrap color_by=>{lg::surface_in(card).ink_secondary} text_by=>{risk_text()} />
+        // 2. Fixed-height live probe status row (28pt desktop / 40pt narrow <420pt: 0 height jump across all 4 probe states).
+        let _ = card.box(fn(probe_row : view::View) -> Unit {
+          let _ = probe_row
+          .min_height(view::Live::By(fn() {
+            let _ = probe_row.laid_size_told()
+            let ww = probe_row.window_w()
+            Some(if ww > 0.0 && ww < 420.0 { 40.0 } else { shell_ui::SP_24 + shell_ui::SP_4 })
+          }))
+          .margin(view::Live::Is((shell_ui::SP_0, shell_ui::SP_2, shell_ui::SP_0, shell_ui::SP_0)))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let probe_kind = fn() -> String {
+            match sw_by().probe {
+              SyncProbeState::Checking => "checking"
+              SyncProbeState::HasData => "has_data"
+              SyncProbeState::Empty => "empty"
+              SyncProbeState::Failed => "failed"
+            }
+          }
+          probe_row.pick(probe_kind, at_once=true, fn(ps : view::View, pk : String) -> Unit {
+            let _ = ps.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(shell_ui::SP_0))).min_width(view::Live::Is(Some(shell_ui::SP_0)))
+            if pk == "checking" {
+              let _ = ps.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(shell_ui::SP_6))
+              let spin = shell_ui::shell_icon(ps, "refresh", size=shell_ui::SP_12, color_by=fn() { lg::surface_in(ps).ink_secondary })
+              ui::cycle_spin(spin, 1200.0, in_box=true)
+              let _ = <ui::Text in={ps} size={shell_ui::TX_BODY} wrap color_by=>{lg::surface_in(ps).ink_secondary} text_by=>{sync_probe_detail(sw_by())} />
+            } else if pk == "failed" {
+              let _ = ps.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(shell_ui::SP_8))
+              let _ = ps.box(fn(tw : view::View) -> Unit {
+                let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(shell_ui::SP_0))).min_width(view::Live::Is(Some(shell_ui::SP_0)))
+                let _ = <ui::Text in={tw} size={shell_ui::TX_BODY} wrap color_by=>{lg::surface_in(tw).ink_secondary} text_by=>{sync_probe_detail(sw_by())} />
+              })
+              let _ = shell_ui::sk_button(ps, fn() { "Try Again" }, fn() { sync_retry_switch_probe(store) }, kind=shell_ui::SkButton::Secondary, small=true)
+            } else if pk == "has_data" {
+              let emph = fn() -> Bool { sw_by().kind != "profile" }
+              let _ = <ui::Text in={ps} size={shell_ui::TX_BODY} weight={500} wrap color_by=>{
+                let sf = lg::surface_in(ps)
+                if emph() { sf.ink } else { sf.ink_secondary }
+              } text_by=>{sync_probe_detail(sw_by())} />
+            } else {
+              let _ = <ui::Text in={ps} size={shell_ui::TX_BODY} wrap color_by=>{lg::surface_in(ps).ink_secondary} text_by=>{sync_probe_detail(sw_by())} />
+            }
+          })
+        })
+      },
+    )
+  })
 }
 
 ///| Opens `Settings → Sync` (e.g. from Settings → About `Sync settings`).
