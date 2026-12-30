@@ -32,8 +32,9 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | PDR-009 | Product | Basic Widevine L3 via Chromium Component Updater (no bundled CDM, no VMP) | Superseded in part by PDR-010 | 2026-12-23 | `engine/gn/common.gn`, `ui/scripts/check-pr-budget.sh` |
 | PDR-010 | Product | Mixed DRM Tab: strong-DRM playback in a system engine container inside the same tab | Accepted | 2026-12-26 | `docs/mixed-drm-tab.md`, `zan_drm_tab_policy.h`, `zan_drm_tab_state.h`, `zan_drm_container_host.h`, `zan_drm_webview_api.h` |
 | PDR-011 | Product | The collapsed rail grows where it stands; sidebar toggle in a full-width toolbar; left or right | Accepted | 2026-12-25 | `ui/packages/shell_ui/rail_plan.pion`, `ui/packages/shell_ui/icon_rail.pion`, `ui/packages/shell_ui/top_toolbar.pion` |
-| PDR-012 | Product | Optional Google Drive sync (`drive.appdata`) with pluggable minimal `zan-sync` core | Accepted | 2026-12-27 | `docs/decisions.md`, `site/public/privacy/index.html`, `engine/scripts/verify-engine-pr-approval.mjs`, `scripts/release/version-metadata.mjs` |
+| PDR-012 | Product | Optional Google Drive sync (`drive.appdata`) with pluggable minimal `zan-sync` core | Superseded in part by PDR-014 | 2026-12-27 | `docs/decisions.md`, `site/public/privacy/index.html`, `engine/scripts/verify-engine-pr-approval.mjs`, `scripts/release/version-metadata.mjs` |
 | PDR-013 | Product | Peek card with a navigation bar on top | Accepted | 2026-12-25 | `zan_peek_widget.cc`, `split_header.pion` |
+| PDR-014 | Product | Browser-wide single sync account, per-profile cloud bucketing, and account-switch confirmation gate | Accepted | 2026-12-30 | #1784 |
 
 Rules:
 - Add an entry in the same PR that lands a new architecture, packaging/release, or product-shape decision; never renumber IDs.
@@ -313,7 +314,7 @@ Rules:
 
 ## PDR-012 — Optional Google Drive sync (`drive.appdata`) with pluggable minimal `zan-sync` core
 
-- **Status**: Accepted · **Date**: 2026-12-27 · **Ref**: `docs/decisions.md`, `site/public/privacy/index.html`, `engine/scripts/verify-engine-pr-approval.mjs`, `scripts/release/version-metadata.mjs`
+- **Status**: Superseded in part by PDR-014 · **Date**: 2026-12-27 · **Ref**: `docs/decisions.md`, `site/public/privacy/index.html`, `engine/scripts/verify-engine-pr-approval.mjs`, `scripts/release/version-metadata.mjs`
 - **Decision**:
   - **Optional, off by default, never blocks first run**: Zan remains usable without any account and never prompts for sign-in on first launch. Sync is strictly opt-in and turned off by default. When sync ships (target `v0.6.2`), `README.md` and `zan.bz` copy will be updated to clarify that no Zan account is required and Google sign-in is solely for optional sync.
   - **Minimal v1 UI — Google sign-in only, zero jargon**: `Settings → Sync` exposes a single primary button (`Sign in with Google`), a plain-language privacy note ("Stored only in a hidden app folder in your own Google Drive; Zan cannot see your other files"), per-category toggles, clear sync status ("Synced just now / Syncing / Paused, sign in again"), and one-click disconnect / delete cloud data (without deleting local data). No multi-provider forms, no manual folder pickers, and zero technical jargon in user-facing copy (never surface `WebDAV`, `S3`, `appDataFolder`, `ETag`, `PKCE`, or `refresh_token`).
@@ -341,3 +342,36 @@ Rules:
 - **Why**: Asked for by the owner of PDR-001: a peeked page is browsed, and needs to say where it is and go back; a page keeps one header wherever it is shown.
 - **Supersedes**: PDR-001's headerless card and floating rail.
 - **Consequences**: The rest of PDR-001 stays: link-origin zoom, page `beforeunload`, no second-confirmation pill, see-through pages behind. Hosts before this still ask for `mode == "rail"`; keep drawing it until no supported host does.
+
+## PDR-014 — Browser-wide single sync account, per-profile cloud bucketing, and account-switch confirmation gate
+
+- **Status**: Accepted (owner-approved on 2026-12-30T03:09Z) · **Date**: 2026-12-30 · **Ref**: #1784
+- **Supersedes**: PDR-012 (per-profile sync account/credential scoping and unbucketed per-profile device directories only; `drive.appdata`, opt-in default-off, `zan-sync` process isolation, password/cookie exclusion, and OAuth/privacy rules remain unchanged)
+- **Decision**:
+  - **Browser-wide single sync account**: Sync uses **one Google Drive account per Zan installation**, completely orthogonal to Space Profiles (Sync Account → Profile → Space). Profiles remain cookie, password, and website-session isolation containers; the sync account is only a transport pipe to Google Drive. Each installation has one `device_id` (so "Other Devices" lists a machine once), "What to sync" toggles apply account-wide across all Profiles, and "Other Devices" scopes displayed tabs to the active window's Profile.
+  - **Multi-profile cloud layout & backward compatibility**:
+    - The primary profile keeps the existing `v1/devices/<device_id>/` paths (`meta.json`, `tabs.json`, `spaces.json`, `bookmarks.json`, `extensions.json`, `history/…`, `deletes.jsonl`) verbatim, preserving zero-break compatibility with mobile and older desktop clients (`v0.6.7`/`v0.6.8`), which ignore unknown files and subdirectories.
+    - Secondary profiles store their own identical file set under `v1/devices/<device_id>/profiles/<profile_id>/` so different Profiles' bookmarks, history, extensions, Favorites, Boosts, and open tabs never mix.
+    - An account-level `v1/devices/<device_id>/index.json` stores the Profile catalog (creation-time random `profile_id`, display name, ordering) and authoritative Space→Profile ownership and Space ordering. Moving a Space between Profiles updates `index.json` (leaving a deletion tombstone in the primary bucket if moved out of the primary profile so older clients do not keep stale copies).
+    - Missing profiles on another device auto-create silently as empty shells so their Spaces appear immediately (cookies, passwords, and website sign-ins remain unsynced). First-time linking matches primary-to-primary and secondary profiles once by trimmed case-insensitive name, then tracks exclusively by `profile_id`. Deleting a Profile syncs across devices with an explicit confirmation note. Secondary profile data syncs lazily when first entering that Profile's Space.
+    - **Zero-disruption migration**: Existing `Default` users keep their account, keychain credential (renamed in place), and `device_id` with zero re-login and zero re-upload (`Default` becomes the primary profile); if `Default` was not signed in to sync and only another Profile was signed in, that Profile's account becomes the global account and it becomes the primary profile. Other local profiles that were not previously synced join automatically as new buckets with a one-time notice; a second profile previously signed in to the same account cleans up its redundant old device directory. **Exception to automatic joining**: any profile previously signed in to a **different** sync account is signed out locally with its data preserved and syncing paused until the user explicitly confirms combining it in `Settings → Sync` via the account-switch confirmation gate (never silently uploaded before confirmation).
+  - **Account-switch confirmation gate (`#1735` Part 2)**:
+    - Signing out never prompts and never deletes local data (best-effort flushes pending changes and records the last synced account `A`).
+    - Signing in for the first time or signing back into the same account `A` never prompts.
+    - Switching from previously synced account `A` to a different account `B` blocks before any byte is uploaded or merged and shows a confirmation dialog with `Cancel` (default focus, Esc/Enter — discards `B`'s sign-in and leaves local and cloud state untouched) and `Combine and Sync` (explicit irreversible warning, non-destructive styling, plus a live check of whether `B` already has Zan device data). Sync dialogs never delete local data.
+    - Signed-out Sync UI displays `Last synced with A`, and "Sign In Again" passes `login_hint=A` to Google to prevent accidental account selection.
+    - A reversible whole-user-data-directory archive ("Start fresh" / set aside on this device, requiring restart) may be evaluated in Stage 4 after a technical feasibility spike (Windows machine-install rename/updater/single-instance behavior and device-level preference carryover); if the spike does not pass, the dialog stays two-button permanently.
+  - **Staged rollout (`v0.6.9` untouched)**:
+    - Stage 0 (`v0.6.9`): no changes.
+    - Stage 1: account-switch confirmation gate (`#1735` Part 2) + `Last synced with A` + `login_hint` (capability-gated, macOS and Windows parity).
+    - Stage 2: browser-wide single account + per-profile cloud bucketing + `index.json` profile catalog + migration (shared core → `zan-sync` → host → UI, enabled together once complete).
+    - Stage 3: mobile multi-profile Space display (pure `mobile/`, depends on Stage 2 core).
+    - Stage 4: optional reversible "Start fresh" archive after feasibility spike.
+  - **Explicit non-goals**:
+    - No per-profile sync accounts.
+    - No per-profile sync opt-out toggle in v1.
+    - No destructive "wipe local data" button in sync dialogs.
+    - No forced background loading of unloaded Profiles just to sync.
+- **Why**: Per-profile sync accounts fractured one installation into multiple device entries, forced redundant sign-ins, and risked mixing or silently merging data across accounts on sign-in switches (`#1735`). Separating one browser-wide Drive pipe from per-profile cloud buckets preserves Profile isolation, keeps mobile and older desktop clients compatible, and prevents accidental cross-account data merges without introducing destructive local-wipe traps.
+- **Consequences**: `v0.6.9` ships untouched. Desktop and mobile share the `v1/` bucketed schema in `sync/pion/core/` while primary-profile data stays readable by `v0.6.7`/`v0.6.8` and current mobile builds. Stage 1 and Stage 2 land on macOS and Windows at equal quality behind host capability bits; deleting the primary profile leaves older single-profile mobile builds empty until Stage 3 ships.
+- **Acceptance**: Owner-approved on 2026-12-30T03:09Z.
