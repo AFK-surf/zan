@@ -31,7 +31,10 @@ fn family_style(v : view::View, s : FamilyState) -> Unit {
 #render_thread
 fn family_styled(v : view::View, s : FamilyState, make : (view::View, FamilyState) -> Unit) -> Unit {
   v.switch_by(s.tactile, fn(at, on) {
-    if on { mobile_tokens::provide_look(at, fn(look) { family_tactile_look(look, s.rounded.get()) }) }
+    if on {
+      mobile_tokens::provide_look(at, fn(look) { family_tactile_look(look, s.rounded.get()) })
+      family_faces(at)
+    }
     make(at.fill(), s)
   })
 }
@@ -107,45 +110,92 @@ fn family_gel(th : mobile_tokens::Theme, ink : Bool, coral : Bool) -> FamilyGel 
   { base: family_silver(if ink { 0.31 } else { 0.36 }), deep: family_shade(if ink { 0.42 } else { 0.3 }), glow: family_light(0.07), rim: family_light(0.09), light: family_light(if ink { 0.34 } else { 0.24 }), frame: family_shade(if ink { 0.92 } else { 0.85 }), shine, cast: family_shade(if ink { 0.26 } else { 0.6 }) }
 }
 
-///| `face` drawn as the gel `of` says (followed; a bare face while it says none): lit above the line across its
-///| middle and shaded under it (the line a shallow bowl: the edge of a hole as round as the face and its own height
-///| wider, so it lifts a little at each end), the glow in its foot, its two bevels (the bright rim inside the dark
-///| frame) and what it leaves on the plate. `down` (`0 … 1`, followed): how far it is pressed, going down
-///| `family_key_press` under a shade of its own as its shadow draws in. Paint and a place on the compositor: nothing
-///| laid out.
+///| The shades inside a gel body `h` tall, pressed `p` (`0 … 1`): shaded under the line across its middle (a shallow
+///| bowl: the edge of a hole as round as the body and its own height wider, so it lifts a little at each end), the
+///| glow in its foot, the bright rim inside its edge, the light along its upper one, and the shade a press lays in it.
+fn family_gel_inner(g : FamilyGel, h : Double, p : Double) -> Array[mobile_tokens::InsetShadowLayer] {
+  [
+    mobile_tokens::InsetShadowLayer::{ dx: 0.0, dy: -1.5 * h, blur: family_gloss_edge, spread: -h, ink: g.deep },
+    mobile_tokens::InsetShadowLayer::{ dx: 0.0, dy: -0.3 * h, blur: 0.5 * h, spread: 0.0, ink: g.glow },
+    mobile_tokens::InsetShadowLayer::{ dx: 0.0, dy: 0.0, blur: 0.0, spread: 1.0, ink: g.rim },
+    mobile_tokens::InsetShadowLayer::{ dx: 0.0, dy: 1.0, blur: 0.0, spread: 0.0, ink: g.light },
+    mobile_tokens::InsetShadowLayer::{ dx: 0.0, dy: 2.0, blur: 6.0, spread: 0.0, ink: family_shade(0.3 * p) },
+  ]
+}
+
+///| What a gel body pressed `p` leaves on the plate: the shadow it casts, drawing in as it goes down, the shine the
+///| plate catches under its foot and the dark frame round it.
+fn family_gel_outer(g : FamilyGel, p : Double) -> Array[mobile_tokens::DropShadowLayer] {
+  [
+    mobile_tokens::DropShadowLayer::{ dx: 0.0, dy: 2.0 - p, blur: 4.0 - 2.0 * p, spread: 0.0, ink: mobile_tokens::with_alpha(g.cast, 1.0 - 0.6 * p) },
+    mobile_tokens::DropShadowLayer::{ dx: 0.0, dy: 1.0, blur: 0.0, spread: family_frame_w, ink: g.shine },
+    mobile_tokens::DropShadowLayer::{ dx: 0.0, dy: 0.0, blur: 0.0, spread: family_frame_w, ink: g.frame },
+  ]
+}
+
+fn family_paint_in(layers : Array[mobile_tokens::InsetShadowLayer]) -> Array[paint::InsetShadow] {
+  let out : Array[paint::InsetShadow] = Array::with_capacity(layers.length())
+  for l in layers { out.push(paint::inset_shadow(color=l.ink, dx=l.dx, dy=l.dy, blur=l.blur, spread=l.spread)) }
+  out
+}
+
+fn family_paint_out(layers : Array[mobile_tokens::DropShadowLayer]) -> Array[paint::DropShadow] {
+  let out : Array[paint::DropShadow] = Array::with_capacity(layers.length())
+  for l in layers { out.push(paint::drop_shadow(color=l.ink, dx=l.dx, dy=l.dy, blur=l.blur, spread=l.spread)) }
+  out
+}
+
+///| `face` drawn as the gel `of` says (followed; a bare face while it says none): its shades inside
+///| (`family_gel_inner`) and what it leaves on the plate (`family_gel_outer`). `down` (`0 … 1`, followed): how far it
+///| is pressed, going down `family_key_press` under a shade of its own as its shadow draws in. Paint and a place on the
+///| compositor: nothing laid out.
 #render_thread
 fn family_gel_on(face : view::View, of : () -> Option[FamilyGel], down : () -> Double) -> Unit {
   let tall = fn() -> Double { match face.laid_size_told() { Some(size) => size.1; None => mobile_tokens::round_btn } }
   let _ = face
-  .inset_shadows(view::Live::By(fn() {
-    match of() {
-      None => []
-      Some(g) => {
-        let (h, p) = (tall(), down())
-        [
-          paint::inset_shadow(color=g.deep, dy=-1.5 * h, spread=-h, blur=family_gloss_edge),
-          paint::inset_shadow(color=g.glow, dy=-0.3 * h, blur=0.5 * h),
-          paint::inset_shadow(color=g.rim, spread=1.0),
-          paint::inset_shadow(color=g.light, dy=1.0),
-          paint::inset_shadow(color=family_shade(0.3 * p), dy=2.0, blur=6.0),
-        ]
-      }
-    }
-  }))
-  .shadows(view::Live::By(fn() {
-    match of() {
-      None => []
-      Some(g) => {
-        let p = down()
-        [
-          paint::drop_shadow(color=mobile_tokens::with_alpha(g.cast, 1.0 - 0.6 * p), dy=2.0 - p, blur=4.0 - 2.0 * p),
-          paint::drop_shadow(color=g.shine, dy=1.0, spread=family_frame_w),
-          paint::drop_shadow(color=g.frame, spread=family_frame_w),
-        ]
-      }
-    }
-  }))
+  .inset_shadows(view::Live::By(fn() { match of() { None => []; Some(g) => family_paint_in(family_gel_inner(g, tall(), down())) } }))
+  .shadows(view::Live::By(fn() { match of() { None => []; Some(g) => family_paint_out(family_gel_outer(g, down())) } }))
   .offset(view::Live::By(fn() { (0.0, family_key_press * down()) }))
+}
+
+///| The face the library's own keys are cast in where the app's stand beside them (`mobile_tokens::provide_key_face`:
+///| a tray's ×, ‹ and answers, a sheet's × and ✓, a button): the same gel, layer for layer. The key that closes is the
+///| coral one; one on a solid ground of its own (an accent's) keeps that ground under the coral's lights; every other
+///| is the pearl or the smoke of the look.
+fn family_key_face(th : mobile_tokens::Theme, ask : mobile_tokens::KeyAsk) -> Option[mobile_tokens::KeyFace] {
+  if !mobile_tokens::tactile(th) { return None }
+  let closes = ask.role == mobile_tokens::KeyRole::Close
+  let solid = closes || mobile_tokens::apca_min(0xFFFFFFFFL, ask.ground) >= mobile_tokens::lc_large
+  let g = if closes {
+    family_gel(th, false, true)
+  } else if solid {
+    let coral = family_gel(th, false, true)
+    FamilyGel::{ ..coral, deep: family_shade(0.16), frame: family_shade(if th.dark { 0.9 } else { 0.3 }), cast: family_shade(if th.dark { 0.6 } else { 0.2 }) }
+  } else if th.dark && mobile_tokens::apca_min(0x000000FFL, ask.ground) >= mobile_tokens::lc_large {
+    // (a light key in the dark look, the one that leads: the pearl of the app's own)
+    family_gel(th, true, false)
+  } else {
+    family_gel(th, false, false)
+  }
+  let h = if ask.tall > 0.0 { ask.tall } else { mobile_tokens::round_btn }
+  Some(mobile_tokens::KeyFace::{ tone: if closes { Some(mobile_tokens::Tone::Danger) } else { None }, inner: family_gel_inner(g, h, ask.down), outer: family_gel_outer(g, ask.down), sink: family_key_press })
+}
+
+///| The well the library's own fields are sunk in (`mobile_tokens::provide_field_well`): `family_well`'s, white in
+///| light and near black in dark, shaded under its upper edge inside the dark line that frames it. None where the look
+///| is not tactile.
+fn family_field_well(th : mobile_tokens::Theme) -> Option[mobile_tokens::FieldWell] {
+  if !mobile_tokens::tactile(th) { return None }
+  Some(mobile_tokens::FieldWell::{ fill: family_well_fill(th), line: (family_frame_w, family_well_frame(th)), inner: [mobile_tokens::InsetShadowLayer::{ dx: 0.0, dy: 1.5, blur: 3.0, spread: 0.0, ink: family_well_shade(th) }] })
+}
+
+///| `v`'s subtree, and what opens over it, takes the app's tactile materials for what the library draws there itself:
+///| its keys the gel and its fields the well. Each answers none where the look is not tactile, so what is not made anew
+///| as the style turns (a sheet) may say them too. Before `v` holds anything.
+#render_thread
+fn family_faces(v : view::View) -> Unit {
+  mobile_tokens::provide_key_face(v, family_key_face)
+  mobile_tokens::provide_field_well(v, family_field_well)
 }
 
 ///| The glass a plate is cast of, from its head to its foot: pearl going to silver in light, smoke going deeper in dark.
@@ -212,7 +262,24 @@ fn family_deck(v : view::View) -> view::View {
 ///| inside its own.
 fn family_sunk_in(th : mobile_tokens::Theme) -> Array[paint::InsetShadow] {
   if !mobile_tokens::tactile(th) { return [] }
-  [paint::inset_shadow(color=family_shade(if th.dark { 0.55 } else { 0.14 }), dy=1.5, blur=3.0), paint::inset_shadow(color=if th.dark { family_shade(0.9) } else { mobile_tokens::with_alpha(family_silver(0.3), 0.36) }, spread=family_frame_w)]
+  [paint::inset_shadow(color=family_well_shade(th), dy=1.5, blur=3.0), paint::inset_shadow(color=family_well_frame(th), spread=family_frame_w)]
+}
+
+///| A well's ground, the shade under its upper edge and the dark line that frames it.
+fn family_well_fill(th : mobile_tokens::Theme) -> Int64 { if th.dark { family_silver(0.13) } else { 0xFFFFFFFFL } }
+
+fn family_well_shade(th : mobile_tokens::Theme) -> Int64 { family_shade(if th.dark { 0.55 } else { 0.14 }) }
+
+fn family_well_frame(th : mobile_tokens::Theme) -> Int64 { if th.dark { family_shade(0.9) } else { mobile_tokens::with_alpha(family_silver(0.3), 0.36) } }
+
+///| A groove across a well, between two rows of it: `v` a point tall, clear of the line that frames the well at either
+///| end, in the frame's own shade in light and a point of light in dark, where the frame is lost on the well.
+#render_thread
+fn family_groove(v : view::View) -> view::View {
+  v.height(view::Live::Is(Some(2.0 * family_frame_w))).margin(view::Live::Is((family_frame_w, 0.0, family_frame_w, 0.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() {
+    let th = mobile_tokens::theme(v)
+    if th.dark { family_light(0.07) } else { mobile_tokens::with_alpha(family_silver(0.3), 0.2) }
+  }))
 }
 
 ///| `v`, a well of the library's (a field), sunk in the plate that holds it.
@@ -222,8 +289,8 @@ fn family_sunk(v : view::View) -> view::View { v.inset_shadows(view::Live::By(fn
 ///| A well of the plate holding what `children` puts in it (where the page is, what is typed): white in light and
 ///| near black in dark, sunk (`family_sunk`), the plate catching the light under its lower edge.
 #render_thread
-fn family_well(parent : view::View, radius : mobile_ui::SurfaceRadius, children : (view::View) -> Unit) -> view::View {
-  let well = mobile_ui::Surface(parent, kind=.Well, radius~, lip=.NoLip, fill_by=fn() { if mobile_tokens::theme(parent).dark { family_silver(0.13) } else { 0xFFFFFFFFL } }, children~)
+fn family_well(parent : view::View, radius : mobile_ui::SurfaceRadius, children : (view::View) -> Unit, clips~ : Bool = false) -> view::View {
+  let well = mobile_ui::Surface(parent, kind=.Well, radius~, lip=.NoLip, clips~, fill_by=fn() { family_well_fill(mobile_tokens::theme(parent)) }, children~)
   family_sunk(well).shadows(view::Live::By(fn() { [paint::drop_shadow(color=family_light(if mobile_tokens::theme(well).dark { 0.09 } else { 0.95 }), dy=1.0)] }))
 }
 

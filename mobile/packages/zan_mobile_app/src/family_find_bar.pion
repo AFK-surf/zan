@@ -33,7 +33,7 @@ fn family_find_bar(v : view::View, s : FamilyState) -> Unit {
         let _ = input_box.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
         input_box.switch_by(fn() { s.app.find_field_gen.get() }, fn(slot, _gen) {
           let field = s.app.find_field.v
-          let typed = mobile_ui::TextField(
+          let _ = mobile_ui::TextField(
             slot,
             field~,
             placeholder=fn() { "Find in page" },
@@ -42,7 +42,6 @@ fn family_find_bar(v : view::View, s : FamilyState) -> Unit {
             clear=false,
             on_submit=fn() { s.app.find_next() },
           )
-          if tactile { let _ = family_sunk(typed) }
           slot.reacts(fn() { field.text() }, fn(q) {
             if signals::untracked(fn() { s.app.find_open() && s.app.find_query() != q }) {
               s.app.set_find_query(q)
