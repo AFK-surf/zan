@@ -158,6 +158,7 @@ jobs:
         id: mq-reach
         env:
           GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
+          BEFORE_SHA: ${{ github.event.before }}
           REACH_REVS: ${{ steps.cache_keys.outputs.pion_rev }}-${{ steps.cache_keys.outputs.invar_rev }}-${{ steps.cache_keys.outputs.reach_hash }}
         run: python3 -I -B .github/scripts/mq-reach-snapshots.py
       - name: Save the merge queue's macOS test reach snapshot (main only)
@@ -1756,6 +1757,7 @@ jobs:
           ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
           ZAN_RUN_UPDATER_TESTS: ${{ needs.changes.outputs.updater_mac == 'true' && '1' || '0' }}
           ZAN_BUILD_SYNC_HELPER: ${{ github.event_name == 'workflow_dispatch' && needs.changes.outputs.only_job == 'sync-five-scopes-mac' && '1' || '0' }}
+          ZAN_NATIVE_UI_BUILD_ONLY: ${{ github.event_name == 'workflow_dispatch' && needs.changes.outputs.only_job == 'sync-five-scopes-mac' && '1' || '0' }}
           ZAN_UPDATE_WINDOW_SMOKE_BIN: ${{ runner.temp }}/zan-setup-ui
         run: |
           chmod +x "$PIONC" "$PION_QBE" "$ZAN_UPDATE_WINDOW_SMOKE_BIN"
@@ -1804,7 +1806,7 @@ jobs:
       # Only pass --used-since when browser=true so browser=false main runs do not evict trace objects.
       - name: Pack macOS Pion CAS (main only)
         id: pion-cas-pack
-        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && needs.changes.outputs.only_job != 'sync-five-scopes-mac'
         continue-on-error: true
         shell: bash
         env:
@@ -1819,7 +1821,7 @@ jobs:
 
       - name: Save macOS Pion CAS (main only)
         id: pion-cas-save
-        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success'
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true' && steps.pion-cas-pack.outcome == 'success' && needs.changes.outputs.only_job != 'sync-five-scopes-mac'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/pion-cas
@@ -1827,7 +1829,7 @@ jobs:
 
       - name: Save macOS C++ test CAS (main only)
         id: cpp-cas-save
-        if: github.ref == 'refs/heads/main' && steps.cpp-cas.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cpp-cas.outputs.cache-hit != 'true' && needs.changes.outputs.only_job != 'sync-five-scopes-mac'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/zan-cpp-cas
@@ -1848,7 +1850,7 @@ jobs:
 
       - name: Save macOS test reach snapshots after both suites pass
         id: reach-save
-        if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.reach.outputs.cache-hit != 'true' && needs.changes.outputs.only_job != 'sync-five-scopes-mac'
         uses: actions/cache/save@v4
         with:
           path: .cache/zan-reach-macos

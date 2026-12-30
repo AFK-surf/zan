@@ -1265,7 +1265,7 @@ warm_ci = mk_run("push", ci_head)
 
 # 1. Queue proof & bypass
 for ev in ("push", "workflow_dispatch", "schedule"):
-    check(ev, ci_head, set(), recent=[mk_run("push", ci_head, 0, id=2), mk_run(ev, ci_head)], cli=ev == "push")
+    check(ev, ci_head, {"ui_mac"} if ev == "workflow_dispatch" else set(), recent=[mk_run("push", ci_head, 0, id=2), mk_run(ev, ci_head)], cli=ev == "push")
 for field, value in (("head_sha", base), ("status", "in_progress"), ("event", "push"), ("conclusion", "failure"),
                      ("name", "other"), ("head_branch", "gh-readonly-queue/other/pr-1"), ("head_branch", "main")):
     check(field, ci_head, full, mq={**group_ci, field: value})
@@ -1285,6 +1285,8 @@ for lbl, drop, succ in (("linux", {"updater"}, [linux]), ("mac", {"ui_mac"}, [ma
 history = [mk_run("push", ci_head, 2, id=3), warm_ci]
 check("separate UI runs", ci_head, verified - {"ui_mac", "ui_offline", "ui_win"}, recent=history, succeeded=[mac], older=[offline, win])
 check("independent windows", ci_head, verified - {"ui_mac", "ui_offline", "ui_win", "updater"}, recent=history, succeeded=[linux], older=[mac, offline, win])
+check("workflow_dispatch does not shadow push ui_mac", ci_head, verified - {"ui_mac"},
+      recent=[mk_run("workflow_dispatch", ci_head, 1, id=1), mk_run("push", ci_head, 2, id=3)], succeeded=[mac], older=[mac])
 check("newest writer wins", ci_head, verified, recent=[history[0], mk_run("push", ci_head, head_sha="0" * 40)], older=writers)
 check("main list unavailable", ci_head, verified, recent=None)
 interrupted = [warm_ci, mk_run("push", ci_head, 2, id=4), mk_run("push", ci_head, 3, id=3)]
@@ -1303,6 +1305,7 @@ if reuse_fn(ci_head, False, verified, timeout_api, datetime.now(timezone.utc)) !
 # 3. Scheduled runs & per-path scheduled refresh
 same = [mk_run("schedule", ci_head, 23, head_sha=ci_head)]
 check("same SHA", ci_head, set(), event="schedule", recent=same, cli=True)
+check("workflow_dispatch ui_mac not reused", ci_head, {"ui_mac"}, event="schedule", recent=[mk_run("workflow_dispatch", ci_head, 1, head_sha=ci_head)], cli=True)
 check("partial", ci_head, scheduled - {"ui_mac", "ui_offline", "ui_win"}, event="schedule", recent=same, succeeded=[mac, offline, win], cli=True)
 check("unavailable base", ci_head, scheduled, event="schedule", recent=[mk_run("push", ci_head, head_sha="0" * 40)])
 check("expired", ci_head, scheduled, event="schedule", recent=[mk_run("push", ci_head, 24, head_sha=ci_head)])

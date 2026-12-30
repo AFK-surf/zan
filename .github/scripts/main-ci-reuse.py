@@ -156,6 +156,10 @@ def reuse(head, schedule, groups, api, now):
             jobs = api(f"runs/{run['id']}/jobs?per_page=100")["jobs"]
             succeeded = {j["name"] for j in jobs if j["conclusion"] == "success"}
             covered = {group for group in pending if GROUP_WRITERS[group] <= succeeded}
+            # workflow_dispatch (e.g. only_job=sync-five-scopes-mac) can run native-ui in build-only
+            # mode without full tests or macOS cache saves; never credit it as a ui_mac cache writer.
+            if run["event"] == "workflow_dispatch":
+                covered.discard("ui_mac")
             if not covered:
                 continue
             # A newer writer run with changed inputs rules out an older one for this group.

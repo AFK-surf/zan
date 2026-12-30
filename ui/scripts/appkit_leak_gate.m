@@ -55,13 +55,13 @@
 //
 // Settings (environment): ZAN_LEAK_BOTH 0 or 1; ZAN_LEAK_LONG 0 or 1; ZAN_LEAK_WARM rounds before the first reading (100);
 // ZAN_LEAK_STRETCH rounds a stretch, at least 1 (60, long 400); ZAN_LEAK_LIMIT_KB at least 1 (10, long 3);
-// ZAN_LEAK_SURFACE sidebar, overlay or toast to measure that one alone (unset: all three). Each surface is measured
-// the same way alone as among the three: its own window, its own warm rounds and stretches, and phys_footprint is
-// the process's own, so another process measuring beside it is not in its readings.
+// ZAN_LEAK_SURFACE sidebar, overlay, toast or sidebar_rail to measure that one alone (unset: all four). Each surface
+// is measured the same way alone as among the four: its own window, its own warm rounds and stretches, and
+// phys_footprint is the process's own, so another process measuring beside it is not in its readings.
 // To check the gate itself: ZAN_LEAK_SELFTEST_KB=<n> makes it keep n KB every round, on the surface named by
-// ZAN_LEAK_SELFTEST_SURFACE (sidebar, overlay or toast) or on all three measured; ZAN_LEAK_SELFTEST_BLIND=<n> makes
-// its n-th memory reading fail. A self-test surface that ZAN_LEAK_SURFACE leaves out ends the run with an error (the
-// memory kept would never be measured, and the run would pass).
+// ZAN_LEAK_SELFTEST_SURFACE (sidebar, overlay or toast) or on all three legacy surfaces measured;
+// ZAN_LEAK_SELFTEST_BLIND=<n> makes its n-th memory reading fail. A self-test surface that ZAN_LEAK_SURFACE leaves out
+// ends the run with an error (the memory kept would never be measured, and the run would pass).
 //
 // The window is borderless, fully transparent, takes no mouse and is ordered to the back; the app never activates and
 // no window is made key, so nothing comes to the front or takes the keyboard.
@@ -86,6 +86,8 @@
 
 enum { SIDEBAR, OVERLAY, TOAST, KINDS, STRETCHES = ZAN_LEAK_STRETCHES };
 static const char *const kind_names[KINDS] = {"sidebar", "overlay", "toast"};
+enum { SURF_SIDEBAR, SURF_OVERLAY, SURF_TOAST, SURF_SIDEBAR_RAIL, SURF_ALL };
+static const char *const surface_names[SURF_ALL] = {"sidebar", "overlay", "toast", "sidebar_rail"};
 
 static void on_invoke(void *ctx, uint64_t req, const char *m, uint32_t n, const char *p, uint32_t l) {
   (void)ctx; (void)req; (void)m; (void)n; (void)p; (void)l;
@@ -168,6 +170,16 @@ static int env_kind(const char *name) {
     if (!strcmp(v, kind_names[kind])) return kind;
   }
   die(2, "%s=%s is not sidebar, overlay or toast", name, v);
+}
+
+// A measured surface named by ZAN_LEAK_SURFACE: unset or empty is SURF_ALL (all four); else must match surface_names.
+static int env_surface(const char *name) {
+  const char *v = getenv(name);
+  if (!v || !*v) return SURF_ALL;
+  for (int s = 0; s < SURF_ALL; s++) {
+    if (!strcmp(v, surface_names[s])) return s;
+  }
+  die(2, "%s=%s is not sidebar, overlay, toast or sidebar_rail", name, v);
 }
 
 static NSString *snapshot(int kind, const char *rail_pres) {
@@ -361,10 +373,15 @@ int main(int argc, const char **argv) {
     selftest_kb = env_int("ZAN_LEAK_SELFTEST_KB", 0, 0, 4096);
     selftest_blind = env_int("ZAN_LEAK_SELFTEST_BLIND", 0, 0, 1000000);
     selftest_kind = env_kind("ZAN_LEAK_SELFTEST_SURFACE");
-    int only = env_kind("ZAN_LEAK_SURFACE");
-    if (only != KINDS && selftest_kind != KINDS && selftest_kind != only) {
-      die(2, "ZAN_LEAK_SELFTEST_SURFACE=%s is not measured with ZAN_LEAK_SURFACE=%s", kind_names[selftest_kind],
-          kind_names[only]);
+    int only = env_surface("ZAN_LEAK_SURFACE");
+    if ((only == SURF_SIDEBAR_RAIL && selftest_kind != KINDS) ||
+        (only != SURF_ALL && only != SURF_SIDEBAR_RAIL && selftest_kind != KINDS && selftest_kind != only)) {
+      die(2, "ZAN_LEAK_SELFTEST_SURFACE=%s is not measured with ZAN_LEAK_SURFACE=%s",
+          kind_names[selftest_kind], surface_names[only]);
+    }
+    if (only == SURF_SIDEBAR_RAIL && selftest_kb > 0 && selftest_kind == KINDS) {
+      die(2, "ZAN_LEAK_SELFTEST_KB=%d is not measured with ZAN_LEAK_SURFACE=%s",
+          selftest_kb, surface_names[only]);
     }
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -394,19 +411,20 @@ int main(int argc, const char **argv) {
     // then judge `sidebar_rail` independently (no alternating dilution, window width matches `sidebarExpandedWidth: 240`).
     typedef struct {
       int kind;
+      int surface;
       const char *label;
       BOOL rail_path;
     } GateCase;
     static const GateCase cases[] = {
-      {SIDEBAR, "sidebar", NO},
-      {OVERLAY, "overlay", NO},
-      {TOAST, "toast", NO},
-      {SIDEBAR, "sidebar_rail", YES},
+      {SIDEBAR, SURF_SIDEBAR, "sidebar", NO},
+      {OVERLAY, SURF_OVERLAY, "overlay", NO},
+      {TOAST, SURF_TOAST, "toast", NO},
+      {SIDEBAR, SURF_SIDEBAR_RAIL, "sidebar_rail", YES},
     };
     const int ncases = (int)(sizeof(cases) / sizeof(cases[0]));
     for (int ci = 0; ci < ncases; ci++) {
       int kind = cases[ci].kind;
-      if (only != KINDS && kind != only) continue;
+      if (only != SURF_ALL && cases[ci].surface != only) continue;
       BOOL allow_selftest = !cases[ci].rail_path;
       NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, sizes[kind].width, sizes[kind].height)
                                                   styleMask:NSWindowStyleMaskBorderless
