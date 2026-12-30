@@ -2,9 +2,11 @@
  * Pre-publish gate enforcing that any host-cut release (where candidate
  * `engineVersion` differs from live `https://zan.bz/r/latest.json`) is backed
  * by a full `CI` / `CI (Native UI & Updater)` run on the exact 40-char head SHA
- * that completed with `conclusion === "success"`, all five desktop/extended_smoke
- * browser jobs (including Windows `desktop-layout`) plus `Integration Required`
- * succeeded, and 0 jobs ended outside `success` / `skipped`.
+ * that completed with `conclusion === "success"`, all required desktop browser
+ * jobs (including Windows `desktop-layout`) plus `Integration Required`
+ * succeeded, both desktop platforms completed the `"Extended desktop smoke"`
+ * step (or legacy standalone `extended_smoke` job for historical runs) with
+ * `completed`/`success`, and 0 jobs ended outside `success` / `skipped`.
  */
 import { execFileSync } from "node:child_process";
 import path from "node:path";
@@ -13,13 +15,24 @@ import { fileURLToPath } from "node:url";
 export const DEFAULT_LIVE_LATEST_URL = "https://zan.bz/r/latest.json";
 export const ALLOWED_CI_WORKFLOW_NAMES = new Set(["CI", "CI (Native UI & Updater)"]);
 export const ALLOWED_CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
+export const EXTENDED_SMOKE_STEP_NAME = "Extended desktop smoke";
 export const REQUIRED_EXTENDED_SMOKE_JOBS = [
   "Browser darwin-arm64 / desktop",
-  "Browser darwin-arm64 / extended_smoke",
   "Browser win32-x64 / desktop",
   "Browser win32-x64 / desktop-layout",
-  "Browser win32-x64 / extended_smoke",
   "Integration Required",
+];
+export const EXTENDED_SMOKE_PLATFORM_SPECS = [
+  {
+    platform: "darwin-arm64",
+    desktopJob: "Browser darwin-arm64 / desktop",
+    legacyJob: "Browser darwin-arm64 / extended_smoke",
+  },
+  {
+    platform: "win32-x64",
+    desktopJob: "Browser win32-x64 / desktop",
+    legacyJob: "Browser win32-x64 / extended_smoke",
+  },
 ];
 const ALLOWED_JOB_CONCLUSIONS = new Set(["success", "skipped"]);
 const SHA40_RE = /^[0-9a-f]{40}$/i;
@@ -163,6 +176,7 @@ export function evaluateExtendedSmokeRun({ runData, jobs, expectedHeadSha, repoS
       conclusion: "",
       totalJobs: 0,
       requiredJobs: {},
+      extendedSmokeChecks: {},
       nonPassingJobs: [],
     };
   }
@@ -219,6 +233,100 @@ export function evaluateExtendedSmokeRun({ runData, jobs, expectedHeadSha, repoS
     }
   }
 
+  const extendedSmokeChecks = {};
+  for (const spec of EXTENDED_SMOKE_PLATFORM_SPECS) {
+    const desktopMatches = jobList.filter((j) => j && j.name === spec.desktopJob);
+    const desktopJob = desktopMatches.length === 1 ? desktopMatches[0] : null;
+    const steps = Array.isArray(desktopJob?.steps) ? desktopJob.steps : [];
+    const stepMatches = steps.filter((s) => s && s.name === EXTENDED_SMOKE_STEP_NAME);
+    const legacyMatches = jobList.filter((j) => j && j.name === spec.legacyJob);
+
+    if (stepMatches.length > 0 && legacyMatches.length > 0) {
+      extendedSmokeChecks[spec.platform] = {
+        mode: "ambiguous",
+        source: `${spec.desktopJob} :: ${EXTENDED_SMOKE_STEP_NAME} + ${spec.legacyJob}`,
+        status: "invalid",
+        conclusion: "invalid",
+      };
+      errors.push(
+        `ambiguous extended smoke evidence for ${spec.platform}: found both step "${EXTENDED_SMOKE_STEP_NAME}" in "${spec.desktopJob}" and legacy job "${spec.legacyJob}"`,
+      );
+      continue;
+    }
+
+    if (stepMatches.length > 0) {
+      if (stepMatches.length !== 1) {
+        extendedSmokeChecks[spec.platform] = {
+          mode: "step",
+          source: `${spec.desktopJob} :: ${EXTENDED_SMOKE_STEP_NAME}`,
+          status: "duplicate",
+          conclusion: "duplicate",
+          count: stepMatches.length,
+        };
+        errors.push(
+          `required step "${EXTENDED_SMOKE_STEP_NAME}" in "${spec.desktopJob}" appeared ${stepMatches.length} times (expected 1)`,
+        );
+        continue;
+      }
+      const step = stepMatches[0];
+      const stepStatus = String(step.status ?? "").trim();
+      const stepConclusion = String(step.conclusion ?? "").trim();
+      extendedSmokeChecks[spec.platform] = {
+        mode: "step",
+        source: `${spec.desktopJob} :: ${EXTENDED_SMOKE_STEP_NAME}`,
+        status: stepStatus,
+        conclusion: stepConclusion,
+      };
+      if (stepStatus !== "completed" || stepConclusion !== "success") {
+        errors.push(
+          `required step "${EXTENDED_SMOKE_STEP_NAME}" in "${spec.desktopJob}" must be completed/success (got status=${stepStatus || "null"}, conclusion=${stepConclusion || "null"})`,
+        );
+      }
+      continue;
+    }
+
+    if (legacyMatches.length > 0) {
+      if (legacyMatches.length !== 1) {
+        extendedSmokeChecks[spec.platform] = {
+          mode: "legacy_job",
+          source: spec.legacyJob,
+          status: "duplicate",
+          conclusion: "duplicate",
+          count: legacyMatches.length,
+        };
+        errors.push(
+          `required legacy job "${spec.legacyJob}" appeared ${legacyMatches.length} times (expected 1)`,
+        );
+        continue;
+      }
+      const legacyJob = legacyMatches[0];
+      const legacyStatus = String(legacyJob.status || "completed");
+      const legacyConclusion = String(legacyJob.conclusion ?? "");
+      extendedSmokeChecks[spec.platform] = {
+        mode: "legacy_job",
+        source: spec.legacyJob,
+        status: legacyStatus,
+        conclusion: legacyConclusion,
+      };
+      if (legacyStatus !== "completed" || legacyConclusion !== "success") {
+        errors.push(
+          `required job "${spec.legacyJob}" must be completed/success (got status=${legacyStatus}, conclusion=${legacyConclusion || "null"})`,
+        );
+      }
+      continue;
+    }
+
+    extendedSmokeChecks[spec.platform] = {
+      mode: "missing",
+      source: `${spec.desktopJob} :: ${EXTENDED_SMOKE_STEP_NAME}`,
+      status: "missing",
+      conclusion: "missing",
+    };
+    errors.push(
+      `required step "${EXTENDED_SMOKE_STEP_NAME}" in "${spec.desktopJob}" is missing (and no legacy job "${spec.legacyJob}" succeeded)`,
+    );
+  }
+
   const nonPassingJobs = [];
   for (const job of jobList) {
     const jobName = String(job?.name || "<unnamed>");
@@ -244,6 +352,7 @@ export function evaluateExtendedSmokeRun({ runData, jobs, expectedHeadSha, repoS
     conclusion,
     totalJobs: jobList.length,
     requiredJobs,
+    extendedSmokeChecks,
     nonPassingJobs,
   };
 }
@@ -304,6 +413,9 @@ export async function verifyExtendedSmokeGate(opts = {}, deps = {}) {
     );
   }
 
+  const modes = Object.entries(evaluation.extendedSmokeChecks)
+    .map(([plat, check]) => `${plat}:${check.mode}`)
+    .join(", ");
   return {
     required: true,
     passed: true,
@@ -316,7 +428,8 @@ export async function verifyExtendedSmokeGate(opts = {}, deps = {}) {
     headSha: evaluation.headSha,
     totalJobs: evaluation.totalJobs,
     requiredJobs: evaluation.requiredJobs,
-    reason: `engineVersion changed (${liveEngineVersion} -> ${candidateEngineVersion}); verified CI run ${runId} (${evaluation.workflowName}) completed/success (${evaluation.totalJobs} jobs, all ${REQUIRED_EXTENDED_SMOKE_JOBS.length} required jobs green, 0 non-success/skipped)`,
+    extendedSmokeChecks: evaluation.extendedSmokeChecks,
+    reason: `engineVersion changed (${liveEngineVersion} -> ${candidateEngineVersion}); verified CI run ${runId} (${evaluation.workflowName}) completed/success (${evaluation.totalJobs} jobs, all ${REQUIRED_EXTENDED_SMOKE_JOBS.length} required jobs + dual-platform extended_smoke green [${modes}], 0 non-success/skipped)`,
   };
 }
 
