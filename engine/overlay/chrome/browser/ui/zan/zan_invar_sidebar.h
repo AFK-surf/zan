@@ -688,6 +688,23 @@ class ZanInvarSidebar : public TabStripModelObserver,
                         int32_t reply_surface_id,
                         const std::string& method,
                         const std::string& params_json);
+  bool HandleFolderInvoke(const std::string& method,
+                          const base::DictValue& params,
+                          BrowserWindowInterface* active_browser,
+                          TabStripModel* model,
+                          Profile* prof,
+                          const std::string& pid,
+                          ZanSharedStore* store,
+                          int32_t reply_surface_id,
+                          uint64_t req_id,
+                          ZanSharedStore::WriteCallback* send_write_reply);
+  static base::DictValue MakeStoreUpsertPatch(const std::string& field,
+                                              base::DictValue item);
+  static base::DictValue MakeStoreFieldPatch(const std::string& field,
+                                             const std::string& id,
+                                             const std::string& prop_name,
+                                             base::Value prop_value);
+  static bool IsBlankOrInternalTabUrl(const std::string& url);
   void HandleSetDragRects(const ZanInvarRect* rects, uint32_t count);
   const base::DictValue* FindFavorite(const std::string& id) const;
   void TakeFavorites(const std::string& profile_id, base::DictValue& applied);
