@@ -174,6 +174,9 @@ pub fn shell_icon_shapes(
     for g in SHELL_SPACE_ICONS {
       if g.0 == name && g.2 != "" { return shell_icon_shapes(g.2, size, ink, weight=weight) }
     }
+    for g in SHELL_SPACE_SYNC_ICONS {
+      if g.0 == name && g.1 != "" { return shell_icon_shapes(g.1, size, ink, weight=weight) }
+    }
     shapes
   }
 }
@@ -396,12 +399,132 @@ pub let SHELL_SPACE_ICONS : Array[(String, String, String)] = [
   ("newspaper", "news newspaper articles", "file-text"),
 ]
 
-///| The filled glyph of a Space's icon "icon:<name>" when `<name>` is one of SHELL_SPACE_ICONS, else None (an emoji,
-///| none, or a name this build does not know: drawn as no icon).
+///| The 111 additional Space icon keys offered by Zan Mobile (200 total with `SHELL_SPACE_ICONS`) so Spaces synced
+///| from mobile resolve and render on desktop without blanks: each key and the open `invar/packages/icons` glyph
+///| drawn in its place when the build has no `invar-icons` pack ("" when invar has the key itself).
+pub let SHELL_SPACE_SYNC_ICONS : Array[(String, String)] = [
+  ("compass", "globe"),
+  ("building", "home"),
+  ("archive", ""),
+  ("receipt", "file-text"),
+  ("calculator", "hash"),
+  ("kanban", "layout-grid"),
+  ("printer", "file"),
+  ("stamp", "bookmark"),
+  ("scale", "sliders"),
+  ("gavel", "shield"),
+  ("paperclip", ""),
+  ("pin", ""),
+  ("sliders", ""),
+  ("gauge", "zap"),
+  ("coins", "tag"),
+  ("store", "tag"),
+  ("package", "archive"),
+  ("wifi", ""),
+  ("bluetooth", ""),
+  ("antenna", "wifi"),
+  ("satellite", "globe"),
+  ("router", "wifi"),
+  ("usb", "link"),
+  ("plug", "zap"),
+  ("battery", "zap"),
+  ("keyboard", "command"),
+  ("monitor", "square"),
+  ("tablet", "square"),
+  ("webcam", "camera"),
+  ("drone", "send"),
+  ("radar", "search"),
+  ("binary", "code"),
+  ("webhook", "link"),
+  ("network", "globe"),
+  ("hammer", "settings"),
+  ("music", "volume"),
+  ("guitar", "volume"),
+  ("piano", "volume"),
+  ("drum", "volume"),
+  ("disc", "circle"),
+  ("radio", "volume"),
+  ("speaker", "volume"),
+  ("waveform", "volume"),
+  ("clapperboard", "video"),
+  ("theater", "video"),
+  ("popcorn", "video"),
+  ("pen", ""),
+  ("highlighter", "pen"),
+  ("scissors", "edit"),
+  ("crop", "square"),
+  ("aperture", "camera"),
+  ("pipette", "palette"),
+  ("shapes", "layers"),
+  ("dice", "square"),
+  ("chess", "star"),
+  ("joystick", "command"),
+  ("feather", "pen"),
+  ("easel", "palette"),
+  ("gem", "star"),
+  ("diamond", "star"),
+  ("apple", "circle"),
+  ("pizza", "circle"),
+  ("cookie", "circle"),
+  ("wine", "circle"),
+  ("sofa", "home"),
+  ("lamp", "sun"),
+  ("shirt", "tag"),
+  ("glasses", "eye"),
+  ("cat", "heart"),
+  ("dog", "heart"),
+  ("sprout", "sparkles"),
+  ("leaf", "sparkles"),
+  ("stethoscope", "heart"),
+  ("basketball", "circle"),
+  ("tennis", "circle"),
+  ("anchor", "globe"),
+  ("ship", "globe"),
+  ("sailboat", "globe"),
+  ("train", "arrow-right"),
+  ("bus", "arrow-right"),
+  ("scooter", "arrow-right"),
+  ("helicopter", "send"),
+  ("tent", "home"),
+  ("campfire", "zap"),
+  ("mountain", "globe"),
+  ("island", "globe"),
+  ("waves", "globe"),
+  ("snowflake", "sparkles"),
+  ("rainbow", "sun"),
+  ("passport", "globe"),
+  ("castle", "home"),
+  ("lighthouse", "sun"),
+  ("binoculars", "search"),
+  ("atom", "sparkles"),
+  ("dna", "sparkles"),
+  ("microscope", "search"),
+  ("telescope", "search"),
+  ("beaker", "sparkles"),
+  ("magnet", "zap"),
+  ("prism", "sparkles"),
+  ("planet", "globe"),
+  ("galaxy", "sparkles"),
+  ("abacus", "hash"),
+  ("ruler", "edit"),
+  ("library", "bookmark"),
+  ("notebook", "file-text"),
+  ("scroll", "file-text"),
+  ("certificate", "star"),
+  ("medal", "star"),
+  ("hourglass", "clock"),
+  ("languages", "globe"),
+]
+
+///| The filled glyph of a Space's icon "icon:<name>" when `<name>` is one of SHELL_SPACE_ICONS or
+///| SHELL_SPACE_SYNC_ICONS, else None (an emoji, none, or a name this build does not know: drawn as no icon).
 pub fn shell_space_icon_glyph(icon : String) -> Option[String] {
   if !icon.starts_with("icon:") { return None }
   let name = icon.slice(5, icon.length())
   for g in SHELL_SPACE_ICONS {
+    if g.0 == name { return Some(shell_icon_filled(name)) }
+  }
+  for g in SHELL_SPACE_SYNC_ICONS {
     if g.0 == name { return Some(shell_icon_filled(name)) }
   }
   None

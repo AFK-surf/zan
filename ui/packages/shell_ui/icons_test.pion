@@ -44,6 +44,36 @@ test "a Space's glyphs: 72 to 96 of them, each once, each found by its name and 
   }
 }
 
+test "mobile-synced Space glyphs: all 200 keys resolve without duplicates or empty outlines" {
+  let total = SHELL_SPACE_ICONS.length() + SHELL_SPACE_SYNC_ICONS.length()
+  debug_assert(SHELL_SPACE_ICONS.length() == 89 && SHELL_SPACE_SYNC_ICONS.length() == 111 && total == 200, "expected 89+111=200 Space icons, got \{SHELL_SPACE_ICONS.length()}+\{SHELL_SPACE_SYNC_ICONS.length()}=\{total}")
+  let seen : Array[String] = []
+  for g in SHELL_SPACE_ICONS {
+    debug_assert(!seen.contains(g.0), "duplicate Space icon \{g.0}")
+    seen.push(g.0)
+  }
+  let scale = 16.0 / 24.0
+  let stroke = 1.75 * icon_pack::pack_stroke_ratio() * scale
+  for g in SHELL_SPACE_SYNC_ICONS {
+    debug_assert(!seen.contains(g.0), "duplicate synced Space icon \{g.0}")
+    seen.push(g.0)
+    let expected = g.0 + "-filled"
+    debug_assert(shell_space_icon_glyph("icon:" + g.0) == Some(expected), "\{g.0}: synced glyph")
+    debug_assert(shell_icon_shapes(expected, 16.0, 0x01010100L).length() > 0, "\{g.0}: non-empty outlines")
+    if shell_icon_pack() == "invar-icons" {
+      debug_assert(
+        icon_pack::pack_shapes(expected, scale, 0x01010100L, stroke) is Some(_),
+        "\{expected} is missing from invar-icons adapter",
+      )
+    }
+    let own = icons::icon_shapes(g.0, 16.0, 0x01010100L).length() > 0
+    debug_assert(own || g.1 != "" && icons::icon_shapes(g.1, 16.0, 0x01010100L).length() > 0, "\{g.0}: invar draws it or its stand-in \{g.1}")
+  }
+  debug_assert(seen.length() == 200, "200 unique Space icon keys")
+  debug_assert(shell_space_icon_glyph("icon:unknown-space-icon") is None, "unknown key returns None")
+  debug_assert(shell_space_icon_glyph("🚀") is None, "emoji returns None")
+}
+
 test "icon optical alignment: token ladder and central pack inked bounds stay inside safe 24pt optical frame" {
   debug_assert(
     IC_XS < IC_SM && IC_SM < IC_COMPACT && IC_COMPACT < IC_MD && IC_MD < IC_LG && IC_LG < IC_XL,
