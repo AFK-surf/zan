@@ -4049,3 +4049,69 @@ test "close_slot: detaching self.slots before close and snapshot invalidation pr
   stop_sub()
   t.dispose()
 }
+
+test "reconcile_removed_tabs: batch cleanup clears removed tab errors and bumps slot_rev once" {
+  let state = MobileAppState::new(clock=fn() { 12000L })
+  let t = make_tester(state)
+  let t1 = state.open_url("https://batch-1.example.com/p", title="B1")
+  let t2 = state.open_url("https://batch-2.example.com/p", title="B2")
+  let t3 = state.open_url("https://batch-3.example.com/p", title="B3")
+  state.set_tab_error(t1.id, "err-1", retry_url=t1.url)
+  state.set_tab_error(t2.id, "err-2", retry_url=t2.url)
+  state.set_tab_error(t3.id, "err-3", retry_url=t3.url)
+
+  // Drop t1 and t2 from manager, keeping only t3.
+  state.manager.v.tabs = [t3]
+  let slot_rev_before = state.slot_rev.untracked()
+  let error_rev_before = state.error_rev.untracked()
+  state.reconcile_removed_tabs()
+
+  debug_assert(state.slots.length() == 1 && state.browser_for(t3.id) is Some(_), "only surviving slot t3 kept")
+  debug_assert(state.browser_for(t1.id) is None && state.browser_for(t2.id) is None, "removed slots t1 and t2 closed")
+  debug_assert(state.error_for(t1.id) == "" && state.error_for(t2.id) == "", "removed tab errors cleared")
+  debug_assert(state.error_for(t3.id) == "err-3", "surviving tab error preserved")
+  debug_assert(state.slot_rev.untracked() == slot_rev_before + 1, "slot_rev bumps exactly once for batch removal")
+  debug_assert(state.error_rev.untracked() == error_rev_before + 1, "error_rev bumps exactly once for batch error cleanup")
+
+  // Reconciling again with no orphans must be a no-op for slot_rev.
+  state.reconcile_removed_tabs()
+  debug_assert(state.slot_rev.untracked() == slot_rev_before + 1, "no-op reconcile does not bump slot_rev")
+  t.dispose()
+}
+
+test "reconcile_removed_tabs: close_find subscriber opening an incognito tab keeps it alive and preserves partition" {
+  let state = MobileAppState::new(clock=fn() { 12500L })
+  let t = make_tester(state)
+  let t1 = state.open_url("https://find-reent-1.example.com/p", title="F1")
+  state.open_find()
+  debug_assert(state.find_open() && state.find_tab_id.v == Some(t1.id), "find opened on t1")
+
+  let spawned_id = signals::ref_new("")
+  let stop_sub = signals::effect(fn() {
+    if !state.find_open() && spawned_id.v == "" {
+      let incog = state.open_url("https://find-reent-incog.example.com/p", title="Incog", incognito=true)
+      spawned_id.v = incog.id
+    }
+  })
+
+  // Remove t1 from manager while find is open on t1.
+  state.manager.v.tabs = []
+  state.reconcile_removed_tabs()
+
+  debug_assert(spawned_id.v != "", "find_open=false subscriber opened an incognito tab")
+  debug_assert(state.browser_for(t1.id) is None, "orphaned t1 slot closed")
+  debug_assert(state.browser_for(spawned_id.v) is Some(_), "newly opened incognito tab survives reconcile")
+  let mut part_kept = false
+  for tid in state.incog_partitions {
+    if tid == spawned_id.v { part_kept = true }
+  }
+  debug_assert(part_kept, "newly opened incognito tab partition remains tracked")
+  let dropped = t.browser_drops()
+  let mut part_dropped = false
+  for p in dropped {
+    if p == app_incog_partition(spawned_id.v) { part_dropped = true }
+  }
+  debug_assert(!part_dropped, "newly opened incognito tab partition must not be dropped")
+  stop_sub()
+  t.dispose()
+}
