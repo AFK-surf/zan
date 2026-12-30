@@ -26,11 +26,13 @@ the reused loopback OAuth2 + Google Drive v3 mock server from
              - Scope 4 (Bookmarks): `SyncBM-A1` (`/sync-bm-a1`) via real
                `BookmarkModel` (`chrome://bookmarks/`) -> B `Default/Bookmarks`
                -> B renames & deletes -> A syncs + restarts -> no resurrection.
-             - Scope 5 (Extensions, explicit opt-in): enable `extensions` on A &
-               B -> inject non-empty Web Store extension manifest (valid CRX
-               IDs per `schema.pion`) -> Device B consumes non-empty manifest
-               into both `inbox.json` and `Default/zan_sync_extensions_state.json`
-               (plus restart re-export) -> disable `extensions` freezes uploads.
+             - Scope 5 (Extensions, explicit opt-in): enable `syncPrefs.extensions`
+               on A & B across clean restarts (#1812 removed per-scope UI toggles
+               while keeping backend `syncPrefs.extensions`) -> inject non-empty
+               Web Store extension manifest (valid CRX IDs per `schema.pion`) ->
+               Device B consumes non-empty manifest into both `inbox.json` and
+               `Default/zan_sync_extensions_state.json` (plus restart re-export)
+               -> disable `syncPrefs.extensions` freezes uploads.
                (Transparently marks real Chrome Web Store CRX downloads out of
                scope for loopback runs.)
   Stage 3: Cross-account restart isolation with offline pending delete: Device A
@@ -881,11 +883,15 @@ def _open_sync_settings_page(browser, profiles_gate) -> None:
     from tabs import find_control  # noqa: E402
 
     def _on_sync_page() -> bool:
+        # On Windows UIA maps Switch to Button, so the sidebar nav button "Sync"
+        # shares the same label + control_type as the Sync page's toggle. Match
+        # page-unique controls across platforms and only check ("Sync", "Switch")
+        # on macOS where AXCheckBox is distinct from AXButton.
         return bool(
-            find_control(browser.desktop, "Sync Now", "Button")
-            or find_control(browser.desktop, "Sign Out", "Button")
-            or find_control(browser.desktop, "Retry", "Button")
-            or find_control(browser.desktop, "Sync on this device", "Switch")
+            find_control(browser.desktop, "Sign Out", "Button")
+            or find_control(browser.desktop, "Delete…", "Button")
+            or find_control(browser.desktop, "Sign in with Google", "Button")
+            or (sys.platform == "darwin" and find_control(browser.desktop, "Sync", "Switch"))
         )
 
     if not find_control(browser.desktop, "Filter Settings", "Edit"):
@@ -911,79 +917,229 @@ def _open_sync_settings_page(browser, profiles_gate) -> None:
     )
 
 
-def trigger_real_sync_now(
-    browser,
-    profiles_gate,
-    user_data_dir: Path,
-    *,
-    timeout_s: float = 45.0,
-) -> dict[str, Any]:
-    """Trigger a genuine `ZanSyncCoordinator` sync via Settings -> Sync -> `Sync Now`."""
+def _find_sync_toggle_control(browser):
+    """Return the Settings -> Sync `Sync` switch control (disambiguating nav button on Windows)."""
     from tabs import find_control  # noqa: E402
 
-    _open_sync_settings_page(browser, profiles_gate)
-
-    clicked_before_ms = [0]
-
-    def _click_when_ready():
-        if find_control(browser.desktop, "Sync Now", "Button"):
-            st = read_status_json(user_data_dir)
-            clicked_before_ms[0] = int(st.get("last_sync_ms", 0) or 0)
-            browser.click("Sync Now", control_type="Button")
-            return True
-        if find_control(browser.desktop, "Retry", "Button"):
-            st = read_status_json(user_data_dir)
-            clicked_before_ms[0] = int(st.get("last_sync_ms", 0) or 0)
-            browser.click("Retry", control_type="Button")
-            return True
-        return False
-
-    profiles_gate.until("Sync Now button ready", _click_when_ready, browser.proc, seconds=25)
-
-    def _synced():
-        st = read_status_json(user_data_dir)
-        cur_ms = int(st.get("last_sync_ms", 0) or 0)
-        if st.get("state") == "synced" and cur_ms > clicked_before_ms[0]:
-            return st
+    if sys.platform == "darwin":
+        matches = find_control(browser.desktop, "Sync", "Switch")
+        return matches[0] if len(matches) == 1 else None
+    # On Windows, Switch maps to UIA Button so the left nav "Sync" button shares
+    # label + control_type with the right-pane "Sync" switch. Require the signed-in /
+    # DeviceOff Sync page to be rendered AND at least two "Sync" buttons so a lone
+    # left-nav "Sync" button is never mistaken for the right-pane switch.
+    if not (
+        find_control(browser.desktop, "Sign Out", "Button")
+        or find_control(browser.desktop, "Delete…", "Button")
+    ):
         return None
-
-    try:
-        result = profiles_gate.until(
-            "ZanSyncCoordinator completed sync", _synced, browser.proc, seconds=timeout_s
-        )
-    finally:
-        if find_control(browser.desktop, "Filter Settings", "Edit"):
-            profiles_gate.close_settings(browser, "Settings closed after Sync Now")
-    return result
+    matches = find_control(browser.desktop, "Sync", "Switch")
+    if len(matches) < 2:
+        return None
+    return max(matches, key=lambda el: browser.desktop.row_point(el)[0])
 
 
-def toggle_extensions_scope_in_settings(
+def _click_sync_toggle(browser, profiles_gate) -> None:
+    """Invoke the Settings -> Sync `Sync` switch through real native UI."""
+    if sys.platform == "darwin":
+        browser.click("Sync", control_type="Switch", invoke=True)
+        return
+    from win_uia import invoke_control  # noqa: E402
+
+    def _resolve():
+        ctrl = _find_sync_toggle_control(browser)
+        if ctrl is None:
+            raise RuntimeError("Settings -> Sync toggle not found")
+        return ctrl
+
+    initial = profiles_gate.until(
+        "Settings -> Sync toggle visible",
+        lambda: _find_sync_toggle_control(browser),
+        browser.proc,
+        seconds=20,
+    )
+    invoke_control(_resolve, initial=initial)
+
+
+def _read_feature_enabled_strict(user_data_dir: Path) -> bool | None:
+    """Return persisted `syncPrefs.featureEnabled` only when explicitly a bool (never default False)."""
+    val = read_profile_store_prefs(user_data_dir, PROFILE_ID).get("featureEnabled")
+    return val if isinstance(val, bool) else None
+
+
+def _set_sync_feature_via_settings_toggle(
     browser,
     profiles_gate,
     user_data_dir: Path,
     *,
     want_enabled: bool,
 ) -> None:
-    """Toggle `Extension list` in Settings -> Sync and verify persisted `syncPrefs.extensions`."""
+    """Toggle the real Settings -> Sync `Sync` switch until `syncPrefs.featureEnabled` matches."""
+    def _read_bool_tuple() -> tuple[bool] | None:
+        val = _read_feature_enabled_strict(user_data_dir)
+        return (val,) if val is not None else None
+
+    for attempt in range(2):
+        # Do not treat a transient unreadable store (e.g. Windows file lock -> `{}`) as False,
+        # and reuse the observed boolean directly without a racy second read.
+        (current,) = profiles_gate.until(
+            "syncPrefs.featureEnabled readable before toggle",
+            _read_bool_tuple,
+            browser.proc,
+            seconds=15,
+        )
+        if current is want_enabled:
+            return
+        _click_sync_toggle(browser, profiles_gate)
+        deadline = time.monotonic() + (4.0 if attempt == 0 else 20.0)
+        while time.monotonic() < deadline:
+            if browser.proc.poll() is not None:
+                raise RuntimeError(
+                    f"Browser exited while toggling Sync switch to {want_enabled}: {browser.proc.returncode}"
+                )
+            if _read_feature_enabled_strict(user_data_dir) is want_enabled:
+                return
+            time.sleep(0.1)
+    raise RuntimeError(
+        f"Timed out waiting for syncPrefs.featureEnabled to become {want_enabled}"
+    )
+
+
+def trigger_real_sync_now(
+    browser,
+    profiles_gate,
+    user_data_dir: Path,
+    *,
+    timeout_s: float = 45.0,
+    auto_wait_s: float = 6.0,
+    accept_in_flight: bool = True,
+    expect_predicate: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Wait for or trigger a genuine `ZanSyncCoordinator` sync via #1812 Settings -> Sync.
+
+    PR #1812 removed the `Sync Now` button from Settings -> Sync. First check whether
+    `ZanSyncCoordinator` has already auto-triggered or completed a sync after `baseline_ms`.
+    When `expect_predicate` is supplied and a newly completed sync still does not satisfy
+    it (e.g. a prior sync had already snapshotted `outbox.json` before the latest mutation),
+    advance `baseline_ms` and wait/toggle again until the mutation is genuinely synced.
+    If no automatic sync advances within `auto_wait_s`, cycle the real `Sync` switch
+    (off -> on) in Settings -> Sync (refreshing `baseline_ms` immediately before cycling)
+    so the coordinator re-activates the session and runs its genuine sync. Never invokes
+    `zan-sync` CLI directly.
+    """
     from tabs import find_control  # noqa: E402
 
-    _open_sync_settings_page(browser, profiles_gate)
-    try:
-        current = bool(
-            (read_profile_store_prefs(user_data_dir, PROFILE_ID)).get("extensions", False)
+    init_st = read_status_json(user_data_dir)
+    baseline_ms = int(init_st.get("last_sync_ms", 0) or 0)
+
+    if not accept_in_flight and init_st.get("state") == "syncing":
+        profiles_gate.until(
+            "prior in-flight sync settled before new mutation sync",
+            lambda: read_status_json(user_data_dir).get("state") != "syncing",
+            browser.proc,
+            seconds=timeout_s,
         )
-        if current != want_enabled:
-            browser.click("Extension list", control_type="Switch", invoke=True)
-            profiles_gate.until(
-                f"syncPrefs.extensions persisted as {want_enabled}",
-                lambda: bool(read_profile_store_prefs(user_data_dir, PROFILE_ID).get("extensions", False))
-                == want_enabled,
-                browser.proc,
-                seconds=20,
+        baseline_ms = int(read_status_json(user_data_dir).get("last_sync_ms", 0) or 0)
+
+    def _sync_advanced() -> dict[str, Any] | None:
+        st = read_status_json(user_data_dir)
+        cur_ms = int(st.get("last_sync_ms", 0) or 0)
+        if st.get("state") == "synced" and cur_ms > baseline_ms:
+            return st
+        return None
+
+    def _predicate_ok() -> bool:
+        return expect_predicate is None or bool(expect_predicate())
+
+    # 1. Give `ZanSyncCoordinator`'s automatic startup/dirty sync a short window to finish.
+    overall_deadline = time.monotonic() + timeout_s
+    auto_deadline = min(overall_deadline, time.monotonic() + auto_wait_s)
+    while time.monotonic() < overall_deadline:
+        if browser.proc.poll() is not None:
+            raise RuntimeError(
+                f"Browser exited while waiting for automatic sync: {browser.proc.returncode}"
             )
+        advanced = _sync_advanced()
+        if advanced is not None:
+            if _predicate_ok():
+                return advanced
+            # A prior sync (snapshotted before our latest mutation) just finished; advance
+            # baseline and give the follow-up dirty sync a short window before toggling UI.
+            baseline_ms = int(advanced.get("last_sync_ms", 0) or 0)
+            auto_deadline = min(overall_deadline, time.monotonic() + auto_wait_s)
+            continue
+        cur_state = read_status_json(user_data_dir).get("state")
+        if cur_state != "syncing" and time.monotonic() >= auto_deadline:
+            break
+        time.sleep(0.2)
+
+    # 2. Not yet satisfied: trigger a real coordinator sync via Settings -> Sync `Sync` switch (off -> on).
+    _open_sync_settings_page(browser, profiles_gate)
+    last_synced: dict[str, Any] | None = None
+    try:
+        for cycle in range(2):
+            advanced = _sync_advanced()
+            if advanced is not None:
+                last_synced = advanced
+                if _predicate_ok():
+                    return advanced
+                baseline_ms = int(advanced.get("last_sync_ms", 0) or 0)
+
+            def _toggle_or_done():
+                adv = _sync_advanced()
+                if adv is not None and _predicate_ok():
+                    return adv
+                return _find_sync_toggle_control(browser)
+
+            ready = profiles_gate.until(
+                "Settings -> Sync toggle ready",
+                _toggle_or_done,
+                browser.proc,
+                seconds=25,
+            )
+            if isinstance(ready, dict):
+                return ready
+
+            # Refresh baseline before turning OFF and again after OFF settles (before ON)
+            # so no pre-toggle sync can satisfy the post-ON wait.
+            baseline_ms = max(
+                baseline_ms, int(read_status_json(user_data_dir).get("last_sync_ms", 0) or 0)
+            )
+            _set_sync_feature_via_settings_toggle(
+                browser, profiles_gate, user_data_dir, want_enabled=False
+            )
+            # Allow the `featureEnabled=false` snapshot to settle in the UI before toggling back on.
+            time.sleep(0.35)
+            baseline_ms = max(
+                baseline_ms, int(read_status_json(user_data_dir).get("last_sync_ms", 0) or 0)
+            )
+            _set_sync_feature_via_settings_toggle(
+                browser, profiles_gate, user_data_dir, want_enabled=True
+            )
+
+            last_synced = profiles_gate.until(
+                "ZanSyncCoordinator completed sync",
+                _sync_advanced,
+                browser.proc,
+                seconds=timeout_s,
+            )
+            if _predicate_ok():
+                return last_synced
+            baseline_ms = int(last_synced.get("last_sync_ms", 0) or 0)
+            if cycle == 0:
+                time.sleep(0.2)
+        if expect_predicate is not None and not _predicate_ok():
+            raise RuntimeError(
+                f"ZanSyncCoordinator sync completed "
+                f"(state={last_synced.get('state') if last_synced else None!r}, "
+                f"last_sync_ms={last_synced.get('last_sync_ms') if last_synced else None!r}, "
+                f"baseline_ms={baseline_ms}) but expected post-sync predicate remained unsatisfied"
+            )
+        assert last_synced is not None
+        return last_synced
     finally:
         if find_control(browser.desktop, "Filter Settings", "Edit"):
-            profiles_gate.close_settings(browser, "Settings closed after toggling Extension list")
+            profiles_gate.close_settings(browser, "Settings closed after Sync toggle")
 
 
 def verify_other_devices_ui_shows_tab(
@@ -1348,7 +1504,48 @@ def run_stage2_and_stage3(
                     if not bm_a1_guid:
                         raise AssertionError("Scope 4 failed: Device A bookmark SyncBM-A1 missing Chromium guid")
 
-                    trigger_real_sync_now(br_a, profiles_gate, dev_a_dir)
+                    def _round1_drive_uploaded() -> bool:
+                        af = mock_state.account_files(ALICE_EMAIL)
+                        t_doc = find_drive_json_doc(af, f"v1/devices/{dev_a_id}/tabs.json")
+                        s_doc = p2p._find_device_spaces_doc(af, dev_a_id)
+                        b_doc = find_drive_json_doc(af, f"v1/devices/{dev_a_id}/bookmarks.json")
+                        return (
+                            bool(
+                                t_doc
+                                and any(
+                                    isinstance(t, dict) and t.get("url") == fx["tab_a1"]
+                                    for t in t_doc.get("tabs", [])
+                                )
+                            )
+                            and p2p._has_live_pin_in_spaces_doc(s_doc, pin_a1_id, fx["pin_a1"])
+                            and drive_jsonl_contains_url(
+                                af,
+                                lambda n: n.startswith(f"v1/devices/{dev_a_id}/history/"),
+                                fx["hist_a1"],
+                            )
+                            and drive_jsonl_contains_url(
+                                af,
+                                lambda n: n.startswith(f"v1/devices/{dev_a_id}/history/"),
+                                fx["hist_a2"],
+                            )
+                            and bool(
+                                b_doc
+                                and any(
+                                    isinstance(b, dict)
+                                    and b.get("url") == fx["bm_a1"]
+                                    and b.get("title") == BM_TITLE
+                                    for b in b_doc.get("bookmarks", [])
+                                )
+                            )
+                        )
+
+                    trigger_real_sync_now(
+                        br_a,
+                        profiles_gate,
+                        dev_a_dir,
+                        accept_in_flight=False,
+                        expect_predicate=_round1_drive_uploaded,
+                    )
 
                     # Default-scope gate: extensions OFF must not create state file or Drive doc.
                     ext_state_a = dev_a_dir / PROFILE_ID / EXTENSIONS_STATE_FILENAME
@@ -1490,7 +1687,28 @@ def run_stage2_and_stage3(
                         br_b.proc,
                         seconds=20,
                     )
-                    trigger_real_sync_now(br_b, profiles_gate, dev_b_dir)
+                    def _round2_bm_renamed() -> bool:
+                        b_doc = find_drive_json_doc(
+                            mock_state.account_files(ALICE_EMAIL),
+                            f"v1/devices/{dev_b_id}/bookmarks.json",
+                        )
+                        return bool(
+                            b_doc
+                            and any(
+                                isinstance(b, dict)
+                                and b.get("url") == fx["bm_a1"]
+                                and b.get("title") == BM_TITLE_RENAMED
+                                for b in b_doc.get("bookmarks", [])
+                            )
+                        )
+
+                    trigger_real_sync_now(
+                        br_b,
+                        profiles_gate,
+                        dev_b_dir,
+                        accept_in_flight=False,
+                        expect_predicate=_round2_bm_renamed,
+                    )
                     bm_doc_b = find_drive_json_doc(
                         mock_state.account_files(ALICE_EMAIL),
                         f"v1/devices/{dev_b_id}/bookmarks.json",
@@ -1515,7 +1733,54 @@ def run_stage2_and_stage3(
                         br_b.proc,
                         seconds=20,
                     )
-                    trigger_real_sync_now(br_b, profiles_gate, dev_b_dir)
+
+                    def _round2_bm_deleted_and_reverse_uploaded() -> bool:
+                        af = mock_state.account_files(ALICE_EMAIL)
+                        t_doc = find_drive_json_doc(af, f"v1/devices/{dev_b_id}/tabs.json")
+                        s_doc = p2p._find_device_spaces_doc(af, dev_b_id)
+                        b_doc = find_drive_json_doc(af, f"v1/devices/{dev_b_id}/bookmarks.json")
+                        bm_entries = b_doc.get("bookmarks", []) if isinstance(b_doc, dict) else []
+                        bm_tombstone_present = any(
+                            isinstance(b, dict)
+                            and b.get("id") == bm_a1_guid
+                            and isinstance(b.get("deleted_at_ms"), (int, float))
+                            and not isinstance(b.get("deleted_at_ms"), bool)
+                            and b["deleted_at_ms"] > 0
+                            for b in bm_entries
+                        )
+                        bm_live_absent = all(
+                            not (
+                                isinstance(b, dict)
+                                and b.get("url") == fx["bm_a1"]
+                                and not b.get("deleted_at_ms")
+                            )
+                            for b in bm_entries
+                        )
+                        return (
+                            bm_tombstone_present
+                            and bm_live_absent
+                            and p2p._has_unique_positive_tombstone_in_spaces_doc(s_doc, pin_a1_id)
+                            and bool(
+                                t_doc
+                                and any(
+                                    isinstance(t, dict) and t.get("url") == fx["tab_b1"]
+                                    for t in t_doc.get("tabs", [])
+                                )
+                            )
+                            and drive_jsonl_contains_url(
+                                af,
+                                lambda n: n.startswith(f"v1/devices/{dev_b_id}/history/"),
+                                fx["hist_b1"],
+                            )
+                        )
+
+                    trigger_real_sync_now(
+                        br_b,
+                        profiles_gate,
+                        dev_b_dir,
+                        accept_in_flight=False,
+                        expect_predicate=_round2_bm_deleted_and_reverse_uploaded,
+                    )
                     alice_files_b = mock_state.account_files(ALICE_EMAIL)
                     tabs_doc_b = find_drive_json_doc(alice_files_b, f"v1/devices/{dev_b_id}/tabs.json")
                     if not tabs_doc_b or not any(
@@ -1631,7 +1896,17 @@ def run_stage2_and_stage3(
                         raise AssertionError(
                             f"{exc}; hist_state={state_raw!r}; sqlite_rows={sql_rows}"
                         ) from exc
-                    trigger_real_sync_now(br_a, profiles_gate, dev_a_dir)
+                    trigger_real_sync_now(
+                        br_a,
+                        profiles_gate,
+                        dev_a_dir,
+                        accept_in_flight=False,
+                        expect_predicate=lambda: drive_jsonl_contains_url(
+                            mock_state.account_files(ALICE_EMAIL),
+                            lambda n: n == f"v1/devices/{dev_a_id}/deletes.jsonl",
+                            fx["hist_a1"],
+                        ),
+                    )
                     alice_files_r3 = mock_state.account_files(ALICE_EMAIL)
                     if not drive_jsonl_contains_url(
                         alice_files_r3,
@@ -1656,12 +1931,15 @@ def run_stage2_and_stage3(
                 )
 
                 # ---- Round 4 (Device A restart): verify pin & bookmark do NOT resurrect + Scope 5 ----
+                # PR #1812 removed per-scope UI toggles from Settings -> Sync while keeping
+                # backend `syncPrefs.extensions` semantics; exercise opt-in/off across clean
+                # restarts so `ZanSyncCoordinator` hydrates each persisted scope state genuinely.
                 with profiles_gate.launch(
                     browser_exe,
                     dev_a_dir,
                     override,
                     profile_id=PROFILE_ID,
-                    title="Device A Restart & Extensions",
+                    title="Device A Restart Non-Resurrection",
                     **launch_extra,
                 ) as br_a:
                     trigger_real_sync_now(br_a, profiles_gate, dev_a_dir)
@@ -1680,43 +1958,102 @@ def run_stage2_and_stage3(
                         expected_absent=(fx["hist_a1"],),
                         context="Device A restart history delete non-resurrection",
                     )
+                    br_a.check("Stage 2 Round 4a (Device A restart non-resurrection)")
 
-                    # Scope 5: Explicitly enable `extensions` on Device A -> verify legal Drive upload
-                    toggle_extensions_scope_in_settings(br_a, profiles_gate, dev_a_dir, want_enabled=True)
-                    trigger_real_sync_now(br_a, profiles_gate, dev_a_dir)
+                # Scope 5: Explicitly enable `extensions` on Device A -> verify legal Drive upload
+                write_profile_sync_prefs(
+                    dev_a_dir,
+                    PROFILE_ID,
+                    feature_enabled=True,
+                    enabled=True,
+                    tabs=True,
+                    spaces=True,
+                    history=True,
+                    bookmarks=True,
+                    extensions=True,
+                )
+                with profiles_gate.launch(
+                    browser_exe,
+                    dev_a_dir,
+                    override,
+                    profile_id=PROFILE_ID,
+                    title="Device A Extensions Opt-In",
+                    **launch_extra,
+                ) as br_a:
+                    trigger_real_sync_now(
+                        br_a,
+                        profiles_gate,
+                        dev_a_dir,
+                        expect_predicate=lambda: find_drive_json_doc(
+                            mock_state.account_files(ALICE_EMAIL),
+                            f"v1/devices/{dev_a_id}/extensions.json",
+                        )
+                        is not None,
+                    )
                     ext_doc_a = find_drive_json_doc(
                         mock_state.account_files(ALICE_EMAIL),
                         f"v1/devices/{dev_a_id}/extensions.json",
                     )
                     validate_extensions_drive_doc(ext_doc_a, require_non_empty=False)
+                    br_a.check("Stage 2 Round 4b (Device A Extensions opt-in upload)")
 
-                    # Disable `extensions` on Device A -> assert no further extension uploads
-                    ext_meta_before = find_drive_file_meta(
-                        mock_state.account_files(ALICE_EMAIL),
-                        f"v1/devices/{dev_a_id}/extensions.json",
+                # Sample Drive version/upload count after clean Round 4b exit (including any
+                # shutdown flush) so Round 4c measures strictly post-disable behavior.
+                ext_meta_before = find_drive_file_meta(
+                    mock_state.account_files(ALICE_EMAIL),
+                    f"v1/devices/{dev_a_id}/extensions.json",
+                )
+                if ext_meta_before is None:
+                    raise AssertionError(
+                        "Scope 5 failed: Device A extensions.json missing after Round 4b exit"
                     )
-                    ver_before = int(ext_meta_before["version"])
-                    uploads_before = sum(
-                        1
-                        for em, nm, _, _ in mock_state.history_snapshot()
-                        if em == ALICE_EMAIL and nm == f"v1/devices/{dev_a_id}/extensions.json"
-                    )
-                    toggle_extensions_scope_in_settings(br_a, profiles_gate, dev_a_dir, want_enabled=False)
+                ver_before = int(ext_meta_before["version"])
+                uploads_before = sum(
+                    1
+                    for em, nm, _, _ in mock_state.history_snapshot()
+                    if em == ALICE_EMAIL and nm == f"v1/devices/{dev_a_id}/extensions.json"
+                )
+
+                # Disable `extensions` on Device A -> assert no further extension uploads
+                write_profile_sync_prefs(
+                    dev_a_dir,
+                    PROFILE_ID,
+                    feature_enabled=True,
+                    enabled=True,
+                    tabs=True,
+                    spaces=True,
+                    history=True,
+                    bookmarks=True,
+                    extensions=False,
+                )
+                with profiles_gate.launch(
+                    browser_exe,
+                    dev_a_dir,
+                    override,
+                    profile_id=PROFILE_ID,
+                    title="Device A Extensions Disabled",
+                    **launch_extra,
+                ) as br_a:
                     trigger_real_sync_now(br_a, profiles_gate, dev_a_dir)
-                    ext_meta_after = find_drive_file_meta(
-                        mock_state.account_files(ALICE_EMAIL),
-                        f"v1/devices/{dev_a_id}/extensions.json",
+                    br_a.check("Stage 2 Round 4c (Device A Extensions disabled freeze)")
+
+                ext_meta_after = find_drive_file_meta(
+                    mock_state.account_files(ALICE_EMAIL),
+                    f"v1/devices/{dev_a_id}/extensions.json",
+                )
+                if ext_meta_after is None:
+                    raise AssertionError(
+                        "Scope 5 failed: Device A extensions.json missing after Round 4c exit"
                     )
-                    ver_after = int(ext_meta_after["version"])
-                    uploads_after = sum(
-                        1
-                        for em, nm, _, _ in mock_state.history_snapshot()
-                        if em == ALICE_EMAIL and nm == f"v1/devices/{dev_a_id}/extensions.json"
-                    )
-                    assert_extensions_frozen_after_disable(
-                        ver_before, ver_after, uploads_before, uploads_after
-                    )
-                    br_a.check("Stage 2 Round 4 (Device A non-resurrection + Extensions opt-in/off)")
+                ver_after = int(ext_meta_after["version"])
+                uploads_after = sum(
+                    1
+                    for em, nm, _, _ in mock_state.history_snapshot()
+                    if em == ALICE_EMAIL and nm == f"v1/devices/{dev_a_id}/extensions.json"
+                )
+                assert_extensions_frozen_after_disable(
+                    ver_before, ver_after, uploads_before, uploads_after
+                )
 
                 # Inject deterministic non-empty Web Store extension manifest for Device A
                 # (valid CRX IDs per `schema.pion` & `zan_sync_extensions_policy.h`) so Device B
@@ -1753,6 +2090,17 @@ def run_stage2_and_stage3(
                 )
 
                 # ---- Round 5 (Device B pull history delete + non-empty Extensions consume) ----
+                write_profile_sync_prefs(
+                    dev_b_dir,
+                    PROFILE_ID,
+                    feature_enabled=True,
+                    enabled=True,
+                    tabs=True,
+                    spaces=True,
+                    history=True,
+                    bookmarks=True,
+                    extensions=True,
+                )
                 with profiles_gate.launch(
                     browser_exe,
                     dev_b_dir,
@@ -1761,7 +2109,6 @@ def run_stage2_and_stage3(
                     title="Device B Pull History Delete & Extensions",
                     **launch_extra,
                 ) as br_b:
-                    toggle_extensions_scope_in_settings(br_b, profiles_gate, dev_b_dir, want_enabled=True)
                     trigger_real_sync_now(br_b, profiles_gate, dev_b_dir)
                     inbox_b_ext = read_inbox_json(dev_b_dir)
                     validate_extensions_drive_doc(
@@ -1801,6 +2148,17 @@ def run_stage2_and_stage3(
                     context="Device B Round 5 History SQLite after delete sync",
                 )
 
+                ext_b_meta_before = find_drive_file_meta(
+                    mock_state.account_files(ALICE_EMAIL),
+                    f"v1/devices/{dev_b_id}/extensions.json",
+                )
+                ver_b_before = int(ext_b_meta_before["version"]) if ext_b_meta_before else 0
+                uploads_b_before = sum(
+                    1
+                    for em, nm, _, _ in mock_state.history_snapshot()
+                    if em == ALICE_EMAIL and nm == f"v1/devices/{dev_b_id}/extensions.json"
+                )
+
                 with profiles_gate.launch(
                     browser_exe,
                     dev_b_dir,
@@ -1809,13 +2167,58 @@ def run_stage2_and_stage3(
                     title="Device B Restart History & Extensions Verify",
                     **launch_extra,
                 ) as br_b:
-                    trigger_real_sync_now(br_b, profiles_gate, dev_b_dir)
+                    def _round6_ext_reexported() -> bool:
+                        meta = find_drive_file_meta(
+                            mock_state.account_files(ALICE_EMAIL),
+                            f"v1/devices/{dev_b_id}/extensions.json",
+                        )
+                        if meta is None or int(meta["version"]) <= ver_b_before:
+                            return False
+                        doc = find_drive_json_doc(
+                            mock_state.account_files(ALICE_EMAIL),
+                            f"v1/devices/{dev_b_id}/extensions.json",
+                        )
+                        try:
+                            validate_extensions_drive_doc(
+                                doc,
+                                require_non_empty=True,
+                                required_ids=(EXT_TOMBSTONE_ID,),
+                            )
+                            return True
+                        except AssertionError:
+                            return False
+
+                    trigger_real_sync_now(
+                        br_b,
+                        profiles_gate,
+                        dev_b_dir,
+                        expect_predicate=_round6_ext_reexported,
+                    )
                     assert_history_sqlite_state(
                         dev_b_dir / PROFILE_ID / "History",
                         expected_present=(fx["hist_a2"], fx["hist_b1"]),
                         expected_absent=(fx["hist_a1"],),
                         context="Device B restart history non-resurrection",
                     )
+                    ext_b_meta_after = find_drive_file_meta(
+                        mock_state.account_files(ALICE_EMAIL),
+                        f"v1/devices/{dev_b_id}/extensions.json",
+                    )
+                    if ext_b_meta_after is None or int(ext_b_meta_after["version"]) <= ver_b_before:
+                        raise AssertionError(
+                            f"Scope 5 restart re-export did not advance Device B extensions.json version: "
+                            f"before={ver_b_before}, after={ext_b_meta_after.get('version') if ext_b_meta_after else None}"
+                        )
+                    uploads_b_after = sum(
+                        1
+                        for em, nm, _, _ in mock_state.history_snapshot()
+                        if em == ALICE_EMAIL and nm == f"v1/devices/{dev_b_id}/extensions.json"
+                    )
+                    if uploads_b_after <= uploads_b_before:
+                        raise AssertionError(
+                            f"Scope 5 restart re-export did not record a new upload: "
+                            f"uploads {uploads_b_before}->{uploads_b_after}"
+                        )
                     ext_doc_b = find_drive_json_doc(
                         mock_state.account_files(ALICE_EMAIL),
                         f"v1/devices/{dev_b_id}/extensions.json",
