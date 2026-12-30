@@ -2,14 +2,16 @@
 
 import "mobile_audit"
 import "mobile_core"
+import "mobile_tokens"
 
 test "family: the regular style till Tactile is picked in Settings; then it is saved and every page is native and reads, light and dark, zero idle frames" {
   for dark in [false, true] {
     let r = family_rig(dark~, at=1)
-    debug_assert(r.state.manager.v.settings.ui_style == mobile_core::UiStyle::Family, "regular unless picked")
+    debug_assert(r.state.manager.v.settings.ui_style == mobile_core::UiStyle::Family && r.t.family_given(mobile_tokens::brand_face) == "", "regular unless picked, no face of the host's asked for")
     r.go("tap Settings\nwait 700\ntap Style\nwait 700\ntap Tactile\nwait 500")
     debug_assert(r.state.manager.v.settings.ui_style == mobile_core::UiStyle::Tactile && r.state.space_store.v.snapshot_json().contains("\"ui_style\":\"tactile\""), "Tactile picked and in what is saved")
     let tag = if dark { "tactile dark" } else { "tactile light" }
+    debug_assert(r.t.family_given(mobile_tokens::brand_face) == "ui-rounded", tag + ": its words are in the host's rounded face")
     r.sound(tag + " settings")
     r.state.shell_tab.set(0)
     r.rest()
@@ -25,6 +27,27 @@ test "family: the regular style till Tactile is picked in Settings; then it is s
     r.sound(tag + " sheet")
     r.go("tap Close\nwait 700\ntap New Tab\nwait 700")
     r.sound(tag + " search")
+    r.go("tap Cancel\nwait 700\ntap More\nwait 700\ntap Find in Page\nwait 700")
+    debug_assert(r.shows("Close find"), tag + ": the page's find bar is up")
+    r.sound(tag + " find")
+    r.t.dispose()
+  }
+}
+
+test "family: a tactile key goes down as the finger comes, by paint alone, and all is still again once it is let go, light and dark" {
+  for look in [(false, "New Tab"), (true, "New Tab"), (false, "3 tabs"), (true, "3 tabs")] {
+    let (dark, name) = look
+    let r = family_rig(dark~, boot=fn(state) { state.set_ui_style(.Tactile) })
+    let tag = "tactile \{name}, dark \{dark}"
+    let (x, y, w, h) = match r.at(name) { Some(at) => at; None => panic(tag + ": not there") }
+    let up = r.t.drawn_text()
+    let laid = mobile_audit::motion_laid(r.t, fn() { r.t.press_at(x + w / 2.0, y + h / 2.0) }, frames=30)
+    if mobile_audit::motion_fault(laid, exempt=0) is Some(f) { panic(tag + " held: " + f) }
+    debug_assert(laid.length() > 0 && r.t.drawn_text() != up, tag + ": it shows the finger on it before that is lifted")
+    r.t.release(x + w / 2.0, y + h / 2.0)
+    r.rest()
+    debug_assert(if name == "New Tab" { r.shows("Cancel") } else { r.state.shell_tab.untracked() == 1 }, tag + ": let go, it did what it says")
+    mobile_audit::assert_idle_quiet(r.t, ms=2000.0, label=tag)
     r.t.dispose()
   }
 }

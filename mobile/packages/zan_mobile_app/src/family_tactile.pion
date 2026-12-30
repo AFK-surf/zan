@@ -1,11 +1,15 @@
-///| The tactile style of the app's own chrome (`mobile_core::UiStyle::Tactile`): the same pages, their plates, keys and
-///| wells drawn with a body to them. The regular style draws none of this.
+///| The tactile style of the app's own chrome (`mobile_core::UiStyle::Tactile`): the same pages, drawn of three
+///| materials said here and nowhere else: the glass plate the chrome stands on (`family_plate`), the gel keys on it
+///| (`family_key`) and the wells sunk in it (`family_well`). All of it is paint on the nodes that are there already
+///| (a ground, a gradient, shadows inside and out), so a press or a turn of the look lays nothing out. The regular
+///| style draws none of this.
 
 import "mobile_core"
 import "mobile_tokens"
 import "mobile_ui"
 import "paint"
 import "signals"
+import "ui"
 import "view"
 
 fn family_style_label(style : mobile_core::UiStyle) -> String { match style { Family => "Standard"; Tactile => "Tactile" } }
@@ -27,14 +31,30 @@ fn family_style(v : view::View, s : FamilyState) -> Unit {
 #render_thread
 fn family_styled(v : view::View, s : FamilyState, make : (view::View, FamilyState) -> Unit) -> Unit {
   v.switch_by(s.tactile, fn(at, on) {
-    if on { mobile_tokens::provide_look(at, family_tactile_look) }
+    if on { mobile_tokens::provide_look(at, fn(look) { family_tactile_look(look, s.rounded.get()) }) }
     make(at.fill(), s)
   })
 }
 
-///| `look` in the tactile style: the library's own keys stand on their lips (`MobileFinish::Tactile3D`), as the chrome's
-///| own do here.
-fn family_tactile_look(look : mobile_tokens::MobilePreset) -> mobile_tokens::MobilePreset { look.with_finish(.Tactile3D) }
+///| `look` in the tactile style: the library's own keys stand on their lips (`MobileFinish::Tactile3D`), and where the
+///| host has a rounded face of its own (`rounded`, `family_round_face`) every word is set in it.
+fn family_tactile_look(look : mobile_tokens::MobilePreset, rounded : Bool) -> mobile_tokens::MobilePreset {
+  let tactile = look.with_finish(.Tactile3D)
+  if rounded { tactile.with_faces(heading=.Brand, body=.Brand) } else { tactile }
+}
+
+///| The host's own rounded face (SF Rounded on an Apple host) asked for as the tactile style first comes, and given
+///| the library's one face of a brand (`mobile_tokens::brand_face`): `rounded` says whether the host had it. Where it has
+///| none (Android, a test's host) nothing changes and the tactile words stay in the library's own face.
+#render_thread
+fn family_round_face(root : view::View, tactile : () -> Bool, rounded : signals::Signal[Bool]) -> Unit {
+  let asked = signals::ref_new(false)
+  root.reacts(tactile, fn(on) {
+    if !on || asked.v { return }
+    asked.v = true
+    ui::faces_batch(fn() { if ui::face_add_family(mobile_tokens::brand_face, "ui-rounded") { rounded.set(true) } })
+  })
+}
 
 ///| Whether what is made in `v` is in the tactile style, as it is made: `family_styled` makes it anew.
 fn family_tactile(v : view::View) -> Bool { signals::untracked(fn() { mobile_tokens::tactile(mobile_tokens::theme(v)) }) }
@@ -43,76 +63,197 @@ fn family_tactile(v : view::View) -> Bool { signals::untracked(fn() { mobile_tok
 ///| library's own sinking in the regular one.
 fn family_feel(v : view::View) -> mobile_ui::PressFeel { if family_tactile(v) { .None } else { .Sink } }
 
-///| The light a body catches on its upper edge: one point of white on a dark one, of the page's line on a light one.
-fn family_catch(th : mobile_tokens::Theme) -> paint::InsetShadow {
-  paint::inset_shadow(color=if th.dark { mobile_tokens::with_alpha(0xFFFFFFFFL, 0.1) } else { th.rule }, dy=1.0)
+///| White and black at the opacity `k`: the light a body catches and the shade it keeps.
+fn family_light(k : Double) -> Int64 { mobile_tokens::with_alpha(0xFFFFFFFFL, k) }
+
+fn family_shade(k : Double) -> Int64 { mobile_tokens::with_alpha(0x000000FFL, k) }
+
+///| The cool silver of lightness `l` every tactile body is cast in (the library's own cool greys' hue).
+fn family_silver(l : Double) -> Int64 { mobile_tokens::grey_cast(l, 0.012, mobile_tokens::grey_cool_hue) }
+
+///| How wide the dark line round a body is, how far a key goes down as it is held, and how soft the line across a
+///| gel body's middle is drawn (a point of it on a screen of three to one).
+let family_frame_w : Double = 0.5
+let family_key_press : Double = 1.5
+let family_gloss_edge : Double = 0.75
+
+///| What a gel body is drawn of: its `base` (what its upper half shows, lit), the `deep` its lower half is shaded
+///| with from the line across its middle down, the `glow` coming back up inside its foot, the bright `rim` just
+///| inside its edge and the `light` along its upper one, the dark `frame` round it, the `shine` the plate catches
+///| under its foot and the shadow it `cast`s.
+struct FamilyGel {
+  base : Int64
+  deep : Int64
+  glow : Int64
+  rim : Int64
+  light : Int64
+  frame : Int64
+  shine : Int64
+  cast : Int64
 }
 
-///| The plate the chrome stands on at the page's foot, the search's panel and a sheet grown out of it: the sheet's own
-///| ground from side to side, its head's corners a sheet's, lit along its upper edge. In one of two panes it is docked
-///| to its pane instead: square, casting nothing over the pane beside it.
+///| The gel a key is cast in: pearl (a quiet key in light, the `ink` one in dark), smoke (a quiet key in dark, the
+///| `ink` one in light, a step deeper), or `coral`, the one key that closes or takes away.
+fn family_gel(th : mobile_tokens::Theme, ink : Bool, coral : Bool) -> FamilyGel {
+  let shine = family_light(if th.dark { 0.07 } else { 0.9 })
+  if coral {
+    // (the same coral in light and dark: the light scale's own, whose step under it is the deeper one)
+    let red = mobile_tokens::palette(.Red, .S9, false)
+    return { base: mobile_tokens::lerp_color(red, 0xFFFFFFFFL, 0.1), deep: mobile_tokens::palette(.Red, .S10, false), glow: family_light(0.18), rim: family_light(0.28), light: family_light(0.6), frame: mobile_tokens::lerp_color(red, 0x000000FFL, 0.4), shine, cast: mobile_tokens::with_alpha(red, 0.22) }
+  }
+  if th.dark == ink {
+    return { base: family_silver(if ink { 0.97 } else { 0.99 }), deep: mobile_tokens::with_alpha(family_silver(0.55), if ink { 0.26 } else { 0.2 }), glow: family_light(0.7), rim: family_light(0.9), light: family_light(1.0), frame: if ink { family_shade(0.9) } else { mobile_tokens::with_alpha(family_silver(0.3), 0.5) }, shine, cast: family_shade(if ink { 0.6 } else { 0.14 }) }
+  }
+  { base: family_silver(if ink { 0.31 } else { 0.36 }), deep: family_shade(if ink { 0.42 } else { 0.3 }), glow: family_light(0.07), rim: family_light(0.09), light: family_light(if ink { 0.34 } else { 0.24 }), frame: family_shade(if ink { 0.92 } else { 0.85 }), shine, cast: family_shade(if ink { 0.26 } else { 0.6 }) }
+}
+
+///| `face` drawn as the gel `of` says (followed; a bare face while it says none): lit above the line across its
+///| middle and shaded under it (the line a shallow bowl: the edge of a hole as round as the face and its own height
+///| wider, so it lifts a little at each end), the glow in its foot, its two bevels (the bright rim inside the dark
+///| frame) and what it leaves on the plate. `down` (`0 … 1`, followed): how far it is pressed, going down
+///| `family_key_press` under a shade of its own as its shadow draws in. Paint and a place on the compositor: nothing
+///| laid out.
+#render_thread
+fn family_gel_on(face : view::View, of : () -> Option[FamilyGel], down : () -> Double) -> Unit {
+  let tall = fn() -> Double { match face.laid_size_told() { Some(size) => size.1; None => mobile_tokens::round_btn } }
+  let _ = face
+  .inset_shadows(view::Live::By(fn() {
+    match of() {
+      None => []
+      Some(g) => {
+        let (h, p) = (tall(), down())
+        [
+          paint::inset_shadow(color=g.deep, dy=-1.5 * h, spread=-h, blur=family_gloss_edge),
+          paint::inset_shadow(color=g.glow, dy=-0.3 * h, blur=0.5 * h),
+          paint::inset_shadow(color=g.rim, spread=1.0),
+          paint::inset_shadow(color=g.light, dy=1.0),
+          paint::inset_shadow(color=family_shade(0.3 * p), dy=2.0, blur=6.0),
+        ]
+      }
+    }
+  }))
+  .shadows(view::Live::By(fn() {
+    match of() {
+      None => []
+      Some(g) => {
+        let p = down()
+        [
+          paint::drop_shadow(color=mobile_tokens::with_alpha(g.cast, 1.0 - 0.6 * p), dy=2.0 - p, blur=4.0 - 2.0 * p),
+          paint::drop_shadow(color=g.shine, dy=1.0, spread=family_frame_w),
+          paint::drop_shadow(color=g.frame, spread=family_frame_w),
+        ]
+      }
+    }
+  }))
+  .offset(view::Live::By(fn() { (0.0, family_key_press * down()) }))
+}
+
+///| The glass a plate is cast of, from its head to its foot: pearl going to silver in light, smoke going deeper in dark.
+fn family_plate_glass(th : mobile_tokens::Theme) -> (Int64, Int64) {
+  if th.dark { (family_silver(0.27), family_silver(0.18)) } else { (family_silver(0.985), family_silver(0.93)) }
+}
+
+///| Where a plate of the glass shows its two bevels, a point of light inside the dark line that frames it: along its
+///| `Head` (one standing on the screen's foot), all `Round` it (a pane standing by itself), or the dark line alone
+///| along its `Foot` (one hung from the screen's head).
+enum FamilyBevel {
+  Head
+  Round
+  Foot
+}
+
+fn family_bevel(th : mobile_tokens::Theme, at : FamilyBevel) -> Array[paint::InsetShadow] {
+  let frame = if th.dark { family_shade(0.9) } else { mobile_tokens::with_alpha(family_silver(0.3), 0.3) }
+  let light = family_light(if th.dark { 0.2 } else { 1.0 })
+  match at {
+    Head => [paint::inset_shadow(color=light, dy=1.0 + family_frame_w), paint::inset_shadow(color=frame, dy=family_frame_w)]
+    Round => [paint::inset_shadow(color=light, spread=1.0 + family_frame_w), paint::inset_shadow(color=frame, spread=family_frame_w)]
+    Foot => [paint::inset_shadow(color=frame, dy=-family_frame_w)]
+  }
+}
+
+///| `v` drawn as a plate of the glass, bevelled as `at` says (followed: as it was where the look is not tactile).
+#render_thread
+fn family_plate(v : view::View, at~ : FamilyBevel = .Head) -> view::View {
+  v.gradient(view::Live::By(fn() {
+    let th = mobile_tokens::theme(v)
+    if !mobile_tokens::tactile(th) { return None }
+    let (head, foot) = family_plate_glass(th)
+    Some(paint::linear_gradient(from=head, to=foot))
+  })).inset_shadows(view::Live::By(fn() { let th = mobile_tokens::theme(v); if mobile_tokens::tactile(th) { family_bevel(th, at) } else { [] } }))
+}
+
+///| `v`, laid over what a card shows, glazed: a pane's two bevels all round it and nothing else (followed: none where
+///| the look is not tactile).
+#render_thread
+fn family_glazed(v : view::View) -> view::View {
+  v.inset_shadows(view::Live::By(fn() { let th = mobile_tokens::theme(v); if mobile_tokens::tactile(th) { family_bevel(th, .Round) } else { [] } }))
+}
+
+///| A pane of the glass standing by itself in `parent`, holding what `children` says (a plate that only says
+///| something): its corners `radius`, a soft shadow under it.
+#render_thread
+fn family_pane(parent : view::View, radius : mobile_ui::SurfaceRadius, children : (view::View) -> Unit) -> view::View {
+  let pane = mobile_ui::Surface(parent, kind=.Canvas, radius~, fill_by=fn() { family_plate_glass(mobile_tokens::theme(parent)).1 }, children~)
+  family_plate(pane, at=.Round).shadows(view::Live::By(fn() { [paint::drop_shadow(color=family_shade(if mobile_tokens::theme(pane).dark { 0.5 } else { 0.12 }), dy=2.0, blur=6.0)] }))
+}
+
+///| The plate the chrome stands on at the page's foot: the glass from side to side, its head's corners a sheet's. In
+///| one of two panes it is docked to its pane instead: square, casting nothing over the pane beside it.
 #render_thread
 fn family_deck(v : view::View) -> view::View {
   let r = mobile_tokens::r_sheet
-  v.ground(view::Live::By(fn() { mobile_tokens::theme(v).sheet })).corners(view::Live::By(fn() { if mobile_ui::stack_paned(v) { None } else { Some((r, r, 0.0, 0.0)) } }))
-  .shadows(view::Live::By(fn() { if mobile_ui::stack_paned(v) { [] } else { [paint::drop_shadow(color=mobile_tokens::with_alpha(0x000000FFL, if mobile_tokens::theme(v).dark { 0.5 } else { 0.08 }), dy=-1.0, blur=16.0)] } }))
-  .inset_shadows(view::Live::By(fn() { [family_catch(mobile_tokens::theme(v))] }))
+  family_plate(v).ground(view::Live::By(fn() { family_plate_glass(mobile_tokens::theme(v)).1 })).corners(view::Live::By(fn() { if mobile_ui::stack_paned(v) { None } else { Some((r, r, 0.0, 0.0)) } }))
+  .shadows(view::Live::By(fn() { if mobile_ui::stack_paned(v) { [] } else { [paint::drop_shadow(color=family_shade(if mobile_tokens::theme(v).dark { 0.5 } else { 0.1 }), dy=-1.0, blur=16.0)] } }))
 }
 
-///| `v`, a plate of the library's, lit along its upper edge as `family_deck` is.
-#render_thread
-fn family_lit(v : view::View) -> view::View { v.inset_shadows(view::Live::By(fn() { [family_catch(mobile_tokens::theme(v))] })) }
-
-///| `v`, a well, sunk in the plate that holds it: shaded under its upper edge, lit along its lower one. Followed: none
-///| of it where the look is not tactile, so what is not made anew as the style turns (a sheet's field) may say it.
-#render_thread
-fn family_sunk(v : view::View) -> view::View {
-  v.inset_shadows(view::Live::By(fn() {
-    let th = mobile_tokens::theme(v)
-    if !mobile_tokens::tactile(th) { return [] }
-    let dark = th.dark
-    [paint::inset_shadow(color=mobile_tokens::with_alpha(0x000000FFL, if dark { 0.5 } else { 0.1 }), dy=1.5, blur=3.0), paint::inset_shadow(color=mobile_tokens::with_alpha(0xFFFFFFFFL, if dark { 0.07 } else { 0.9 }), dy=-1.0)]
-  }))
+///| What a well is sunk into the plate with (followed: none of it where the look is not tactile, so what is not made
+///| anew as the style turns, a sheet's field, may say it): shaded under its upper edge, the dark line that frames it
+///| inside its own.
+fn family_sunk_in(th : mobile_tokens::Theme) -> Array[paint::InsetShadow] {
+  if !mobile_tokens::tactile(th) { return [] }
+  [paint::inset_shadow(color=family_shade(if th.dark { 0.55 } else { 0.14 }), dy=1.5, blur=3.0), paint::inset_shadow(color=if th.dark { family_shade(0.9) } else { mobile_tokens::with_alpha(family_silver(0.3), 0.36) }, spread=family_frame_w)]
 }
 
-///| A well of the plate holding what `children` puts in it: where the page is, what is typed.
+///| `v`, a well of the library's (a field), sunk in the plate that holds it.
+#render_thread
+fn family_sunk(v : view::View) -> view::View { v.inset_shadows(view::Live::By(fn() { family_sunk_in(mobile_tokens::theme(v)) })) }
+
+///| A well of the plate holding what `children` puts in it (where the page is, what is typed): white in light and
+///| near black in dark, sunk (`family_sunk`), the plate catching the light under its lower edge.
 #render_thread
 fn family_well(parent : view::View, radius : mobile_ui::SurfaceRadius, children : (view::View) -> Unit) -> view::View {
-  family_sunk(mobile_ui::Surface(parent, kind=.Well, radius~, lip=.NoLip, children~))
+  let well = mobile_ui::Surface(parent, kind=.Well, radius~, lip=.NoLip, fill_by=fn() { if mobile_tokens::theme(parent).dark { family_silver(0.13) } else { 0xFFFFFFFFL } }, children~)
+  family_sunk(well).shadows(view::Live::By(fn() { [paint::drop_shadow(color=family_light(if mobile_tokens::theme(well).dark { 0.09 } else { 0.95 }), dy=1.0)] }))
 }
 
-///| A key's ground: a quiet key's of the library (`mobile_ui::key_quiet_fill`), in the dark a step lighter so its lip
-///| is still lighter than the plate under it; or, `ink`, the page's ink, a step off black so its lip shows under it.
-fn family_key_fill(v : view::View, th : mobile_tokens::Theme, ink : Bool) -> Int64 {
-  if ink { return if th.dark { th.cta } else { mobile_tokens::lerp_color(th.cta, th.canvas, 0.16) } }
-  let quiet = mobile_ui::key_quiet_fill(v, th)
-  if th.dark { mobile_tokens::lerp_color(quiet, th.ink, 0.1) } else { quiet }
+///| What is drawn on a key reads in: the page's ink, what reads on an `ink` key, or white on the `coral` one.
+fn family_key_ink(v : view::View, ink : Bool, coral~ : Bool = false) -> () -> Int64 {
+  fn() { let th = mobile_tokens::theme(v); if coral { 0xFFFFFFFFL } else if ink { th.on_cta } else { th.ink } }
 }
 
-///| What is drawn on a key reads in: the page's ink, or what reads on an `ink` key.
-fn family_key_ink(v : view::View, ink : Bool) -> () -> Int64 { fn() { let th = mobile_tokens::theme(v); if ink { th.on_cta } else { th.ink } } }
-
-///| A key in `at` holding what `children` puts on it: it stands on its lip and goes down into it as `by` is pressed
-///| (`at` itself unless said, a `mobile_ui::Pressable`'s own; `mobile_ui::pressable_key_lip`: drawn on the compositor,
-///| nothing laid out again). `ink`: the one key of a bar that makes something new. `stands` (followed): no key at all
-///| while it says not, only what it holds. `still`: one of many that only stands while chosen, never going down, and
-///| follows the look where it is not made anew as the style turns (a sheet's): `flat` its ground where that is not
-///| tactile, with no lip, line or light.
+///| A key in `at` holding what `children` puts on it, cast in gel (`family_gel`): it goes down under the finger as
+///| `by` is held (`at` itself unless said, a `mobile_ui::Pressable`'s own; `mobile_ui::pressable_held`: answered as the
+///| finger comes down, back on the library's own spring). `ink`: the one key of a bar that makes something new;
+///| `coral`: the one that closes or takes away. `stands` (followed): no key at all while it says not, only what it
+///| holds. `still`: a body that is never pressed itself (one of many that only stands while chosen, a plate that says
+///| something), following the look where it is not made anew as the style turns (a sheet's): `flat` its ground where
+///| that is not tactile.
 #render_thread
-fn family_key(at : view::View, radius : mobile_ui::SurfaceRadius, by? : view::View, ink~ : Bool = false, still~ : Bool = false, stands~ : () -> Bool = fn() { true }, flat? : (mobile_tokens::Theme) -> Int64, children~ : (view::View) -> Unit) -> view::View {
-  let up = fn(th : mobile_tokens::Theme) -> Bool { stands() && mobile_tokens::tactile(th) }
-  let fill = fn(th : mobile_tokens::Theme) -> Int64 {
-    if up(th) { return family_key_fill(at, th, ink) }
-    match flat { Some(f) if !mobile_tokens::tactile(th) => f(th); _ => 0L }
+fn family_key(at : view::View, radius : mobile_ui::SurfaceRadius, by? : view::View, ink~ : Bool = false, coral~ : Bool = false, still~ : Bool = false, stands~ : () -> Bool = fn() { true }, flat? : (mobile_tokens::Theme) -> Int64, children~ : (view::View) -> Unit) -> view::View {
+  let gel = fn(th : mobile_tokens::Theme) -> Option[FamilyGel] { if stands() && mobile_tokens::tactile(th) { Some(family_gel(th, ink, coral)) } else { None } }
+  let face = mobile_ui::Surface(at, kind=.Canvas, radius~, fill_by=fn() {
+    let th = mobile_tokens::theme(at)
+    match gel(th) {
+      Some(g) => g.base
+      None => match flat { Some(f) if !mobile_tokens::tactile(th) => f(th); _ => 0L }
+    }
+  }, children~)
+  let down = if still { fn() -> Double { 0.0 } } else {
+    let held = by.unwrap_or(at)
+    let way = mobile_tokens::way_on(face, fn() { mobile_ui::pressable_held(held) }, spec=mobile_tokens::m_press_in, back=mobile_tokens::m_press, reach=family_key_press)
+    fn() -> Double { way.shown(face) }
   }
-  let edge = fn(th : mobile_tokens::Theme) -> (Double, Int64) { if ink || !up(th) { (0.0, 0L) } else { mobile_ui::key_quiet_edge(th) } }
-  let face = mobile_ui::Surface(at, kind=.Canvas, radius~, fill_by=fn() { fill(mobile_tokens::theme(at)) }, children~)
-  if still {
-    let _ = face.shadows(view::Live::By(fn() { let th = mobile_tokens::theme(face); if up(th) { [paint::drop_shadow(color=mobile_tokens::lip_for_surface(th, fill(th), edge(th)), dy=mobile_tokens::lip_depth)] } else { [] } }))
-  } else {
-    mobile_ui::pressable_key_lip(face, by=by.unwrap_or(at), fill, edge_by=edge, off=fn() { !stands() })
-    mobile_ui::surface_line(face, edge)
-  }
-  // (lit along its upper edge: faintly where its face is dark)
-  face.inset_shadows(view::Live::By(fn() { let th = mobile_tokens::theme(face); if up(th) { [paint::inset_shadow(color=mobile_tokens::with_alpha(0xFFFFFFFFL, if th.dark != ink { 0.14 } else { 0.7 }), dy=1.0)] } else { [] } }))
+  family_gel_on(face, fn() { gel(mobile_tokens::theme(face)) }, down)
+  face
 }

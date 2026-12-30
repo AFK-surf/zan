@@ -12,7 +12,8 @@ import "view"
 fn family_find_bar(v : view::View, s : FamilyState) -> Unit {
   v.show(fn() { s.app.find_open() }, at_once=true, fn(host) {
     let _ = host.shrink(view::Live::Is(0.0))
-    let _ = mobile_ui::Surface(host, kind=.Canvas, radius=.R(0.0), children=fn(bar) {
+    let tactile = family_tactile(host)
+    let plate = mobile_ui::Surface(host, kind=.Canvas, radius=.R(0.0), children=fn(bar) {
       let _ = bar
       .row(view::Live::Is(true))
       .align_items(view::Along::Middle)
@@ -32,7 +33,7 @@ fn family_find_bar(v : view::View, s : FamilyState) -> Unit {
         let _ = input_box.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
         input_box.switch_by(fn() { s.app.find_field_gen.get() }, fn(slot, _gen) {
           let field = s.app.find_field.v
-          let _ = mobile_ui::TextField(
+          let typed = mobile_ui::TextField(
             slot,
             field~,
             placeholder=fn() { "Find in page" },
@@ -41,6 +42,7 @@ fn family_find_bar(v : view::View, s : FamilyState) -> Unit {
             clear=false,
             on_submit=fn() { s.app.find_next() },
           )
+          if tactile { let _ = family_sunk(typed) }
           slot.reacts(fn() { field.text() }, fn(q) {
             if signals::untracked(fn() { s.app.find_open() && s.app.find_query() != q }) {
               s.app.set_find_query(q)
@@ -54,35 +56,31 @@ fn family_find_bar(v : view::View, s : FamilyState) -> Unit {
         })
       })
       let empty = fn() { s.app.find_query() == "" }
-      let _ = mobile_ui::IconButton(
-        bar,
-        icon=invar_icons::chevron_up(),
-        label=fn() { "Previous match" },
-        kind=.Quiet,
-        size=40.0,
-        glyph=mobile_tokens::g_20,
-        disabled=empty,
-        on_press=fn() { s.app.find_prev() },
-      )
-      let _ = mobile_ui::IconButton(
-        bar,
-        icon=invar_icons::chevron_down(),
-        label=fn() { "Next match" },
-        kind=.Quiet,
-        size=40.0,
-        glyph=mobile_tokens::g_20,
-        disabled=empty,
-        on_press=fn() { s.app.find_next() },
-      )
-      let _ = mobile_ui::IconButton(
-        bar,
-        icon=invar_icons::close(),
-        label=fn() { "Close find" },
-        kind=.Quiet,
-        size=40.0,
-        glyph=mobile_tokens::g_20,
-        on_press=fn() { s.app.close_find() },
-      )
+      family_find_key(bar, invar_icons::chevron_up(), "Previous match", fn() { s.app.find_prev() }, off=empty)
+      family_find_key(bar, invar_icons::chevron_down(), "Next match", fn() { s.app.find_next() }, off=empty)
+      family_find_key(bar, invar_icons::close(), "Close find", fn() { s.app.close_find() }, coral=true)
     })
+    // (tactile, a plate hung from the screen's head: its field sunk in it, its keys of gel, the one that closes coral)
+    if tactile { let _ = family_plate(plate, at=.Foot) }
   })
 }
+
+///| A round key of the bar: tactile, one of gel as the keys at the page's foot are, and as wide (`coral`: the one that
+///| closes it); `off` (followed) while it has nothing to do, drawn as the library draws what is off.
+#render_thread
+fn family_find_key(bar : view::View, icon : invar_icons::Icon, name : String, run : () -> Unit, off~ : () -> Bool = fn() { false }, coral~ : Bool = false) -> Unit {
+  if family_tactile(bar) {
+    let _ = mobile_ui::Pressable(bar, label=fn() { name }, on_press=run, feel=.None, disabled=off, children=fn(press) {
+      let key = family_key(press, .Capsule, coral~, children=fn(disc) {
+        let _ = disc.fixed(mobile_tokens::round_btn, mobile_tokens::round_btn).center()
+        let _ = mobile_ui::Glyph(disc, name=icon, size=mobile_tokens::g_22, optical=true, ink_by=family_key_ink(disc, false, coral~))
+      })
+      let _ = key.group_alpha(view::Live::By(fn() { if off() { mobile_tokens::press_off_alpha } else { 1.0 } }))
+    })
+    return
+  }
+  let _ = mobile_ui::IconButton(bar, icon~, label=fn() { name }, kind=.Quiet, size=family_find_key_d, glyph=mobile_tokens::g_20, disabled=off, on_press=run)
+}
+
+///| How wide a round key of the bar is drawn in the regular style: a finger's reach is the library's own round it.
+let family_find_key_d : Double = 40.0

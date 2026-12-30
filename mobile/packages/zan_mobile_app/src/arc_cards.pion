@@ -788,13 +788,15 @@ fn arc_card(slot : view::View, s : FamilyState, deck : ArcDeck, id : String, at 
 fn arc_card_fill(th : mobile_tokens::Theme) -> Int64 { mobile_tokens::lerp_color(mobile_ui::surface_fill(th, .Raised), th.accent, 0.08) }
 
 ///| A hairline round what `on` holds, over it, its corners `radius`: the edge of a light card on a light page, and of a
-///| page's own picture in it, which a shadow alone leaves soft. In dark a raised surface has its rim, and no other.
+///| page's own picture in it, which a shadow alone leaves soft. In dark a raised surface has its rim, and no other;
+///| in the tactile style it is a pane of the glass over the card instead (`family_glazed`).
 #render_thread
 fn arc_hair(on : view::View, radius : Double) -> Unit {
   let _ = on.box(fn(hair) {
     let _ = hair.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).hides(view::Live::Is(true))
     mobile_ui::surface_corner_by(hair, radius)
-    mobile_ui::surface_line(hair, fn(th) { if th.dark { (0.0, 0L) } else { (arc_hair_w, mobile_tokens::menu_rim(th)) } })
+    mobile_ui::surface_line(hair, fn(th) { if th.dark || mobile_tokens::tactile(th) { (0.0, 0L) } else { (arc_hair_w, mobile_tokens::menu_rim(th)) } })
+    let _ = family_glazed(hair)
   })
 }
 
