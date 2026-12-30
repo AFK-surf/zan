@@ -20,6 +20,7 @@
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_sync_bridge.h"
+#include "chrome/browser/ui/zan/zan_sync_install_controller.h"
 #include "chrome/browser/ui/zan/zan_updater_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/version_info/version_info.h"
@@ -339,6 +340,12 @@ ZanSyncCoordinator::ZanSyncCoordinator(Profile* profile)
         base::BindRepeating(&ZanSyncCoordinator::OnSharedStoreChanged,
                             weak_factory_.GetWeakPtr()));
   }
+  if (IsMultiProfileSyncEnabled()) {
+    install_controller_subscription_ =
+        ZanSyncInstallController::GetInstance()->RegisterChangeCallback(
+            base::BindRepeating(&ZanSyncCoordinator::OnInstallControllerChanged,
+                                weak_factory_.GetWeakPtr()));
+  }
   if (auto* pm = base::PowerMonitor::GetInstance();
       pm && pm->IsInitialized()) {
     power_observer_registered_ = true;
@@ -502,6 +509,7 @@ void ZanSyncCoordinator::TeardownObserversAndCallbacks(const char* error) {
   login_session_.ClearActiveOp();
   pending_scope_off_writes_ = 0;
   shared_store_subscription_ = {};
+  install_controller_subscription_ = {};
   UnregisterPowerObserver();
   browser_collection_observation_.Reset();
   network_observation_.Reset();
@@ -706,6 +714,10 @@ void ZanSyncCoordinator::OnProfileStoreDictLoaded(
   prefs_ = SyncPrefsFromProfileDict(profile_dict, profile_id_);
   prefs_loaded_ = true;
   status_.enabled = EffectivePrefs().enabled;
+  if (IsMultiProfileSyncEnabled()) {
+    ZanSyncInstallController::GetInstance()->EnsureInitialized(
+        GetZanUserDataDir(), profile_id_);
+  }
   if (!IsFeatureActive()) {
     RefreshOAuthConfiguredAsync();
     return;
@@ -1050,7 +1062,7 @@ void ZanSyncCoordinator::OnLocalStateLoaded(
 void ZanSyncCoordinator::ArmTimer() {
   timer_.Stop();
   const SyncPrefs eff = EffectivePrefs();
-  if (HaltIfProfileDeleted() || login_session_.is_busy() ||
+  if (HaltIfProfileDeleted() || login_session_.is_busy() || install_paused_ ||
       pending_scope_off_writes_ > 0 || !eff.feature_enabled || !eff.enabled ||
       !login_session_.can_export()) {
     return;
@@ -1067,9 +1079,9 @@ void ZanSyncCoordinator::ArmTimer() {
 void ZanSyncCoordinator::OnTimerFired() {
   if (HaltIfProfileDeleted()) return;
   const SyncPrefs eff = EffectivePrefs();
-  if (login_session_.is_busy() || pending_scope_off_writes_ > 0 ||
-      !eff.feature_enabled || !eff.enabled || offline_ ||
-      !login_session_.can_export() || !scheduler_.is_signed_in()) {
+  if (login_session_.is_busy() || install_paused_ ||
+      pending_scope_off_writes_ > 0 || !eff.feature_enabled || !eff.enabled ||
+      offline_ || !login_session_.can_export() || !scheduler_.is_signed_in()) {
     return;
   }
   const int64_t now_ms = NowEpochMs();
@@ -1348,6 +1360,31 @@ void ZanSyncCoordinator::LaunchOperationTask(LoginSessionOperation op,
                                              std::string expected_email,
                                              std::string outbox_json,
                                              uint64_t built_dirty_seq) {
+  const base::FilePath user_data_dir = GetZanUserDataDir();
+  SyncInstallArgs install_args;
+  if (IsMultiProfileSyncEnabled()) {
+    auto* install_ctrl = ZanSyncInstallController::GetInstance();
+    install_ctrl->EnsureInitialized(user_data_dir, profile_id_);
+    const InstallDecision decision = install_ctrl->ResolveInstallArgsForCommand(
+        user_data_dir, subcommand, profile_id_, status_.account_email,
+        &install_args);
+    if (subcommand == "sync" &&
+        (decision.kind != InstallDecisionKind::kAccept ||
+         !decision.allow_upload || install_args.install_dir.empty() ||
+         install_args.bucket_id.empty())) {
+      if (IsTransientInstallDeferral(decision)) {
+        (void)scheduler_.OnSyncFailure(sync_epoch, NowEpochMs(),
+                                       /*auth_expired=*/false,
+                                       /*offline=*/false);
+      } else {
+        install_paused_ = true;
+        (void)scheduler_.CancelInFlightSync(sync_epoch);
+        timer_.Stop();
+      }
+      FinishOperation(op, false, base::Value(decision.reason));
+      return;
+    }
+  }
   const SyncPrefs eff = EffectivePrefs();
   const std::string scopes_csv = ComputeEnabledScopesCsv(eff);
   const bool enabled = (subcommand == "login") ? true : eff.enabled;
@@ -1401,7 +1438,8 @@ void ZanSyncCoordinator::LaunchOperationTask(LoginSessionOperation op,
              bool allow_avatar, bool import_spaces, std::string exp_email,
              std::string outbox, uint64_t snap_seq,
              std::shared_ptr<std::atomic<bool>> cancel_flag,
-             OAuthLaunchCallback auth_cb) {
+             OAuthLaunchCallback auth_cb,
+             SyncInstallArgs inst_args) {
             SyncRunResult res;
             if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
               res.cancelled = true;
@@ -1437,7 +1475,8 @@ void ZanSyncCoordinator::LaunchOperationTask(LoginSessionOperation op,
             }
             res.status = RunSyncCommandBlocking(
                 sub, udd, ed, pid, scopes, conf, base::TimeDelta(), en,
-                exp_email, cancel_flag, std::move(auth_cb), can_read_avatar);
+                exp_email, cancel_flag, std::move(auth_cb), can_read_avatar,
+                inst_args);
             if (sub == "delete-remote") {
               res.delete_remote_marker_probe = ProbeSyncFileBlocking(
                   SyncProfileDirFile(udd, pid, kSyncDirCleanupPendingFile));
@@ -1464,11 +1503,11 @@ void ZanSyncCoordinator::LaunchOperationTask(LoginSessionOperation op,
             }
             return res;
           },
-          subcommand, GetZanUserDataDir(), GetZanExecutableDir(), profile_id_,
+          subcommand, user_data_dir, GetZanExecutableDir(), profile_id_,
           scopes_csv, confirm, enabled, IsFeatureActive(),
           subcommand == "sync" && eff.spaces,
           std::move(expected_email), std::move(outbox_json), built_dirty_seq,
-          std::move(cancel), std::move(on_auth_url)),
+          std::move(cancel), std::move(on_auth_url), std::move(install_args)),
       base::BindOnce(&ZanSyncCoordinator::OnOperationFinished,
                      weak_factory_.GetWeakPtr(), std::move(op), sync_epoch,
                      subcommand));
@@ -1636,6 +1675,10 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
     return;
   }
   if (!login_session_.MatchesOp(op)) return;
+  if (IsMultiProfileSyncEnabled()) {
+    ZanSyncInstallController::GetInstance()->RefreshHelperSnapshotAsync(
+        GetZanUserDataDir(), /*force_rerun=*/true);
+  }
   if (result.cancelled) {
     if (subcommand == "sync" && op.generation == login_session_.generation &&
         IsFeatureActive()) {
@@ -2035,19 +2078,33 @@ void ZanSyncCoordinator::FlushOnShutdownIfDirty() {
   }
   const std::string scopes_csv = ComputeEnabledScopesCsv(eff);
   if (profile_id_.empty() || scopes_csv.empty()) return;
+  const base::FilePath udd = GetZanUserDataDir();
+  SyncInstallArgs install_args;
+  if (IsMultiProfileSyncEnabled()) {
+    const InstallDecision decision =
+        ZanSyncInstallController::GetInstance()->ResolveInstallArgsForCommand(
+            udd, "sync", profile_id_, status_.account_email, &install_args);
+    if (decision.kind != InstallDecisionKind::kAccept ||
+        !decision.allow_upload || install_args.install_dir.empty() ||
+        install_args.bucket_id.empty()) {
+      return;
+    }
+  }
   base::ThreadPool::PostTask(
       FROM_HERE,
       {base::MayBlock(), base::WithBaseSyncPrimitives(),
        base::TaskPriority::USER_VISIBLE,
        base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
       base::BindOnce(
-          [](base::FilePath udd, base::FilePath ed, std::string pid,
-             std::string scopes) {
+          [](base::FilePath udd_arg, base::FilePath ed, std::string pid,
+             std::string scopes, SyncInstallArgs inst_args) {
             (void)RunSyncCommandBlocking(
-                "sync", udd, ed, pid, scopes, false,
-                base::Milliseconds(kSyncShutdownFlushTimeoutMs), true);
+                "sync", udd_arg, ed, pid, scopes, false,
+                base::Milliseconds(kSyncShutdownFlushTimeoutMs), true, {},
+                nullptr, {}, false, inst_args);
           },
-          GetZanUserDataDir(), GetZanExecutableDir(), profile_id_, scopes_csv));
+          udd, GetZanExecutableDir(), profile_id_, scopes_csv,
+          std::move(install_args)));
 }
 
 void ZanSyncCoordinator::ApplyPostSyncSuccess(const LoginSessionOperation& op,
@@ -2410,6 +2467,17 @@ void ZanSyncCoordinator::OnScopeAdapterChanged(SyncDirtyKind kind,
   ++dirty_seq_;
   scheduler_.MarkDirty(kind, NowEpochMs());
   ArmTimer();
+}
+
+void ZanSyncCoordinator::OnInstallControllerChanged() {
+  if (shutting_down_ || !IsMultiProfileSyncEnabled() || !install_paused_) {
+    return;
+  }
+  if (!ZanSyncInstallController::GetInstance()->ShouldBlockUpload(
+          profile_id_, status_.account_email)) {
+    install_paused_ = false;
+    ArmTimer();
+  }
 }
 
 void ZanSyncCoordinator::NotifyChanged() {
