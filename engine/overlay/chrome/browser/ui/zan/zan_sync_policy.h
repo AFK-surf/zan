@@ -1475,15 +1475,96 @@ inline SyncAdapterDesiredSet ComputeDesiredSyncAdapters(
   return {eff.history, eff.bookmarks, eff.extensions};
 }
 
-inline bool CanConstructSyncAdapters(bool owner_verified,
-                                     bool cleanup_in_flight,
-                                     bool cleanup_failed,
-                                     std::string_view verified_owner_email,
-                                     std::string_view current_account_email) {
-  return owner_verified && !cleanup_in_flight && !cleanup_failed &&
-         !verified_owner_email.empty() && !current_account_email.empty() &&
-         SyncEmailsEqualIgnoreCase(verified_owner_email, current_account_email);
-}
+enum class LoginSessionPhase { kSignedOut, kVerifyingOwner, kReady, kCleanupFailed };
+enum class LoginSessionOpKind { kLogin, kLoginCommitting, kLogout, kSync, kDeleteRemote };
+
+struct LoginSessionOperation {
+  uint64_t op_id = 0;
+  LoginSessionOpKind kind = LoginSessionOpKind::kSync;
+  uint64_t generation = 0;
+  std::string normalized_email;
+  bool operator==(const LoginSessionOperation&) const = default;
+};
+
+struct LoginSession {
+  LoginSessionPhase phase = LoginSessionPhase::kSignedOut;
+  uint64_t generation = 0;
+  uint64_t next_op_id = 0;
+  std::string account_email;
+  std::optional<LoginSessionOperation> active_op;
+
+  bool is_busy() const { return active_op.has_value(); }
+  bool is_login_cancellable() const { return active_op && active_op->kind == LoginSessionOpKind::kLogin; }
+  bool is_logout_op() const {
+    return active_op && (active_op->kind == LoginSessionOpKind::kLogout ||
+                         active_op->kind == LoginSessionOpKind::kDeleteRemote);
+  }
+  bool is_sync_op() const { return active_op && active_op->kind == LoginSessionOpKind::kSync; }
+  bool is_ready() const { return phase == LoginSessionPhase::kReady && !account_email.empty(); }
+  bool is_cleanup_failed() const { return phase == LoginSessionPhase::kCleanupFailed; }
+  bool can_construct_adapters() const { return is_ready(); }
+  bool can_show_devices() const { return is_ready(); }
+  bool can_export() const { return is_ready(); }
+  bool can_flush_on_shutdown() const { return is_ready() && !is_busy(); }
+
+  bool MatchesOp(const LoginSessionOperation& op) const { return active_op && *active_op == op; }
+  bool MatchesOpForPostSync(const LoginSessionOperation& op, std::string_view result_email) const {
+    return op.kind == LoginSessionOpKind::kSync && MatchesOp(op) && op.generation == generation &&
+           is_ready() && ShouldApplyPostSyncForAccount(op.normalized_email, result_email);
+  }
+  uint64_t BeginVerifyOwner(std::string_view raw_email) {
+    ++generation;
+    account_email = NormalizeSyncAccountEmail(raw_email);
+    phase = account_email.empty() ? LoginSessionPhase::kSignedOut : LoginSessionPhase::kVerifyingOwner;
+    return generation;
+  }
+  bool CompleteVerifyOwner(uint64_t verify_gen, std::string_view raw_email, bool ok) {
+    const std::string norm = NormalizeSyncAccountEmail(raw_email);
+    if (phase != LoginSessionPhase::kVerifyingOwner || verify_gen != generation ||
+        norm.empty() || norm != account_email) {
+      return false;
+    }
+    phase = ok ? LoginSessionPhase::kReady : LoginSessionPhase::kCleanupFailed;
+    return true;
+  }
+  bool MarkCleanupFailed(uint64_t expected_gen) {
+    if (expected_gen != generation) return false;
+    phase = LoginSessionPhase::kCleanupFailed;
+    return true;
+  }
+  uint64_t SignOut() {
+    ++generation;
+    phase = LoginSessionPhase::kSignedOut;
+    account_email.clear();
+    return generation;
+  }
+  uint64_t DisableFeature() { return SignOut(); }
+  uint64_t HaltForDeletion() { return SignOut(); }
+  bool CancelLogin() {
+    if (!is_login_cancellable()) return false;
+    SignOut();
+    return true;
+  }
+  std::optional<LoginSessionOperation> StartOp(LoginSessionOpKind kind) {
+    if (active_op || (kind == LoginSessionOpKind::kSync && !can_export())) return std::nullopt;
+    active_op = LoginSessionOperation{++next_op_id, kind, generation,
+                                      is_ready() ? account_email : std::string()};
+    return active_op;
+  }
+  std::optional<LoginSessionOperation> CommitLogin(const LoginSessionOperation& op) {
+    if (!MatchesOp(op) || op.kind != LoginSessionOpKind::kLogin || op.generation != generation) {
+      return std::nullopt;
+    }
+    active_op->kind = LoginSessionOpKind::kLoginCommitting;
+    return active_op;
+  }
+  bool FinishOp(const LoginSessionOperation& op) {
+    if (!MatchesOp(op)) return false;
+    active_op.reset();
+    return true;
+  }
+  void ClearActiveOp() { active_op.reset(); }
+};
 
 inline bool ShouldCleanAdapterStateForOwner(
     bool any_state_file_exists, bool owner_file_valid,
