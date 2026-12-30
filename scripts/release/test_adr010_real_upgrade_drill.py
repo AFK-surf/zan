@@ -900,6 +900,77 @@ class TestAdr011DeltaAndExtension(unittest.TestCase):
         tgt = _snap(bundleVersion="0.5.16", markerVersion="0.5.16", registry={"DisplayVersion": "0.5.16"})
         self.assertFalse(drill.evaluate_busy_refusal(3, tgt, _snap(bundleVersion="0.5.16", markerVersion="0.5.16", registry={"DisplayVersion": "0.5.16"}), "0.5.15")["ok"])
 
+    def test_busy_refusal_legacy_status_file_scoped_to_068_069_exact_json(self) -> None:
+        def _base_snap(ver: str, **over):
+            return _snap(bundleVersion=ver, markerVersion=ver, registry={"DisplayVersion": ver}, **over)
+
+        # 1. Exact busy JSON in added root updater-status.json is allowed ONLY for released bases 0.6.8 and 0.6.9.
+        for base_ver, target_ver in (("0.6.8", "0.6.9"), ("0.6.9", "0.6.10")):
+            before = _base_snap(base_ver)
+            good_raw = json.dumps({"stage": "busy", "code": 3, "version": target_ver}) + "\n"
+            good_after = _base_snap(
+                base_ver,
+                tree={"updater-status.json": hashlib.sha256(good_raw.encode("utf-8")).hexdigest()},
+                updaterStatusRaw=good_raw,
+            )
+            res = drill.evaluate_busy_refusal(3, before, good_after, base_ver, target_version=target_ver)
+            self.assertTrue(res["ok"] and res["legacyBusyStatusOnlyChange"], res)
+
+            # 2. Content mismatch, extra/missing fields, non-file entry, missing target_version, or any other tree change fails.
+            for label, bad_after, bad_target in (
+                ("wrong stage", _base_snap(base_ver, tree={"updater-status.json": "1" * 64}, updaterStatusRaw=json.dumps({"stage": "swap", "code": 3, "version": target_ver})), target_ver),
+                ("wrong code", _base_snap(base_ver, tree={"updater-status.json": "1" * 64}, updaterStatusRaw=json.dumps({"stage": "busy", "code": 15, "version": target_ver})), target_ver),
+                ("bool code", _base_snap(base_ver, tree={"updater-status.json": "1" * 64}, updaterStatusRaw=json.dumps({"stage": "busy", "code": True, "version": target_ver})), target_ver),
+                ("wrong version", _base_snap(base_ver, tree={"updater-status.json": "1" * 64}, updaterStatusRaw=json.dumps({"stage": "busy", "code": 3, "version": "0.6.99"})), target_ver),
+                ("extra key", _base_snap(base_ver, tree={"updater-status.json": "1" * 64}, updaterStatusRaw=json.dumps({"stage": "busy", "code": 3, "version": target_ver, "extra": 1})), target_ver),
+                ("duplicate key", _base_snap(base_ver, tree={"updater-status.json": "1" * 64}, updaterStatusRaw=f'{{"stage":"busy","code":15,"code":3,"version":"{target_ver}"}}'), target_ver),
+                ("invalid json", _base_snap(base_ver, tree={"updater-status.json": "1" * 64}, updaterStatusRaw="{bad"), target_ver),
+                ("missing raw", _base_snap(base_ver, tree={"updater-status.json": "1" * 64}, updaterStatusRaw=None), target_ver),
+                ("symlink", _base_snap(base_ver, tree={"updater-status.json": "link"}, updaterStatusRaw=good_raw), target_ver),
+                ("directory", _base_snap(base_ver, tree={"updater-status.json": "dir"}, updaterStatusRaw=good_raw), target_ver),
+                ("other file added", _base_snap(base_ver, tree={"updater-status.json": "1" * 64, "extra.txt": "2" * 64}, updaterStatusRaw=good_raw), target_ver),
+                ("empty target_version", good_after, ""),
+            ):
+                bad = drill.evaluate_busy_refusal(3, before, bad_after, base_ver, target_version=bad_target)
+                self.assertFalse(bad["ok"], f"{base_ver} {label}: {bad}")
+                self.assertFalse(bad["legacyBusyStatusOnlyChange"], f"{base_ver} {label}: {bad}")
+
+        # 3. 0.6.10+ (and non-0.6.8/0.6.9 bases) strictly reject updater-status.json even with exact busy JSON.
+        for strict_base, strict_target in (("0.6.10", "0.6.11"), ("0.6.7", "0.6.8")):
+            before = _base_snap(strict_base)
+            raw = json.dumps({"stage": "busy", "code": 3, "version": strict_target}) + "\n"
+            after = _base_snap(
+                strict_base,
+                tree={"updater-status.json": hashlib.sha256(raw.encode("utf-8")).hexdigest()},
+                updaterStatusRaw=raw,
+            )
+            res = drill.evaluate_busy_refusal(3, before, after, strict_base, target_version=strict_target)
+            self.assertFalse(res["ok"], f"{strict_base}: {res}")
+            self.assertFalse(res["legacyBusyStatusOnlyChange"], f"{strict_base}: {res}")
+
+        # End-to-end snapshot_machine_state -> run_busy_refusal_step reads updater-status.json from disk.
+        import subprocess as sp
+        with tempfile.TemporaryDirectory() as tmp:
+            root, data, prof = Path(tmp) / "Zan", Path(tmp) / "Updater", Path(tmp) / "prof"
+            (root / "Application").mkdir(parents=True)
+            data.mkdir()
+            (prof / "updates").mkdir(parents=True)
+            (prof / "updates" / "state.json").write_text(json.dumps({"revokedKeyIds": []}), encoding="utf-8")
+            (root / "Application" / "zan-version.json").write_text('{"version":"0.6.8"}', encoding="utf-8")
+            (root / ".zan-installed").write_text("layout=machine-application-v1\r\nzan=0.6.8\r\n", encoding="utf-8")
+            (root / "zan-updater.exe").write_bytes(b"MZ")
+
+            def _run_write_busy(cmd: list[str]) -> sp.CompletedProcess:
+                (root / "updater-status.json").write_text('{"stage":"busy","code":3,"version":"0.6.9"}\n', encoding="utf-8")
+                return sp.CompletedProcess(cmd, 3, "", "zan-updater: Zan is running\n")
+
+            chk, _ = drill.run_busy_refusal_step(
+                ["zan-updater.exe", "machine-apply"], "0.6.8", prof, target_version="0.6.9",
+                snapshot_fn=lambda: drill.snapshot_machine_state(root, data, {"DisplayVersion": "0.6.8"}),
+                run_fn=_run_write_busy,
+            )
+            self.assertTrue(chk["ok"] and chk["legacyBusyStatusOnlyChange"], chk)
+
     def test_busy_refusal_revocations_come_from_verified_state_json(self) -> None:
         def _wm(parsed: dict | None, state: str = "valid", sha: str = "4") -> dict:
             return _snap(watermark={"state": state, "sha256": sha * 64, "parsed": parsed})
@@ -1060,7 +1131,9 @@ class TestAdr011DeltaAndExtension(unittest.TestCase):
         self.assertTrue(ok["ok"], ok)
         self.assertEqual(ok["deferredSelfBackups"], ["zan-updater.exe.old", "zan-updater.exe.old1"])
         for bad in (("Application.old", True), ("Application.old2", True), ("Application.staging", True), ("ZanLauncher.exe.old", False),
-                    ("ZanLauncher.exe.new", False), (".zan-installed.new", False), (".zan-staging", False), ("zan-updater.exe.old", True)):
+                    ("ZanLauncher.exe.new", False), (".zan-installed.new", False), (".zan-staging", False), ("zan-updater.exe.old", True),
+                    ("updater-status.json", False), ("Updater-Status.JSON", False), ("updater-status.json", True),
+                    ("updater-status.json.tmp", False), ("Updater-Status.json.TMP", True)):
             self.assertFalse(drill.classify_root_update_residue(base + [bad])["ok"], bad)
 
     def test_extension_files_id_and_native_host(self) -> None:

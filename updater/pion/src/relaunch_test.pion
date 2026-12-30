@@ -128,14 +128,16 @@ test "win_apply_error reports non-zero machine-apply exit codes and errors" {
   debug_assert(win_relaunch_status_message("boom", false) == "Update failed: boom", "fallback msg")
 }
 
-test "machine failure stage file enforces static whitelist, refuses 4/12/13 writes, and requires code+version match" (w : World) {
+test "machine failure stage file enforces static whitelist, refuses 3/4/12/13 writes, and requires code+version match" (w : World) {
   let root = mk_tmp(w, "machine-stage")
   debug_assert(is_valid_failure_stage("grant-sandbox") && is_valid_failure_stage("acl-guard"), "valid whitelisted stages")
   debug_assert(!is_valid_failure_stage("") && !is_valid_failure_stage("C:\\Users\\lin\\bad") && !is_valid_failure_stage("john-doe") && !is_valid_failure_stage("bad stage"), "reject arbitrary or PII strings")
-  for blocked in [4, 12, 13] {
-    machine_write_failure_stage(root, "acl-guard", blocked, "0.6.7")
+  for pair in [("busy", 3), ("busy", 4), ("acl-guard", 12), ("acl-guard", 13)] {
+    let (stage, blocked) = pair
+    machine_write_failure_stage(root, stage, blocked, "0.6.7")
     debug_assert(fs::stat(w, path_join(root, MACHINE_PUBLIC_STATUS_FILE)).is_err(), "never writes status file for exit " + blocked.to_string())
   }
+  debug_assert(win_infer_failure_stage("machine-apply exit 3") == "busy", "exit 3 derives busy stage without status file")
   machine_write_failure_stage(root, "grant-sandbox", 15, "0.6.7")
   debug_assert(machine_read_failure_stage(w, root, expected_code=15, expected_version="0.6.7") == "grant-sandbox", "reads matching stage")
   debug_assert(machine_read_failure_stage(w, root, expected_code=0, expected_version="0.6.7") == "", "ignores non-exit-code read")

@@ -243,11 +243,9 @@ fn machine_activate_delta(
   d : DeltaArtifact, artifact : PlatformArtifact, version : String,
 ) -> Result[Int, String] {
   let root = cfg.root
-  machine_clear_failure_stage(w, root)
   let target = MACHINE_APP_DIR_NAME
   let app = path_join(root, target)
   if setup_root_exists(w, app)? && !win_wait_app_idle(w, app, timeout_ms=cfg.idle_wait_ms) {
-    machine_write_failure_stage(root, "busy", 3, version)
     return machine_exit(w, 3, "Zan is running")
   }
   let base = match machine_delta_base(w, path_join(root, machine_state(w, root).app_dir), d) {

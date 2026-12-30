@@ -123,7 +123,7 @@ fn setup_machine_idle(w : World, engine : SetupEngine) -> Result[Unit, String] {
 
 fn setup_prepare(
   w : World, engine : SetupEngine, file : fs_ops::File, t : SfxTrailer, prepared : String,
-  previous : Option[SetupOwnership], record_stage : Bool = false,
+  previous : Option[SetupOwnership], on_stage : (String) -> Unit = fn(_) { () },
 ) -> Result[Array[String], String] {
   let machine = engine.machine
   let app = setup_app(engine, t.version)
@@ -157,7 +157,7 @@ fn setup_prepare(
   names.push(SFX_UNINSTALLER)
   setup_emit(engine.pipe, SetupEvent::Progress(84, "Configuring Windows sandbox", "Applying AppContainer RX permissions"))?
   if engine.grant(stage) is Err(err) {
-    if record_stage { machine_write_failure_stage(engine.root, "grant-sandbox", engine.code, t.version) }
+    on_stage("grant-sandbox")
     return Err(err)
   }
   setup_check_cancel(engine.pipe)?
@@ -270,8 +270,8 @@ fn setup_install_open(
     }
   }
   let mut swapping = false
-  if record_stage { machine_clear_failure_stage(w, root) }
-  let result = match setup_prepare(w, engine, file, t, prepared, previous, record_stage=record_stage) {
+  let mut prepared_stage = ""
+  let result = match setup_prepare(w, engine, file, t, prepared, previous, on_stage=fn(s : String) { prepared_stage = s }) {
     Err(e) => Err((true, e))
     Ok(names) => {
       swapping = true
@@ -282,15 +282,16 @@ fn setup_install_open(
   if result is Err((restored, reason)) {
     if restored && swapping && engine.machine && !engine.pipe.cancelled() &&
     (swap_busy || win_app_busy(w, app_dir)) { engine.code = 3 }
-    if record_stage {
-      if engine.code == 3 {
-        machine_write_failure_stage(root, "busy", 3, t.version)
-      } else if machine_read_failure_stage(w, root, expected_code=engine.code, expected_version=t.version) == "" {
-        machine_write_failure_stage(root, if swapping { "swap" } else { "setup" }, engine.code, t.version)
-      }
-    }
+    let failure_stage = if prepared_stage != "" { prepared_stage } else if swapping { "swap" } else { "setup" }
     // A failed undo needs its original backups and staging marker for repair.
-    if restored && abandon() is Err(e) { return Err(reason + ", cleanup failed: " + e) }
+    if restored && abandon() is Err(e) {
+      if engine.code == 3 { engine.code = 15 }
+      if record_stage { machine_write_failure_stage(root, failure_stage, engine.code, t.version) }
+      return Err(reason + ", cleanup failed: " + e)
+    }
+    if record_stage && engine.code != 3 {
+      machine_write_failure_stage(root, failure_stage, engine.code, t.version)
+    }
     return Err(reason)
   }
   if engine.machine {

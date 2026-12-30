@@ -534,15 +534,17 @@ def validate_uninstall_zero_residue(
 
 ROOT_RESIDUE_RE = re.compile(r"^(?:application\.staging|\.zan-staging|.+\.new|.+\.old\d*)$", re.IGNORECASE)
 SELF_BACKUP_RE = re.compile(r"^zan-updater\.exe\.old\d*$", re.IGNORECASE)
+POST_APPLY_STATUS_RESIDUE_RE = re.compile(r"^updater-status\.json(?:\.tmp)?$", re.IGNORECASE)
 
 
 def classify_root_update_residue(entries: list[tuple[str, bool]]) -> dict[str, Any]:
     """Classify `<root>` (name, is_dir) entries left by a machine delta swap.
 
     machine-apply renames the running PF64 zan-updater.exe to `zan-updater.exe.old*` and cannot delete its own
-    mapped image; the next Setup or machine-apply removes it. Every other `.old*`/`.new`/staging entry is residue.
+    mapped image; the next Setup or machine-apply removes it. Every other `.old*`/`.new`/staging entry—and any
+    residual `updater-status.json` / `updater-status.json.tmp` left after a successful apply—is residue.
     """
-    residue = sorted((n, d) for n, d in entries if ROOT_RESIDUE_RE.match(n))
+    residue = sorted((n, d) for n, d in entries if ROOT_RESIDUE_RE.match(n) or POST_APPLY_STATUS_RESIDUE_RE.match(n))
     deferred = [n for n, d in residue if not d and SELF_BACKUP_RE.match(n)]
     unexpected = [n for n, _ in residue if n not in deferred]
     return {"ok": not unexpected, "deferredSelfBackups": deferred, "unexpectedResidue": unexpected,
@@ -678,12 +680,65 @@ def diff_install_trees(before: dict[str, str], after: dict[str, str]) -> list[st
     )
 
 
+LEGACY_BUSY_STATUS_BASES = frozenset({"0.6.8", "0.6.9"})
+
+
+def _read_regular_utf8_file(path: Path) -> str | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _json_loads_no_duplicate_keys(raw: str) -> Any:
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+    return json.loads(raw, object_pairs_hook=_pairs_hook)
+
+
+def _is_legacy_busy_status_only_change(
+    tree_diff: list[str], after: dict[str, Any], base_version: str, target_version: str,
+) -> bool:
+    """v0.6.8 and v0.6.9 shipped zan-updater.exe before #1806 stopped writing updater-status.json on exit 3.
+    For ONLY those two released base versions, allow the single added root file `updater-status.json` iff it
+    is a regular file whose JSON payload is strictly `{"stage": "busy", "code": 3, "version": target_version}`."""
+    if base_version not in LEGACY_BUSY_STATUS_BASES or not target_version or tree_diff != ["+updater-status.json"]:
+        return False
+    entry = after.get("tree", {}).get("updater-status.json", "")
+    if not isinstance(entry, str) or not SHA256_HEX_RE.match(entry):
+        return False
+    raw = after.get("updaterStatusRaw")
+    if not isinstance(raw, str):
+        return False
+    try:
+        parsed = _json_loads_no_duplicate_keys(raw)
+    except ValueError:
+        return False
+    return (
+        isinstance(parsed, dict)
+        and set(parsed.keys()) == {"stage", "code", "version"}
+        and parsed["stage"] == "busy"
+        and type(parsed["code"]) is int
+        and parsed["code"] == MACHINE_BUSY_EXIT
+        and parsed["version"] == target_version
+    )
+
+
 def evaluate_busy_refusal(
-    exit_code: int, before: dict[str, Any], after: dict[str, Any], base_version: str, *, allowed_revocations: list[str] | tuple[str, ...] = (),
+    exit_code: int, before: dict[str, Any], after: dict[str, Any], base_version: str, *,
+    target_version: str = "", allowed_revocations: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """machine-apply with the base browser alive must exit 3 and leave the whole machine install untouched:
     every path/type/SHA-256 under the install root, the HKLM registration and the watermark."""
     tree_diff = diff_install_trees(before.get("tree", {}), after.get("tree", {}))
+    legacy_busy_status_only = _is_legacy_busy_status_only_change(tree_diff, after, base_version, target_version)
     reg_diff = sorted(k for k in set(before.get("registry", {})) | set(after.get("registry", {})) if before.get("registry", {}).get(k) != after.get("registry", {}).get(k))
     wm_b, wm_a = before.get("watermark", {}), after.get("watermark", {})
     wm_err = refusal_watermark_error(wm_b, wm_a, allowed_revocations)
@@ -691,7 +746,7 @@ def evaluate_busy_refusal(
     errors = [e for e in (
         f"busy machine-apply exited {exit_code}, want {MACHINE_BUSY_EXIT}" if exit_code != MACHINE_BUSY_EXIT else "",
         "empty install tree snapshot" if not before.get("tree") else "",
-        f"install tree changed by refused apply: {tree_diff[:20]}" if tree_diff else "",
+        f"install tree changed by refused apply: {tree_diff[:20]}" if tree_diff and not legacy_busy_status_only else "",
         f"HKLM registration changed by refused apply: {reg_diff}" if reg_diff else "",
         f"{wm_err}: {wm_b.get('state')}/{wm_b.get('sha256')} -> {wm_a.get('state')}/{wm_a.get('sha256')}" if wm_err else "",
         f"Application version after refusal={after.get('bundleVersion')!r}, want {base_version!r}" if after.get("bundleVersion") != base_version else "",
@@ -702,22 +757,28 @@ def evaluate_busy_refusal(
     ) if e]
     return {
         "ok": not errors, "busyRefusalExitCode": exit_code, "treeEntries": len(after.get("tree", {})),
-        "treeDiff": tree_diff[:50], "registryDiff": reg_diff, "watermarkBefore": {k: wm_b.get(k) for k in ("state", "sha256")},
+        "treeDiff": tree_diff[:50], "legacyBusyStatusOnlyChange": legacy_busy_status_only, "registryDiff": reg_diff,
+        "watermarkBefore": {k: wm_b.get(k) for k in ("state", "sha256")},
         "watermarkAfter": {k: wm_a.get(k) for k in ("state", "sha256")}, "watermarkRevocationOnlyChange": wm_revocation,
         "verifiedRevocations": list(allowed_revocations) if isinstance(allowed_revocations, (list, tuple)) else allowed_revocations, "errors": errors,
     }
 
 
 def evaluate_busy_refusal_for_updater_profile(
-    exit_code: int, before: dict[str, Any], after: dict[str, Any], base_version: str, updater_profile: Path,
+    exit_code: int, before: dict[str, Any], after: dict[str, Any], base_version: str, updater_profile: Path, *,
+    target_version: str = "",
 ) -> dict[str, Any]:
     """The drill's busy-refusal check: the revocation exception trusts only what the real updater verified and persisted
     to the explicit check's updates/state.json, never the drill's own unverified preflight fetch of latest.json."""
-    return evaluate_busy_refusal(exit_code, before, after, base_version, allowed_revocations=read_verified_check_revocations(updater_profile))
+    return evaluate_busy_refusal(
+        exit_code, before, after, base_version, target_version=target_version,
+        allowed_revocations=read_verified_check_revocations(updater_profile),
+    )
 
 
 def run_busy_refusal_step(
     apply_cmd: list[str], base_version: str, updater_profile: Path, *,
+    target_version: str = "",
     snapshot_fn: Callable[[], dict[str, Any]], run_fn: Callable[[list[str]], subprocess.CompletedProcess],
 ) -> tuple[dict[str, Any], subprocess.CompletedProcess]:
     """Snapshot -> machine-apply while the base browser is alive -> snapshot -> check against the verified state.json."""
@@ -725,7 +786,9 @@ def run_busy_refusal_step(
     t_busy = time.monotonic()
     busy = run_fn(apply_cmd)
     seconds = round(time.monotonic() - t_busy, 2)
-    chk = evaluate_busy_refusal_for_updater_profile(busy.returncode, before, snapshot_fn(), base_version, updater_profile)
+    chk = evaluate_busy_refusal_for_updater_profile(
+        busy.returncode, before, snapshot_fn(), base_version, updater_profile, target_version=target_version,
+    )
     return {**chk, "seconds": seconds, "stderr": (busy.stderr or "").strip()[-400:]}, busy
 
 
@@ -764,6 +827,7 @@ def snapshot_machine_state(install_root: Path, updater_data: Path, registry: dic
         "bundleVersion": _read_bundle_version(install_root / "Application" / "zan-version.json"),
         "markerVersion": parse_machine_marker(mf.read_text(encoding="utf-8")).get("version", "") if mf.is_file() else "",
         "watermark": read_watermark_state(updater_data / "watermark.json"),
+        "updaterStatusRaw": _read_regular_utf8_file(install_root / "updater-status.json"),
         "rootResidue": sorted(r for r in tree if "/" not in r and (ROOT_RESIDUE_RE.match(r) or r.lower().startswith(".staging-"))),
         "updaterStages": _list_residual_updater_stages(updater_data),
     }
@@ -1986,7 +2050,8 @@ def run_drill(args: argparse.Namespace) -> dict[str, Any]:
         apply_cmd = [str(updater), "machine-apply", "--envelope", offer["envelopePath"], offer["applyFlag"], offer["stagedPath"]]
 
         busy_chk, busy = run_busy_refusal_step(
-            apply_cmd, base_ver, updater_profile, snapshot_fn=lambda: snapshot_machine_state(install_root, updater_data, _win_read_machine_registry()),
+            apply_cmd, base_ver, updater_profile, target_version=target_ver,
+            snapshot_fn=lambda: snapshot_machine_state(install_root, updater_data, _win_read_machine_registry()),
             run_fn=lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=300))
         _req(busy_chk["ok"], f"Path 2: busy machine-apply refusal failed: {busy_chk['errors']} stderr={busy.stderr.strip()!r}")
         live_product = sess.cdp.call("Browser.getVersion").get("product", "")  # browser survived the refused apply
