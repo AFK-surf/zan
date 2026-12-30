@@ -102,6 +102,154 @@ inline bool ShouldResumeDeferredInstallSync(
          can_export && scheduler_signed_in && !session_busy && !install_paused;
 }
 
+inline bool ShouldArmSyncTimer(bool halted_or_deleted,
+                               bool session_busy,
+                               bool install_paused,
+                               bool install_defer_retry_pending,
+                               size_t pending_scope_off_writes,
+                               bool feature_enabled,
+                               bool enabled,
+                               bool can_export) {
+  return !halted_or_deleted && !session_busy && !install_paused &&
+         !install_defer_retry_pending && pending_scope_off_writes == 0 &&
+         feature_enabled && enabled && can_export;
+}
+
+inline bool ShouldPauseInstallSync(bool multi_profile_enabled,
+                                   bool effective_enabled,
+                                   bool should_block_upload,
+                                   bool force_pause = false) {
+  return multi_profile_enabled && effective_enabled &&
+         (force_pause || should_block_upload);
+}
+
+enum class OwnerVerifiedSchedulerAction {
+  kNone,
+  kActivateAuthExpired,
+  kActivateAndArm,
+  kArmOnly,
+};
+
+inline OwnerVerifiedSchedulerAction EvaluateOwnerVerifiedAction(
+    std::string_view status_state,
+    bool scheduler_signed_in) {
+  if (status_state == "signed_out") {
+    return OwnerVerifiedSchedulerAction::kNone;
+  }
+  if (status_state == "paused_reauth") {
+    return OwnerVerifiedSchedulerAction::kActivateAuthExpired;
+  }
+  if (!scheduler_signed_in) {
+    return OwnerVerifiedSchedulerAction::kActivateAndArm;
+  }
+  return OwnerVerifiedSchedulerAction::kArmOnly;
+}
+
+enum class InstallChangeAction {
+  kDisableFeature,
+  kKeepLoginCommitting,
+  kSignOutOrRefresh,
+  kReconcileAndWake,
+};
+
+struct InstallControllerChangeInput {
+  bool feature_active = false;
+  bool install_hydrated = false;
+  bool install_enabled = false;
+  bool install_explicitly_disabled = false;
+  bool effective_enabled = false;
+  uint64_t install_auth_gen = 0;
+  bool auth_gen_initialized = false;
+  uint64_t last_observed_auth_gen = 0;
+  bool is_login_committing = false;
+  bool session_busy = false;
+  bool can_export = false;
+  bool scheduler_signed_in = false;
+  bool status_enabled = false;
+  bool local_state_loaded = false;
+  bool install_paused = false;
+  bool install_defer_retry_pending = false;
+  bool should_block_upload = false;
+  bool has_pending_writes = false;
+  bool needs_helper_verification = false;
+  ScanCompleteness scan_state = ScanCompleteness::kNotStarted;
+  std::string_view install_account_email = {};
+  std::string_view in_flight_login_email = {};
+  std::string_view session_account_email = {};
+};
+
+struct InstallControllerChangePlan {
+  InstallChangeAction action = InstallChangeAction::kReconcileAndWake;
+  uint64_t next_observed_auth_gen = 0;
+  bool install_signed_out = false;
+  bool clear_runtime_enabled_halted = false;
+  bool should_refresh_local_state = false;
+  bool should_arm_timer = false;
+  bool should_resume_deferred_sync = false;
+};
+
+inline InstallControllerChangePlan EvaluateInstallControllerChange(
+    const InstallControllerChangeInput& in) {
+  InstallControllerChangePlan plan;
+  plan.next_observed_auth_gen =
+      (std::max)(in.last_observed_auth_gen, in.install_auth_gen);
+  if (!in.feature_active) {
+    plan.action = InstallChangeAction::kDisableFeature;
+    return plan;
+  }
+  const bool gen_advanced =
+      in.auth_gen_initialized && in.install_auth_gen > in.last_observed_auth_gen;
+  const bool login_matches_install =
+      !in.install_explicitly_disabled &&
+      (in.install_account_email.empty() ||
+       (!in.in_flight_login_email.empty() &&
+        SyncEmailsEqualIgnoreCase(in.install_account_email,
+                                  in.in_flight_login_email)));
+  if (in.is_login_committing && login_matches_install) {
+    plan.action = InstallChangeAction::kKeepLoginCommitting;
+    return plan;
+  }
+  const bool install_signed_out =
+      in.install_hydrated &&
+      (!in.install_enabled || in.install_explicitly_disabled);
+  const bool local_signed_in = in.scheduler_signed_in || in.can_export ||
+                               in.status_enabled ||
+                               in.install_defer_retry_pending;
+  const bool account_mismatch =
+      !in.session_account_email.empty() && !in.install_account_email.empty() &&
+      !SyncEmailsEqualIgnoreCase(in.session_account_email,
+                                 in.install_account_email);
+  const bool need_sign_out =
+      (install_signed_out && (local_signed_in || in.is_login_committing)) ||
+      (gen_advanced && (install_signed_out || account_mismatch));
+  if (need_sign_out) {
+    plan.action = InstallChangeAction::kSignOutOrRefresh;
+    plan.install_signed_out = install_signed_out;
+    plan.should_refresh_local_state = !install_signed_out && !in.session_busy;
+    return plan;
+  }
+  plan.action = InstallChangeAction::kReconcileAndWake;
+  plan.clear_runtime_enabled_halted =
+      in.install_enabled && !in.install_account_email.empty();
+  const bool eff_enabled =
+      plan.clear_runtime_enabled_halted
+          ? (in.install_hydrated && in.feature_active && in.install_enabled)
+          : in.effective_enabled;
+  const bool next_install_paused =
+      ShouldPauseInstallSync(true, eff_enabled, in.should_block_upload);
+  const bool unpaused_now = in.install_paused && !next_install_paused;
+  plan.should_refresh_local_state =
+      (!in.local_state_loaded ||
+       (eff_enabled && !in.scheduler_signed_in && !next_install_paused)) &&
+      !in.session_busy;
+  plan.should_arm_timer = unpaused_now && in.scheduler_signed_in;
+  plan.should_resume_deferred_sync = ShouldResumeDeferredInstallSync(
+      in.install_defer_retry_pending, in.has_pending_writes,
+      in.needs_helper_verification, in.scan_state, eff_enabled, in.can_export,
+      in.scheduler_signed_in, in.session_busy, next_install_paused);
+  return plan;
+}
+
 enum class LocalProfileAccountAction {
   kActivate,
   kSignOut,
@@ -181,6 +329,7 @@ class InstallSyncControllerCore {
   void SetPersistFn(PersistFn fn) { persist_fn_ = std::move(fn); }
   void SetQueueDrainedCallback(std::function<void()> cb) { on_queue_drained_ = std::move(cb); }
   void SetRefreshRetryCallback(std::function<void(int64_t)> cb) { on_refresh_retry_needed_ = std::move(cb); }
+  void SetScanRetryCallback(std::function<void(int64_t)> cb) { on_scan_retry_needed_ = std::move(cb); }
   const InstallSyncConfig& config() const { return cfg_; }
   const HelperInstallStateSnapshot& committed_helper_snapshot() const { return committed_helper_snapshot_; }
   size_t active_scan_observation_count() const { return active_scan_observations_.size(); }
@@ -253,9 +402,13 @@ class InstallSyncControllerCore {
     scan_state_ = ScanCompleteness::kInProgress;
     return active_scan_id_;
   }
-  void CancelProfileScan(uint64_t scan_id) {
+  void CancelProfileScan(uint64_t scan_id, bool schedule_retry = false) {
     if (scan_state_ == ScanCompleteness::kInProgress && !HasPendingScanCommit() && scan_id == active_scan_id_) {
       scan_state_ = ScanCompleteness::kNotStarted; expected_scan_slugs_.clear(); active_scan_observations_.clear();
+      if (schedule_retry) {
+        EmitScanRetry();
+        if (CanNotifyDrained()) FireQueueDrained();
+      }
     }
   }
   InstallDecision ReportProfileScanObservation(uint64_t scan_id, uint64_t scan_gen, const ProfileScanObservation& obs,
@@ -889,8 +1042,10 @@ class InstallSyncControllerCore {
         committed_scan_observations_ = pi.scan_observations;
         legacy_conflict_slugs_ = pi.computed_legacy_conflicts;
         scan_state_ = ScanCompleteness::kComplete;
+        scan_retry_count_ = 0;
       } else if (pi.scan_id == active_scan_id_) {
         scan_state_ = ScanCompleteness::kNotStarted;
+        EmitScanRetry();
       }
     } else if (ok && pi.kind == IntentKind::kApplyHelper) {
       if (pi.helper_snap.valid && pi.helper_snap.auth_generation >= committed_helper_snapshot_.auth_generation)
@@ -918,7 +1073,10 @@ class InstallSyncControllerCore {
       InstallSyncConfig candidate = cfg_; std::string err;
       const EvalOutcome out = EvaluateIntentOnCommitted(entry, candidate, &err);
       if (out == EvalOutcome::kReject) {
-        if (entry.kind == IntentKind::kScanComplete && entry.scan_id == active_scan_id_) scan_state_ = ScanCompleteness::kNotStarted;
+        if (entry.kind == IntentKind::kScanComplete && entry.scan_id == active_scan_id_) {
+          scan_state_ = ScanCompleteness::kNotStarted;
+          EmitScanRetry();
+        }
         settled_any = true; for (auto& cb : entry.dones) if (cb) cb(false, err); continue;
       }
       if (out == EvalOutcome::kNoOpOk) {
@@ -956,6 +1114,11 @@ class InstallSyncControllerCore {
       if (!notified && CanNotifyDrained()) FireQueueDrained();
     }
   }
+  void EmitScanRetry() {
+    if (on_scan_retry_needed_) {
+      on_scan_retry_needed_(ComputeHelperRefreshRetryDelayMs(++scan_retry_count_));
+    }
+  }
   bool CanNotifyDrained() const { return !HasPendingWrite() && !needs_helper_verification() && on_queue_drained_; }
   void FireQueueDrained() { ++drain_notify_seq_; on_queue_drained_(); }
 
@@ -964,7 +1127,7 @@ class InstallSyncControllerCore {
   uint64_t persisted_write_count_ = 0, high_water_generation_ = 0, scan_generation_ = 0;
   uint64_t next_scan_id_ = 0, active_scan_id_ = 0, drain_notify_seq_ = 0, retry_emit_count_ = 0;
   uint64_t refresh_required_epoch_ = 0, refresh_verified_epoch_ = 0, helper_refresh_started_epoch_ = 0;
-  uint32_t helper_refresh_retry_count_ = 0;
+  uint32_t helper_refresh_retry_count_ = 0, scan_retry_count_ = 0;
   ScanCompleteness scan_state_ = ScanCompleteness::kNotStarted;
   HelperInstallStateSnapshot committed_helper_snapshot_;
   std::vector<std::string> expected_scan_slugs_, paused_foreign_slugs_, legacy_conflict_slugs_;
@@ -972,6 +1135,7 @@ class InstallSyncControllerCore {
   PersistFn persist_fn_;
   std::function<void()> on_queue_drained_;
   std::function<void(int64_t)> on_refresh_retry_needed_;
+  std::function<void(int64_t)> on_scan_retry_needed_;
   PendingIntent in_flight_intent_;
   std::deque<PendingIntent> write_queue_;
 };

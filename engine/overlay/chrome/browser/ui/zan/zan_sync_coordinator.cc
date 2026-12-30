@@ -366,8 +366,7 @@ ZanSyncCoordinator::ZanSyncCoordinator(Profile* profile)
 
 ZanSyncCoordinator::~ZanSyncCoordinator() {
   shutting_down_ = true;
-  install_defer_retry_pending_ = false;
-  consecutive_install_deferrals_ = 0;
+  ResetInstallDeferralState();
   if (active_op_cancel_) {
     active_op_cancel_->store(true, std::memory_order_release);
   }
@@ -582,8 +581,7 @@ void ZanSyncCoordinator::OnProfileWillBeDestroyed(Profile* /*profile*/) {
   const bool deleting = permanently_deleted_ || IsPermanentlyDeleted();
   if (deleting) permanently_deleted_ = true;
   shutting_down_ = true;
-  install_defer_retry_pending_ = false;
-  consecutive_install_deferrals_ = 0;
+  ResetInstallDeferralState();
   if (active_op_cancel_) {
     active_op_cancel_->store(true, std::memory_order_release);
   }
@@ -1167,17 +1165,13 @@ void ZanSyncCoordinator::OnLocalStateLoaded(
           IsMultiProfileSyncEnabled(), eff.enabled, install_hydrated,
           install_cfg, should_block_upload, status_.account_email,
           status_.state);
-  if (account_res.action == LocalProfileAccountAction::kPauseBlocked) {
-    install_paused_ = true;
-    SignOutSession();
-  } else if (account_res.action == LocalProfileAccountAction::kActivate) {
-    install_paused_ = false;
+  RefreshInstallPaused();
+  if (account_res.action == LocalProfileAccountAction::kActivate) {
     status_.account_email = account_res.resolved_account_email;
     status_.state = account_res.resolved_state;
     BeginOwnerVerification(status_.account_email,
                            std::move(result.inbox.other_devices));
   } else {
-    install_paused_ = false;
     SignOutSession();
   }
   NotifyChanged();
@@ -1186,9 +1180,10 @@ void ZanSyncCoordinator::OnLocalStateLoaded(
 void ZanSyncCoordinator::ArmTimer() {
   timer_.Stop();
   const SyncPrefs eff = EffectivePrefs();
-  if (HaltIfProfileDeleted() || login_session_.is_busy() || install_paused_ ||
-      install_defer_retry_pending_ || pending_scope_off_writes_ > 0 ||
-      !eff.feature_enabled || !eff.enabled || !login_session_.can_export()) {
+  if (!ShouldArmSyncTimer(HaltIfProfileDeleted(), login_session_.is_busy(),
+                          install_paused_, install_defer_retry_pending_,
+                          pending_scope_off_writes_, eff.feature_enabled,
+                          eff.enabled, login_session_.can_export())) {
     return;
   }
   const int64_t now_ms = NowEpochMs();
@@ -1521,9 +1516,8 @@ void ZanSyncCoordinator::LaunchOperationTask(LoginSessionOperation op,
           }
         }
       } else {
-        install_defer_retry_pending_ = false;
-        consecutive_install_deferrals_ = 0;
-        install_paused_ = true;
+        ResetInstallDeferralState();
+        RefreshInstallPaused(/*force_pause=*/true);
         (void)scheduler_.CancelInFlightSync(sync_epoch);
         timer_.Stop();
       }
@@ -1531,8 +1525,7 @@ void ZanSyncCoordinator::LaunchOperationTask(LoginSessionOperation op,
       return;
     }
   }
-  install_defer_retry_pending_ = false;
-  consecutive_install_deferrals_ = 0;
+  ResetInstallDeferralState();
   const SyncPrefs eff = EffectivePrefs();
   const std::string scopes_csv = ComputeEnabledScopesCsv(eff);
   const bool enabled = (subcommand == "login") ? true : eff.enabled;
@@ -1950,15 +1943,7 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
             NormalizeSettledStatus(self->status_, true);
             self->status_.enabled = true;
             self->status_.consecutive_failures = 0;
-            if (IsMultiProfileSyncEnabled()) {
-              auto* ic = ZanSyncInstallController::GetInstance();
-              self->install_paused_ =
-                  self->EffectivePrefs().enabled &&
-                  ic->ShouldBlockUpload(self->profile_id_,
-                                        self->status_.account_email);
-            } else {
-              self->install_paused_ = false;
-            }
+            self->RefreshInstallPaused();
             const uint64_t next_gen = self->login_session_.generation + 1;
             self->BeginOwnerVerification(
                 self->status_.account_email,
@@ -2288,8 +2273,7 @@ void ZanSyncCoordinator::FlushOnShutdownIfDirty() {
 void ZanSyncCoordinator::ApplyPostSyncSuccess(const LoginSessionOperation& op,
                                               int64_t now_ms,
                                               SyncRunResult& result) {
-  install_defer_retry_pending_ = false;
-  consecutive_install_deferrals_ = 0;
+  ResetInstallDeferralState();
   if (shutting_down_ || IsPermanentlyDeleted() ||
       !login_session_.MatchesOpForPostSync(op, result.status.account_email)) {
     in_flight_history_seq_ = 0;
@@ -2351,8 +2335,7 @@ bool ZanSyncCoordinator::HasAdapterStateError() const {
 void ZanSyncCoordinator::ResetSessionRuntime(bool reset_scheduler) {
   InvalidateLocalReads();
   timer_.Stop();
-  install_defer_retry_pending_ = false;
-  consecutive_install_deferrals_ = 0;
+  ResetInstallDeferralState();
   if (reset_scheduler) scheduler_.SignOut();
   other_devices_.clear();
   outbox_built_dirty_seq_ = 0;
@@ -2483,25 +2466,18 @@ void ZanSyncCoordinator::OnAdapterOwnerVerified(
   if (ok) {
     other_devices_ = std::move(verified_devices);
     ReconcileScopeAdapters();
-    if (IsMultiProfileSyncEnabled()) {
-      auto* install_ctrl = ZanSyncInstallController::GetInstance();
-      install_paused_ =
-          EffectivePrefs().enabled &&
-          install_ctrl->ShouldBlockUpload(profile_id_, status_.account_email);
-    } else {
-      install_paused_ = false;
-    }
-    if (status_.state != "signed_out") {
-      const int64_t now_ms = NowEpochMs();
-      if (status_.state == "paused_reauth") {
-        scheduler_.OnSessionActivated(now_ms, /*schedule_startup_pull=*/false);
-        scheduler_.OnAuthExpired();
-      } else {
-        if (!scheduler_.is_signed_in()) {
-          scheduler_.OnSessionActivated(now_ms, /*schedule_startup_pull=*/true);
-        }
-        ArmTimer();
-      }
+    const OwnerVerifiedSchedulerAction action =
+        EvaluateOwnerVerifiedAction(status_.state, scheduler_.is_signed_in());
+    RefreshInstallPaused();
+    const int64_t now_ms = NowEpochMs();
+    if (action == OwnerVerifiedSchedulerAction::kActivateAuthExpired) {
+      scheduler_.OnSessionActivated(now_ms, /*schedule_startup_pull=*/false);
+      scheduler_.OnAuthExpired();
+    } else if (action == OwnerVerifiedSchedulerAction::kActivateAndArm) {
+      scheduler_.OnSessionActivated(now_ms, /*schedule_startup_pull=*/true);
+      ArmTimer();
+    } else if (action == OwnerVerifiedSchedulerAction::kArmOnly) {
+      ArmTimer();
     }
   } else {
     ResetScopeAdapters();
@@ -2659,6 +2635,21 @@ void ZanSyncCoordinator::OnScopeAdapterChanged(SyncDirtyKind kind,
   ArmTimer();
 }
 
+void ZanSyncCoordinator::RefreshInstallPaused(bool force_pause) {
+  const bool multi_enabled = IsMultiProfileSyncEnabled();
+  const bool should_block =
+      multi_enabled &&
+      ZanSyncInstallController::GetInstance()->ShouldBlockUpload(
+          profile_id_, status_.account_email);
+  install_paused_ = ShouldPauseInstallSync(
+      multi_enabled, EffectivePrefs().enabled, should_block, force_pause);
+}
+
+void ZanSyncCoordinator::ResetInstallDeferralState() {
+  install_defer_retry_pending_ = false;
+  consecutive_install_deferrals_ = 0;
+}
+
 void ZanSyncCoordinator::OnInstallControllerChanged() {
   if (shutting_down_ || !IsMultiProfileSyncEnabled() || HaltIfProfileDeleted()) {
     return;
@@ -2669,9 +2660,37 @@ void ZanSyncCoordinator::OnInstallControllerChanged() {
     last_observed_install_auth_gen_ = icfg.auth_generation;
     install_auth_gen_initialized_ = true;
   }
-  if (!IsFeatureActive()) {
-    last_observed_install_auth_gen_ =
-        (std::max)(last_observed_install_auth_gen_, icfg.auth_generation);
+  const bool is_login_committing =
+      login_session_.active_op &&
+      login_session_.active_op->kind == LoginSessionOpKind::kLoginCommitting;
+  const InstallControllerChangePlan plan = EvaluateInstallControllerChange({
+      .feature_active = IsFeatureActive(),
+      .install_hydrated = install_ctrl->hydrated(),
+      .install_enabled = icfg.enabled,
+      .install_explicitly_disabled = icfg.explicitly_disabled,
+      .effective_enabled = EffectivePrefs().enabled,
+      .install_auth_gen = icfg.auth_generation,
+      .auth_gen_initialized = install_auth_gen_initialized_,
+      .last_observed_auth_gen = last_observed_install_auth_gen_,
+      .is_login_committing = is_login_committing,
+      .session_busy = login_session_.is_busy(),
+      .can_export = login_session_.can_export(),
+      .scheduler_signed_in = scheduler_.is_signed_in(),
+      .status_enabled = status_.enabled,
+      .local_state_loaded = local_state_loaded_,
+      .install_paused = install_paused_,
+      .install_defer_retry_pending = install_defer_retry_pending_,
+      .should_block_upload =
+          install_ctrl->ShouldBlockUpload(profile_id_, status_.account_email),
+      .has_pending_writes = install_ctrl->has_pending_writes(),
+      .needs_helper_verification = install_ctrl->needs_helper_verification(),
+      .scan_state = install_ctrl->scan_state(),
+      .install_account_email = icfg.account_email,
+      .in_flight_login_email = in_flight_login_email_,
+      .session_account_email = login_session_.account_email,
+  });
+  last_observed_install_auth_gen_ = plan.next_observed_auth_gen;
+  if (plan.action == InstallChangeAction::kDisableFeature) {
     if (active_op_cancel_ && !login_session_.is_logout_op()) {
       active_op_cancel_->store(true, std::memory_order_release);
     }
@@ -2679,45 +2698,17 @@ void ZanSyncCoordinator::OnInstallControllerChanged() {
     ResetSessionRuntime();
     local_state_loaded_ = false;
     status_.enabled = false;
+    RefreshInstallPaused();
     ReconcileScopeAdapters();
     NotifyChanged();
     return;
   }
-  const bool is_login_committing =
-      login_session_.active_op &&
-      login_session_.active_op->kind == LoginSessionOpKind::kLoginCommitting;
-  const bool gen_advanced =
-      install_auth_gen_initialized_ &&
-      icfg.auth_generation > last_observed_install_auth_gen_;
-  const bool login_matches_install =
-      !icfg.explicitly_disabled &&
-      (icfg.account_email.empty() ||
-       (!in_flight_login_email_.empty() &&
-        SyncEmailsEqualIgnoreCase(icfg.account_email, in_flight_login_email_)));
-  if (is_login_committing && login_matches_install) {
-    last_observed_install_auth_gen_ =
-        (std::max)(last_observed_install_auth_gen_, icfg.auth_generation);
-    if (install_paused_ &&
-        !install_ctrl->ShouldBlockUpload(profile_id_, status_.account_email)) {
-      install_paused_ = false;
-    }
+  if (plan.action == InstallChangeAction::kKeepLoginCommitting) {
+    RefreshInstallPaused();
     NotifyChanged();
     return;
   }
-  const bool install_signed_out =
-      install_ctrl->hydrated() && (!icfg.enabled || icfg.explicitly_disabled);
-  const bool local_signed_in =
-      scheduler_.is_signed_in() || login_session_.can_export() ||
-      status_.enabled || install_defer_retry_pending_;
-  const bool account_mismatch =
-      !login_session_.account_email.empty() && !icfg.account_email.empty() &&
-      !SyncEmailsEqualIgnoreCase(login_session_.account_email, icfg.account_email);
-  const bool need_sign_out =
-      (install_signed_out && (local_signed_in || is_login_committing)) ||
-      (gen_advanced && (install_signed_out || account_mismatch));
-  if (need_sign_out) {
-    last_observed_install_auth_gen_ =
-        (std::max)(last_observed_install_auth_gen_, icfg.auth_generation);
+  if (plan.action == InstallChangeAction::kSignOutOrRefresh) {
     if (active_op_cancel_ && !login_session_.is_logout_op()) {
       active_op_cancel_->store(true, std::memory_order_release);
     }
@@ -2725,27 +2716,18 @@ void ZanSyncCoordinator::OnInstallControllerChanged() {
       SignOutSession();
       local_state_loaded_ = false;
     }
-    install_paused_ = false;
     status_.enabled = EffectivePrefs().enabled;
-    if (install_signed_out) {
+    if (plan.install_signed_out) {
       status_.state = "signed_out";
       status_.account_email.clear();
     }
+    RefreshInstallPaused();
     ReconcileScopeAdapters();
-    if (!install_signed_out && !login_session_.is_busy()) {
-      RefreshLocalStateAsync();
-    }
+    if (plan.should_refresh_local_state) RefreshLocalStateAsync();
     NotifyChanged();
     return;
   }
-  if (gen_advanced) {
-    last_observed_install_auth_gen_ =
-        (std::max)(last_observed_install_auth_gen_, icfg.auth_generation);
-  }
-  if (!shutting_down_ && !permanently_deleted_ && IsFeatureActive() &&
-      icfg.enabled && !icfg.account_email.empty()) {
-    runtime_enabled_halted_ = false;
-  }
+  if (plan.clear_runtime_enabled_halted) runtime_enabled_halted_ = false;
   const SyncPrefs eff = EffectivePrefs();
   if (login_session_.is_sync_op() && active_op_cancel_ &&
       active_op_scopes_csv_ != ComputeEnabledScopesCsv(eff)) {
@@ -2753,25 +2735,10 @@ void ZanSyncCoordinator::OnInstallControllerChanged() {
   }
   status_.enabled = eff.enabled;
   ReconcileScopeAdapters();
-  bool unpaused_now = false;
-  if (install_paused_ &&
-      !install_ctrl->ShouldBlockUpload(profile_id_, status_.account_email)) {
-    install_paused_ = false;
-    unpaused_now = true;
-  }
-  if ((!local_state_loaded_ ||
-       (eff.enabled && !scheduler_.is_signed_in() && !install_paused_)) &&
-      !login_session_.is_busy()) {
-    RefreshLocalStateAsync();
-  }
-  if (unpaused_now && scheduler_.is_signed_in()) {
-    ArmTimer();
-  }
-  if (ShouldResumeDeferredInstallSync(
-          install_defer_retry_pending_, install_ctrl->has_pending_writes(),
-          install_ctrl->needs_helper_verification(), install_ctrl->scan_state(),
-          eff.enabled, login_session_.can_export(), scheduler_.is_signed_in(),
-          login_session_.is_busy(), install_paused_)) {
+  RefreshInstallPaused();
+  if (plan.should_refresh_local_state) RefreshLocalStateAsync();
+  if (plan.should_arm_timer) ArmTimer();
+  if (plan.should_resume_deferred_sync) {
     install_defer_retry_pending_ = false;
     scheduler_.ScheduleImmediateRetry(NowEpochMs(),
                                       kInstallDeferralImmediateRetryDelayMs);

@@ -4,6 +4,7 @@
 // -Werror and ASan/UBSan.
 
 #include "chrome/browser/ui/zan/zan_sync_install_controller_policy.h"
+#include "chrome/browser/ui/zan/zan_sync_scheduler.h"
 
 #include <algorithm>
 #include <array>
@@ -2108,6 +2109,197 @@ bool RunBoundedBfs(uint64_t* out_states_explored,
   return true;
 }
 
+// Engine C: Startup scan IO failure injection fuzzer (1/3 scan failure rate,
+// randomized ordering between disk scan, local state load, and async write
+// failures). Verifies 0 stuck sessions across 5,000 randomized runs.
+bool RunStartupScanFailureInjectionFuzz(uint64_t* out_runs,
+                                        uint64_t* out_stuck) {
+  constexpr uint64_t kRuns = 5000;
+  uint64_t stuck = 0;
+
+  for (uint64_t run = 0; run < kRuns; ++run) {
+    Rng rng(0x5CA1F00DULL ^ (run * 0x9e3779b97f4a7c15ULL));
+    struct PendingWrite {
+      zan::InstallSyncConfig cand;
+      zan::InstallSyncControllerCore::PersistDoneCallback done;
+    };
+    std::deque<PendingWrite> writes;
+    zan::InstallSyncControllerCore ctrl(
+        [&](const zan::InstallSyncConfig& cand,
+            zan::InstallSyncControllerCore::PersistDoneCallback done) {
+          writes.push_back({cand, std::move(done)});
+        });
+
+    bool scan_retry_armed = false;
+    int64_t scan_retry_due_ms = 0;
+    int64_t now_ms = 100000;
+    bool notify_pending = false;
+
+    ctrl.SetScanRetryCallback([&](int64_t delay_ms) {
+      scan_retry_armed = true;
+      scan_retry_due_ms = now_ms + delay_ms;
+    });
+    ctrl.SetQueueDrainedCallback([&]() { notify_pending = true; });
+
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.enabled = true;
+    init.migrated = rng.Chance(1, 2);
+    init.account_email = "alice@example.com";
+    if (rng.Chance(1, 2)) init.primary_profile_slug = "default";
+    (void)ctrl.HydrateFromGlobal(init, true);
+
+    bool local_state_loaded = false;
+    bool local_load_queued = true;
+    bool install_paused = false;
+    bool scan_in_flight = false;
+    uint64_t active_scan_id = 0;
+    uint64_t active_scan_gen = 0;
+    zan::SyncScheduler sched;
+
+    auto start_scan = [&]() {
+      if (scan_in_flight || scan_retry_armed ||
+          ctrl.scan_state() != zan::ScanCompleteness::kNotStarted ||
+          ctrl.has_pending_scan_commit()) {
+        return;
+      }
+      const auto sid = ctrl.BeginProfileScan({"Default"});
+      if (sid.has_value()) {
+        scan_in_flight = true;
+        active_scan_id = *sid;
+        active_scan_gen = ctrl.effective_auth_generation();
+      }
+    };
+
+    auto run_local_load = [&]() {
+      local_load_queued = false;
+      local_state_loaded = true;
+      const auto eff = ctrl.EffectiveSyncPrefs("Default");
+      const bool block = ctrl.ShouldBlockUpload("Default", "alice@example.com");
+      const auto res = zan::ResolveLocalProfileAccountOnLoad(
+          true, eff.enabled, ctrl.hydrated(), ctrl.config(), block,
+          "alice@example.com", "synced");
+      install_paused = zan::ShouldPauseInstallSync(true, eff.enabled, block);
+      if (res.action == zan::LocalProfileAccountAction::kActivate) {
+        const auto act = zan::EvaluateOwnerVerifiedAction(
+            res.resolved_state, sched.is_signed_in());
+        install_paused = zan::ShouldPauseInstallSync(true, eff.enabled, block);
+        if (act == zan::OwnerVerifiedSchedulerAction::kActivateAndArm) {
+          sched.OnSessionActivated(now_ms, /*schedule_startup_pull=*/true);
+        }
+      } else {
+        sched.SignOut();
+      }
+    };
+
+    auto process_notify = [&]() {
+      notify_pending = false;
+      const auto eff = ctrl.EffectiveSyncPrefs("Default");
+      const bool block = ctrl.ShouldBlockUpload("Default", "alice@example.com");
+      const auto plan = zan::EvaluateInstallControllerChange({
+          .feature_active = eff.feature_enabled,
+          .install_hydrated = ctrl.hydrated(),
+          .install_enabled = ctrl.config().enabled,
+          .install_explicitly_disabled = ctrl.config().explicitly_disabled,
+          .effective_enabled = eff.enabled,
+          .install_auth_gen = ctrl.config().auth_generation,
+          .auth_gen_initialized = true,
+          .last_observed_auth_gen = ctrl.config().auth_generation,
+          .scheduler_signed_in = sched.is_signed_in(),
+          .status_enabled = eff.enabled,
+          .local_state_loaded = local_state_loaded,
+          .install_paused = install_paused,
+          .should_block_upload = block,
+          .has_pending_writes = ctrl.has_pending_writes(),
+          .needs_helper_verification = ctrl.needs_helper_verification(),
+          .scan_state = ctrl.scan_state(),
+          .install_account_email = ctrl.config().account_email,
+      });
+      install_paused = zan::ShouldPauseInstallSync(true, eff.enabled, block);
+      if (plan.should_refresh_local_state) local_load_queued = true;
+    };
+
+    start_scan();
+    bool synced = false;
+    for (int step = 0; step < 64 && !synced; ++step) {
+      // Phase 1 (steps 0..24): inject 1/3 scan IO failure + 1/4 write failure.
+      // Phase 2 (steps 25..63): IO stabilizes so self-healing MUST complete.
+      const bool inject_faults = (step < 25);
+      std::vector<int> ready;
+      if (scan_in_flight) ready.push_back(0);
+      if (local_load_queued) ready.push_back(1);
+      if (!writes.empty()) ready.push_back(2);
+      if (notify_pending) ready.push_back(3);
+      if (scan_retry_armed) ready.push_back(4);
+
+      if (!ready.empty()) {
+        const int act = ready[rng.Range(static_cast<uint32_t>(ready.size()))];
+        if (act == 0) {
+          scan_in_flight = false;
+          const bool scan_ok = !inject_faults || !rng.Chance(1, 3);
+          if (!scan_ok) {
+            ctrl.CancelProfileScan(active_scan_id, /*schedule_retry=*/true);
+          } else {
+            const auto d = ctrl.CompleteProfileScan(
+                active_scan_id, active_scan_gen,
+                {zan::ProfileScanObservation{"Default", "alice@example.com",
+                                             false}});
+            if (d.kind != zan::InstallDecisionKind::kAccept &&
+                d.kind != zan::InstallDecisionKind::kDeferWritePending) {
+              ctrl.CancelProfileScan(active_scan_id, /*schedule_retry=*/true);
+            }
+          }
+        } else if (act == 1) {
+          run_local_load();
+        } else if (act == 2) {
+          auto pw = std::move(writes.front());
+          writes.pop_front();
+          const bool ok = !inject_faults || !rng.Chance(1, 4);
+          if (pw.done) pw.done(ok, ok ? "" : "io_err");
+        } else if (act == 3) {
+          process_notify();
+        } else if (act == 4) {
+          scan_retry_armed = false;
+          now_ms = (std::max)(now_ms, scan_retry_due_ms);
+          start_scan();
+        }
+      } else {
+        // Check if sync can arm & run now.
+        const auto eff = ctrl.EffectiveSyncPrefs("Default");
+        if (zan::ShouldArmSyncTimer(false, false, install_paused, false, 0,
+                                    eff.feature_enabled, eff.enabled,
+                                    sched.is_signed_in()) &&
+            sched.NextDueMs(now_ms).has_value()) {
+          now_ms = (std::max)(now_ms, *sched.NextDueMs(now_ms));
+          if (sched.PollDue(now_ms).has_value()) {
+            const uint64_t ep = sched.OnSyncStarted();
+            const auto b = ctrl.ResolveOrAssignBucketForProfile(
+                "Default", "p_1111222233334444", "alice@example.com");
+            if (b.kind == zan::InstallDecisionKind::kAccept && b.allow_upload) {
+              (void)sched.OnSyncSuccess(ep, now_ms + 10);
+              synced = true;
+            } else if (zan::IsTransientInstallDeferral(b)) {
+              (void)sched.CancelInFlightSync(ep);
+            }
+          }
+        } else {
+          break;  // Stuck with no pending events and unable to sync!
+        }
+      }
+    }
+    if (!synced) ++stuck;
+  }
+
+  *out_runs = kRuns;
+  *out_stuck = stuck;
+  if (stuck != 0) {
+    std::cerr << "FAIL in startup scan failure injection fuzz: stuck=" << stuck
+              << "/" << kRuns << "\n";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2126,6 +2318,12 @@ int main() {
     return EXIT_FAILURE;
   }
 
+  uint64_t scan_fuzz_runs = 0;
+  uint64_t scan_fuzz_stuck = 0;
+  if (!RunStartupScanFailureInjectionFuzz(&scan_fuzz_runs, &scan_fuzz_stuck)) {
+    return EXIT_FAILURE;
+  }
+
   const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::steady_clock::now() - t0)
                       .count();
@@ -2135,6 +2333,8 @@ int main() {
             << ", bfs_states=" << bfs_states
             << ", bfs_transitions=" << bfs_transitions
             << ", bfs_liveness_checks=" << bfs_liveness
+            << ", scan_fail_fuzz_runs=" << scan_fuzz_runs
+            << ", scan_fail_fuzz_stuck=" << scan_fuzz_stuck
             << ", violations=0, elapsed_ms=" << ms << ")\n";
   return EXIT_SUCCESS;
 }

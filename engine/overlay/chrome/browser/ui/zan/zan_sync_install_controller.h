@@ -73,6 +73,8 @@ class ZanSyncInstallController {
   void OnInitialStoreRead(base::FilePath user_data_dir, std::string requesting_profile_dir, base::DictValue state);
   void StartDiskScanIfNeeded(const base::FilePath& user_data_dir, const std::string& requesting_profile_dir);
   void OnDiskScanCompleted(uint64_t scan_id, uint64_t scan_gen, DiskScanBundle bundle);
+  void ScheduleDiskScanRetry(const base::FilePath& user_data_dir, int64_t delay_ms);
+  void OnDiskScanRetryTimer(base::FilePath user_data_dir);
   void OnHelperSnapshotLoaded(base::FilePath user_data_dir, HelperInstallStateSnapshot snap);
   void DispatchHelperSnapshotRead(const base::FilePath& user_data_dir);
   void ScheduleHelperRefreshRetry(const base::FilePath& user_data_dir, int64_t delay_ms);
@@ -83,6 +85,8 @@ class ZanSyncInstallController {
   InstallSyncControllerCore core_;
   bool init_in_flight_ = false, scan_in_flight_ = false;
   base::FilePath last_user_data_dir_;
+  std::string last_requesting_profile_dir_;
+  base::OneShotTimer scan_retry_timer_;
   base::OneShotTimer helper_refresh_retry_timer_;
   base::RepeatingClosureList change_callbacks_;
   base::WeakPtrFactory<ZanSyncInstallController> weak_factory_{this};
