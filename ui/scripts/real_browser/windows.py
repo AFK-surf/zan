@@ -35,13 +35,16 @@ def _is_invalid_window_handle(error):
 
 try:
     from win_uia import (
+        click_resolved_control as _click_resolved_control,
         extract_rename_profile_names,
         filter_cached_entries,
         filter_settings_entries,
         filter_tab_button_entries,
+        focus_control as _focus_control,
         invoke_control as _invoke_control,
         is_transient_uia_error,
         match_specs,
+        resolve_center as _resolve_center_helper,
     )
 except ModuleNotFoundError:
     from pathlib import Path as _Path
@@ -51,13 +54,16 @@ except ModuleNotFoundError:
     if _dir not in _sys.path:
         _sys.path.insert(0, _dir)
     from win_uia import (
+        click_resolved_control as _click_resolved_control,
         extract_rename_profile_names,
         filter_cached_entries,
         filter_settings_entries,
         filter_tab_button_entries,
+        focus_control as _focus_control,
         invoke_control as _invoke_control,
         is_transient_uia_error,
         match_specs,
+        resolve_center as _resolve_center_helper,
     )
 
 
@@ -896,19 +902,52 @@ class DesktopInput:
     def click(self, el, button="left"):
         self._last_click = send_click(self._user32, self.center(el), button, self._last_click)
 
-    def _resolve_center(self, resolve_fn, *, initial=None, sleep=time.sleep):
-        for attempt in range(3):
-            el = initial if (attempt == 0 and initial is not None) else resolve_fn()
-            try:
-                return el, self.center(el)
-            except (COMError, KeyError) as error:
-                if not _is_transient_uia_error(error) or attempt == 2:
-                    raise
-                sleep(.05)
+    def _resolve_center(
+        self,
+        resolve_fn,
+        *,
+        initial=None,
+        sleep=time.sleep,
+        deadline=None,
+        clock=time.monotonic,
+        action="input",
+    ):
+        return _resolve_center_helper(
+            resolve_fn,
+            self.center,
+            initial=initial,
+            sleep=sleep,
+            clock=clock,
+            deadline=deadline,
+            com_error_type=COMError,
+            action=action,
+        )
 
-    def click_resolved(self, resolve_fn, *, initial=None, button="left", sleep=time.sleep):
-        _, point = self._resolve_center(resolve_fn, initial=initial, sleep=sleep)
-        self._last_click = send_click(self._user32, point, button, self._last_click)
+    def click_resolved(
+        self,
+        resolve_fn,
+        *,
+        initial=None,
+        button="left",
+        sleep=time.sleep,
+        deadline=None,
+        clock=time.monotonic,
+        action="input",
+    ):
+        def dispatch(point):
+            self._last_click = send_click(self._user32, point, button, self._last_click)
+
+        return _click_resolved_control(
+            resolve_fn,
+            self.center,
+            dispatch,
+            initial=initial,
+            sleep=sleep,
+            clock=clock,
+            deadline=deadline,
+            com_error_type=COMError,
+            action=action,
+        )
 
     pointer_click = click
 
@@ -1153,12 +1192,53 @@ class DesktopInput:
                 if attempt == 2 or not _is_transient_uia_error(error):
                     raise
 
-    def fill(self, el, value):
-        self.click(el)
+    def fill(self, el, value, *, timeout=5.0, sleep=time.sleep, clock=time.monotonic):
+        _focus_control(
+            lambda: el,
+            lambda _initial=None, *, deadline=None, clock=clock: self.click_resolved(
+                lambda: el,
+                initial=el,
+                sleep=sleep,
+                deadline=deadline,
+                clock=clock,
+                action="text input",
+            ),
+            initial=el,
+            timeout=timeout,
+            sleep=sleep,
+            clock=clock,
+            com_error_type=COMError,
+            action="text input",
+        )
         self.text(value)
 
-    def fill_resolved(self, resolve_fn, value, *, initial=None, sleep=time.sleep):
-        self.click_resolved(resolve_fn, initial=initial, sleep=sleep)
+    def fill_resolved(
+        self,
+        resolve_fn,
+        value,
+        *,
+        initial=None,
+        timeout=5.0,
+        sleep=time.sleep,
+        clock=time.monotonic,
+    ):
+        _focus_control(
+            resolve_fn,
+            lambda candidate_el=None, *, deadline=None, clock=clock: self.click_resolved(
+                resolve_fn,
+                initial=candidate_el,
+                sleep=sleep,
+                deadline=deadline,
+                clock=clock,
+                action="text input",
+            ),
+            initial=initial,
+            timeout=timeout,
+            sleep=sleep,
+            clock=clock,
+            com_error_type=COMError,
+            action="text input",
+        )
         self.text(value)
 
     def tab(self):

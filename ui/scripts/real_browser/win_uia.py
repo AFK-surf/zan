@@ -29,6 +29,130 @@ def invoke_control(resolve_fn, *, initial=None, sleep=time.sleep, com_error_type
             sleep(.05)
 
 
+def resolve_center(
+    resolve_fn,
+    center_fn,
+    *,
+    initial=None,
+    sleep=time.sleep,
+    clock=time.monotonic,
+    deadline=None,
+    com_error_type=None,
+    action="input",
+):
+    """Resolve a control and its click point, respecting an optional deadline."""
+    for attempt in range(3):
+        if deadline is not None and clock() > deadline:
+            raise RuntimeError(f"Timed out waiting to click before {action}")
+        try:
+            el = initial if (attempt == 0 and initial is not None) else resolve_fn()
+            if deadline is not None and clock() > deadline:
+                raise RuntimeError(f"Timed out waiting to click before {action}")
+            point = center_fn(el)
+            if deadline is not None and clock() > deadline:
+                raise RuntimeError(f"Timed out waiting to click before {action}")
+            return el, point
+        except Exception as error:
+            if not is_transient_uia_error(error, com_error_type) or attempt == 2:
+                raise
+            if deadline is not None and clock() >= deadline:
+                raise RuntimeError(f"Timed out waiting to click before {action}") from error
+            sleep(0.05)
+
+
+def click_resolved_control(
+    resolve_fn,
+    center_fn,
+    send_click_fn,
+    *,
+    initial=None,
+    sleep=time.sleep,
+    clock=time.monotonic,
+    deadline=None,
+    com_error_type=None,
+    action="input",
+):
+    """Resolve a control's center and inject a click only if still within deadline."""
+    el, point = resolve_center(
+        resolve_fn,
+        center_fn,
+        initial=initial,
+        sleep=sleep,
+        clock=clock,
+        deadline=deadline,
+        com_error_type=com_error_type,
+        action=action,
+    )
+    if deadline is not None and clock() > deadline:
+        raise RuntimeError(f"Timed out waiting to click before {action}")
+    send_click_fn(point)
+    return el
+
+
+def focus_control(
+    resolve_fn,
+    click_fn,
+    *,
+    initial=None,
+    timeout=5.0,
+    retry_click_after=0.5,
+    sleep=time.sleep,
+    clock=time.monotonic,
+    com_error_type=None,
+    action="text input",
+):
+    """Click a UIA control and wait until it holds keyboard focus."""
+    started = clock()
+    deadline = started + timeout
+    retry_click_at = started + retry_click_after
+
+    def click_with_retry(candidate_initial):
+        attempt_initial = candidate_initial
+        while True:
+            if clock() > deadline:
+                raise RuntimeError(f"Field never took keyboard focus before {action}")
+            try:
+                return click_fn(attempt_initial, deadline=deadline, clock=clock)
+            except Exception as error:
+                if not is_transient_uia_error(error, com_error_type):
+                    raise
+                if clock() >= deadline:
+                    raise RuntimeError(f"Field never took keyboard focus before {action}") from error
+                sleep(0.025)
+                attempt_initial = None
+
+    control = click_with_retry(initial)
+    retried_click = False
+    while True:
+        if clock() > deadline:
+            raise RuntimeError(f"Field never took keyboard focus before {action}")
+        try:
+            if control is None:
+                control = resolve_fn()
+                if clock() > deadline:
+                    raise RuntimeError(f"Field never took keyboard focus before {action}")
+            if control is not None and control.element_info.element.CurrentHasKeyboardFocus:
+                if clock() > deadline:
+                    raise RuntimeError(f"Field never took keyboard focus before {action}")
+                return control
+        except Exception as error:
+            if not is_transient_uia_error(error, com_error_type):
+                raise
+            if clock() >= deadline:
+                raise RuntimeError(f"Field never took keyboard focus before {action}") from error
+            sleep(0.025)
+            control = None
+            continue
+        now = clock()
+        if now >= deadline:
+            raise RuntimeError(f"Field never took keyboard focus before {action}")
+        if not retried_click and now >= retry_click_at:
+            retried_click = True
+            control = click_with_retry(None)
+            continue
+        sleep(0.025)
+
+
 def rect_nonempty(rect):
     if rect is None:
         return False

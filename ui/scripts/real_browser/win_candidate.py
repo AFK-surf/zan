@@ -9,6 +9,14 @@ import sys
 import tempfile
 import time
 
+try:
+    import userdata
+except ModuleNotFoundError:
+    _dir = str(Path(__file__).resolve().parent)
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)
+    import userdata
+
 LOCAL = "zan_invar_shell.dll"
 REMOTE = "zan_remote.dll"
 GPU = "zan_invar_gpu.dll"
@@ -120,7 +128,7 @@ def swap_libraries(browser_exe, lib):
 
 
 @contextmanager
-def candidate(exe, lib):
+def candidate(exe, lib, *, cleanup_timeout_s=10.0, sleep=time.sleep, clock=time.monotonic):
     if sys.platform != "win32" or lib is None:
         yield exe, lib
         return
@@ -130,8 +138,10 @@ def candidate(exe, lib):
     stage_root = os.environ.get("ZAN_ENGINE_STAGE_ROOT")
     if stage_root:
         Path(stage_root).mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="zan-engine-", dir=stage_root or None) as tmp:
-        copy = Path(tmp) / app_dir.name
+    tmp = Path(tempfile.mkdtemp(prefix="zan-engine-", dir=stage_root or None))
+    failed = True
+    try:
+        copy = tmp / app_dir.name
         copy_app_dir(app_dir, copy)
         install_libraries(copy, lib)
         browser = copy / Path(exe).name
@@ -142,6 +152,12 @@ def candidate(exe, lib):
                 f"{WIN_REMOTE_DEFAULT_MARKER.decode('ascii')}"
             )
         yield browser, None
+        failed = False
+    finally:
+        userdata.settle(
+            failed,
+            lambda: userdata.remove(tmp, seconds=cleanup_timeout_s, sleep=sleep, clock=clock),
+        )
 
 
 if __name__ == "__main__":
