@@ -881,6 +881,9 @@ def run_all_tests(bin_path):
             # 6) Targeted 429 on dev_a/spaces.json: assert 429 hit, next_retry_ms matches status.json,
             #    fixed-future next_retry_ms blocks BOTH sync AND delete-remote with 0 Drive calls
             lin_files["file_hist_same_len_swap"]["content"] += (json.dumps({"url": "https://staged.example", "title": "Staged", "visited_at_ms": 1700000012000, "visit_id": "va_staged"}) + "\n").encode("utf-8")
+            for rec in lin_files.values():
+                if rec["name"] == f"v1/devices/{dev_a_id}/spaces.json":
+                    rec["version"] = str(int(rec["version"]) + 1)
             prev_state_b = json.load(open(os.path.join(pdir(dir_b), "state.json")))
             prev_inbox_b_raw = open(inbox_b_path).read()
             state.range_requests.clear()
@@ -2055,6 +2058,214 @@ def run_all_tests(bin_path):
             assert sorted(b["id"] for b in b_bm_remote["bookmarks"]) == ["a-f1", "a-u1", "b-extra"]
 
             print("[PASS] 11. Bookmarks awaiting_initial_pull (empty cloud uploads round 1; peer-present skips round 1 upload, peer-only inbox, clean round 2 upload)")
+
+            # 12) Peer file cache across sync rounds:
+            #     Round 2 with unchanged peer files -> 0 peer HTTP GETs;
+            #     corrupt blob -> fail-open single-file re-download & self-heal;
+            #     peer update -> re-downloads only changed file and merges latest content;
+            #     vanished peer file -> orphan cache pruned;
+            #     logout / account switch / delete-remote -> peer_cache completely wiped.
+            pc_email_a = "peer-cache-a@example.com"
+            pc_email_b = "peer-cache-b@example.com"
+            dir_pc_a = os.path.join(tmp, "pc_a")
+            kr_pc_a = os.path.join(tmp, "kr_pc_a")
+            dir_pc_b = os.path.join(tmp, "pc_b")
+            kr_pc_b = os.path.join(tmp, "kr_pc_b")
+            with state.lock:
+                state.about_email = pc_email_a
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_pc_a, kr_pc_a)
+            assert rc == 0, err
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_pc_b, kr_pc_b)
+            assert rc == 0, err
+            dev_pc_a = json.load(open(os.path.join(pdir(dir_pc_a), "state.json")))["device_id"]
+            dev_pc_b = json.load(open(os.path.join(pdir(dir_pc_b), "state.json")))["device_id"]
+
+            outbox_pc_a = {
+                "meta": {"schema_version": 1, "device_id": dev_pc_a, "device_name": "PeerAlpha", "platform": "macos", "app_version": "0.6.9", "updated_at_ms": 1700003000000},
+                "tabs": {"platform": "macos", "updated_at_ms": 1700003000000, "tabs": [{"url": "https://alpha-v1.example/", "title": "Alpha V1", "pinned": False}]},
+                "history_deletes": [{"url": "https://deleted-by-alpha.example/", "deleted_at_ms": 1700003000000}],
+                "spaces": {"updated_at_ms": 1700003000000, "spaces": [{"id": "sp-alpha", "name": "AlphaSpace", "updated_at_ms": 1700003000000}]},
+                "bookmarks": {"updated_at_ms": 1700003000000, "bookmarks": [{"id": "bm-alpha", "title": "AlphaBM", "url": "https://bm.example/", "parent_id": "bookmark_bar", "order": 0, "updated_at_ms": 1700003000000}]},
+                "extensions": {"updated_at_ms": 1700003000000, "extensions": [{"id": "ext-alpha", "enabled": True, "updated_at_ms": 1700003000000}]},
+            }
+            json.dump(outbox_pc_a, open(os.path.join(pdir(dir_pc_a), "outbox.json"), "w"))
+            r_pc_a1 = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_a, "--keyring-file", kr_pc_a], env=sync_env)
+            assert r_pc_a1.returncode == 0, r_pc_a1.stderr
+
+            outbox_pc_b = {
+                "meta": {"schema_version": 1, "device_id": dev_pc_b, "device_name": "PeerBeta", "platform": "macos", "app_version": "0.6.9", "updated_at_ms": 1700003000100},
+                "tabs": {"platform": "macos", "updated_at_ms": 1700003000100, "tabs": [{"url": "https://beta-v1.example/", "title": "Beta V1", "pinned": False}]},
+            }
+            json.dump(outbox_pc_b, open(os.path.join(pdir(dir_pc_b), "outbox.json"), "w"))
+            r_pc_b1 = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_pc_b1.returncode == 0, r_pc_b1.stderr
+
+            with state.lock:
+                peer_a_fids = {
+                    fid: rec["name"]
+                    for fid, rec in state.account_files(pc_email_a).items()
+                    if rec["name"].startswith(f"v1/devices/{dev_pc_a}/")
+                }
+            assert len(peer_a_fids) == 6, f"Expected 6 peer files from DevA, got {peer_a_fids}"
+
+            def peer_get_paths(reqs, fid_map):
+                hits = []
+                for method, path in reqs:
+                    if method == "GET" and path.startswith("/drive/v3/files/"):
+                        fid = path[len("/drive/v3/files/"):].split("?", 1)[0]
+                        if fid in fid_map:
+                            hits.append(fid_map[fid])
+                return hits
+
+            # Round 2: remote files unchanged -> 0 peer file HTTP GETs
+            with state.lock:
+                state.drive_requests.clear()
+            r_pc_b2 = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_pc_b2.returncode == 0, r_pc_b2.stderr
+            with state.lock:
+                round2_peer_gets = peer_get_paths(state.drive_requests, peer_a_fids)
+            assert len(round2_peer_gets) == 0, f"Round 2 with unchanged peer files must issue 0 peer GETs, got {round2_peer_gets}"
+            inbox_b2 = json.load(open(os.path.join(pdir(dir_pc_b), "inbox.json")))
+            assert inbox_b2["other_devices"][0]["device_name"] == "PeerAlpha"
+            assert inbox_b2["other_devices"][0]["tabs"][0]["url"] == "https://alpha-v1.example/"
+            assert [d["url"] for d in inbox_b2["history_deletes"]] == ["https://deleted-by-alpha.example/"]
+            assert [s["name"] for s in inbox_b2["spaces"]["spaces"]] == ["AlphaSpace"]
+            assert [b["title"] for b in inbox_b2["bookmarks"]["bookmarks"]] == ["AlphaBM"]
+            assert [e["id"] for e in inbox_b2["extensions"]["extensions"]] == ["ext-alpha"]
+
+            # Corrupt one cached peer blob -> fail-open re-downloads ONLY that file and self-heals
+            pc_cache_dir = os.path.join(pdir(dir_pc_b), "peer_cache")
+            pc_index_path = os.path.join(pc_cache_dir, "index.json")
+            assert os.path.isfile(pc_index_path), "peer_cache/index.json must exist after sync"
+            pc_index = json.load(open(pc_index_path))
+            tabs_key = f"v1/devices/{dev_pc_a}/tabs.json"
+            assert tabs_key in pc_index["entries"], f"Missing {tabs_key} in peer_cache index: {pc_index}"
+            corrupt_blob = os.path.join(pc_cache_dir, pc_index["entries"][tabs_key]["blob"])
+            with open(corrupt_blob, "wb") as fh:
+                fh.write(b"{corrupt-json")
+            with state.lock:
+                state.drive_requests.clear()
+            r_pc_heal = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_pc_heal.returncode == 0, r_pc_heal.stderr
+            with state.lock:
+                heal_gets = peer_get_paths(state.drive_requests, peer_a_fids)
+            assert heal_gets == [tabs_key], f"Corrupt blob must fail-open and re-download only {tabs_key}, got {heal_gets}"
+            # Next round after self-heal is 0 GETs again
+            with state.lock:
+                state.drive_requests.clear()
+            r_pc_after_heal = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_pc_after_heal.returncode == 0, r_pc_after_heal.stderr
+            with state.lock:
+                after_heal_gets = peer_get_paths(state.drive_requests, peer_a_fids)
+            assert len(after_heal_gets) == 0, f"Post-heal sync must hit cache (0 GETs), got {after_heal_gets}"
+
+            # Peer modifies tabs.json -> DevB re-downloads ONLY tabs.json and merges latest content
+            outbox_pc_a["tabs"] = {
+                "platform": "macos",
+                "updated_at_ms": 1700003005000,
+                "tabs": [{"url": "https://alpha-v2.example/", "title": "Alpha V2", "pinned": True}],
+            }
+            json.dump(outbox_pc_a, open(os.path.join(pdir(dir_pc_a), "outbox.json"), "w"))
+            r_pc_a2 = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_a, "--keyring-file", kr_pc_a], env=sync_env)
+            assert r_pc_a2.returncode == 0, r_pc_a2.stderr
+            with state.lock:
+                state.drive_requests.clear()
+            r_pc_b3 = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_pc_b3.returncode == 0, r_pc_b3.stderr
+            with state.lock:
+                update_gets = peer_get_paths(state.drive_requests, peer_a_fids)
+            assert update_gets == [tabs_key], f"Peer tabs update must re-download only {tabs_key}, got {update_gets}"
+            inbox_b3 = json.load(open(os.path.join(pdir(dir_pc_b), "inbox.json")))
+            assert inbox_b3["other_devices"][0]["tabs"][0]["url"] == "https://alpha-v2.example/"
+
+            # Vanished peer file -> orphan cache entry and blob pruned on next sync
+            ext_key = f"v1/devices/{dev_pc_a}/extensions.json"
+            ext_blob = os.path.join(pc_cache_dir, json.load(open(pc_index_path))["entries"][ext_key]["blob"])
+            assert os.path.isfile(ext_blob)
+            with state.lock:
+                ext_fids = [fid for fid, rec in state.account_files(pc_email_a).items() if rec["name"] == ext_key]
+                for fid in ext_fids:
+                    del state.account_files(pc_email_a)[fid]
+            r_pc_b4 = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_pc_b4.returncode == 0, r_pc_b4.stderr
+            assert not os.path.exists(ext_blob), "Vanished peer file blob must be pruned from peer_cache"
+            assert ext_key not in json.load(open(pc_index_path))["entries"], "Vanished peer file must be pruned from peer_cache index"
+
+            # Cold cache vs partial hit merge-order equivalence on tied (url, deleted_at_ms) deletes with different extra fields
+            del_tie_1_key = "v1/devices/peer_tie_1/deletes.jsonl"
+            del_tie_2_key = "v1/devices/peer_tie_2/deletes.jsonl"
+            tie_line_1 = (json.dumps({"url": "https://tie-order.example/", "deleted_at_ms": 1700003099000, "extra_from": "tie_1"}) + "\n").encode("utf-8")
+            tie_line_2 = (json.dumps({"url": "https://tie-order.example/", "deleted_at_ms": 1700003099000, "extra_from": "tie_2"}) + "\n").encode("utf-8")
+            state.add_file(del_tie_1_key, tie_line_1, email=pc_email_a)
+            state.add_file(del_tie_2_key, tie_line_2, email=pc_email_a)
+            r_tie_cold = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_tie_cold.returncode == 0, r_tie_cold.stderr
+            cold_deletes = json.load(open(os.path.join(pdir(dir_pc_b), "inbox.json")))["history_deletes"]
+            # Corrupt ONLY peer_tie_1's cached blob so peer_tie_2 hits cache while peer_tie_1 re-downloads
+            tie_idx = json.load(open(pc_index_path))["entries"]
+            with open(os.path.join(pc_cache_dir, tie_idx[del_tie_1_key]["blob"]), "wb") as fh:
+                fh.write(b"corrupt")
+            r_tie_partial = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_tie_partial.returncode == 0, r_tie_partial.stderr
+            partial_deletes = json.load(open(os.path.join(pdir(dir_pc_b), "inbox.json")))["history_deletes"]
+            assert partial_deletes == cold_deletes, f"Partial cache hit changed merge order: cold={cold_deletes} partial={partial_deletes}"
+
+            # Secret-bearing remote peer doc must NOT be written into peer_cache/ (even when inbox rejects it)
+            secret_peer_key = "v1/devices/peer_secret/tabs.json"
+            secret_fid = state.add_file(
+                secret_peer_key,
+                json.dumps({"platform": "macos", "updated_at_ms": 1700003100000, "tabs": [], "access_token": "SECRET_PEER_BLOB_TOKEN"}).encode("utf-8"),
+                email=pc_email_a,
+            )
+            r_sec = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_sec.returncode != 0, "Sync must refuse secret-bearing remote peer doc"
+            for fn in os.listdir(pc_cache_dir):
+                fpath = os.path.join(pc_cache_dir, fn)
+                if os.path.isfile(fpath):
+                    raw_blob = open(fpath, "rb").read()
+                    assert b"SECRET_PEER_BLOB_TOKEN" not in raw_blob, f"Secret leaked into peer_cache file {fn}"
+            with state.lock:
+                del state.account_files(pc_email_a)[secret_fid]
+
+            # Logout wipes peer_cache completely
+            r_pc_out = run_cli(bin_path, ["logout", "--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_pc_out.returncode == 0, r_pc_out.stderr
+            assert not os.path.exists(pc_cache_dir), "logout must wipe peer_cache directory"
+
+            # Re-login A + sync repopulates peer_cache -> switch account A -> B wipes peer_cache completely
+            with state.lock:
+                state.about_email = pc_email_a
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_pc_b, kr_pc_b)
+            assert rc == 0, err
+            r_pc_b5 = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_b, "--keyring-file", kr_pc_b], env=sync_env)
+            assert r_pc_b5.returncode == 0 and os.path.isdir(pc_cache_dir), r_pc_b5.stderr
+            with state.lock:
+                state.about_email = pc_email_b
+            rc_sw_pc, _, _, _, err_sw_pc, _ = do_login(bin_path, base_url, dir_pc_b, kr_pc_b)
+            assert rc_sw_pc == 0, err_sw_pc
+            assert not os.path.exists(pc_cache_dir), "Account switch must wipe previous account peer_cache"
+
+            # Fresh dir synced to A -> delete-remote wipes peer_cache completely
+            dir_pc_del = os.path.join(tmp, "pc_del")
+            kr_pc_del = os.path.join(tmp, "kr_pc_del")
+            with state.lock:
+                state.about_email = pc_email_a
+            rc, _, _, _, err, _ = do_login(bin_path, base_url, dir_pc_del, kr_pc_del)
+            assert rc == 0, err
+            r_pc_d1 = run_cli(bin_path, common_sync + ["--data-dir", dir_pc_del, "--keyring-file", kr_pc_del], env=sync_env)
+            assert r_pc_d1.returncode == 0, r_pc_d1.stderr
+            del_cache_dir = os.path.join(pdir(dir_pc_del), "peer_cache")
+            assert os.path.isdir(del_cache_dir), "peer_cache must exist before delete-remote"
+            r_pc_del = run_cli(bin_path, [
+                "delete-remote", "--confirm", "--data-dir", dir_pc_del, "--keyring-file", kr_pc_del,
+                "--token-url", f"{base_url}/oauth2/token",
+                "--api-base", f"{base_url}/drive/v3",
+                "--upload-base", f"{base_url}/upload/drive/v3",
+            ], env=sync_env)
+            assert r_pc_del.returncode == 0, r_pc_del.stderr
+            assert not os.path.exists(del_cache_dir), "delete-remote must wipe peer_cache directory"
+
+            print("[PASS] 12. Peer file cache (0 GETs unchanged, corrupt fail-open self-heal, partial update, orphan prune, logout/switch/delete-remote wipe)")
 
     finally:
         server.shutdown()

@@ -327,6 +327,13 @@ fn finish_login_exchange_and_commit(
         log_sync_event(w, cfg, "login", "keyring", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
         return Err((500, "Internal Server Error", e))
       }
+      if state_doc.account_email.is_none() {
+        if clear_peer_cache(w, cfg) is Err(pe) {
+          write_error_preserving_status(w, cfg, state_doc, state_doc.account_email, zan_sync_core::status_message_error())
+          log_sync_event(w, cfg, "login", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=state_doc.consecutive_failures)
+          return Err((500, "Internal Server Error", "failed to clean peer cache: " + pe))
+        }
+      }
       let bound = match state_doc.account_email { Some(e) => Some(e), None => tokens.account_email }
       let next_state = zan_sync_core::SyncStateDoc::{ ..state_doc, account_email: bound, consecutive_failures: 0 }
       if save_state_file(w, cfg, next_state) is Err(e) {
@@ -362,6 +369,10 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       Ok(_) => None
       Err(e) => Some(e)
     }
+    let peer_cache_err = match clear_peer_cache(w, cfg) {
+      Ok(_) => None
+      Err(e) => Some(e)
+    }
     let state_res = load_or_init_state(w, cfg, false)
     let mut state_save_err : Option[String] = None
     let st_doc = match state_res {
@@ -383,6 +394,10 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     if avatar_err is Some(ae) {
       log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
       return Err("signed out, but failed to clean avatar cache: " + ae)
+    }
+    if peer_cache_err is Some(pce) {
+      log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
+      return Err("signed out, but failed to clean peer cache: " + pce)
     }
     if state_res is Err(se) {
       log_sync_event(w, cfg, "logout", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)

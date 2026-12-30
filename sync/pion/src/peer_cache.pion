@@ -1,0 +1,567 @@
+///| Fail-open per-profile local cache for unchanged peer device Drive documents.
+///| Pinned via `fs::open_dir`/`dir_*` (refuses symlinks & non-regular files),
+///| bound to `account_email`, secret-gated before disk write, and wiped on
+///| logout, account switch, fresh bind, or delete-remote.
+
+import "crypto"
+import "dal"
+import "fs"
+import "ioerr"
+import "json"
+import "os"
+import "rand"
+import "zan_sync_core"
+
+let PEER_CACHE_DIR_NAME : String = "peer_cache"
+let PEER_CACHE_INDEX_NAME : String = "index.json"
+let PEER_CACHE_SCHEMA_VERSION : Int64 = 1L
+let PEER_CACHE_MAX_INDEX_BYTES : Int = 4194304
+
+pub struct PeerCacheEntry {
+  pub file_id : String
+  pub version : Option[String]
+  pub size : Int64
+  pub modified_time : Option[String]
+  pub sha256 : String
+  pub blob : String
+}
+
+pub struct PeerCache {
+  pub account_email : String
+  pub entries : Map[String, PeerCacheEntry]
+  pub mut dirty : Bool
+}
+
+pub fn peer_cache_dir(cfg : SyncCliConfig) -> String {
+  sync_path(cfg, PEER_CACHE_DIR_NAME)
+}
+
+pub fn peer_cache_index_path(cfg : SyncCliConfig) -> String {
+  path_join(peer_cache_dir(cfg), PEER_CACHE_INDEX_NAME)
+}
+
+pub fn peer_blob_name(drive_path : String) -> String {
+  crypto::sha256_hex(drive_path.to_bytes()).slice(0, 32) + ".dat"
+}
+
+fn is_lower_hex_n(s : String, n : Int) -> Bool {
+  if s.length() != n {
+    return false
+  }
+  for i = 0; i < n; i = i + 1 {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn is_ascii_digits(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  for i = 0; i < s.length(); i = i + 1 {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+fn is_valid_tmp_suffix(s : String) -> Bool {
+  is_lower_hex_n(s, 12) || is_ascii_digits(s)
+}
+
+///| Only files matching this module's naming patterns are eligible for orphan sweep/cleanup.
+pub fn is_managed_peer_cache_name(name : String) -> Bool {
+  if name.length() == 36 && name.ends_with(".dat") && is_lower_hex_n(name.slice(0, 32), 32) {
+    return true
+  }
+  if name.length() > 41 && name.slice(32, 41) == ".dat.tmp." && is_lower_hex_n(name.slice(0, 32), 32) {
+    return is_valid_tmp_suffix(name.slice(41, name.length()))
+  }
+  if name.length() > 15 && name.starts_with("index.json.tmp.") {
+    return is_valid_tmp_suffix(name.slice(15, name.length()))
+  }
+  false
+}
+
+///| Open the peer_cache directory pinned by handle (never follows a symlink at `peer_cache`).
+fn open_peer_cache_dir(w : World, cfg : SyncCliConfig, create : Bool) -> Option[fs::Dir] {
+  if cfg.data_dir.length() == 0 {
+    return None
+  }
+  let dir = peer_cache_dir(cfg)
+  if create {
+    let parent = path_parent(dir)
+    if parent.length() > 0 {
+      if ensure_dir_all(w, parent) is Err(_) {
+        return None
+      }
+    }
+    match fs::open_dir(w, dir) {
+      Ok(d) => return Some(d)
+      Err(e) if ioerr::is_not_found(e) => {
+        match fs::create_dir(w, dir) {
+          Ok(_) => ()
+          Err(ce) if ce.kind is ioerr::ErrorKind::AlreadyExists => ()
+          Err(_) => return None
+        }
+        match fs::open_dir(w, dir) {
+          Ok(d) => {
+            let _ = fs::dir_set_permissions(w, d, 448L)
+            return Some(d)
+          }
+          Err(_) => return None
+        }
+      }
+      Err(_) => return None
+    }
+  }
+  match fs::open_dir(w, dir) {
+    Ok(d) => Some(d)
+    Err(_) => None
+  }
+}
+
+///| Non-blocking, symlink-refusing, O(N) bounded read of a regular file inside a pinned directory handle.
+///| Verifies `FileKind::File` and byte limit on the same open handle, allocates once from metadata size,
+///| loops `fs::read_into` to fill, and probes 1 extra byte to confirm true EOF without growth.
+fn read_dir_regular_bounded(w : World, d : fs::Dir, name : String, max_bytes : Int) -> Option[Bytes] {
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: true, nofollow: true, nonblock: true }
+  let f = match fs::dir_open_file(w, d, name, opts) {
+    Ok(file) => file
+    Err(_) => return None
+  }
+  let expected = match fs::file_metadata(w, f) {
+    Ok(m) if m.kind is fs::FileKind::File && m.size >= 0L && m.size <= max_bytes.to_int64() => m.size.to_int()
+    _ => {
+      let _ = fs::close(w, f)
+      return None
+    }
+  }
+  let buf = Bytes::new(expected)
+  let mut off = 0
+  while off < expected {
+    match fs::read_into(w, f, buf, off, expected - off) {
+      Ok(n) if n > 0 => off = off + n
+      _ => {
+        let _ = fs::close(w, f)
+        return None
+      }
+    }
+  }
+  let probe = Bytes::new(1)
+  let at_eof = match fs::read_into(w, f, probe, 0, 1) {
+    Ok(0) => true
+    _ => false
+  }
+  let _ = fs::close(w, f)
+  if at_eof { Some(buf) } else { None }
+}
+
+///| Atomic write relative to a pinned directory handle (never follows symlinks).
+fn dir_atomic_write_bytes(w : World, d : fs::Dir, name : String, content : Bytes) -> Bool {
+  let suffix = match rand::random_hex(w, 6) {
+    Ok(h) => h
+    Err(_) => os::pid(w).to_string()
+  }
+  let tmp = name + ".tmp." + suffix
+  let opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, create_new: true, nofollow: true, mode: 384 }
+  let f = match fs::dir_open_file(w, d, tmp, opts) {
+    Ok(file) => file
+    Err(_) => return false
+  }
+  let wrote = match fs::write_all(w, f, content) {
+    Ok(_) => fs::sync(w, f)
+    Err(e) => Err(e)
+  }
+  let closed = fs::close(w, f)
+  if wrote is Err(_) || closed is Err(_) {
+    let _ = fs::dir_remove_file(w, d, tmp)
+    return false
+  }
+  match fs::dir_rename(w, d, tmp, d, name) {
+    Ok(_) => true
+    Err(_) => {
+      let _ = fs::dir_remove_file(w, d, tmp)
+      false
+    }
+  }
+}
+
+///| Refuse to cache any JSON document or JSONL stream containing secret keys.
+pub fn raw_contains_secret_keys(raw_text : String, is_jsonl : Bool) -> Bool {
+  if !is_jsonl {
+    return match json::parse(raw_text) {
+      Ok(jv) => zan_sync_core::json_contains_secret_keys(jv)
+      Err(_) => true
+    }
+  }
+  if raw_text.length() == 0 {
+    return false
+  }
+  for ln in raw_text.split("\n") {
+    if ln.length() == 0 { continue }
+    match json::parse(ln) {
+      Ok(jv) => if zan_sync_core::json_contains_secret_keys(jv) { return true }
+      Err(_) => return true
+    }
+  }
+  false
+}
+
+pub fn peer_cache_entry_matches(
+  drive_path : String,
+  entry : dal::GdrivePathEntry,
+  ce : PeerCacheEntry,
+) -> Bool {
+  if ce.size < 0L || ce.size > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
+    return false
+  }
+  if ce.sha256.length() != 64 || ce.blob != peer_blob_name(drive_path) {
+    return false
+  }
+  let cm = CachedMeta::{ file_id: ce.file_id, version: ce.version, size: ce.size }
+  if !matches_cached_entry(entry, cm) {
+    return false
+  }
+  entry.modified_time == ce.modified_time
+}
+
+///| Thoroughly remove managed peer cache files without following symlinks or deleting unknown external files.
+///| Never includes absolute local paths in returned error strings.
+pub fn clear_peer_cache(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  if cfg.data_dir.length() == 0 {
+    return Ok(())
+  }
+  let dir = peer_cache_dir(cfg)
+  match fs::try_lstat(w, dir) {
+    Ok(None) => return Ok(())
+    Ok(Some(m)) if m.kind is fs::FileKind::Symlink => {
+      // Symlink at `peer_cache`: unlink the link itself without following.
+      return match fs::remove_file(w, dir) {
+        Ok(_) => Ok(())
+        Err(e) if ioerr::is_not_found(e) => Ok(())
+        Err(_) => Err("remove peer_cache failed")
+      }
+    }
+    Ok(Some(m)) if !(m.kind is fs::FileKind::Dir) => {
+      // Non-directory, non-symlink entry (e.g. an external regular file named `peer_cache`):
+      // leave it untouched and skip cleanup.
+      return Ok(())
+    }
+    Ok(Some(_)) => ()
+    Err(_) => return Err("remove peer_cache failed")
+  }
+  let d = match fs::open_dir(w, dir) {
+    Ok(h) => h
+    Err(e) if ioerr::is_not_found(e) => return Ok(())
+    Err(_) => return Err("remove peer_cache failed")
+  }
+  let entries = match fs::dir_read_dir(w, d) {
+    Ok(es) => es
+    Err(_) => {
+      let _ = fs::dir_close(w, d)
+      return Err("remove peer_cache failed")
+    }
+  }
+  let mut has_foreign = false
+  let mut rm_failed = false
+  for ent in entries {
+    if ent.name == PEER_CACHE_INDEX_NAME || is_managed_peer_cache_name(ent.name) {
+      match fs::dir_remove_file(w, d, ent.name) {
+        Ok(_) => ()
+        Err(e) if ioerr::is_not_found(e) => ()
+        Err(_) => rm_failed = true
+      }
+    } else {
+      has_foreign = true
+    }
+  }
+  let _ = fs::dir_close(w, d)
+  if rm_failed {
+    return Err("remove peer_cache failed")
+  }
+  if !has_foreign {
+    match fs::remove_dir(w, dir) {
+      Ok(_) => ()
+      Err(e) if ioerr::is_not_found(e) => ()
+      Err(_) => return Err("remove peer_cache failed")
+    }
+  }
+  Ok(())
+}
+
+fn empty_peer_cache(account_email : String) -> PeerCache {
+  PeerCache::{ account_email, entries: Map::new(), dirty: false }
+}
+
+fn parse_peer_cache_entry(drive_path : String, jval : json::JsonValue) -> Option[PeerCacheEntry] {
+  let fields = match jval {
+    json::JsonValue::JObj(f) => f
+    _ => return None
+  }
+  let file_id = match zan_sync_core::j_get_str(fields, "file_id") {
+    Some(s) if s.length() > 0 => s
+    _ => return None
+  }
+  let version = match zan_sync_core::j_get_str(fields, "version") {
+    Some(s) if s.length() > 0 => Some(s)
+    _ => return None
+  }
+  let size = match zan_sync_core::j_get_i64(fields, "size") {
+    Some(sz) if sz >= 0L && sz <= zan_sync_core::MAX_JSONL_BYTES.to_int64() => sz
+    _ => return None
+  }
+  let modified_time = match zan_sync_core::j_get(fields, "modified_time") {
+    Some(json::JsonValue::JStr(s)) => Some(s)
+    Some(json::JsonValue::JNull) => None
+    None => None
+    _ => return None
+  }
+  let sha256 = match zan_sync_core::j_get_str(fields, "sha256") {
+    Some(s) if s.length() == 64 => s
+    _ => return None
+  }
+  let blob = match zan_sync_core::j_get_str(fields, "blob") {
+    Some(s) if s == peer_blob_name(drive_path) => s
+    _ => return None
+  }
+  Some(PeerCacheEntry::{ file_id, version, size, modified_time, sha256, blob })
+}
+
+///| Load peer cache index bound to `account_email` via a pinned directory handle.
+///| Fails open on missing/corrupt/symlink index or account mismatch (wiping managed cache files).
+pub fn load_peer_cache(w : World, cfg : SyncCliConfig, account_email : String) -> PeerCache {
+  if cfg.data_dir.length() == 0 || account_email.length() == 0 {
+    return empty_peer_cache(account_email)
+  }
+  let d = match open_peer_cache_dir(w, cfg, false) {
+    Some(h) => h
+    None => return empty_peer_cache(account_email)
+  }
+  let raw_bytes = read_dir_regular_bounded(w, d, PEER_CACHE_INDEX_NAME, PEER_CACHE_MAX_INDEX_BYTES)
+  let _ = fs::dir_close(w, d)
+  let raw = match raw_bytes {
+    Some(b) => b.to_string()
+    None => return empty_peer_cache(account_email)
+  }
+  let top = match json::parse(raw) {
+    Ok(json::JsonValue::JObj(f)) => f
+    _ => {
+      let _ = clear_peer_cache(w, cfg)
+      return empty_peer_cache(account_email)
+    }
+  }
+  let ver_ok = match zan_sync_core::j_get_i64(top, "schema_version") {
+    Some(v) => v == PEER_CACHE_SCHEMA_VERSION
+    None => false
+  }
+  let acct_ok = match zan_sync_core::j_get_str(top, "account_email") {
+    Some(em) if em.length() > 0 => emails_equal_ci(em, account_email)
+    _ => false
+  }
+  if !ver_ok || !acct_ok {
+    let _ = clear_peer_cache(w, cfg)
+    return empty_peer_cache(account_email)
+  }
+  let entries_fields = match zan_sync_core::j_get(top, "entries") {
+    Some(json::JsonValue::JObj(ef)) => ef
+    _ => {
+      let _ = clear_peer_cache(w, cfg)
+      return empty_peer_cache(account_email)
+    }
+  }
+  let entries : Map[String, PeerCacheEntry] = Map::new()
+  let mut dirty = false
+  for ef in entries_fields {
+    match parse_peer_cache_entry(ef.key, ef.value) {
+      Some(ce) => entries.set(ef.key, ce)
+      None => dirty = true
+    }
+  }
+  PeerCache::{ account_email, entries, dirty }
+}
+
+///| Try reading a verified cached peer document from disk via pinned directory handle.
+///| Returns `None` (fail-open) on any metadata mismatch, symlink/FIFO/stat error, size overflow, or SHA-256 mismatch.
+pub fn read_peer_cache_raw(
+  w : World,
+  cfg : SyncCliConfig,
+  cache : PeerCache,
+  drive_path : String,
+  entry : dal::GdrivePathEntry,
+) -> Option[String] {
+  let ce = match cache.entries.get(drive_path) {
+    Some(v) => v
+    None => return None
+  }
+  if !peer_cache_entry_matches(drive_path, entry, ce) {
+    return None
+  }
+  let d = match open_peer_cache_dir(w, cfg, false) {
+    Some(h) => h
+    None => return None
+  }
+  let raw_opt = read_dir_regular_bounded(w, d, ce.blob, zan_sync_core::MAX_JSONL_BYTES)
+  let _ = fs::dir_close(w, d)
+  let raw = match raw_opt {
+    Some(b) => b
+    None => return None
+  }
+  if crypto::sha256_hex(raw) != ce.sha256 {
+    return None
+  }
+  Some(raw.to_string())
+}
+
+///| Persist a freshly downloaded, validated, secret-free peer document blob and stage its index entry (best-effort fail-open).
+pub fn put_peer_cache_raw(
+  w : World,
+  cfg : SyncCliConfig,
+  cache : PeerCache,
+  drive_path : String,
+  entry : dal::GdrivePathEntry,
+  raw_text : String,
+  is_jsonl : Bool = false,
+) -> Unit {
+  if cfg.data_dir.length() == 0 || cache.account_email.length() == 0 {
+    return
+  }
+  let ver = match entry.version {
+    Some(v) if v.length() > 0 => v
+    _ => return
+  }
+  let raw_bytes = raw_text.to_bytes()
+  if raw_bytes.length() > zan_sync_core::MAX_JSONL_BYTES {
+    return
+  }
+  let remote_size = match entry.size {
+    Some(sz) if sz >= 0L && sz <= zan_sync_core::MAX_JSONL_BYTES.to_int64() => sz
+    Some(_) => return
+    None => raw_bytes.length().to_int64()
+  }
+  if raw_contains_secret_keys(raw_text, is_jsonl) {
+    return
+  }
+  let d = match open_peer_cache_dir(w, cfg, true) {
+    Some(h) => h
+    None => return
+  }
+  let blob = peer_blob_name(drive_path)
+  let wrote = dir_atomic_write_bytes(w, d, blob, raw_bytes)
+  let _ = fs::dir_close(w, d)
+  if !wrote {
+    return
+  }
+  cache.entries.set(
+    drive_path,
+    PeerCacheEntry::{
+      file_id: entry.file_id,
+      version: Some(ver),
+      size: remote_size,
+      modified_time: entry.modified_time,
+      sha256: crypto::sha256_hex(raw_bytes),
+      blob,
+    },
+  )
+  cache.dirty = true
+}
+
+///| Remove cache entries for peer files that disappeared from Drive (or belong to own device).
+pub fn prune_peer_cache(
+  cache : PeerCache,
+  active : Map[String, dal::GdrivePathEntry],
+  own_pfx : String,
+) -> Unit {
+  let to_remove : Array[String] = []
+  for k in cache.entries.keys() {
+    if k.starts_with(own_pfx) || active.get(k).is_none() {
+      to_remove.push(k)
+    }
+  }
+  for k in to_remove {
+    let _ = cache.entries.remove(k)
+    cache.dirty = true
+  }
+}
+
+fn peer_cache_to_json(cache : PeerCache) -> json::JsonValue {
+  let keys : Array[String] = []
+  for k in cache.entries.keys() { keys.push(k) }
+  zan_sync_core::sort_strings(keys)
+  let ef : Array[json::JsonField] = []
+  for k in keys {
+    if cache.entries.get(k) is Some(ce) {
+      let item : Array[json::JsonField] = []
+      item.push(json::JsonField::{ key: "file_id", value: json::JsonValue::JStr(ce.file_id) })
+      if ce.version is Some(v) {
+        item.push(json::JsonField::{ key: "version", value: json::JsonValue::JStr(v) })
+      }
+      item.push(json::JsonField::{ key: "size", value: json::JsonValue::JInt(ce.size) })
+      if ce.modified_time is Some(mt) {
+        item.push(json::JsonField::{ key: "modified_time", value: json::JsonValue::JStr(mt) })
+      }
+      item.push(json::JsonField::{ key: "sha256", value: json::JsonValue::JStr(ce.sha256) })
+      item.push(json::JsonField::{ key: "blob", value: json::JsonValue::JStr(ce.blob) })
+      ef.push(json::JsonField::{ key: k, value: json::JsonValue::JObj(item) })
+    }
+  }
+  json::JsonValue::JObj([
+    json::JsonField::{ key: "schema_version", value: json::JsonValue::JInt(PEER_CACHE_SCHEMA_VERSION) },
+    json::JsonField::{ key: "account_email", value: json::JsonValue::JStr(cache.account_email) },
+    json::JsonField::{ key: "entries", value: json::JsonValue::JObj(ef) },
+  ])
+}
+
+///| Sweep unmanaged-orphan managed files (stale `.dat` / `.tmp.*`) inside a pinned directory handle.
+///| Never deletes `index.json` or unknown external files.
+fn sweep_peer_cache_orphans_in_dir(w : World, d : fs::Dir, keep : Map[String, Bool]) -> Unit {
+  if fs::dir_read_dir(w, d) is Ok(entries) {
+    for ent in entries {
+      if is_managed_peer_cache_name(ent.name) && keep.get(ent.name).is_none() {
+        let _ = fs::dir_remove_file(w, d, ent.name)
+      }
+    }
+  }
+}
+
+///| Persist `index.json` when `cache.dirty` is set, and ALWAYS sweep orphan managed blobs/tmp files
+///| (including full cache-hit rounds where `dirty == false` and empty-index rounds).
+///| Best-effort fail-open: never fails a completed sync on local cache persistence errors.
+pub fn save_peer_cache(w : World, cfg : SyncCliConfig, cache : PeerCache) -> Unit {
+  if cfg.data_dir.length() == 0 {
+    return
+  }
+  if cache.entries.length() == 0 {
+    let _ = clear_peer_cache(w, cfg)
+    cache.dirty = false
+    return
+  }
+  let d = match open_peer_cache_dir(w, cfg, cache.dirty) {
+    Some(h) => h
+    None => return
+  }
+  if cache.dirty {
+    let jval = peer_cache_to_json(cache)
+    if !zan_sync_core::json_contains_secret_keys(jval) {
+      let idx_bytes = (json::stringify(jval) + "\n").to_bytes()
+      if idx_bytes.length() <= PEER_CACHE_MAX_INDEX_BYTES && dir_atomic_write_bytes(w, d, PEER_CACHE_INDEX_NAME, idx_bytes) {
+        cache.dirty = false
+      }
+    }
+  }
+  let keep : Map[String, Bool] = Map::new()
+  keep.set(PEER_CACHE_INDEX_NAME, true)
+  for k in cache.entries.keys() {
+    if cache.entries.get(k) is Some(ce) {
+      keep.set(ce.blob, true)
+    }
+  }
+  sweep_peer_cache_orphans_in_dir(w, d, keep)
+  let _ = fs::dir_close(w, d)
+}
