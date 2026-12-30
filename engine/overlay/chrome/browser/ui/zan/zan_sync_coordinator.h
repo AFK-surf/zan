@@ -149,28 +149,34 @@ class ZanSyncCoordinator
   void RefreshLocalStateAsync();
   void RefreshOAuthConfiguredAsync();
   void OnOAuthConfiguredLoaded(bool configured);
-  void OnLocalStateLoaded(uint64_t seq, SyncRunResult result);
+  void OnLocalStateLoaded(std::shared_ptr<std::atomic<bool>> active_guard,
+                          SyncRunResult result);
   void ArmTimer();
   void OnTimerFired();
   void StartOperation(std::string subcommand,
                       bool confirm,
                       std::string expected_email,
                       RpcCallback callback);
-  void OnHistorySeedReady(uint64_t op_gen,
+  void OnHistorySeedReady(LoginSessionOperation op,
                           uint64_t sync_epoch,
                           uint64_t snap_seq);
-  void ContinueBuildOutbox(uint64_t op_gen,
+  void ContinueBuildOutbox(LoginSessionOperation op,
                            uint64_t sync_epoch,
                            uint64_t snap_seq);
   void PopulateAdapterOutboxInputs(const SyncPrefs& eff,
                                    int64_t now_ms,
                                    SyncStoreSnapshotInput& input);
-  void OnOutboxStoreRead(uint64_t op_gen,
+  void BuildAndLaunchOutbox(LoginSessionOperation op,
+                            uint64_t sync_epoch,
+                            uint64_t snap_seq,
+                            std::vector<SyncOpenTabInput> open_tabs,
+                            const base::DictValue* store_state);
+  void OnOutboxStoreRead(LoginSessionOperation op,
                          uint64_t sync_epoch,
                          uint64_t snap_seq,
                          std::vector<SyncOpenTabInput> open_tabs,
                          base::DictValue state);
-  void LaunchOperationTask(uint64_t op_gen,
+  void LaunchOperationTask(LoginSessionOperation op,
                            uint64_t sync_epoch,
                            std::string subcommand,
                            bool confirm,
@@ -180,11 +186,24 @@ class ZanSyncCoordinator
   void OpenOAuthUrlInProfile(uint64_t op_gen,
                              std::string auth_url,
                              std::shared_ptr<std::atomic<int>> open_state);
-  void OnOperationFinished(uint64_t op_gen,
+  void OnOperationFinished(LoginSessionOperation op,
                            uint64_t sync_epoch,
                            std::string subcommand,
                            SyncRunResult result);
-  void OnInboxMerged(uint64_t op_gen,
+  void CompleteSignOutAndPersist(LoginSessionOperation op,
+                                 SyncStatusInfo status,
+                                 bool wipe_adapter_files,
+                                 bool helper_err);
+  void FailSyncOperation(const LoginSessionOperation& op,
+                         uint64_t sync_epoch,
+                         std::string_view message,
+                         std::string_view error_code,
+                         std::optional<SyncStatusInfo> base_status = std::nullopt);
+  bool CheckInFlightSyncOp(const LoginSessionOperation& op,
+                           uint64_t sync_epoch);
+  void AbortPendingPrefWrites(const char* error);
+  void TeardownObserversAndCallbacks(const char* error);
+  void OnInboxMerged(LoginSessionOperation op,
                      uint64_t sync_epoch,
                      SyncRunResult result,
                      bool ok,
@@ -192,26 +211,32 @@ class ZanSyncCoordinator
                      std::string error,
                      base::DictValue applied_patch,
                      bool resync_needed);
-  void ApplyPostSyncSuccess(uint64_t op_gen,
+  void ApplyPostSyncSuccess(const LoginSessionOperation& op,
                             int64_t now_ms,
                             SyncRunResult& result);
   scoped_refptr<base::SequencedTaskRunner> EnsureAdapterIoRunner();
   bool HasAdapterStateError() const;
-  void VerifyOrCleanAdapterOwnerAsync(std::string account_email,
-                                      base::OnceClosure on_done = {});
-  void OnAdapterOwnerVerified(uint64_t op_gen,
+  void ResetSessionRuntime(bool reset_scheduler = true);
+  void SignOutSession();
+  void BeginOwnerVerification(
+      std::string account_email,
+      std::vector<OtherDeviceInfo> verified_devices = {},
+      base::OnceClosure on_done = {},
+      bool reset_scheduler = true);
+  void OnAdapterOwnerVerified(uint64_t verify_gen,
                               std::string norm_email,
+                              std::vector<OtherDeviceInfo> verified_devices,
                               base::OnceClosure on_done,
                               bool ok);
   void ApplyDesiredScopeAdapters(SyncAdapterDesiredSet desired);
-  void InvalidateAdapterOwner();
   void ReconcileScopeAdapters();
   void ResetScopeAdapters();
   void ScheduleAdapterWarmupCheck();
   void OnAdapterWarmupTimerFired();
   void ResetAdapterWarmupState();
   void OnScopeAdapterChanged(SyncDirtyKind kind, bool SyncPrefs::*scope_flag);
-  void FinishOperation(bool ok,
+  void FinishOperation(const LoginSessionOperation& op,
+                       bool ok,
                        std::optional<base::Value> payload = std::nullopt);
   void OnSharedStoreChanged(uintptr_t origin_id,
                             const base::DictValue& payload);
@@ -234,18 +259,12 @@ class ZanSyncCoordinator
   bool suspended_ = false;
   bool foreground_ = true;
   bool power_observer_registered_ = false;
-  bool in_flight_ = false;
-  bool active_op_is_logout_ = false;
-  bool active_op_is_login_ = false;
-  bool active_op_is_sync_ = false;
   bool oauth_configured_requested_ = false;
   std::optional<bool> oauth_configured_;
   bool pref_write_in_flight_ = false;
   bool runtime_feature_halted_ = false;
   bool runtime_enabled_halted_ = false;
-  uint64_t local_read_seq_ = 0;
   uint64_t feature_intent_seq_ = 0;
-  uint64_t session_gen_ = 0;
   uint64_t dirty_seq_ = 1;
   uint64_t outbox_built_dirty_seq_ = 0;
   uint64_t in_flight_history_seq_ = 0;
@@ -257,18 +276,13 @@ class ZanSyncCoordinator
   uint64_t in_flight_extensions_gen_ = 0;
   SyncScopeMask in_flight_requested_scopes_;
   size_t pending_scope_off_writes_ = 0;
-  bool awaiting_history_seed_ = false;
-  uint64_t awaiting_history_seed_op_gen_ = 0;
+  std::optional<LoginSessionOperation> awaiting_history_seed_op_;
   uint64_t awaiting_history_seed_sync_epoch_ = 0;
   uint64_t awaiting_history_seed_snap_seq_ = 0;
   bool deferred_bookmarks_export_ = false;
   bool deferred_extensions_export_ = false;
   int adapter_warmup_retries_ = 0;
-  bool adapter_owner_verified_ = false;
-  bool adapter_cleanup_in_flight_ = false;
-  bool adapter_cleanup_failed_ = false;
-  std::string verified_adapter_owner_email_;
-  std::string in_flight_account_email_;
+  LoginSession login_session_;
 
   scoped_refptr<base::SequencedTaskRunner> adapter_io_runner_;
   std::unique_ptr<ZanSyncHistoryAdapter> history_adapter_;

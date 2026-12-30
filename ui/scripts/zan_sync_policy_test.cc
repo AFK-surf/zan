@@ -1189,21 +1189,95 @@ void TestScopeAdapterWiringPolicies() {
   Check(!zan::ShouldCleanAdapterStateForOwner(true, true, "Lin@Example.com",
                                               "lin@example.com"),
         "same account re-login preserves offline state files");
-  Check(!zan::CanConstructSyncAdapters(false, false, false, "lin@example.com",
-                                       "lin@example.com"),
-        "unverified owner blocks premature startup adapter construction");
-  Check(!zan::CanConstructSyncAdapters(true, true, false, "lin@example.com",
-                                       "lin@example.com"),
-        "cleanup in flight blocks SetScope/SetEnabled adapter rebuild");
-  Check(!zan::CanConstructSyncAdapters(true, false, true, "lin@example.com",
-                                       "lin@example.com"),
-        "delete failure fails closed and blocks adapter construction");
-  Check(!zan::CanConstructSyncAdapters(true, false, false, "lin@example.com",
-                                       "kai@example.com"),
-        "owner mismatch blocks adapter construction");
-  Check(zan::CanConstructSyncAdapters(true, false, false, "Lin@Example.com",
-                                      "lin@example.com"),
-        "verified matching owner allows adapter construction");
+  // LoginSession state-machine invariants: A -> B -> A stale verify / sync
+  // replies cannot unlock, ACK, or finish newer ops; LoginCommitting is
+  // non-cancellable; kCleanupFailed blocks adapters/export/shutdown-flush until
+  // a retry transitions to kReady.
+  {
+    zan::LoginSession s;
+    Check(!s.can_construct_adapters() && !s.can_show_devices() &&
+              !s.can_export() && !s.can_flush_on_shutdown(),
+          "kSignedOut blocks adapters, devices, export, and shutdown flush");
+    Check(!s.StartOp(zan::LoginSessionOpKind::kSync).has_value(),
+          "kSignedOut cannot start sync op");
+
+    // A -> B -> A verification race: stale A1 and B2 replies cannot unlock A3.
+    const uint64_t g_a1 = s.BeginVerifyOwner("Lin@Example.COM");
+    Check(s.phase == zan::LoginSessionPhase::kVerifyingOwner &&
+              !s.can_construct_adapters() && !s.can_export(),
+          "kVerifyingOwner blocks adapters and export");
+    const uint64_t g_b2 = s.BeginVerifyOwner("kai@example.com");
+    const uint64_t g_a3 = s.BeginVerifyOwner("lin@example.com");
+    Check(!s.CompleteVerifyOwner(g_a1, "lin@example.com", true) &&
+              s.phase == zan::LoginSessionPhase::kVerifyingOwner,
+          "stale A1 verify reply cannot unlock A3");
+    Check(!s.CompleteVerifyOwner(g_b2, "kai@example.com", false) &&
+              s.phase == zan::LoginSessionPhase::kVerifyingOwner,
+          "stale B2 failure cannot poison A3 into kCleanupFailed");
+    Check(!s.CompleteVerifyOwner(g_a3, "kai@example.com", true) &&
+              s.phase == zan::LoginSessionPhase::kVerifyingOwner,
+          "email mismatch on current generation cannot unlock");
+    Check(s.CompleteVerifyOwner(g_a3, "Lin@Example.com", true) && s.is_ready() &&
+              s.can_construct_adapters() && s.can_show_devices() &&
+              s.can_export() && s.can_flush_on_shutdown(),
+          "matching A3 verify reply transitions to kReady");
+
+    // Sync token & A -> B -> A stale sync reply cannot ACK or finish new op.
+    const auto sync_a = s.StartOp(zan::LoginSessionOpKind::kSync);
+    Check(sync_a.has_value() && s.is_busy() && s.is_sync_op() &&
+              !s.can_flush_on_shutdown() &&
+              s.MatchesOpForPostSync(*sync_a, "Lin@Example.com") &&
+              !s.MatchesOpForPostSync(*sync_a, "kai@example.com"),
+          "active sync op matches only its own account and blocks shutdown flush");
+    const uint64_t g_b4 = s.BeginVerifyOwner("kai@example.com");
+    Check(!s.MatchesOpForPostSync(*sync_a, "lin@example.com"),
+          "account switch invalidates in-flight sync post-apply/ACK");
+    Check(s.FinishOp(*sync_a) && !s.is_busy(),
+          "in-flight sync settles its own token cleanly");
+    Check(s.CompleteVerifyOwner(g_b4, "kai@example.com", true),
+          "B4 verify succeeds");
+    const auto sync_b = s.StartOp(zan::LoginSessionOpKind::kSync);
+    Check(sync_b.has_value() && !s.FinishOp(*sync_a) && s.is_busy(),
+          "stale sync_a token cannot finish newer sync_b");
+    Check(s.FinishOp(*sync_b) && !s.is_busy(), "sync_b finishes itself");
+
+    // Same-account consecutive syncs get distinct op_id tokens: old op1 cannot
+    // match or finish newer op2.
+    const auto sync_b2 = s.StartOp(zan::LoginSessionOpKind::kSync);
+    Check(sync_b2.has_value() && *sync_b2 != *sync_b &&
+              !s.MatchesOp(*sync_b) &&
+              !s.MatchesOpForPostSync(*sync_b, "kai@example.com") &&
+              !s.FinishOp(*sync_b) && s.is_busy() && s.FinishOp(*sync_b2),
+          "consecutive same-account sync gets distinct op_id; old op1 cannot match/finish op2");
+
+    // LoginCommitting is busy and non-cancellable; kLogin is cancellable.
+    const auto login_op = s.StartOp(zan::LoginSessionOpKind::kLogin);
+    Check(login_op.has_value() && s.is_login_cancellable(),
+          "kLogin is cancellable before commit");
+    const auto committing = s.CommitLogin(*login_op);
+    Check(committing.has_value() && s.is_busy() && !s.is_login_cancellable() &&
+              !s.CancelLogin(),
+          "kLoginCommitting is busy and cannot be cancelled");
+    Check(!s.FinishOp(*login_op) && s.FinishOp(*committing) && !s.is_busy(),
+          "only committing token finishes committed login");
+    const auto login2 = s.StartOp(zan::LoginSessionOpKind::kLogin);
+    Check(login2.has_value() && s.CancelLogin() &&
+              s.phase == zan::LoginSessionPhase::kSignedOut && s.is_busy() &&
+              s.FinishOp(*login2),
+          "CancelLogin bumps gen and signs out while waiting for helper exit");
+
+    // kCleanupFailed blocks adapters/devices/export/shutdown-flush until retry succeeds.
+    const uint64_t g_fail = s.BeginVerifyOwner("lin@example.com");
+    Check(s.CompleteVerifyOwner(g_fail, "lin@example.com", false) &&
+              s.is_cleanup_failed() && !s.can_construct_adapters() &&
+              !s.can_show_devices() && !s.can_export() &&
+              !s.can_flush_on_shutdown(),
+          "kCleanupFailed blocks adapters, devices, export, and shutdown flush");
+    const uint64_t g_retry = s.BeginVerifyOwner("lin@example.com");
+    Check(s.CompleteVerifyOwner(g_retry, "lin@example.com", true) &&
+              s.can_construct_adapters() && s.can_flush_on_shutdown(),
+          "retry verify success transitions kCleanupFailed -> kReady");
+  }
 
   // P1-4: Strict scope intersection + adapter instance generation gate.
   Check(zan::ShouldApplySyncedScope(true, true, true, false, 2, 2),
@@ -1372,12 +1446,15 @@ void TestScopeAdapterWiringPolicies() {
   Check(!zan::ShouldApplyPostSyncForAccount("lin@example.com",
                                             "kai@example.com"),
         "transient 429 returning B during A sync detects account switch");
-  Check(!zan::CanConstructSyncAdapters(/*owner_verified=*/false, false, false,
-                                       "", "kai@example.com"),
-        "invalidated owner blocks sync until B owner verification completes");
-  Check(zan::CanConstructSyncAdapters(/*owner_verified=*/true, false, false,
-                                      "kai@example.com", "kai@example.com"),
-        "verified B owner unblocks backoff retry after transient 429");
+  {
+    zan::LoginSession s;
+    const uint64_t g_b = s.BeginVerifyOwner("kai@example.com");
+    Check(!s.can_construct_adapters() && !s.can_export(),
+          "re-verifying B blocks sync until owner verification completes");
+    Check(s.CompleteVerifyOwner(g_b, "kai@example.com", true) &&
+              s.can_construct_adapters() && s.can_export(),
+          "verified B owner unblocks backoff retry after transient 429");
+  }
 }
 
 void TestImplicitDefaultSpacePinnedTabCodec() {
