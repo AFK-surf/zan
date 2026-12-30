@@ -438,6 +438,16 @@ if [ "$STEPS" = offline ]; then
   exit 0
 fi
 
+BUILD_ONLY="${ZAN_NATIVE_UI_BUILD_ONLY:-0}"
+if [ "$BUILD_ONLY" != "0" ] && [ "$BUILD_ONLY" != "1" ]; then
+  echo "ERROR: ZAN_NATIVE_UI_BUILD_ONLY=$BUILD_ONLY is not 0 or 1" >&2
+  exit 1
+fi
+if [ "$BUILD_ONLY" = "1" ] && { [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ] || [ "$STEPS" != "macos" ]; }; then
+  echo "ERROR: ZAN_NATIVE_UI_BUILD_ONLY=1 is restricted to workflow_dispatch --macos-only" >&2
+  exit 1
+fi
+
 # Internal state only; never honor an external env var for early zan_shell overlap.
 zan_shell_early_pid=""
 zan_early_nice=0
@@ -544,7 +554,7 @@ else
   # and are drained before the leak measurement.
   ARC_IMPORT_PID=""
   UPDATE_WINDOW_PID=""
-  if [ "$STEPS" = macos ]; then
+  if [ "$STEPS" = macos ] && [ "$BUILD_ONLY" != "1" ]; then
     if [ -n "${ZAN_UPDATE_WINDOW_SMOKE_BIN:-}" ]; then
       bash "$ROOT/installer/ui/tests/update_window_bundle_smoke.sh" "$ZAN_UPDATE_WINDOW_SMOKE_BIN" \
         >"$SELF_DIR/update-window-smoke.out" 2>&1 &
@@ -645,6 +655,36 @@ PY
   )
   echo "[timing] gpu_native_resolve: $(( $(t_ms) - T_GPU_RESOLVE_MS ))ms"
 
+  # sync-five-scopes-mac workflow_dispatch only consumes the staged dylibs (+ trace dylib when ZAN_BUILD_TRACE=1).
+  if [ "$BUILD_ONLY" = "1" ]; then
+    T_BO_MS="$(t_ms)"
+    (
+      set -euo pipefail
+      PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-gpu.sh"
+      exports="$(nm -gjU "$GPU")"
+      [[ "$exports" == $'_zan_gpu_v1\n_zan_gpu_v2' ]] || { echo "Unexpected GPU exports: $exports" >&2; exit 1; }
+    ) >"$SELF_DIR/mac-gpu.out" 2>&1 &
+    GPU_PID=$!
+    T_REMOTE_BUILD_MS="$(t_ms)"
+    REMOTE_RC=0
+    PIONC="$PIONC" bash "$ROOT/ui/scripts/build-mac-remote.sh" || REMOTE_RC=$?
+    echo "[timing] build_mac_remote: $(( $(t_ms) - T_REMOTE_BUILD_MS ))ms (rc=$REMOTE_RC)"
+    GPU_RC=0
+    wait "$GPU_PID" || GPU_RC=$?
+    cat "$SELF_DIR/mac-gpu.out" 2>/dev/null || true
+    if [ "$REMOTE_RC" != 0 ] || [ "$GPU_RC" != 0 ]; then
+      echo "ERROR: build-only failed (remote exit $REMOTE_RC, gpu exit $GPU_RC)" >&2
+      exit 1
+    fi
+    if [ "${ZAN_BUILD_TRACE:-0}" = "1" ]; then
+      T_TRACE_MS="$(t_ms)"
+      (cd "$ROOT" && PIONC="$PIONC" python3 -B "$ROOT/ui/scripts/real_browser/build_trace.py")
+      echo "[timing] pion_test_build_trace: $(( $(t_ms) - T_TRACE_MS ))ms (build-only)"
+    fi
+    echo "[timing] native_ui_build_only: $(( $(t_ms) - T_BO_MS ))ms"
+    exit 0
+  fi
+
   # Build and verify libzan_invar_gpu.dylib alongside the independent remote/shell cdylibs and AppKit harnesses.
   (
     set -euo pipefail
@@ -696,7 +736,7 @@ PY
   #    clear of can sink a 400-round one under its limit. Both run in the same process for each surface
   #    (ZAN_LEAK_BOTH=1): the short form first, then the long one on the same warm window. ZAN_LEAK_LONG=1 or 0 says
   #    so outright (CI does, from its changed paths).
-  #    ZAN_LEAK_SELF_CHECK (0 or 1) overrides whether the 14 appkit_leak_gate self-checks run; when unset, they run
+  #    ZAN_LEAK_SELF_CHECK (0 or 1) overrides whether the 16 appkit_leak_gate self-checks run; when unset, they run
   #    on workflow_dispatch (including release.yml dry-runs on main), when origin/main diff hits LEAK_SELF_CHECK_PATHS,
   #    or (without a merge-base) when LEAK_LONG=1.
   #    ZAN_LEAK_GATE (0 or 1) overrides whether phys_footprint measurement runs; when unset, pull_request/merge_group/push
@@ -747,14 +787,14 @@ PY
     fi
   fi
 
-  # Overlap Pion tests and the 14 leak-gate self-checks,
+  # Overlap Pion tests and the 16 leak-gate self-checks,
   # then drain every background job before entering the formal leak measurement below.
   run_pion_tests >"$SELF_DIR/pion-tests.out" 2>&1 &
   PION_TEST_PID=$!
 
   #    First that the gate can fail, in a few rounds each: a setting that is not valid, a memory reading that fails
   #    (named by surface and stretch), and memory kept on one surface, which must fail that surface and no other.
-  #    The 10 instant arg-validation checks run side by side; the 4 dlopen/Cocoa-window checks run in bounded pairs
+  #    The 12 instant arg-validation checks run side by side; the 4 dlopen/Cocoa-window checks run in bounded pairs
   #    (max 2 at a time) inside one background subshell so they overlap with appkit_smoke and remote_test.sh without
   #    blocking remote_test.sh or flooding a 3-core runner with Metal processes. (One at a time they outlast
   #    remote_test.sh and the GPU replay, and the job waits for them.)
@@ -859,6 +899,10 @@ PY
     leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LONG=1
     leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_STRETCH=10
     leak_gate_fails 2 'ZAN_LEAK_BOTH=1 cannot be combined with' ZAN_LEAK_BOTH=1 ZAN_LEAK_LIMIT_KB=5
+    leak_gate_fails 2 'ZAN_LEAK_SELFTEST_SURFACE=sidebar is not measured with ZAN_LEAK_SURFACE=sidebar_rail' \
+      ZAN_LEAK_SURFACE=sidebar_rail ZAN_LEAK_SELFTEST_SURFACE=sidebar ZAN_LEAK_SELFTEST_KB=4096
+    leak_gate_fails 2 'ZAN_LEAK_SELFTEST_KB=4096 is not measured with ZAN_LEAK_SURFACE=sidebar_rail' \
+      ZAN_LEAK_SURFACE=sidebar_rail ZAN_LEAK_SELFTEST_KB=4096
   fi
 
   # remote_test.sh only needs libzan_invar_gpu.dylib for its final replay step; defer that replay until GPU_PID finishes.
@@ -913,11 +957,11 @@ PY
     if [ "$SELF_FAILED" != 0 ]; then
       exit 1
     fi
-    if [ "${#SELF_CHECKS[@]}" != 14 ]; then
-      echo "ERROR: leak gate self-check: ${#SELF_CHECKS[@]} checks ran, want 14" >&2
+    if [ "${#SELF_CHECKS[@]}" != 16 ]; then
+      echo "ERROR: leak gate self-check: ${#SELF_CHECKS[@]} checks ran, want 16" >&2
       exit 1
     fi
-    echo "LEAK_GATE_SELF_CHECK_OK: 14/14 failed as they must"
+    echo "LEAK_GATE_SELF_CHECK_OK: 16/16 failed as they must"
     echo "[timing] leak_self_check_tail: $(( $(t_ms) - T_SC_MS ))ms"
   else
     echo "LEAK_GATE_SELF_CHECK_SKIPPED: $LEAK_SELF_CHECK_REASON"
@@ -987,25 +1031,34 @@ PY
     echo "ERROR: mac GPU probe failed (exit $MAC_GPU_PROBE_RC)" >&2
     exit "$MAC_GPU_PROBE_RC"
   fi
-  #    Then the real measurement, each surface in a process of its own, side by side: phys_footprint is the process's
-  #    own, so one surface's rounds are not in another's readings. Once all three have ended, each one's JSON line
-  #    (and any FAIL line) is printed in turn, and any one that did not exit 0 fails this script with its exit code.
+  #    Then the real measurement, across 3 concurrent slots matching 3-core macos-15 (no wait -n for Bash 3.2):
+  #    phys_footprint is the process's own, so one surface's rounds are not in another's readings.
+  #    Slot 1 runs sidebar_rail (4,440 frames); Slot 2 runs overlay (1,480); Slot 3 runs toast then sidebar (2,960).
+  #    Once all 3 slots have ended, each surface's JSON line (and any FAIL line) is printed in turn, and any one
+  #    that did not exit 0 fails this script with its exit code.
   run_leak_gate_parallel() { # <mode: 0 (the short form) or both (the short form, then the long one)>
     local mode="$1" surface n rc out pids=() measure_rc=0
-    for surface in sidebar overlay toast; do
+    run_leak_one() {
+      local s="$1" one_rc=0
       if [ "$mode" = both ]; then
-        (rc=0; env ZAN_LEAK_LONG= ZAN_LEAK_BOTH=1 ZAN_LEAK_SURFACE="$surface" "$LEAK_BIN" "$DYLIB" \
-          >"$SELF_DIR/measure-$mode-$surface.out" 2>&1 || rc=$?; echo "$rc" >"$SELF_DIR/measure-$mode-$surface.rc") &
+        env ZAN_LEAK_LONG= ZAN_LEAK_BOTH=1 ZAN_LEAK_SURFACE="$s" "$LEAK_BIN" "$DYLIB" \
+          >"$SELF_DIR/measure-$mode-$s.out" 2>&1 || one_rc=$?
       else
-        (rc=0; env ZAN_LEAK_LONG=0 ZAN_LEAK_BOTH= ZAN_LEAK_SURFACE="$surface" "$LEAK_BIN" "$DYLIB" \
-          >"$SELF_DIR/measure-$mode-$surface.out" 2>&1 || rc=$?; echo "$rc" >"$SELF_DIR/measure-$mode-$surface.rc") &
+        env ZAN_LEAK_LONG=0 ZAN_LEAK_BOTH= ZAN_LEAK_SURFACE="$s" "$LEAK_BIN" "$DYLIB" \
+          >"$SELF_DIR/measure-$mode-$s.out" 2>&1 || one_rc=$?
       fi
-      pids+=("$!")
-    done
+      echo "$one_rc" >"$SELF_DIR/measure-$mode-$s.rc"
+    }
+    (run_leak_one sidebar_rail) &
+    pids+=("$!")
+    (run_leak_one overlay) &
+    pids+=("$!")
+    (run_leak_one toast; run_leak_one sidebar) &
+    pids+=("$!")
     for n in "${!pids[@]}"; do
       wait "${pids[$n]}" || true
     done
-    for surface in sidebar overlay toast; do
+    for surface in sidebar overlay toast sidebar_rail; do
       rc="$(cat "$SELF_DIR/measure-$mode-$surface.rc" 2>/dev/null || echo none)"
       out="$(cat "$SELF_DIR/measure-$mode-$surface.out" 2>/dev/null || true)"
       [ -z "$out" ] || printf '%s\n' "$out"

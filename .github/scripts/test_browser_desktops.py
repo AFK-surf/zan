@@ -3,6 +3,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import hashlib
 import io
+import os
 import re
 from pathlib import Path, PureWindowsPath
 import subprocess
@@ -1307,6 +1308,25 @@ class DesktopTest(unittest.TestCase):
                             )
                         ]
                         self.assertEqual(got, want)
+
+    def test_native_ui_build_only_fails_closed_outside_workflow_dispatch(self):
+        if os.name == "nt":
+            return
+        verify_script = Path(__file__).resolve().parents[2] / "ui/scripts/verify-native-ui.sh"
+        for bad_env in (
+            {"ZAN_NATIVE_UI_BUILD_ONLY": "2", "GITHUB_EVENT_NAME": "workflow_dispatch"},
+            {"ZAN_NATIVE_UI_BUILD_ONLY": "1", "GITHUB_EVENT_NAME": "pull_request"},
+            {"ZAN_NATIVE_UI_BUILD_ONLY": "1", "GITHUB_EVENT_NAME": "merge_group"},
+            {"ZAN_NATIVE_UI_BUILD_ONLY": "1", "GITHUB_EVENT_NAME": "push"},
+            {"ZAN_NATIVE_UI_BUILD_ONLY": "1", "GITHUB_EVENT_NAME": "schedule"},
+            {"ZAN_NATIVE_UI_BUILD_ONLY": "1"},
+        ):
+            with self.subTest(env=bad_env):
+                env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_EVENT_NAME", "ZAN_NATIVE_UI_BUILD_ONLY")}
+                env.update(bad_env)
+                res = subprocess.run(["bash", str(verify_script), "--macos-only"], capture_output=True, text=True, env=env)
+                self.assertEqual(res.returncode, 1, (res.stdout, res.stderr))
+                self.assertIn("ERROR: ZAN_NATIVE_UI_BUILD_ONLY=", res.stderr)
 
 
 if __name__ == "__main__":
