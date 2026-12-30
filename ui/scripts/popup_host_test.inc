@@ -15,21 +15,18 @@
 #include "chrome/browser/ui/zan/zan_overlay_floating_policy.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace gfx {
 struct Point {
   int a, b;
-  int x() const { return a; }
-  int y() const { return b; }
+  int x() const { return a; } int y() const { return b; }
 };
 struct Rect {
   int a=0, b=0, width_=0, height_=0;
-  int x() const { return a; }
-  int y() const { return b; }
-  int width() const { return width_; }
-  int height() const { return height_; }
-  Point origin() const { return {a,b}; }
-  bool IsEmpty() const { return width_ <= 0 || height_ <= 0; }
+  int x() const { return a; } int y() const { return b; }
+  int width() const { return width_; } int height() const { return height_; }
+  Point origin() const { return {a,b}; } bool IsEmpty() const { return width_ <= 0 || height_ <= 0; }
   void Offset(int x, int y) { a += x; b += y; }
   void Intersect(const Rect& r) {
     int right = std::min(a+width_,r.a+r.width_);
@@ -116,9 +113,7 @@ struct Widget {
   void RefreshPopupMouseAccess() { refresh(); }
   bool focused=true;
   gfx::Rect client{100,200,1200,800};
-  bool IsVisible() const { return true; }
-  bool IsActive() const { return focused; }
-  bool IsDrawn() const { return true; }
+  bool IsVisible() const { return true; } bool IsActive() const { return focused; } bool IsDrawn() const { return true; }
   std::unique_ptr<int> LockPaintAsActive() { return std::make_unique<int>(1); }
   Widget* GetWidget() { return this; }
   Widget* GetTopLevelWidget() { return this; }
@@ -220,6 +215,7 @@ struct Sidebar {
   bool attached_to_host_view_=true;
   int surface_id_=1;
   zan::SnapshotCounters snapshot_counters_;
+  zan::ZanSnapshotGate snapshot_gate_;
   WeakFactory weak_factory_;
   base::DictValue BuildSnapshot() const { return {}; }
   void* NativePopupOpenerView(bool require_drawn=true) const;
@@ -504,10 +500,13 @@ void Run() {
     assert(w.popup_mouse_access_.empty());
     const auto before=ZanInvarLoader::delivered;
     const auto old_origin=w.sidebar.origin;
+    assert(w.sidebar.snapshot_gate_.ShouldPush("{\"tabs\":2}") && !w.sidebar.snapshot_gate_.ShouldPush("{\"tabs\":2}"));
     w.sidebar.origin.profile="Other";
     w.sidebar.PopupClosed(old_origin,w.root_revision_,{},PopupFocusReturn::kSidebar);
-    assert(ZanInvarLoader::delivered==before);
+    assert(ZanInvarLoader::delivered==before && !w.sidebar.snapshot_gate_.ShouldPush("{\"tabs\":2}"));
     w.sidebar.origin.profile="Profile";
+    w.sidebar.PopupClosed(old_origin,w.root_revision_,{},PopupFocusReturn::kSidebar);
+    assert(ZanInvarLoader::delivered==before+1 && w.sidebar.snapshot_gate_.ShouldPush("{\"tabs\":2}"));
     PopupCaller old_call{other.surface(),false};
     assert(old_call.IsLive(other.sidebar.origin.surface,other.surface()));
     // A reused popup ID at a fresh generation, then a different root with

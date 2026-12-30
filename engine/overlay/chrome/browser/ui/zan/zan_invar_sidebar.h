@@ -39,6 +39,7 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
+#include "chrome/browser/ui/zan/zan_sidebar_snapshot_policy.h"
 #include "chrome/browser/ui/zan/zan_space_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_split_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_tab_undo_policy.h"
@@ -1390,7 +1391,55 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::RepeatingTimer update_status_poll_timer_;
   base::OneShotTimer auto_archive_startup_timer_;
   base::RepeatingTimer auto_archive_sweep_timer_;
+  void ResetSnapshotGate() {
+    snapshot_gate_.Reset();
+    snapshot_coalesce_policy_.Reset();
+  }
+  void SyncSurfaceBridges(bool prefetch_favicons) {
+    SyncAllOpenTabFavicons();
+    if (prefetch_favicons) PrefetchStoredFavicons();
+    SyncExtensionsBridge();
+    SyncDownloadObserver();
+    SyncBoostManager();
+    SyncSyncCoordinatorSubscription();
+  }
+  void DispatchTabStripSnapshot(const TabStripModelChange& change,
+                                const TabStripSelectionChange& selection,
+                                bool closing_all,
+                                int remaining_tab_count) {
+    SidebarTabStripChangeKind kind = SidebarTabStripChangeKind::kSelectionOnly;
+    switch (change.type()) {
+      case TabStripModelChange::kInserted:
+        kind = SidebarTabStripChangeKind::kInserted;
+        break;
+      case TabStripModelChange::kRemoved:
+        kind = SidebarTabStripChangeKind::kRemoved;
+        break;
+      case TabStripModelChange::kMoved:
+        kind = SidebarTabStripChangeKind::kMoved;
+        break;
+      case TabStripModelChange::kReplaced:
+        kind = SidebarTabStripChangeKind::kReplaced;
+        break;
+      default:
+        break;
+    }
+    if (snapshot_coalesce_policy_.DecideTabStripChange({
+            .change_kind = kind,
+            .active_tab_changed = selection.active_tab_changed(),
+            .closing_all = closing_all,
+            .remaining_tab_count = remaining_tab_count,
+            .inside_batch = snapshot_batch_.depth > 0,
+            .now_ms = base::TimeTicks::Now().since_origin().InMilliseconds(),
+        }) == SidebarSnapshotPushAction::kScheduleCoalesced) {
+      ScheduleCoalescedSnapshot();
+    } else {
+      PushSnapshot();
+    }
+  }
+  void SyncTabFavicon(content::WebContents* wc, const std::string& scope);
   ZanSnapshotGate snapshot_gate_;
+  zan::SidebarSnapshotCoalescePolicy snapshot_coalesce_policy_;
   zan::SnapshotBatch snapshot_batch_;
   mutable zan::SnapshotCounters snapshot_counters_;
   base::ScopedObservation<ProfileManager, ProfileManagerObserver>

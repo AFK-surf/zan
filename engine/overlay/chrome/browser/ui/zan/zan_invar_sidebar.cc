@@ -3218,11 +3218,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
     ReconcileActiveSpaceId();
   }
   RefreshSharedStoreState();
-  SyncAllOpenTabFavicons();
-  SyncExtensionsBridge();
-  SyncDownloadObserver();
-  SyncBoostManager();
-  SyncSyncCoordinatorSubscription();
+  SyncSurfaceBridges(/*prefetch_favicons=*/false);
   BindTopToolbarPreference(active_profile);
   StartAutoArchiveTimers();
   PushSnapshot();
@@ -3442,14 +3438,9 @@ bool ZanInvarSidebar::Init() {
     loader->set_sidebar_corners()(surface_id_, flyout_top_corner_radius_dip_,
                                   flyout_bottom_corner_radius_dip_);
   }
-  snapshot_gate_.Reset();
+  ResetSnapshotGate();
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
-  SyncAllOpenTabFavicons();
-  PrefetchStoredFavicons();
-  SyncExtensionsBridge();
-  SyncDownloadObserver();
-  SyncBoostManager();
-  SyncSyncCoordinatorSubscription();
+  SyncSurfaceBridges(/*prefetch_favicons=*/true);
   RefreshUpdateStatusAsync();
   RefreshDefaultBrowserStatusAsync();
   startup_update_refresh_timer_.Start(
@@ -3522,14 +3513,9 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   }
 #endif
   OnHostBoundsChanged();
-  snapshot_gate_.Reset();
+  ResetSnapshotGate();
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
-  SyncAllOpenTabFavicons();
-  PrefetchStoredFavicons();
-  SyncExtensionsBridge();
-  SyncDownloadObserver();
-  SyncBoostManager();
-  SyncSyncCoordinatorSubscription();
+  SyncSurfaceBridges(/*prefetch_favicons=*/true);
   PushSnapshot();
   return true;
 }
@@ -3927,6 +3913,7 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
     ++snapshot_counters_.encodes;
   }
   if (json && surface_id_ > 0 && loader->is_loaded()) {
+    snapshot_gate_.InvalidateLastPushed();
     ++snapshot_counters_.direct_pushes;
     loader->push_snapshot()(surface_id_, json->data(),
                             static_cast<uint32_t>(json->size()));
@@ -3960,6 +3947,8 @@ base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
       ++snapshot_counters_.encodes;
     }
     if (encoded && snapshot_gate_.ShouldPush(*encoded)) {
+      snapshot_coalesce_policy_.RecordPush(
+          base::TimeTicks::Now().since_origin().InMilliseconds());
       ++snapshot_counters_.direct_pushes;
       SurfaceLoader()->push_snapshot()(
           surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
@@ -4195,6 +4184,8 @@ void ZanInvarSidebar::PushSnapshot() {
   if (!snapshot_gate_.ShouldPush(*encoded)) {
     return;
   }
+  snapshot_coalesce_policy_.RecordPush(
+      base::TimeTicks::Now().since_origin().InMilliseconds());
   ++snapshot_counters_.pushes;
   // The library takes the snapshot across the ABI and the shell and overlay
   // are told of it: any of them can close the window and this sidebar with it
@@ -4240,6 +4231,15 @@ void ZanInvarSidebar::EnsureFaviconFetcher() {
 }
 
 void ZanInvarSidebar::OnAsyncFaviconPushed() {}
+
+void ZanInvarSidebar::SyncTabFavicon(content::WebContents* wc,
+                                     const std::string& scope) {
+  if (surface_id_ <= 0 || !wc) return;
+  SyncFaviconForWebContents(
+      wc, scope,
+      base::BindOnce(&ZanInvarSidebar::OnAsyncFaviconPushed,
+                     weak_factory_.GetWeakPtr()));
+}
 
 void ZanInvarSidebar::SyncAllOpenTabFavicons() {
   ZanInvarLoader* loader = SurfaceLoader();
@@ -4565,7 +4565,7 @@ void ZanInvarSidebar::ShowToastIfActive(const std::string& message,
 void ZanInvarSidebar::ScheduleCoalescedSnapshot() {
   if (snapshot_gate_.RequestCoalesced()) {
     snapshot_coalesce_timer_.Start(
-        FROM_HERE, base::Milliseconds(16),
+        FROM_HERE, base::Milliseconds(kSidebarSnapshotCoalesceWindowMs),
         base::BindOnce(&ZanInvarSidebar::PushSnapshot,
                        weak_factory_.GetWeakPtr()));
   }
@@ -4594,7 +4594,6 @@ void ZanInvarSidebar::OnTabStripModelChanged(
   }
   auto weak_self = weak_factory_.GetWeakPtr();
   const std::string favicon_scope = GetFaviconScopeKey();
-  bool favicon_pushed = false;
   bool inserted_real = false;
   if (change.type() == TabStripModelChange::kInserted) {
     if (auto* active = GetActiveBrowser()) {
@@ -4628,13 +4627,7 @@ void ZanInvarSidebar::OnTabStripModelChanged(
         RevivePin(active_pid, placement->pin_id);
       }
       SaveSessionTab(inserted.contents);
-      if (surface_id_ > 0 &&
-          SyncFaviconForWebContents(
-              inserted.contents, favicon_scope,
-              base::BindOnce(&ZanInvarSidebar::OnAsyncFaviconPushed,
-                             weak_factory_.GetWeakPtr()))) {
-        favicon_pushed = true;
-      }
+      if (surface_id_ > 0) SyncTabFavicon(inserted.contents, favicon_scope);
       if (TabPlacement* pl = FindTabPlacement(active_pid, tid);
           pl && !pl->pin_id.empty() && pl->bind_gen == 0) {
         pl->bind_gen = NextPinGen();
@@ -4794,13 +4787,7 @@ void ZanInvarSidebar::OnTabStripModelChanged(
         SaveSessionTab(replace->new_contents);
       }
     }
-    if (surface_id_ > 0 && replace->new_contents &&
-        SyncFaviconForWebContents(
-            replace->new_contents, favicon_scope,
-            base::BindOnce(&ZanInvarSidebar::OnAsyncFaviconPushed,
-                           weak_factory_.GetWeakPtr()))) {
-      favicon_pushed = true;
-    }
+    SyncTabFavicon(replace->new_contents, favicon_scope);
     RebindActiveSecurityObserver();
     RebindActiveContentSettingsObserver();
     RebindActiveZoomObserver();
@@ -4928,15 +4915,8 @@ void ZanInvarSidebar::OnTabStripModelChanged(
         shell_view_->DismissToastIfActionTab(active_tid);
       }
     }
-    if (surface_id_ > 0 &&
-        SyncFaviconForWebContents(
-            selection.new_contents, favicon_scope,
-            base::BindOnce(&ZanInvarSidebar::OnAsyncFaviconPushed,
-                           weak_factory_.GetWeakPtr()))) {
-      favicon_pushed = true;
-    }
+    SyncTabFavicon(selection.new_contents, favicon_scope);
   }
-  (void)favicon_pushed;
   if (change.type() == TabStripModelChange::kRemoved) {
     auto p_it = tab_placements_by_profile_.find(active_pid);
     RecordRemovedTabsForUndo(change.GetRemove()->contents, active_pid,
@@ -4992,19 +4972,21 @@ void ZanInvarSidebar::OnTabStripModelChanged(
                    TabRemovedReason::kInsertedIntoOtherTabStrip);
     }
   }
-  PushSnapshot();
+  DispatchTabStripSnapshot(change, selection,
+                           tab_strip_model && tab_strip_model->closing_all(),
+                           tab_strip_model ? tab_strip_model->count() : 0);
 }
 
 void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
-                                     TabChangeType /*change_type*/) {
-  if (surface_id_ > 0 && tab) {
-    SyncFaviconForWebContents(
-        tab->GetContents(), GetFaviconScopeKey(),
-        base::BindOnce(&ZanInvarSidebar::OnAsyncFaviconPushed,
-                       weak_factory_.GetWeakPtr()));
-  }
+                                     TabChangeType change_type) {
   if (tab) {
-    EnsureTabMediaSessionObserved(tab->GetContents());
+    const auto kind = change_type == TabChangeType::kLoadingOnly
+                          ? SidebarTabChangeKind::kLoadingOnly
+                          : SidebarTabChangeKind::kAll;
+    if (ShouldSyncFaviconAndMediaOnTabChange(kind)) {
+      SyncTabFavicon(tab->GetContents(), GetFaviconScopeKey());
+      EnsureTabMediaSessionObserved(tab->GetContents());
+    }
     KeepPinCurrent(tab);
   }
   ScheduleCoalescedSnapshot();
@@ -11340,7 +11322,7 @@ void ZanInvarSidebar::DetachSurface() {
   startup_update_refresh_timer_.Stop();
   update_status_poll_timer_.Stop();
   StopAutoArchiveTimers();
-  snapshot_gate_.Reset();
+  ResetSnapshotGate();
   ZanInvarLoader* loader = SurfaceLoader();
   if (attached_to_host_view_ && host_view_) {
     void* native_view =

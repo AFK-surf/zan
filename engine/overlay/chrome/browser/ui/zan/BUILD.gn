@@ -405,6 +405,7 @@ source_set("zan") {
     "zan_shared_store.h",
     "zan_shell_view.cc",
     "zan_sidebar_dismiss_policy.h",
+    "zan_sidebar_snapshot_policy.h",
     "zan_site_data.cc",
     "zan_media_control_policy.h",
     "zan_tab_meta.cc",

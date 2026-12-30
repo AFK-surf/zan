@@ -795,6 +795,11 @@ struct ZanSnapshotGate {
 
   void ClearPending() { pending_coalesced = false; }
 
+  // Invalidates only the deduplication baseline when a full snapshot is sent
+  // outside ShouldPush() (e.g. PopupClosed), preserving pending_coalesced so
+  // an armed coalesced timer still flushes and is never falsely deduped.
+  void InvalidateLastPushed() { last_pushed_json.clear(); }
+
   // Returns true if `encoded_json` differs from the last pushed payload and
   // should be transmitted to the native surface.
   bool ShouldPush(const std::string& encoded_json) {
