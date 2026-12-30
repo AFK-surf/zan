@@ -459,6 +459,63 @@ test "silent machine Setup preserves grant-sandbox failure stage and exit 15 eve
   let _ = fs::remove_all(w, tmp)
 }
 
+test "silent machine Setup preserves pre-existing updater-status.json on late busy refusal and overwrites stale same-version stage on swap failure" (w : World) {
+  let tmp = mk_tmp(w, "setup-late-busy-status")
+  let root = path_join(tmp, "Zan")
+  let app = path_join(root, MACHINE_APP_DIR_NAME)
+  let app_exe = path_join(app, "chrome.exe")
+  write_fake(w, app_exe, "old-0.5.14")
+  write_fake(w, path_join(app, "zan-version.json"), "{\"version\":\"0.5.14\"}")
+  for name in ["ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"] {
+    write_fake(w, path_join(root, name), "old-" + name)
+  }
+  write_fake(w, path_join(root, ".zan-installed"), "zan=0.5.14\r\nlayout=machine-application-v1\r\n")
+  let status_path = path_join(root, MACHINE_PUBLIC_STATUS_FILE)
+  let prior_status = "{\"stage\":\"grant-sandbox\",\"code\":15,\"version\":\"0.5.15\"}\n"
+  write_fake(w, status_path, prior_status)
+
+  let src = path_join(tmp, "payload")
+  let stub = path_join(tmp, "stub")
+  let exe = path_join(tmp, "Setup-0.5.15.exe")
+  must_ok(io_result(fs::write_file(w, stub, sfx_test_pe(4096))))
+  for name in ["chrome.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico"] {
+    write_fake(w, path_join(src, name), "new-0.5.15-" + name)
+  }
+  write_fake(w, path_join(src, "zan-version.json"), "{\"version\":\"0.5.15\"}")
+  let _ = must_ok(pack_sfx(w, stub, "", "", src, "0.5.15", exe))
+
+  if os::is_windows() {
+    let helper = build_win_lock_holder(w, tmp)
+    let mut holder : Option[proc::Child] = None
+    let log : Array[String] = []
+    let base = setup_fixture(w, root, true, "", log)
+    let busy_engine = SetupEngine::{
+      ..base,
+      silent: true,
+      idle_wait_ms: 450,
+      grant: fn(_stage : String) -> Result[Unit, String] {
+        holder = Some(start_win_lock_holder(w, helper, "file", app_exe, path_join(tmp, "busy.ready")))
+        Ok(())
+      },
+    }
+    let busy_res = setup_fixture_run(w, busy_engine, exe, false)
+    if holder is Some(child) { release_win_lock_holder(w, child) }
+    debug_assert(busy_res.is_err(), "late busy refusal fails Setup")
+    debug_assert(busy_engine.code == 3, "late busy refusal returns exit 3")
+    debug_assert(must_ok(read_text(w, status_path)) == prior_status, "late busy refusal preserves pre-existing updater-status.json")
+  }
+
+  let fail_log : Array[String] = []
+  let fail_engine = SetupEngine::{ ..setup_fixture(w, root, true, "fail", fail_log), silent: true, idle_wait_ms: 450 }
+  let fail_res = setup_fixture_run(w, fail_engine, exe, false)
+  debug_assert(fail_res.is_err() && fail_engine.code == 15, "swap failure fails with exit 15")
+  debug_assert(
+    machine_read_failure_stage(w, root, expected_code=15, expected_version="0.5.15") == "swap",
+    "swap failure overwrites stale same-version grant-sandbox stage",
+  )
+  let _ = fs::remove_all(w, tmp)
+}
+
 test "setup_remove retries transient locks, accepts mid-retry disappearance, fails fast on unsafe files, and preserves rc=15" (w : World) {
   let tmp = mk_tmp(w, "remove-retry")
   let target = path_join(tmp, "ZanLauncher.exe")
