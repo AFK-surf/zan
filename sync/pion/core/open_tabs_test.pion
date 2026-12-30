@@ -1,0 +1,606 @@
+///| Unit tests for PDR-015 Stage 1 (`sync/pion/core/src/open_tabs.pion`).
+///| Covers strict schema v1 codec, zero-PII tombstone encoding, unified outbound prep,
+///| shared cross-platform helpers, sentinel-escaped Space ID comparisons, LWW merge
+///| tie-breaking, clock stamping & overflow guard, deterministic initial IDs,
+///| bounds/compaction, 21-day stale-device exclusion & return, scale payload budget,
+///| and v0.6.9 zero-breakage golden samples.
+
+import "json"
+
+fn ot_ok[T](res : Result[T, String], label : String) -> T {
+  match res {
+    Ok(v) => v
+    Err(e) => {
+      assert(false, label + ": " + e)
+      panic(label + ": " + e)
+    }
+  }
+}
+
+fn find_entry(entries : Array[LwwEntry], id : String) -> Option[LwwEntry] {
+  for e in entries {
+    if e.id == id { return Some(e) }
+  }
+  None
+}
+
+fn assert_tombstone_zero_pii(e : LwwEntry, label : String) -> Unit {
+  assert(e.deleted_at_ms.is_some(), label + ": must be tombstone")
+  assert(e.raw_fields.length() == 3, label + ": tombstone must have exactly 3 fields (id, updated_at_ms, deleted_at_ms)")
+  assert(j_get_str(e.raw_fields, "id") == Some(e.id), label + ": id matches")
+  assert(j_get_i64(e.raw_fields, "updated_at_ms") == Some(e.updated_at_ms), label + ": updated_at_ms matches")
+  assert(j_get_i64(e.raw_fields, "deleted_at_ms") == e.deleted_at_ms, label + ": deleted_at_ms matches")
+  assert(j_get(e.raw_fields, "url").is_none(), label + ": tombstone must not contain url")
+  assert(j_get(e.raw_fields, "title").is_none(), label + ": tombstone must not contain title")
+  assert(j_get(e.raw_fields, "space_id").is_none(), label + ": tombstone must not contain space_id")
+  assert(j_get(e.raw_fields, "favicon_url").is_none(), label + ": tombstone must not contain favicon_url")
+  assert(!json_contains_secret_keys(json::JsonValue::JObj(e.raw_fields)), label + ": no secret keys")
+}
+
+test "open_tabs_codec_strict_v1_passthrough_and_dirty_tombstone_zero_pii" {
+  // Valid v1 doc: live with order, live without order, live with null order, and dirty tombstone
+  let raw = "{\"schema_version\":1,\"updated_at_ms\":5000,\"future_top\":{\"k\":\"v\"},\"openTabs\":[" +
+  "{\"id\":\"t1\",\"url\":\"https://example.com/a\",\"title\":\"Example A\",\"space_id\":\"space-1\",\"order\":0,\"last_active_ms\":4900,\"favicon_url\":\"https://example.com/fav.ico\",\"updated_at_ms\":5000,\"future_item\":42}," +
+  "{\"id\":\"t-no-order\",\"url\":\"https://example.com/b\",\"title\":\"\",\"space_id\":\"space-1\",\"last_active_ms\":4850,\"updated_at_ms\":4850}," +
+  "{\"id\":\"t-null-order\",\"url\":\"https://example.com/c\",\"title\":\"C\",\"space_id\":\"space-1\",\"order\":null,\"last_active_ms\":4820,\"updated_at_ms\":4820}," +
+  "{\"id\":\"t2\",\"url\":\"https://secret.example.com/private\",\"title\":\"Secret Title\",\"space_id\":\"space-1\",\"favicon_url\":\"https://secret.example.com/f.ico\",\"extra_pii\":\"leak\",\"updated_at_ms\":4800,\"deleted_at_ms\":4800}" +
+  "]}"
+  let doc = ot_ok(parse_open_tabs_doc(raw), "parse valid open_tabs.json")
+  assert(doc.schema_version == 1, "schema_version")
+  assert(doc.updated_at_ms == 5000L, "updated_at_ms")
+  assert(doc.open_tabs.length() == 4, "4 entries")
+  assert(doc.extra.length() == 1 && doc.extra[0].key == "future_top", "top-level unknown preserved")
+
+  // Re-encoding a parsed dirty tombstone MUST strip all PII and unknown fields (only 3 fields remain)
+  let wire = stringify_open_tabs_doc(doc)
+  assert(!wire.contains("secret.example.com"), "dirty tombstone url must never be serialized")
+  assert(!wire.contains("Secret Title"), "dirty tombstone title must never be serialized")
+  assert(!wire.contains("extra_pii"), "dirty tombstone extra must never be serialized")
+
+  let roundtripped = ot_ok(parse_open_tabs_doc(wire), "roundtrip")
+  assert(roundtripped.extra.length() == 1 && roundtripped.extra[0].key == "future_top", "top extra survives roundtrip")
+  let t1 = match find_entry(roundtripped.open_tabs, "t1") { Some(e) => e; None => panic("missing t1") }
+  assert(j_get_i64(t1.raw_fields, "order") == Some(0L), "order is i64 matching pinnedTabs")
+  assert(j_get_i64(t1.raw_fields, "last_active_ms") == Some(4900L), "last_active_ms preserved")
+  assert(j_get_i64(t1.raw_fields, "future_item") == Some(42L), "unknown entry field preserved")
+  let t2 = match find_entry(roundtripped.open_tabs, "t2") { Some(e) => e; None => panic("missing t2") }
+  assert_tombstone_zero_pii(t2, "dirty tombstone after parse->stringify")
+
+  // Strict v1 validation rejects empty object, unsupported/overflowing schema_version,
+  // missing/negative timestamps, missing openTabs, and live entries missing title/last_active_ms.
+  let bad_cases = [
+    "{}",
+    "{\"schema_version\":1,\"updated_at_ms\":0}",
+    "{\"schema_version\":2,\"updated_at_ms\":0,\"openTabs\":[]}",
+    "{\"schema_version\":9999999999999,\"updated_at_ms\":0,\"openTabs\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":-1,\"openTabs\":[]}",
+    "{\"schema_version\":1,\"openTabs\":[]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"openTabs\":[{\"id\":\"t1\",\"title\":\"No URL\",\"space_id\":\"s1\",\"last_active_ms\":1,\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"openTabs\":[{\"id\":\"t1\",\"url\":\"https://example.com\",\"title\":\"T\",\"space_id\":\"   \",\"last_active_ms\":1,\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"openTabs\":[{\"id\":\"t1\",\"url\":\"https://example.com\",\"space_id\":\"s1\",\"last_active_ms\":1,\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"openTabs\":[{\"id\":\"t1\",\"url\":\"https://example.com\",\"title\":\"T\",\"space_id\":\"s1\",\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"openTabs\":[{\"id\":\"t1\",\"url\":\"https://example.com\",\"title\":\"T\",\"space_id\":\"s1\",\"last_active_ms\":-5,\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"openTabs\":[{\"id\":\"t1\",\"url\":\"https://example.com\",\"title\":\"T\",\"space_id\":\"s1\",\"last_active_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"openTabs\":[{\"id\":\"t1\",\"url\":\"https://example.com\",\"title\":\"T\",\"space_id\":\"s1\",\"last_active_ms\":1,\"updated_at_ms\":-1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"openTabs\":[{\"id\":\"t1\",\"url\":\"https://example.com\",\"title\":\"T\",\"space_id\":\"s1\",\"order\":\"bad\",\"last_active_ms\":1,\"updated_at_ms\":1}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"openTabs\":[{\"id\":\"t1\",\"updated_at_ms\":1,\"deleted_at_ms\":0}]}",
+    "{\"schema_version\":1,\"updated_at_ms\":1,\"openTabs\":[{\"id\":\"t1\",\"deleted_at_ms\":1}]}",
+  ]
+  for bad in bad_cases {
+    assert(parse_open_tabs_doc(bad).is_err(), "must reject invalid open_tabs.json: " + bad)
+  }
+}
+
+test "open_tabs_shared_space_id_encoding_matches_desktop_policy" {
+  assert(encode_sync_space_id("") == Some(SYNC_IMPLICIT_DEFAULT_SPACE_ID), "empty -> sentinel")
+  assert(decode_sync_space_id(SYNC_IMPLICIT_DEFAULT_SPACE_ID) == Some(""), "sentinel -> empty")
+  assert(encode_sync_space_id("space-work") == Some("space-work"), "named unchanged")
+  assert(decode_sync_space_id("space-work") == Some("space-work"), "named decoded")
+
+  let tricky = [
+    SYNC_IMPLICIT_DEFAULT_SPACE_ID,
+    SYNC_IMPLICIT_DEFAULT_SPACE_ID + ":nested",
+    SYNC_ESCAPED_SPACE_ID_PREFIX + SYNC_IMPLICIT_DEFAULT_SPACE_ID,
+  ]
+  for raw_id in tricky {
+    let encoded = match encode_sync_space_id(raw_id) {
+      Some(w) => w
+      None => panic("encode tricky failed: " + raw_id)
+    }
+    assert(encoded != SYNC_IMPLICIT_DEFAULT_SPACE_ID, "escaped must not collide with sentinel")
+    assert(decode_sync_space_id(encoded) == Some(raw_id), "roundtrip bijection: " + raw_id)
+  }
+
+  for ws in [" ", "\t", "\n", "\r", " \t\n\r"] {
+    assert(encode_sync_space_id(ws).is_none(), "reject whitespace encode")
+    assert(decode_sync_space_id(ws).is_none(), "reject whitespace decode")
+  }
+  assert(decode_sync_space_id("").is_none(), "empty wire rejected")
+  assert(decode_sync_space_id(SYNC_ESCAPED_SPACE_ID_PREFIX + "not-sentinel").is_none(), "malformed escape rejected")
+}
+
+test "open_tabs_outbound_prep_and_should_sync_url_row19" {
+  for ok_url in [
+    "https://example.com",
+    "http://example.com/path?q=1#frag",
+    "HTTPS://EXAMPLE.COM:8443/a",
+    "http://127.0.0.1:8080/local",
+  ] {
+    assert(should_sync_url(ok_url), "must allow: " + ok_url)
+  }
+  for bad_url in [
+    "",
+    "chrome://settings",
+    "file:///etc/passwd",
+    "about:blank",
+    "javascript:alert(1)",
+    "data:text/html,hi",
+    "zan://newtab",
+    "ftp://example.com/file",
+    "https://user:pass@example.com/secret",
+    "http://token@example.com/",
+    "https://",
+    "https:///path",
+    "https://:443/path",
+    "https://example.com/a b",
+    "https://example.com/a\nb",
+  ] {
+    assert(!should_sync_url(bad_url), "must reject: " + bad_url)
+  }
+
+  let spaces_raw = "{\"updated_at_ms\":100,\"spaces\":[" +
+  "{\"id\":\"space-work\",\"name\":\"Work\",\"updated_at_ms\":100}," +
+  "{\"id\":\"space-secret\",\"name\":\"Private\",\"incognito\":true,\"updated_at_ms\":100}," +
+  "{\"id\":\"space-secret-2\",\"name\":\"Private2\",\"is_incognito\":true,\"updated_at_ms\":100}" +
+  "],\"favorites\":[],\"folders\":[],\"pinnedTabs\":[],\"archivedTabs\":[],\"boosts\":[]}"
+  let spaces_doc = ot_ok(parse_spaces_doc(spaces_raw), "parse spaces")
+  let incog_ids = collect_incognito_space_ids_from_spaces([spaces_doc])
+
+  // Direct outbound preparation (without merge) filters incognito, bad URLs, bad wire space_id,
+  // cleans dirty tombstones, and recomputes updated_at_ms from surviving entries.
+  let dirty_tomb = ot_ok(
+    parse_lww_entry_value(
+      ot_ok(
+        json::parse("{\"id\":\"closed-1\",\"url\":\"https://leak.example.com\",\"title\":\"Leak\",\"updated_at_ms\":900,\"deleted_at_ms\":900}"),
+        "dirty tomb json",
+      ),
+    ),
+    "parse dirty tomb",
+  )
+  let raw_doc = OpenTabsDoc::{
+    schema_version: 1,
+    updated_at_ms: 999999L,
+    open_tabs: [
+      make_open_tab_live_entry("ok-1", "https://example.com", "OK", "space-work", 0L, 1000L, Some("javascript:bad"), 1000L),
+      make_open_tab_live_entry("bad-url", "chrome://settings", "Settings", "space-work", 1L, 5000L, None, 5000L),
+      make_open_tab_live_entry("bad-cred", "https://alice:pw@example.com", "Cred", "space-work", 2L, 5000L, None, 5000L),
+      make_open_tab_live_entry("bad-wire-space", "https://example.com/x", "X", SYNC_ESCAPED_SPACE_ID_PREFIX + "invalid", 3L, 5000L, None, 5000L),
+      make_open_tab_live_entry("inc-1", "https://private.example.com", "P1", "space-secret", 4L, 5000L, None, 5000L),
+      make_open_tab_live_entry("inc-2", "https://private.example.com", "P2", INCOGNITO_SPACE_ID, 5L, 5000L, None, 5000L),
+      dirty_tomb,
+    ],
+    extra: [],
+  }
+  let prepared = prepare_outbound_open_tabs_doc(raw_doc, incog_ids)
+  assert(prepared.open_tabs.length() == 2, "only ok-1 and closed-1 survive direct outbound prep")
+  assert(prepared.updated_at_ms == 1000L, "updated_at_ms recomputed from surviving entries, not stale 999999")
+  let ok1 = match find_entry(prepared.open_tabs, "ok-1") { Some(e) => e; None => panic("missing ok-1") }
+  assert(j_get(ok1.raw_fields, "favicon_url").is_none(), "non-syncable favicon_url stripped")
+  let closed1 = match find_entry(prepared.open_tabs, "closed-1") { Some(e) => e; None => panic("missing closed-1") }
+  assert_tombstone_zero_pii(closed1, "outbound tombstone zero PII")
+
+  // When all entries are filtered out, updated_at_ms recomputes to 0 (both outbound & merge)
+  let all_filtered_doc = OpenTabsDoc::{
+    schema_version: 1,
+    updated_at_ms: 888888L,
+    open_tabs: [
+      make_open_tab_live_entry("inc-only", "https://private.example.com", "P", "space-secret", 0L, 888888L, None, 888888L),
+    ],
+    extra: [],
+  }
+  let prep_empty = prepare_outbound_open_tabs_doc(all_filtered_doc, incog_ids)
+  assert(prep_empty.open_tabs.is_empty() && prep_empty.updated_at_ms == 0L, "outbound empty doc has updated_at_ms == 0")
+  let merged_empty = merge_open_tabs_docs(
+    [DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: 900000L, doc: all_filtered_doc }],
+    900000L,
+    incognito_space_ids=incog_ids,
+  )
+  assert(merged_empty.open_tabs.is_empty() && merged_empty.updated_at_ms == 0L, "merged empty doc has updated_at_ms == 0")
+}
+
+test "open_tabs_sentinel_space_id_coexistence_filtering_deletion_and_partition" {
+  // Coexistence of:
+  //   1. Implicit default Space (local "", wire S)
+  //   2. Real Space whose local ID == S (wire S:S)
+  //   3. Real Space whose local ID == S + ":x" (wire S:S:x)
+  //   4. Malformed wire escape S + ":x" (invalid — fails decode_sync_space_id)
+  let s = SYNC_IMPLICIT_DEFAULT_SPACE_ID
+  let s_x = s + ":x"
+  let wire_default = match encode_sync_space_id("") { Some(w) => w; None => panic("enc default") }
+  let wire_s = match encode_sync_space_id(s) { Some(w) => w; None => panic("enc s") }
+  let wire_sx = match encode_sync_space_id(s_x) { Some(w) => w; None => panic("enc sx") }
+  let wire_bad = s_x
+
+  let t_default = make_open_tab_live_entry("t-def", "https://def.example.com", "Def", wire_default, 0L, 1000L, None, 1000L)
+  let t_s = make_open_tab_live_entry("t-s", "https://s.example.com", "S", wire_s, 1L, 1000L, None, 1000L)
+  let t_sx = make_open_tab_live_entry("t-sx", "https://sx.example.com", "SX", wire_sx, 2L, 1000L, None, 1000L)
+  let t_bad = make_open_tab_live_entry("t-bad", "https://bad.example.com", "Bad", wire_bad, 3L, 1000L, None, 1000L)
+
+  // Case A: Real Space `S` is incognito -> ONLY `t-s` filtered (not implicit default `t-def`, not `t-sx`);
+  // malformed `t-bad` is rejected by prepare_outbound_open_tabs_doc.
+  let incog_s : Map[String, Bool] = Map::new()
+  incog_s.set(s, true)
+  let doc = OpenTabsDoc::{ schema_version: 1, updated_at_ms: 1000L, open_tabs: [t_default, t_s, t_sx, t_bad], extra: [] }
+  let out = prepare_outbound_open_tabs_doc(doc, incog_s)
+  assert(out.open_tabs.length() == 2, "t-def and t-sx survive; t-s incognito + t-bad malformed rejected")
+  assert(find_entry(out.open_tabs, "t-def").is_some(), "implicit default space not falsely filtered")
+  assert(find_entry(out.open_tabs, "t-sx").is_some(), "S:x space not falsely filtered")
+  assert(find_entry(out.open_tabs, "t-s").is_none(), "incognito real space S filtered")
+  assert(find_entry(out.open_tabs, "t-bad").is_none(), "malformed escape rejected")
+
+  // Case B: Deleting real Space `S` closes ONLY `t-s`; deleting implicit default `""` closes ONLY `t-def`.
+  let del_s = ot_ok(close_open_tabs_for_deleted_space([t_default, t_s, t_sx, t_bad], s, 2000L), "delete S")
+  assert(find_entry(del_s, "t-s").unwrap_or(t_default).deleted_at_ms == Some(2000L), "real space S closed")
+  assert(find_entry(del_s, "t-def").unwrap_or(t_s).deleted_at_ms.is_none(), "implicit default untouched when S deleted")
+  assert(find_entry(del_s, "t-sx").unwrap_or(t_s).deleted_at_ms.is_none(), "S:x untouched when S deleted")
+  assert(find_entry(del_s, "t-bad").unwrap_or(t_s).deleted_at_ms.is_none(), "malformed escape untouched")
+
+  let del_def = ot_ok(close_open_tabs_for_deleted_space([t_default, t_s, t_sx], "", 2000L), "delete default")
+  assert(find_entry(del_def, "t-def").unwrap_or(t_s).deleted_at_ms == Some(2000L), "implicit default closed")
+  assert(find_entry(del_def, "t-s").unwrap_or(t_default).deleted_at_ms.is_none(), "real space S untouched when default deleted")
+
+  // Case C: Partition by known local Space IDs isolates unknown spaces & malformed escapes.
+  let known : Map[String, Bool] = Map::new()
+  known.set("", true)
+  let (vis1, held1) = partition_open_tabs_by_known_spaces([t_default, t_s, t_sx, t_bad], known)
+  assert(vis1.length() == 1 && vis1[0].id == "t-def", "only implicit default visible")
+  assert(held1.length() == 3, "S, S:x, and malformed held unseen")
+
+  known.set(s, true)
+  known.set(s_x, true)
+  let (vis2, held2) = partition_open_tabs_by_known_spaces([t_default, t_s, t_sx, t_bad], known)
+  assert(vis2.length() == 3, "default, S, and S:x visible once known")
+  assert(held2.length() == 1 && held2[0].id == "t-bad", "malformed escape remains isolated in held")
+}
+
+test "open_tabs_merge_open_close_revive_and_tiebreak_rows_1_4_6_7_8" {
+  let now = 1000000L
+  // Row 1: Device A opens a tab; Device B has empty doc -> B sees A's tab
+  let tab_a = make_open_tab_live_entry("tab-1", "https://a.example.com", "A", "space-1", 0L, 1000L, None, 1000L)
+  let m1 = merge_open_tabs_docs(
+    [
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 1000L, open_tabs: [tab_a], extra: [] } },
+      DeviceOpenTabsInput::{ device_id: "dev-b", meta_updated_at_ms: now, doc: empty_open_tabs_doc() },
+    ],
+    now,
+  )
+  assert(m1.open_tabs.length() == 1 && m1.open_tabs[0].deleted_at_ms.is_none(), "row 1: tab appears on B")
+
+  // Row 4: Device A closes tab-1 -> B sees zero-PII tombstone
+  let close_a = make_open_tab_tombstone_entry("tab-1", 2000L, 2000L)
+  let m4 = merge_open_tabs_docs(
+    [
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 2000L, open_tabs: [close_a], extra: [] } },
+      DeviceOpenTabsInput::{ device_id: "dev-b", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 1000L, open_tabs: [tab_a], extra: [] } },
+    ],
+    now,
+  )
+  let m4_e = match find_entry(m4.open_tabs, "tab-1") { Some(e) => e; None => panic("missing tab-1") }
+  assert_tombstone_zero_pii(m4_e, "row 4: close propagates")
+
+  // Row 6: Device B navigates tab-1 AFTER A's close -> tab revives and reappears on A
+  let nav_b = make_open_tab_live_entry("tab-1", "https://b.example.com/new", "B New", "space-1", 0L, 3000L, None, 3000L)
+  let m6 = merge_open_tabs_docs(
+    [
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 2000L, open_tabs: [close_a], extra: [] } },
+      DeviceOpenTabsInput::{ device_id: "dev-b", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 3000L, open_tabs: [nav_b], extra: [] } },
+    ],
+    now,
+  )
+  let m6_e = match find_entry(m6.open_tabs, "tab-1") { Some(e) => e; None => panic("missing revived tab-1") }
+  assert(m6_e.deleted_at_ms.is_none() && j_get_str(m6_e.raw_fields, "url") == Some("https://b.example.com/new"), "row 6: later edit revives")
+
+  // Row 7a: Equal timestamp, different device_id -> device_id breaks tie (merge_lww_entries contract):
+  // dev-a tombstone vs dev-z live -> dev-z live wins in both orders
+  let close_low = make_open_tab_tombstone_entry("tab-tie", 5000L, 5000L)
+  let edit_high = make_open_tab_live_entry("tab-tie", "https://high.example.com", "High", "space-1", 0L, 5000L, None, 5000L)
+  let m7_az = merge_open_tabs_docs(
+    [
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [close_low], extra: [] } },
+      DeviceOpenTabsInput::{ device_id: "dev-z", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [edit_high], extra: [] } },
+    ],
+    now,
+  )
+  let m7_za = merge_open_tabs_docs(
+    [
+      DeviceOpenTabsInput::{ device_id: "dev-z", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [edit_high], extra: [] } },
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [close_low], extra: [] } },
+    ],
+    now,
+  )
+  assert(m7_az.open_tabs[0].deleted_at_ms.is_none(), "row 7a: dev-z live beats dev-a tombstone at equal ts (A,Z)")
+  assert(m7_za.open_tabs[0].deleted_at_ms.is_none(), "row 7a: dev-z live beats dev-a tombstone at equal ts (Z,A)")
+
+  // Row 7a (symmetric): dev-z tombstone vs dev-a live -> dev-z tombstone wins in both orders
+  let m7_sym_1 = merge_open_tabs_docs(
+    [
+      DeviceOpenTabsInput::{ device_id: "dev-z", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [close_low], extra: [] } },
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [edit_high], extra: [] } },
+    ],
+    now,
+  )
+  let m7_sym_2 = merge_open_tabs_docs(
+    [
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [edit_high], extra: [] } },
+      DeviceOpenTabsInput::{ device_id: "dev-z", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [close_low], extra: [] } },
+    ],
+    now,
+  )
+  assert(m7_sym_1.open_tabs[0].deleted_at_ms == Some(5000L), "row 7a: dev-z tombstone beats dev-a live at equal ts (Z,A)")
+  assert(m7_sym_2.open_tabs[0].deleted_at_ms == Some(5000L), "row 7a: dev-z tombstone beats dev-a live at equal ts (A,Z)")
+
+  // Row 7b: Equal timestamp AND equal device_id -> tombstone wins over live in both orders
+  let m7_same_1 = merge_open_tabs_docs(
+    [
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [close_low], extra: [] } },
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [edit_high], extra: [] } },
+    ],
+    now,
+  )
+  let m7_same_2 = merge_open_tabs_docs(
+    [
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [edit_high], extra: [] } },
+      DeviceOpenTabsInput::{ device_id: "dev-a", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: 5000L, open_tabs: [close_low], extra: [] } },
+    ],
+    now,
+  )
+  assert(m7_same_1.open_tabs[0].deleted_at_ms == Some(5000L), "row 7b: same device equal ts tombstone wins (close,edit)")
+  assert(m7_same_2.open_tabs[0].deleted_at_ms == Some(5000L), "row 7b: same device equal ts tombstone wins (edit,close)")
+
+  // Row 8: Slow clock (10 minutes behind) wins via stamp_open_tab_edit; MAX_SAFE_INTEGER errors explicitly
+  let prev_ts = 1000000L
+  let slow_clock = prev_ts - 600000L
+  let stamped = ot_ok(stamp_open_tab_edit(slow_clock, prev_ts), "slow clock stamp")
+  assert(stamped == prev_ts + 1L, "row 8: slow clock advances to prev_ts + 1")
+  assert(ot_ok(stamp_open_tab_edit(prev_ts + 5000L, prev_ts), "normal stamp") == prev_ts + 5000L, "normal clock uses now_ms")
+  assert(stamp_open_tab_edit(now, 9007199254740991L).is_err(), "row 8: prev >= MAX_SAFE_INTEGER must error")
+  assert(stamp_open_tab_edit(9007199254740992L, prev_ts).is_err(), "row 8: now > MAX_SAFE_INTEGER must error")
+  assert(stamp_open_tab_edit(-1L, prev_ts).is_err(), "negative now_ms must error")
+  assert(stamp_open_tab_edit(now, -1L).is_err(), "negative prev_ts_ms must error")
+
+  let slow_close = make_open_tab_tombstone_entry("tab-slow", stamped, stamped)
+  let prev_live = make_open_tab_live_entry("tab-slow", "https://slow.example.com", "Slow", "space-1", 0L, prev_ts, None, prev_ts)
+  let m8 = merge_open_tabs_docs(
+    [
+      DeviceOpenTabsInput::{ device_id: "dev-fast", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: prev_ts, open_tabs: [prev_live], extra: [] } },
+      DeviceOpenTabsInput::{ device_id: "dev-slow", meta_updated_at_ms: now, doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: stamped, open_tabs: [slow_close], extra: [] } },
+    ],
+    now,
+  )
+  assert(m8.open_tabs[0].deleted_at_ms == Some(stamped), "row 8: slow clock close wins")
+}
+
+test "open_tabs_deterministic_initial_ids_row12" {
+  let dev_a = assign_initial_open_tab_ids([
+    ("space-1", "https://example.com/same"),
+    ("space-1", "https://example.com/same"),
+    ("space-2", "https://example.com/same"),
+  ])
+  let dev_b = assign_initial_open_tab_ids([
+    ("space-2", "https://example.com/same"),
+    ("space-1", "https://example.com/same"),
+    ("space-1", "https://example.com/same"),
+  ])
+  assert(dev_a[0] == dev_b[1], "first duplicate in space-1 gets same deterministic ID")
+  assert(dev_a[1] == dev_b[2], "second duplicate in space-1 gets same deterministic ID")
+  assert(dev_a[0] != dev_a[1], "dup_index 0 and 1 produce distinct IDs")
+  assert(dev_a[0] != dev_a[2], "different spaces with same URL produce distinct IDs")
+  assert(dev_a[2] == dev_b[0], "space-2 matches across devices")
+}
+
+test "open_tabs_bounds_and_compaction_row9" {
+  let now = 5000000000L
+  let entries : Array[LwwEntry] = []
+  for i = 0; i < 505; i = i + 1 {
+    let ts = 1000L + i.to_int64()
+    entries.push(make_open_tab_live_entry("live-" + i.to_string(), "https://example.com/" + i.to_string(), "T", "space-1", i.to_int64(), ts, None, ts))
+  }
+  for i = 0; i < 10; i = i + 1 {
+    let old_ts = now - OPEN_TABS_TOMBSTONE_TTL_MS - 1000L - i.to_int64()
+    entries.push(make_open_tab_tombstone_entry("exp-" + i.to_string(), old_ts, old_ts))
+  }
+  for i = 0; i < 2005; i = i + 1 {
+    let t_ts = now - 100000L + i.to_int64()
+    entries.push(make_open_tab_tombstone_entry("tomb-" + i.to_string(), t_ts, t_ts))
+  }
+
+  let res = enforce_open_tabs_bounds(entries, now)
+  assert(res.pruned_tombstone_count == 15, "10 expired + 5 oldest over-cap tombstones pruned")
+  assert(res.to_archive.length() == 5, "5 LRU live entries returned for archiving")
+  assert(res.to_archive[0].id == "live-0" && res.to_archive[4].id == "live-4", "oldest 5 LRU archived first")
+
+  let mut live_count = 0
+  let mut tomb_count = 0
+  for e in res.kept {
+    if e.deleted_at_ms.is_some() {
+      tomb_count = tomb_count + 1
+      assert(!e.id.starts_with("exp-"), "no expired tombstones kept")
+      assert(e.id != "tomb-0" && e.id != "tomb-4", "oldest 5 tombstones dropped")
+    } else {
+      live_count = live_count + 1
+    }
+  }
+  assert(live_count == 500, "exact 500 live kept; zero live lost to tombstone pruning")
+  assert(tomb_count == 2000, "exact 2000 newest tombstones kept")
+}
+
+test "open_tabs_21day_stale_device_exclusion_and_return_rows_10_11" {
+  let now = 5000000000L
+  let stale_meta = now - OPEN_TABS_STALE_DEVICE_MS - 1L
+  let fresh_meta = now - 3600000L
+
+  // Row 10: Stale device (>21d by meta.json) excluded; fresh-meta read-only phone included
+  let stale_tab = make_open_tab_live_entry("stale-only", "https://stale.example.com", "Stale", "space-1", 0L, now, None, now)
+  let phone_tab = make_open_tab_live_entry("phone-old-tab", "https://phone.example.com", "Phone", "space-1", 0L, stale_meta, None, stale_meta)
+  let active_tab = make_open_tab_live_entry("active-1", "https://active.example.com", "Active", "space-1", 0L, fresh_meta, None, fresh_meta)
+  let tie_remote = make_open_tab_live_entry("tie-tab", "https://remote-z.example.com", "RemoteZ", "space-1", 1L, fresh_meta, None, fresh_meta)
+
+  let remote_sources = [
+    DeviceOpenTabsInput::{
+      device_id: "dev-stale",
+      meta_updated_at_ms: stale_meta,
+      doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: now, open_tabs: [stale_tab], extra: [] },
+    },
+    DeviceOpenTabsInput::{
+      device_id: "dev-phone-readonly",
+      meta_updated_at_ms: fresh_meta,
+      doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: stale_meta, open_tabs: [phone_tab], extra: [] },
+    },
+    DeviceOpenTabsInput::{
+      device_id: "dev-z-active",
+      meta_updated_at_ms: fresh_meta,
+      doc: OpenTabsDoc::{ schema_version: 1, updated_at_ms: fresh_meta, open_tabs: [active_tab, tie_remote], extra: [] },
+    },
+  ]
+
+  let merged = merge_open_tabs_docs(remote_sources, now)
+  assert(find_entry(merged.open_tabs, "stale-only").is_none(), "row 10: >21d meta.json device excluded")
+  assert(find_entry(merged.open_tabs, "phone-old-tab").is_some(), "row 10: fresh meta.json device kept despite old open_tabs.json")
+  assert(find_entry(merged.open_tabs, "active-1").is_some(), "row 10: active device tab kept")
+
+  // Row 10 boundary: exact 21d included, 21d + 1ms excluded, negative / min Int64 excluded without overflow
+  let exact_21d = now - OPEN_TABS_STALE_DEVICE_MS
+  assert(!is_device_stale(exact_21d, now), "row 10: exact 21 days is still active")
+  assert(is_device_stale(exact_21d - 1L, now), "row 10: 21 days + 1ms is stale")
+  assert(is_device_stale(-1L, now), "row 10: negative meta_ts is stale")
+  assert(is_device_stale(-9223372036854775807L - 1L, now), "row 10: min Int64 meta_ts is stale without overflow")
+
+  // Row 11: Returning stale device preserves real remote device_id tie-breaking AND distinguishes
+  // Some(full_baseline) (offline-new tabs kept even under clock rollback) from None (wall-clock fallback).
+  let last_sync = stale_meta
+  let clock_ahead_ts = last_sync + 3600000L
+  let local_unchanged = make_open_tab_live_entry("old-local", "https://old-local.example.com", "Old Local", "space-1", 0L, last_sync - 500L, None, last_sync - 500L)
+  let local_clock_ahead_unchanged = make_open_tab_live_entry("ahead-unchanged", "https://ahead.example.com", "Ahead", "space-1", 1L, clock_ahead_ts, None, clock_ahead_ts)
+  let local_clock_ahead_edited = make_open_tab_live_entry("ahead-edited", "https://ahead-edited.example.com", "AheadEdited", "space-1", 2L, clock_ahead_ts + 1L, None, clock_ahead_ts + 1L)
+  let local_rollback_new = make_open_tab_live_entry("new-rollback", "https://rollback.example.com", "RollbackNew", "space-1", 3L, last_sync - 100L, None, last_sync - 100L)
+  let local_same_ms_new = make_open_tab_live_entry("new-same-ms", "https://samems.example.com", "SameMsNew", "space-1", 4L, last_sync, None, last_sync)
+  let local_tie = make_open_tab_live_entry("tie-tab", "https://local-a.example.com", "LocalA", "space-1", 5L, fresh_meta, None, fresh_meta)
+
+  let baseline : Map[String, Int64] = Map::new()
+  baseline.set("old-local", last_sync - 500L)
+  baseline.set("ahead-unchanged", clock_ahead_ts)
+  baseline.set("ahead-edited", clock_ahead_ts)
+
+  let ret = reconcile_returning_stale_device(
+    [local_unchanged, local_clock_ahead_unchanged, local_clock_ahead_edited, local_rollback_new, local_same_ms_new, local_tie],
+    remote_sources,
+    last_sync,
+    "dev-a-returning",
+    now,
+    last_synced_entry_ts=Some(baseline),
+  )
+  assert(ret.archive_locally.length() == 2, "row 11: old-local and clock-ahead unchanged archived locally")
+  assert(find_entry(ret.archive_locally, "old-local").is_some(), "old-local archived")
+  assert(find_entry(ret.archive_locally, "ahead-unchanged").is_some(), "clock-ahead unchanged archived via baseline")
+  assert(find_entry(ret.merged_doc.open_tabs, "old-local").is_none(), "archived tab NOT pushed back")
+  assert(find_entry(ret.merged_doc.open_tabs, "ahead-unchanged").is_none(), "clock-ahead archived tab NOT pushed back")
+  assert(find_entry(ret.merged_doc.open_tabs, "ahead-edited").is_some(), "clock-ahead edited tab kept")
+  assert(find_entry(ret.merged_doc.open_tabs, "new-rollback").is_some(), "row 11: offline-new tab with rolled-back clock kept when absent from full baseline")
+  assert(find_entry(ret.merged_doc.open_tabs, "new-same-ms").is_some(), "row 11: offline-new tab at exact last_sync_ms kept when absent from full baseline")
+  // Real device_id preserved: remote "dev-z-active" beats returning "dev-a-returning" on equal ts!
+  let tie_winner = match find_entry(ret.merged_doc.open_tabs, "tie-tab") { Some(e) => e; None => panic("missing tie-tab") }
+  assert(j_get_str(tie_winner.raw_fields, "url") == Some("https://remote-z.example.com"), "row 11: real remote device_id dev-z-active beats dev-a-returning")
+
+  // Row 11 (None baseline): without full snapshot, falls back to wall-clock `<= last_sync_ms`
+  let ret_none = reconcile_returning_stale_device(
+    [local_unchanged, local_clock_ahead_edited],
+    remote_sources,
+    last_sync,
+    "dev-a-returning",
+    now,
+  )
+  assert(ret_none.archive_locally.length() == 1 && ret_none.archive_locally[0].id == "old-local", "row 11 (None): wall-clock fallback archives old-local")
+  assert(find_entry(ret_none.merged_doc.open_tabs, "ahead-edited").is_some(), "row 11 (None): newer local tab kept")
+}
+
+test "open_tabs_space_deletion_and_unknown_space_holding_row24" {
+  let e1 = make_open_tab_live_entry("t1", "https://a.example.com", "A", "space-del", 0L, 1000L, None, 1000L)
+  let e2 = make_open_tab_live_entry("t2", "https://b.example.com", "B", "space-keep", 0L, 1000L, None, 1000L)
+  let e3 = make_open_tab_live_entry("t3", "https://c.example.com", "C", "space-future", 0L, 1000L, None, 1000L)
+
+  let after_del = ot_ok(close_open_tabs_for_deleted_space([e1, e2, e3], "space-del", 2000L), "delete space")
+  let t1_after = match find_entry(after_del, "t1") { Some(e) => e; None => panic("missing t1") }
+  assert_tombstone_zero_pii(t1_after, "row 24: deleted space tab tombstone")
+  assert(t1_after.deleted_at_ms == Some(2000L), "row 24: tombstone stamped")
+  let t2_after = match find_entry(after_del, "t2") { Some(e) => e; None => panic("missing t2") }
+  assert(t2_after.deleted_at_ms.is_none(), "other space untouched")
+
+  let known : Map[String, Bool] = Map::new()
+  known.set("space-keep", true)
+  let (vis1, held1) = partition_open_tabs_by_known_spaces(after_del, known)
+  assert(vis1.length() == 1 && vis1[0].id == "t2", "row 24: only known space visible")
+  assert(held1.length() == 1 && held1[0].id == "t3", "row 24: unknown space held unseen")
+
+  known.set("space-future", true)
+  let (vis2, held2) = partition_open_tabs_by_known_spaces(after_del, known)
+  assert(vis2.length() == 2 && held2.length() == 0, "row 24: held tab appears once space arrives")
+}
+
+test "open_tabs_scale_payload_budget_500_live_2000_tombstones_row27" {
+  let entries : Array[LwwEntry] = []
+  let base_ts = 1767085148000L
+  for i = 0; i < OPEN_TABS_MAX_LIVE; i = i + 1 {
+    let url = "https://docs.example.com/workspace/project/items/" + i.to_string()
+    let id = initial_open_tab_id("space-work-01", url, 0)
+    entries.push(
+      make_open_tab_live_entry(
+        id,
+        url,
+        "Document Item #" + i.to_string() + " — Zan Browser",
+        "space-work-01",
+        i.to_int64(),
+        base_ts - i.to_int64() * 1000L,
+        Some("https://docs.example.com/favicon.ico"),
+        base_ts - i.to_int64() * 1000L,
+      ),
+    )
+  }
+  for i = 0; i < OPEN_TABS_MAX_TOMBSTONES; i = i + 1 {
+    let id = initial_open_tab_id("space-work-01", "https://closed.example.com/" + i.to_string(), 0)
+    entries.push(make_open_tab_tombstone_entry(id, base_ts - i.to_int64(), base_ts - i.to_int64()))
+  }
+  let doc = OpenTabsDoc::{
+    schema_version: OPEN_TABS_SCHEMA_VERSION,
+    updated_at_ms: base_ts,
+    open_tabs: entries,
+    extra: [],
+  }
+  let wire = stringify_open_tabs_doc(doc)
+  let byte_len = wire.to_bytes().length()
+  assert(byte_len <= OPEN_TABS_MAX_PAYLOAD_BYTES, "row 27: 500 live + 2000 tombstones must be <= 400 KB, got " + byte_len.to_string())
+  let reparsed = ot_ok(parse_open_tabs_doc(wire), "row 27: reparse full scale doc")
+  assert(reparsed.open_tabs.length() == 2500, "row 27: all 2500 entries roundtrip")
+}
+
+test "v0_6_9_golden_samples_zero_breakage_row13" {
+  let meta_v069 = "{\"schema_version\":1,\"device_id\":\"dev-mac-069\",\"device_name\":\"MacBook Pro\",\"platform\":\"macos\",\"app_version\":\"0.6.9\",\"updated_at_ms\":1767085100000}"
+  let tabs_v069 = "{\"platform\":\"macos\",\"updated_at_ms\":1767085100000,\"tabs\":[{\"title\":\"Zan\",\"url\":\"https://zan.bz\",\"updated_at_ms\":1767085100000,\"space_id\":\"space-1\",\"pinned\":false,\"last_active_ms\":1767085099000}]}"
+  let spaces_v069 = "{\"updated_at_ms\":1767085100000,\"spaces\":[{\"id\":\"space-1\",\"name\":\"Personal\",\"order\":0,\"updated_at_ms\":1767085000000}],\"favorites\":[],\"folders\":[],\"pinnedTabs\":[{\"id\":\"pin-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"space_id\":\"__zan_implicit_default_space__\",\"order\":0,\"updated_at_ms\":1767085050000}],\"archivedTabs\":[],\"boosts\":[]}"
+
+  let meta = ot_ok(parse_device_meta(meta_v069), "v0.6.9 meta.json")
+  assert(meta.app_version == "0.6.9" && meta.device_id == "dev-mac-069", "meta fields intact")
+  let meta_rt = ot_ok(parse_device_meta(stringify_device_meta(meta)), "v0.6.9 meta roundtrip")
+  assert(meta_rt.updated_at_ms == 1767085100000L && meta_rt.extra.is_empty(), "meta key set unchanged")
+
+  let tabs = ot_ok(parse_tabs_doc(tabs_v069), "v0.6.9 tabs.json")
+  assert(tabs.tabs.length() == 1 && tabs.tabs[0].url == "https://zan.bz", "tabs fields intact")
+  let tabs_rt = ot_ok(parse_tabs_doc(stringify_tabs_doc(tabs)), "v0.6.9 tabs roundtrip")
+  assert(tabs_rt.tabs.length() == 1 && tabs_rt.extra.is_empty(), "tabs key set unchanged")
+
+  let spaces = ot_ok(parse_spaces_doc(spaces_v069), "v0.6.9 spaces.json")
+  assert(spaces.pinned_tabs.length() == 1, "pinnedTabs intact")
+  let pin_space = j_get_str(spaces.pinned_tabs[0].raw_fields, "space_id").unwrap_or("")
+  assert(decode_sync_space_id(pin_space) == Some(""), "v0.6.9 default space sentinel decodes to empty")
+  let spaces_rt = ot_ok(parse_spaces_doc(stringify_spaces_doc(spaces)), "v0.6.9 spaces roundtrip")
+  assert(spaces_rt.extra.is_empty() && spaces_rt.pinned_tabs.length() == 1, "spaces key set unchanged")
+}
