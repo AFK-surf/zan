@@ -162,7 +162,7 @@ cleanup() {
   if [ "$rc" -ne 0 ] && [ "$can_touch_android" -eq 1 ] && [ -n "$OUT_DIR" ] && [ -d "$OUT_DIR" ]; then
     echo "[cleanup] rc=$rc: capturing Android failure diagnostics into $OUT_DIR..." >&2
     if [ ! -f "$OUT_DIR/android-failure-logcat.log" ]; then
-      run_with_timeout 15 adb -s "$ANDROID_ACTIVE_SERIAL" logcat -d > "$OUT_DIR/android-failure-logcat.log" 2>/dev/null || true
+      capture_android_logcat "$ANDROID_ACTIVE_SERIAL" "$OUT_DIR/android-failure-logcat.log" 20 >/dev/null || true
     fi
     if [ ! -f "$OUT_DIR/android-failure-screen.png" ]; then
       run_with_timeout 15 adb -s "$ANDROID_ACTIVE_SERIAL" exec-out screencap -p > "$OUT_DIR/android-failure-screen.png" 2>/dev/null || true
@@ -5895,6 +5895,49 @@ adb_reverse_list_has_device_port() {
   awk -v target="tcp:${port}" '$2 == target { found = 1 } END { exit(found ? 0 : 1) }'
 }
 
+CAPTURE_LOGCAT_SEQ=0
+capture_android_logcat() {
+  local serial="$1" dest_path="$2" timeout_sec="${3:-25}"
+  if [ -d "$dest_path" ]; then
+    echo "FAIL: Android logcat target is a directory: $dest_path" >&2
+    return 1
+  fi
+  if [ -e "$dest_path" ] || [ -L "$dest_path" ]; then
+    if ! rm -f "$dest_path"; then
+      echo "FAIL: cannot remove existing Android logcat target: $dest_path" >&2
+      return 1
+    fi
+  fi
+  CAPTURE_LOGCAT_SEQ=$(( CAPTURE_LOGCAT_SEQ + 1 ))
+  local guest_tmp="/data/local/tmp/zan-logcat-$$-${CAPTURE_LOGCAT_SEQ}-${RANDOM}.log"
+  local rc=0
+  run_with_timeout "$timeout_sec" adb -s "$serial" shell "logcat -d > '$guest_tmp'" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "FAIL: failed to dump Android logcat to guest temp file ($guest_tmp) on $serial (rc=$rc)" >&2
+  else
+    run_with_timeout "$timeout_sec" adb -s "$serial" pull "$guest_tmp" "$dest_path" >/dev/null || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      echo "FAIL: failed to pull Android logcat ($guest_tmp -> $dest_path) from $serial (rc=$rc)" >&2
+    elif [ ! -f "$dest_path" ] || [ ! -s "$dest_path" ]; then
+      rc=1
+      echo "FAIL: captured Android logcat is missing or empty regular file: $dest_path" >&2
+    fi
+  fi
+  local rm_rc=0
+  run_with_timeout 10 adb -s "$serial" shell "rm -f '$guest_tmp'" >/dev/null 2>&1 || rm_rc=$?
+  if [ "$rm_rc" -ne 0 ]; then
+    rm_rc=0
+    run_with_timeout 10 adb -s "$serial" shell "rm -f '$guest_tmp'" >/dev/null 2>&1 || rm_rc=$?
+    if [ "$rm_rc" -ne 0 ]; then
+      echo "WARNING: failed to remove guest temp logcat $guest_tmp on $serial (rc=$rm_rc)" >&2
+    fi
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$dest_path" >/dev/null 2>&1 || true
+  fi
+  return "$rc"
+}
+
 acquire_free_emu_port() {
   local used port
   used="$(run_with_timeout 15 adb devices 2>/dev/null | awk '/^emulator-[0-9]+/{sub(/^emulator-/,"",$1); print $1}')"
@@ -6224,12 +6267,12 @@ run_android_smoke() {
   spaces_swipe_end_x=$(( screen_w * 15 / 100 ))
   incog_card_x=$(( screen_w * 82 / 100 ))
 
-  # 5. Clean install, clear app data & logcat, launch MainActivity
+  # 5. Clear pre-boot OS logcat spam, clean install, clear app data, launch MainActivity
   assert_owned_emu_alive
+  run_with_timeout 15 adb -s "$serial" logcat -c
   run_with_timeout 60 adb -s "$serial" install -r -g "$APK_PATH" >/dev/null
   assert_owned_emu_alive
   run_with_timeout 20 adb -s "$serial" shell pm clear "$ANDROID_APP_ID" >/dev/null
-  run_with_timeout 15 adb -s "$serial" logcat -c
   run_with_timeout 20 adb -s "$serial" shell am start -W -n "${ANDROID_APP_ID}/dev.invar.MainActivity" >/dev/null
   sleep 3
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-01-launch.png"
@@ -6251,7 +6294,7 @@ run_android_smoke() {
     run_with_timeout 15 adb -s "$serial" shell input tap "$settings_btn_x" "$reading_bar_y"
     sleep 1.2
     run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-01b-settings-sync-off.png"
-    if ! run_with_timeout 25 adb -s "$serial" logcat -d > "$sync_cold_log"; then
+    if ! capture_android_logcat "$serial" "$sync_cold_log" 25; then
       echo "FAIL: failed to collect Android cold-start logcat for Sync=Off check" >&2
       exit 1
     fi
@@ -6441,7 +6484,7 @@ run_android_smoke() {
 
   local state_file="$OUT_DIR/mobile_state.json"
   local log_file="$OUT_DIR/android-logcat.log"
-  run_with_timeout 20 adb -s "$serial" logcat -d > "$log_file"
+  capture_android_logcat "$serial" "$log_file" 25
 
   if ! android_pull_state_json "$serial" "$ANDROID_APP_ID" "$state_file"; then
     echo "FAIL: could not extract mobile_state.json via run-as $ANDROID_APP_ID" >&2
@@ -6474,7 +6517,7 @@ run_android_smoke() {
   local relaunch_state="$OUT_DIR/mobile_state.after-relaunch.json"
   relaunch_pid="$(run_with_timeout 10 adb -s "$serial" shell pidof "$ANDROID_APP_ID" 2>/dev/null | tr -d '\r' || true)"
   if [ -z "$relaunch_pid" ]; then
-    run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log" 2>/dev/null || true
+    capture_android_logcat "$serial" "$relaunch_log" 20 >/dev/null || true
     echo "FAIL: $ANDROID_APP_ID is not running after cold relaunch" >&2
     exit 1
   fi
@@ -6483,7 +6526,7 @@ run_android_smoke() {
     --timeout 15 --poll-ms 250 \
     --pid-check adb -s "$serial" shell pidof "$ANDROID_APP_ID" | tee "$OUT_DIR/relaunch.txt"; then
     run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-06-after-relaunch.png" 2>/dev/null || true
-    run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log" 2>/dev/null || true
+    capture_android_logcat "$serial" "$relaunch_log" 20 >/dev/null || true
     exit 1
   fi
   # Poll up to ~10s after HTTP 200 until WebView paints Page B green content (reject persistent white/blank screen).
@@ -6505,7 +6548,7 @@ run_android_smoke() {
   if [ "$paint_ok" -ne 1 ]; then
     run_py_engine verify-relaunch-paint "$OUT_DIR/android-06-after-relaunch.png"
   fi
-  run_with_timeout 20 adb -s "$serial" logcat -d > "$relaunch_log"
+  capture_android_logcat "$serial" "$relaunch_log" 25
   relaunch_pid="$(run_with_timeout 10 adb -s "$serial" shell pidof "$ANDROID_APP_ID" 2>/dev/null | tr -d '\r' || true)"
   if [ -z "$relaunch_pid" ]; then
     echo "FAIL: $ANDROID_APP_ID is not running after cold relaunch" >&2
@@ -6626,7 +6669,7 @@ run_android_smoke() {
   local dod3_log="$OUT_DIR/android-open-to-spaces-logcat.log"
   local dod3_pid=""
   if ! dod3_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")" || ! [[ "$dod3_pid" =~ ^[1-9][0-9]*$ ]] || [ "$dod3_pid" = "$dod3_old_pid" ]; then
-    run_with_timeout 20 adb -s "$serial" logcat -d > "$dod3_log" 2>/dev/null || true
+    capture_android_logcat "$serial" "$dod3_log" 20 >/dev/null || true
     echo "FAIL: Android Open To = Spaces relaunch did not start a new numeric PID (old_pid=$dod3_old_pid, new_pid='${dod3_pid}')" >&2
     exit 1
   fi
@@ -6651,7 +6694,7 @@ run_android_smoke() {
   done
   run_py_engine sleep-until-elapsed "$dod3_launch_mono" 5.0
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-07-open-to-spaces.png"
-  if ! run_with_timeout 20 adb -s "$serial" logcat -d > "$dod3_log"; then
+  if ! capture_android_logcat "$serial" "$dod3_log" 25; then
     echo "FAIL: failed to collect Android logcat after Open To = Spaces cold relaunch" >&2
     exit 1
   fi
@@ -7482,9 +7525,9 @@ run_android_tactile_smoke() {
   local plus_btn_x=$(( screen_w / 2 ))
   local more_btn_x=$(( screen_w * 775 / 1000 ))
 
+  run_with_timeout 15 adb -s "$serial" logcat -c
   run_with_timeout 30 adb -s "$serial" uninstall "$ANDROID_APP_ID" >/dev/null 2>&1 || true
   run_with_timeout 60 adb -s "$serial" install -r "$APK_PATH" >/dev/null
-  run_with_timeout 15 adb -s "$serial" logcat -c
   run_with_timeout 20 adb -s "$serial" shell am start -W -n "${ANDROID_APP_ID}/dev.invar.MainActivity" >/dev/null
   sleep 3.5
 
@@ -7660,7 +7703,7 @@ run_android_tactile_smoke() {
   end_pid="$(android_query_app_pid "$serial" "$ANDROID_APP_ID")"
   [ "$end_pid" = "$new_pid" ] || { echo "FAIL: app PID not alive at end of Android tactile smoke (expected=$new_pid got=$end_pid)" >&2; exit 1; }
 
-  if ! run_with_timeout 25 adb -s "$serial" logcat -d > "$OUT_DIR/android-logcat.txt"; then
+  if ! capture_android_logcat "$serial" "$OUT_DIR/android-logcat.txt" 25; then
     echo "[tactile-android] FAIL: failed to collect Android logcat from $serial" >&2
     exit 1
   fi
@@ -8116,26 +8159,34 @@ MOCKADB
   ln -s "$(command -v head)" "$diag_bin/head"
   ln -s "$(command -v tr)" "$diag_bin/tr"
   ln -s "$(command -v grep)" "$diag_bin/grep"
+  ln -s "$(command -v rm)" "$diag_bin/rm"
+  ln -s "$(command -v cp)" "$diag_bin/cp"
   printf 'EXISTING_PNG_BYTES' > "$diag_out/android-02-page-a.png"
-  cat > "$diag_bin/adb" <<'MOCKADB_DIAG'
+  cat > "$diag_bin/adb" <<MOCKADB_DIAG
 #!/bin/bash
 set -euo pipefail
-if [ "${1:-}" = "-s" ]; then shift 2; fi
-case "${1:-}" in
-  logcat)
-    printf 'E/ZanMobile: simulated failure logcat\n'
-    ;;
+if [ "\${1:-}" = "-s" ]; then shift 2; fi
+case "\${1:-}" in
   exec-out)
     printf 'FAKE_PNG_FAILURE_FRAME'
     ;;
+  pull)
+    cp "$diag_td/guest_logcat.tmp" "\$3"
+    ;;
   shell)
     shift
-    case "$*" in
+    case "\$*" in
+      *"logcat -d >"*)
+        printf 'E/ZanMobile: simulated failure logcat\\n' > "$diag_td/guest_logcat.tmp"
+        ;;
+      *"rm -f '/data/local/tmp/zan-logcat-"*)
+        rm -f "$diag_td/guest_logcat.tmp"
+        ;;
       *"find . -name mobile_state.json"*)
-        printf './files/mobile_state.json\n'
+        printf './files/mobile_state.json\\n'
         ;;
       *"cat ./files/mobile_state.json"*)
-        printf '{"tabs":[]}\n'
+        printf '{"tabs":[]}\\n'
         ;;
     esac
     ;;
@@ -9119,6 +9170,206 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
 
 print("[self-test] PASS shell (extended-smoke-gates): Sync=Off state/log/OCR (rc=20 vs rc=1), iOS privacy snapshot (ASTC4x4/RGBA/BGRA/multi-snap), bottom-line consecutive-row tap, relaunch Page B paint (RGB+RGBA alpha), Android strict allowlist native-crash scoping, Open To = Spaces cold-start, and unified artifact manifest verified")
 PYEXT
+
+  # 10. Group 10: capture_android_logcat (guest-tmp + adb pull, fail-closed on shell/pull/0-byte, cleans guest temp)
+  local lc_td lc_bin lc_out lc_calls lc_guest
+  lc_td="$(mktemp -d "${TMPDIR:-/tmp}/zan-sim-smoke-logcat-test.XXXXXX")"
+  lc_bin="$lc_td/bin"
+  lc_out="$lc_td/out"
+  lc_calls="$lc_td/calls.log"
+  lc_guest="$lc_td/guest.log"
+  mkdir -p "$lc_bin" "$lc_out"
+  ln -s "$(command -v python3)" "$lc_bin/python3"
+  ln -s "$(command -v rm)" "$lc_bin/rm"
+  ln -s "$(command -v cp)" "$lc_bin/cp"
+  cat > "$lc_bin/adb" <<MOCKADB_LC
+#!/bin/bash
+set -euo pipefail
+printf '%s\\n' "\$*" >> "$lc_calls"
+if [ "\${1:-}" = "-s" ]; then shift 2; fi
+case "\${1:-}" in
+  logcat)
+    echo "ERROR: bare adb logcat -d must not be called" >&2
+    exit 99
+    ;;
+  shell)
+    shift
+    case "\$*" in
+      *"logcat -d >"*)
+        if [ "\${MOCK_LC_MODE:-ok}" = "shell_fail" ]; then
+          exit 255
+        fi
+        if [ "\${MOCK_LC_MODE:-ok}" = "empty" ]; then
+          : > "$lc_guest"
+        else
+          printf 'I/ZanMobile: captured via guest tmp\\n' > "$lc_guest"
+        fi
+        ;;
+      *"rm -f '/data/local/tmp/zan-logcat-"*)
+        if [ "\${MOCK_LC_RM_FAIL:-0}" = "once" ] && [ ! -e "$lc_td/rm_once.flag" ]; then
+          : > "$lc_td/rm_once.flag"
+          exit 1
+        fi
+        if [ "\${MOCK_LC_RM_FAIL:-0}" = "1" ]; then
+          exit 1
+        fi
+        rm -f "$lc_guest"
+        ;;
+    esac
+    ;;
+  pull)
+    if [ "\${MOCK_LC_MODE:-ok}" = "pull_fail" ]; then
+      exit 1
+    fi
+    cp "$lc_guest" "\$3"
+    ;;
+esac
+MOCKADB_LC
+  chmod +x "$lc_bin/adb"
+
+  # 10a. Happy path: writes guest tmp, pulls non-empty file, removes guest tmp, never calls bare adb logcat
+  : > "$lc_calls"
+  (
+    PATH="$lc_bin"
+    export MOCK_LC_MODE="ok"
+    capture_android_logcat "emulator-5596" "$lc_out/ok.log" 10
+  )
+  if [ ! -s "$lc_out/ok.log" ] || [ -e "$lc_guest" ] || \
+     ! grep -q "shell logcat -d > '/data/local/tmp/zan-logcat-" "$lc_calls" || \
+     ! grep -q " pull /data/local/tmp/zan-logcat-" "$lc_calls" || \
+     ! grep -q "shell rm -f '/data/local/tmp/zan-logcat-" "$lc_calls"; then
+    rm -rf "$lc_td"
+    echo "ERROR: Group 10 happy path failed for capture_android_logcat" >&2
+    exit 1
+  fi
+
+  # 10b. shell logcat -d returns 255 -> fail-closed with exact rc=255
+  local lc_rc=0
+  (
+    PATH="$lc_bin"
+    export MOCK_LC_MODE="shell_fail"
+    capture_android_logcat "emulator-5596" "$lc_out/shell_fail.log" 10
+  ) 2>/dev/null || lc_rc=$?
+  if [ "$lc_rc" -ne 255 ] || [ -e "$lc_out/shell_fail.log" ]; then
+    rm -rf "$lc_td"
+    echo "ERROR: Group 10 shell_fail must return 255 and leave no output (rc=$lc_rc)" >&2
+    exit 1
+  fi
+
+  # 10c. adb pull returns non-zero -> fail-closed non-zero & cleans guest tmp
+  lc_rc=0
+  (
+    PATH="$lc_bin"
+    export MOCK_LC_MODE="pull_fail"
+    capture_android_logcat "emulator-5596" "$lc_out/pull_fail.log" 10
+  ) 2>/dev/null || lc_rc=$?
+  if [ "$lc_rc" -eq 0 ] || [ -e "$lc_guest" ] || [ -e "$lc_out/pull_fail.log" ]; then
+    rm -rf "$lc_td"
+    echo "ERROR: Group 10 pull_fail must return non-zero and clean guest tmp (rc=$lc_rc)" >&2
+    exit 1
+  fi
+
+  # 10d. adb pull produces 0-byte file -> fail-closed non-zero & cleans guest tmp
+  lc_rc=0
+  (
+    PATH="$lc_bin"
+    export MOCK_LC_MODE="empty"
+    capture_android_logcat "emulator-5596" "$lc_out/empty.log" 10
+  ) 2>/dev/null || lc_rc=$?
+  if [ "$lc_rc" -eq 0 ] || [ -e "$lc_guest" ] || [ -e "$lc_out/empty.log" ]; then
+    rm -rf "$lc_td"
+    echo "ERROR: Group 10 0-byte logcat must return non-zero and clean guest tmp (rc=$lc_rc)" >&2
+    exit 1
+  fi
+
+  # 10e. Case A: directory target & stale file in read-only parent under conditional `if capture_android_logcat`
+  mkdir -p "$lc_out/dir_target" "$lc_out/ro_dir"
+  printf 'STALE_LOG\n' > "$lc_out/ro_dir/stale.log"
+  chmod 555 "$lc_out/ro_dir"
+  lc_rc=0
+  (
+    PATH="$lc_bin"
+    export MOCK_LC_MODE="ok"
+    if capture_android_logcat "emulator-5596" "$lc_out/dir_target" 10; then
+      exit 0
+    else
+      exit $?
+    fi
+  ) 2>/dev/null || lc_rc=$?
+  if [ "$lc_rc" -ne 1 ]; then
+    chmod 755 "$lc_out/ro_dir"
+    rm -rf "$lc_td"
+    echo "ERROR: Group 10 directory target must fail with rc=1 under conditional call (got rc=$lc_rc)" >&2
+    exit 1
+  fi
+  lc_rc=0
+  (
+    PATH="$lc_bin"
+    export MOCK_LC_MODE="ok"
+    if capture_android_logcat "emulator-5596" "$lc_out/ro_dir/stale.log" 10; then
+      exit 0
+    else
+      exit $?
+    fi
+  ) 2>/dev/null || lc_rc=$?
+  chmod 755 "$lc_out/ro_dir"
+  if [ "$lc_rc" -ne 1 ]; then
+    rm -rf "$lc_td"
+    echo "ERROR: Group 10 unremovable stale file must fail with rc=1 under conditional call (got rc=$lc_rc)" >&2
+    exit 1
+  fi
+
+  # 10f. Case B: observable guest rm outcomes (transient recovery -> clean & 0 WARNING; persistent failure -> WARNING + preserved rc=0/255)
+  local lc_err="$lc_td/rm_fail.stderr"
+  rm -f "$lc_td/rm_once.flag"
+  : > "$lc_calls"
+  lc_rc=0
+  (
+    PATH="$lc_bin"
+    export MOCK_LC_MODE="ok"
+    export MOCK_LC_RM_FAIL="once"
+    capture_android_logcat "emulator-5596" "$lc_out/rm_recover_ok.log" 10
+  ) 2>"$lc_err" || lc_rc=$?
+  if [ "$lc_rc" -ne 0 ] || [ ! -s "$lc_out/rm_recover_ok.log" ] || [ -e "$lc_guest" ] || grep -Fq "WARNING:" "$lc_err"; then
+    rm -rf "$lc_td"
+    echo "ERROR: Group 10 transient guest rm failure should recover cleanly with 0 WARNING (rc=$lc_rc err=$(cat "$lc_err"))" >&2
+    exit 1
+  fi
+
+  : > "$lc_calls"
+  lc_rc=0
+  (
+    PATH="$lc_bin"
+    export MOCK_LC_MODE="ok"
+    export MOCK_LC_RM_FAIL="1"
+    capture_android_logcat "emulator-5596" "$lc_out/rm_warn_ok.log" 10
+  ) 2>"$lc_err" || lc_rc=$?
+  local rm_guest_path
+  rm_guest_path="$(sed -n "s/.*shell rm -f '\([^']*\)'.*/\1/p" "$lc_calls" | head -n 1)"
+  if [ "$lc_rc" -ne 0 ] || [ -z "$rm_guest_path" ] || \
+     ! grep -Fq "WARNING:" "$lc_err" || ! grep -Fq "emulator-5596" "$lc_err" || ! grep -Fq "$rm_guest_path" "$lc_err"; then
+    rm -rf "$lc_td"
+    echo "ERROR: Group 10 persistent guest rm-fail (ok capture) check failed (rc=$lc_rc guest=$rm_guest_path err=$(cat "$lc_err"))" >&2
+    exit 1
+  fi
+
+  : > "$lc_calls"
+  lc_rc=0
+  (
+    PATH="$lc_bin"
+    export MOCK_LC_MODE="shell_fail"
+    export MOCK_LC_RM_FAIL="1"
+    capture_android_logcat "emulator-5596" "$lc_out/rm_warn_fail.log" 10
+  ) 2>"$lc_err" || lc_rc=$?
+  rm_guest_path="$(sed -n "s/.*shell rm -f '\([^']*\)'.*/\1/p" "$lc_calls" | head -n 1)"
+  if [ "$lc_rc" -ne 255 ] || [ -z "$rm_guest_path" ] || \
+     ! grep -Fq "WARNING:" "$lc_err" || ! grep -Fq "emulator-5596" "$lc_err" || ! grep -Fq "$rm_guest_path" "$lc_err"; then
+    rm -rf "$lc_td"
+    echo "ERROR: Group 10 persistent guest rm-fail (shell_fail capture) check failed (rc=$lc_rc guest=$rm_guest_path err=$(cat "$lc_err"))" >&2
+    exit 1
+  fi
+  rm -rf "$lc_td"
+  echo "[self-test] PASS shell (capture-android-logcat-pull): guest-tmp+pull happy path, shell-fail(255), pull-fail, 0-byte, dir/stale target, and guest-rm-warning fail-closed verified"
 }
 
 run_rounds() {
