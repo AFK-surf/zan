@@ -1,0 +1,667 @@
+///| PDR-015 Stage 1: pure `open_tabs.json` schema v1 codec, cross-platform shared helpers,
+///| LWW merge, clock stamping, deterministic initial IDs, bounds/compaction, and 21-day
+///| stale-device exclusion & return reconciliation.
+
+import "base64"
+import "crypto"
+import "json"
+
+pub let OPEN_TABS_SCHEMA_VERSION : Int = 1
+pub let OPEN_TABS_FILE_NAME : String = "open_tabs.json"
+pub let OPEN_TABS_MAX_LIVE : Int = 500
+pub let OPEN_TABS_MAX_TOMBSTONES : Int = 2000
+pub let OPEN_TABS_TOMBSTONE_TTL_MS : Int64 = 2592000000L
+pub let OPEN_TABS_STALE_DEVICE_MS : Int64 = 1814400000L
+pub let OPEN_TABS_MAX_PAYLOAD_BYTES : Int = 409600
+
+///| Canonical non-empty wire `space_id` for a Profile's implicit Default space.
+///| Matches `kSyncImplicitDefaultSpaceId` / `kSyncEscapedSpaceIdPrefix` in `zan_sync_policy.h`.
+pub let SYNC_IMPLICIT_DEFAULT_SPACE_ID : String = "__zan_implicit_default_space__"
+pub let SYNC_ESCAPED_SPACE_ID_PREFIX : String = "__zan_implicit_default_space__:"
+pub let INCOGNITO_SPACE_ID : String = "space-incognito"
+
+pub struct OpenTabsDoc {
+  pub schema_version : Int
+  pub updated_at_ms : Int64
+  pub open_tabs : Array[LwwEntry]
+  pub extra : Array[json::JsonField]
+}
+
+pub fn empty_open_tabs_doc() -> OpenTabsDoc {
+  OpenTabsDoc::{
+    schema_version: OPEN_TABS_SCHEMA_VERSION,
+    updated_at_ms: 0L,
+    open_tabs: [],
+    extra: [],
+  }
+}
+
+pub fn open_tabs_known() -> Array[String] {
+  [
+    "id",
+    "url",
+    "title",
+    "space_id",
+    "order",
+    "last_active_ms",
+    "favicon_url",
+    "updated_at_ms",
+    "deleted_at_ms",
+  ]
+}
+
+pub fn parse_open_tabs_doc_value(jval : json::JsonValue) -> Result[OpenTabsDoc, String] {
+  let f = as_obj(jval, "open_tabs.json")?
+  let known = ["schema_version", "updated_at_ms", "openTabs"]
+  let schema_version_i64 = match opt_i64(f, "schema_version", "open_tabs.json")? {
+    Some(v) if v == 1L => v
+    Some(v) => return Err("open_tabs.json unsupported schema_version: " + v.to_string())
+    None => return Err("open_tabs.json missing required integer 'schema_version'")
+  }
+  let updated_at_ms = match opt_i64(f, "updated_at_ms", "open_tabs.json")? {
+    Some(v) if v >= 0L => v
+    Some(_) => return Err("open_tabs.json field 'updated_at_ms' must be non-negative")
+    None => return Err("open_tabs.json missing required integer 'updated_at_ms'")
+  }
+  if opt_arr(f, "openTabs", "open_tabs.json")?.is_none() {
+    return Err("open_tabs.json missing required array 'openTabs'")
+  }
+  let open_tabs = parse_lww_arr(f, "openTabs", "open_tabs.json")?
+  Ok(OpenTabsDoc::{
+    schema_version: schema_version_i64.to_int(),
+    updated_at_ms,
+    open_tabs,
+    extra: j_collect_extra(f, known),
+  })
+}
+
+pub fn parse_open_tabs_doc(raw : String) -> Result[OpenTabsDoc, String] {
+  parse_open_tabs_doc_value(json::parse(raw)?)
+}
+
+fn open_tabs_arr_json(entries : Array[LwwEntry]) -> json::JsonValue {
+  let v : Array[json::JsonValue] = []
+  for e in entries {
+    let clean = strip_open_tab_tombstone_pii(e)
+    v.push(json::JsonValue::JObj(clean.raw_fields))
+  }
+  json::JsonValue::JArr(v)
+}
+
+pub fn open_tabs_doc_to_json(d : OpenTabsDoc) -> json::JsonValue {
+  let f : Array[json::JsonField] = []
+  jf_i(f, "schema_version", d.schema_version.to_int64())
+  jf_i(f, "updated_at_ms", d.updated_at_ms)
+  jf_v(f, "openTabs", open_tabs_arr_json(d.open_tabs))
+  j_append_extra(f, d.extra)
+  json::JsonValue::JObj(f)
+}
+
+pub fn stringify_open_tabs_doc(d : OpenTabsDoc) -> String {
+  json::stringify(open_tabs_doc_to_json(d))
+}
+
+pub fn make_open_tab_live_entry(
+  id : String,
+  url : String,
+  title : String,
+  space_id : String,
+  order : Int64,
+  last_active_ms : Int64,
+  favicon_url : Option[String],
+  updated_at_ms : Int64,
+  extra : Array[json::JsonField] = [],
+) -> LwwEntry {
+  let f : Array[json::JsonField] = []
+  jf_s(f, "id", id)
+  jf_s(f, "url", url)
+  jf_s(f, "title", title)
+  jf_s(f, "space_id", space_id)
+  jf_i(f, "order", order)
+  jf_i(f, "last_active_ms", last_active_ms)
+  if favicon_url is Some(fav) && fav.length() > 0 { jf_s(f, "favicon_url", fav) }
+  jf_i(f, "updated_at_ms", updated_at_ms)
+  j_append_extra(f, j_collect_extra(extra, open_tabs_known()))
+  LwwEntry::{ id, updated_at_ms, deleted_at_ms: None, raw_fields: f }
+}
+
+///| Builds a zero-PII closed-tab tombstone containing ONLY `{ id, updated_at_ms, deleted_at_ms }`.
+pub fn make_open_tab_tombstone_entry(
+  id : String,
+  updated_at_ms : Int64,
+  deleted_at_ms : Int64,
+) -> LwwEntry {
+  let del = if deleted_at_ms > 0L {
+    deleted_at_ms
+  } else if updated_at_ms > 0L {
+    updated_at_ms
+  } else {
+    1L
+  }
+  let upd = if updated_at_ms > 0L { updated_at_ms } else { del }
+  let f : Array[json::JsonField] = []
+  jf_s(f, "id", id)
+  jf_i(f, "updated_at_ms", upd)
+  jf_i(f, "deleted_at_ms", del)
+  LwwEntry::{ id, updated_at_ms: upd, deleted_at_ms: Some(del), raw_fields: f }
+}
+
+///| Strips all PII fields from a tombstone entry so only `{ id, updated_at_ms, deleted_at_ms }` remain.
+pub fn strip_open_tab_tombstone_pii(entry : LwwEntry) -> LwwEntry {
+  match entry.deleted_at_ms {
+    Some(del) => make_open_tab_tombstone_entry(entry.id, entry.updated_at_ms, del)
+    None => entry
+  }
+}
+
+fn is_valid_utf8_bytes(bytes : Bytes) -> Bool {
+  let n = bytes.length()
+  let mut i = 0
+  while i < n {
+    let b0 = bytes[i].to_int() & 0xFF
+    if b0 <= 0x7F {
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= n { return false }
+      let b1 = bytes[i + 1].to_int() & 0xFF
+      if b1 < 0x80 || b1 > 0xBF { return false }
+      i = i + 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if i + 2 >= n { return false }
+      let b1 = bytes[i + 1].to_int() & 0xFF
+      let b2 = bytes[i + 2].to_int() & 0xFF
+      if b2 < 0x80 || b2 > 0xBF { return false }
+      if b0 == 0xE0 && (b1 < 0xA0 || b1 > 0xBF) { return false }
+      if b0 == 0xED && (b1 < 0x80 || b1 > 0x9F) { return false }
+      if b0 != 0xE0 && b0 != 0xED && (b1 < 0x80 || b1 > 0xBF) { return false }
+      i = i + 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if i + 3 >= n { return false }
+      let b1 = bytes[i + 1].to_int() & 0xFF
+      let b2 = bytes[i + 2].to_int() & 0xFF
+      let b3 = bytes[i + 3].to_int() & 0xFF
+      if b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF { return false }
+      if b0 == 0xF0 && (b1 < 0x90 || b1 > 0xBF) { return false }
+      if b0 == 0xF4 && (b1 < 0x80 || b1 > 0x8F) { return false }
+      if b0 != 0xF0 && b0 != 0xF4 && (b1 < 0x80 || b1 > 0xBF) { return false }
+      i = i + 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+fn is_ascii_whitespace_only(s : String) -> Bool {
+  let bytes = s.to_bytes()
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    if b != 32 && b != 9 && b != 10 && b != 11 && b != 12 && b != 13 { return false }
+  }
+  true
+}
+
+///| Encodes a local `space_id` into the canonical wire `space_id`.
+///| 1:1 parity with `EncodeSyncPinnedTabSpaceId` in `zan_sync_policy.h`.
+pub fn encode_sync_space_id(local_space_id : String) -> Option[String] {
+  if !is_valid_utf8_bytes(local_space_id.to_bytes()) { return None }
+  if local_space_id.length() == 0 { return Some(SYNC_IMPLICIT_DEFAULT_SPACE_ID) }
+  if is_ascii_whitespace_only(local_space_id) { return None }
+  if local_space_id.starts_with(SYNC_IMPLICIT_DEFAULT_SPACE_ID) {
+    return Some(SYNC_ESCAPED_SPACE_ID_PREFIX + local_space_id)
+  }
+  Some(local_space_id)
+}
+
+///| Decodes a wire `space_id` back into the local `space_id` (`""` for implicit Default space).
+///| 1:1 parity with `DecodeSyncPinnedTabSpaceId` in `zan_sync_policy.h`.
+pub fn decode_sync_space_id(wire_space_id : String) -> Option[String] {
+  if !is_valid_utf8_bytes(wire_space_id.to_bytes()) || is_ascii_whitespace_only(wire_space_id) {
+    return None
+  }
+  if wire_space_id == SYNC_IMPLICIT_DEFAULT_SPACE_ID { return Some("") }
+  if wire_space_id.starts_with(SYNC_ESCAPED_SPACE_ID_PREFIX) {
+    let rest = wire_space_id.slice(SYNC_ESCAPED_SPACE_ID_PREFIX.length(), wire_space_id.length())
+    if !rest.starts_with(SYNC_IMPLICIT_DEFAULT_SPACE_ID) { return None }
+    return Some(rest)
+  }
+  Some(wire_space_id)
+}
+
+fn decoded_entry_space_id(entry : LwwEntry) -> Option[String] {
+  match j_get_str(entry.raw_fields, "space_id") {
+    Some(wire_sid) => decode_sync_space_id(wire_sid)
+    None => None
+  }
+}
+
+///| Allows only `http://` and `https://` URLs with a non-empty authority (no userinfo `@`,
+///| no leading `:`, no spaces or control characters). 1:1 parity with `ShouldSyncUrl`.
+pub fn should_sync_url(url : String) -> Bool {
+  let bytes = url.to_bytes()
+  let n = bytes.length()
+  if n == 0 { return false }
+  for i = 0; i < n; i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    if b <= 0x20 || b == 0x7F { return false }
+  }
+  let lower = ascii_lower(url)
+  let host_pos = if lower.starts_with("https://") {
+    8
+  } else if lower.starts_with("http://") {
+    7
+  } else {
+    return false
+  }
+  let mut auth_end = n
+  for i = host_pos; i < n; i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    if b == 47 || b == 63 || b == 35 {
+      auth_end = i
+      break
+    }
+  }
+  if auth_end <= host_pos { return false }
+  if (bytes[host_pos].to_int() & 0xFF) == 58 { return false }
+  for i = host_pos; i < auth_end; i = i + 1 {
+    if (bytes[i].to_int() & 0xFF) == 64 { return false }
+  }
+  true
+}
+
+///| Collects local Space IDs explicitly marked incognito in `spaces.json` documents.
+pub fn collect_incognito_space_ids_from_spaces(spaces_docs : Array[SpacesDoc]) -> Map[String, Bool] {
+  let ids : Map[String, Bool] = Map::new()
+  ids.set(INCOGNITO_SPACE_ID, true)
+  for doc in spaces_docs {
+    for entry in doc.spaces {
+      if entry.id == "" { continue }
+      let is_incog = entry.id == INCOGNITO_SPACE_ID ||
+      j_get_bool(entry.raw_fields, "incognito") == Some(true) ||
+      j_get_bool(entry.raw_fields, "is_incognito") == Some(true)
+      if is_incog { ids.set(entry.id, true) }
+    }
+  }
+  ids
+}
+
+///| Checks whether an entry is marked incognito or belongs to an incognito Space (decoded local ID).
+pub fn is_open_tab_incognito(entry : LwwEntry, incognito_space_ids : Map[String, Bool]) -> Bool {
+  if j_get_bool(entry.raw_fields, "incognito") == Some(true) ||
+  j_get_bool(entry.raw_fields, "is_incognito") == Some(true) {
+    return true
+  }
+  match decoded_entry_space_id(entry) {
+    Some(local_sid) => local_sid == INCOGNITO_SPACE_ID || incognito_space_ids.get(local_sid).is_some()
+    None => false
+  }
+}
+
+pub fn filter_open_tabs_no_incognito(
+  entries : Array[LwwEntry],
+  incognito_space_ids : Map[String, Bool],
+) -> Array[LwwEntry] {
+  let out : Array[LwwEntry] = []
+  for entry in entries {
+    if !is_open_tab_incognito(entry, incognito_space_ids) { out.push(entry) }
+  }
+  out
+}
+
+fn sanitize_open_tab_entry(
+  entry : LwwEntry,
+  incognito_space_ids : Map[String, Bool],
+) -> Option[LwwEntry] {
+  if is_open_tab_incognito(entry, incognito_space_ids) { return None }
+  if entry.deleted_at_ms.is_some() { return Some(strip_open_tab_tombstone_pii(entry)) }
+  match j_get_str(entry.raw_fields, "url") {
+    Some(u) if should_sync_url(u) => ()
+    _ => return None
+  }
+  if decoded_entry_space_id(entry).is_none() { return None }
+  let has_bad_favicon = match j_get_str(entry.raw_fields, "favicon_url") {
+    Some(fav) if fav.length() > 0 && !should_sync_url(fav) => true
+    _ => false
+  }
+  if !has_bad_favicon { return Some(entry) }
+  let cleaned : Array[json::JsonField] = []
+  for f in entry.raw_fields {
+    if f.key == "favicon_url" { continue }
+    cleaned.push(f)
+  }
+  Some(LwwEntry::{ ..entry, raw_fields: cleaned })
+}
+
+///| Prepares an `OpenTabsDoc` for outbound upload: filters incognito Spaces (by decoded local ID),
+///| non-syncable or credential-bearing URLs, and invalid wire `space_id`s, strips tombstone PII,
+///| and recomputes `updated_at_ms` from the surviving entries (`0` if empty).
+pub fn prepare_outbound_open_tabs_doc(
+  doc : OpenTabsDoc,
+  incognito_space_ids : Map[String, Bool],
+) -> OpenTabsDoc {
+  let kept : Array[LwwEntry] = []
+  let mut max_ts = 0L
+  for entry in doc.open_tabs {
+    if sanitize_open_tab_entry(entry, incognito_space_ids) is Some(clean) {
+      let ts = lww_ts(clean)
+      if ts > max_ts { max_ts = ts }
+      kept.push(clean)
+    }
+  }
+  OpenTabsDoc::{
+    schema_version: OPEN_TABS_SCHEMA_VERSION,
+    updated_at_ms: max_ts,
+    open_tabs: kept,
+    extra: doc.extra,
+  }
+}
+
+///| Advances an edit or close timestamp strictly past the replaced version (`max(now_ms, prev_ts_ms + 1)`),
+///| returning an error if `prev_ts_ms >= MAX_SAFE_INTEGER`, `now_ms > MAX_SAFE_INTEGER`, or either is negative.
+pub fn stamp_open_tab_edit(now_ms : Int64, prev_ts_ms : Int64) -> Result[Int64, String] {
+  if now_ms < 0L || prev_ts_ms < 0L {
+    return Err("open_tabs timestamp must be non-negative")
+  }
+  if prev_ts_ms >= k_max_safe_ms {
+    return Err("open_tabs timestamp overflow: prev_ts_ms reached MAX_SAFE_INTEGER")
+  }
+  if now_ms > k_max_safe_ms {
+    return Err("open_tabs timestamp overflow: now_ms exceeds MAX_SAFE_INTEGER")
+  }
+  let bumped = prev_ts_ms + 1L
+  Ok(if now_ms >= bumped { now_ms } else { bumped })
+}
+
+///| Deterministic initial ID on first enable derived from `(space_id, url, dup_index)` so two
+///| devices that already had the same URL open in the same Space meet as one row.
+pub fn initial_open_tab_id(space_id : String, url : String, dup_index : Int) -> String {
+  let payload = "zan-open-tab-v1:" +
+  space_id.to_bytes().length().to_string() + ":" + space_id + ":" +
+  url.to_bytes().length().to_string() + ":" + url + ":" + dup_index.to_string()
+  let digest = crypto::sha256(payload.to_bytes())
+  let prefix = Bytes::new(16)
+  for i = 0; i < 16; i = i + 1 { prefix[i] = digest[i] }
+  "ot-" + base64::url_encode_no_pad(prefix)
+}
+
+///| Assigns deterministic initial IDs in list order for `(space_id, url)` pairs, incrementing
+///| `dup_index` per `(space_id, url)` bucket.
+pub fn assign_initial_open_tab_ids(items : Array[(String, String)]) -> Array[String] {
+  let counts : Map[String, Int] = Map::new()
+  let out : Array[String] = []
+  for pair in items {
+    let (space_id, url) = pair
+    let key = space_id.to_bytes().length().to_string() + ":" + space_id + ":" + url
+    let idx = counts.get(key).unwrap_or(0)
+    counts.set(key, idx + 1)
+    out.push(initial_open_tab_id(space_id, url, idx))
+  }
+  out
+}
+
+pub struct DeviceOpenTabsInput {
+  pub device_id : String
+  pub meta_updated_at_ms : Int64
+  pub doc : OpenTabsDoc
+}
+
+///| Returns true when a device has an invalid negative `meta.json` timestamp or has not
+///| refreshed `meta.json` for more than 21 days.
+pub fn is_device_stale(
+  meta_updated_at_ms : Int64,
+  now_ms : Int64,
+  stale_threshold_ms : Int64 = OPEN_TABS_STALE_DEVICE_MS,
+) -> Bool {
+  if meta_updated_at_ms < 0L { return true }
+  now_ms > meta_updated_at_ms && (now_ms - meta_updated_at_ms) > stale_threshold_ms
+}
+
+///| Merges `open_tabs.json` documents across devices using `merge_lww_entries`
+///| (`(lww_ts, device_id, is_tombstone)`), excluding devices whose `meta.json` `updated_at_ms`
+///| is older than 21 days, stripping incognito/invalid entries, and recomputing `updated_at_ms`
+///| strictly from surviving merged entries (`0` if empty).
+pub fn merge_open_tabs_docs(
+  sources : Array[DeviceOpenTabsInput],
+  now_ms : Int64,
+  incognito_space_ids : Map[String, Bool] = Map::new(),
+) -> OpenTabsDoc {
+  let lww_sources : Array[(String, Array[LwwEntry])] = []
+  let ex : Array[(Int64, String, Array[json::JsonField])] = []
+  for src in sources {
+    if is_device_stale(src.meta_updated_at_ms, now_ms) { continue }
+    let prepared = prepare_outbound_open_tabs_doc(src.doc, incognito_space_ids)
+    lww_sources.push((src.device_id, prepared.open_tabs))
+    if !src.doc.extra.is_empty() { ex.push((prepared.updated_at_ms, src.device_id, src.doc.extra)) }
+  }
+  let merged_raw = merge_lww_entries(lww_sources, open_tabs_known())
+  let merged : Array[LwwEntry] = []
+  let mut max_ts = 0L
+  for entry in merged_raw {
+    let clean = strip_open_tab_tombstone_pii(entry)
+    let ts = lww_ts(clean)
+    if ts > max_ts { max_ts = ts }
+    merged.push(clean)
+  }
+  OpenTabsDoc::{
+    schema_version: OPEN_TABS_SCHEMA_VERSION,
+    updated_at_ms: max_ts,
+    open_tabs: merged,
+    extra: merge_top_extras(ex),
+  }
+}
+
+pub struct OpenTabsCompactionResult {
+  pub kept : Array[LwwEntry]
+  pub to_archive : Array[LwwEntry]
+  pub pruned_tombstone_count : Int
+}
+
+fn effective_last_active_ms(e : LwwEntry) -> Int64 {
+  j_get_i64(e.raw_fields, "last_active_ms").unwrap_or(e.updated_at_ms)
+}
+
+///| Enforces PDR-015 bounds:
+///| - Tombstones older than 30 days or beyond 2,000 (oldest first) are pruned (never drops live tabs).
+///| - Live tabs beyond 500 are returned in `to_archive` (LRU order, oldest first) rather than silently dropped.
+pub fn enforce_open_tabs_bounds(
+  entries : Array[LwwEntry],
+  now_ms : Int64,
+  max_live : Int = OPEN_TABS_MAX_LIVE,
+  max_tombstones : Int = OPEN_TABS_MAX_TOMBSTONES,
+  tombstone_ttl_ms : Int64 = OPEN_TABS_TOMBSTONE_TTL_MS,
+) -> OpenTabsCompactionResult {
+  let live : Array[LwwEntry] = []
+  let fresh_tombs : Array[LwwEntry] = []
+  let mut pruned = 0
+  for entry in entries {
+    if entry.deleted_at_ms.is_some() {
+      let ts = lww_ts(entry)
+      if now_ms > ts && (now_ms - ts) > tombstone_ttl_ms {
+        pruned = pruned + 1
+      } else {
+        fresh_tombs.push(strip_open_tab_tombstone_pii(entry))
+      }
+    } else {
+      live.push(entry)
+    }
+  }
+  let kept_tombs : Array[LwwEntry] = []
+  if fresh_tombs.length() > max_tombstones {
+    stable_sort(fresh_tombs, fn(a, b) {
+      let ta = lww_ts(a)
+      let tb = lww_ts(b)
+      if ta != tb { if ta > tb { -1 } else { 1 } } else { str_cmp_utf8(a.id, b.id) }
+    })
+    for i = 0; i < fresh_tombs.length(); i = i + 1 {
+      if i < max_tombstones { kept_tombs.push(fresh_tombs[i]) } else { pruned = pruned + 1 }
+    }
+  } else {
+    for t in fresh_tombs { kept_tombs.push(t) }
+  }
+
+  let kept_live : Array[LwwEntry] = []
+  let to_archive : Array[LwwEntry] = []
+  if live.length() > max_live {
+    stable_sort(live, fn(a, b) {
+      let la = effective_last_active_ms(a)
+      let lb = effective_last_active_ms(b)
+      if la != lb {
+        if la > lb { -1 } else { 1 }
+      } else if a.updated_at_ms != b.updated_at_ms {
+        if a.updated_at_ms > b.updated_at_ms { -1 } else { 1 }
+      } else {
+        str_cmp_utf8(a.id, b.id)
+      }
+    })
+    for i = 0; i < live.length(); i = i + 1 {
+      if i < max_live { kept_live.push(live[i]) } else { to_archive.push(live[i]) }
+    }
+    stable_sort(to_archive, fn(a, b) {
+      let la = effective_last_active_ms(a)
+      let lb = effective_last_active_ms(b)
+      if la != lb {
+        if la < lb { -1 } else { 1 }
+      } else if a.updated_at_ms != b.updated_at_ms {
+        if a.updated_at_ms < b.updated_at_ms { -1 } else { 1 }
+      } else {
+        str_cmp_utf8(a.id, b.id)
+      }
+    })
+  } else {
+    for l in live { kept_live.push(l) }
+  }
+
+  let kept : Array[LwwEntry] = []
+  for l in kept_live { kept.push(l) }
+  for t in kept_tombs { kept.push(t) }
+  stable_sort(kept, fn(a, b) { str_cmp_utf8(a.id, b.id) })
+  OpenTabsCompactionResult::{ kept, to_archive, pruned_tombstone_count: pruned }
+}
+
+pub struct StaleReturnResult {
+  pub merged_doc : OpenTabsDoc
+  pub archive_locally : Array[LwwEntry]
+}
+
+fn is_unchanged_since_last_sync(
+  entry : LwwEntry,
+  last_sync_ms : Int64,
+  last_synced_entry_ts : Option[Map[String, Int64]],
+) -> Bool {
+  match last_synced_entry_ts {
+    Some(baseline) => match baseline.get(entry.id) {
+      Some(synced_ts) => lww_ts(entry) <= synced_ts
+      None => false
+    }
+    None => lww_ts(entry) <= last_sync_ms
+  }
+}
+
+///| Pull-before-push reconciliation for a device returning after >21 days offline:
+///| pulls active remote devices (preserving their real `device_id`s), classifies local live
+///| entries absent from the active cloud view and unchanged since last sync into `archive_locally`,
+///| and merges the remaining local candidates with the original active remote sources.
+///| When `last_synced_entry_ts` is `Some(baseline)`, only IDs present in `baseline` with
+///| `lww_ts(entry) <= baseline[id]` are treated as unchanged (absent IDs are newly created
+///| offline and kept even under clock rollback); when `None`, falls back to `lww_ts(entry) <= last_sync_ms`.
+pub fn reconcile_returning_stale_device(
+  local_entries : Array[LwwEntry],
+  remote_sources : Array[DeviceOpenTabsInput],
+  last_sync_ms : Int64,
+  local_device_id : String,
+  now_ms : Int64,
+  incognito_space_ids : Map[String, Bool] = Map::new(),
+  last_synced_entry_ts : Option[Map[String, Int64]] = None,
+) -> StaleReturnResult {
+  let active_remotes : Array[DeviceOpenTabsInput] = []
+  for src in remote_sources {
+    if src.device_id == local_device_id { continue }
+    if is_device_stale(src.meta_updated_at_ms, now_ms) { continue }
+    active_remotes.push(src)
+  }
+  let remote_merged = merge_open_tabs_docs(
+    active_remotes,
+    now_ms,
+    incognito_space_ids=incognito_space_ids,
+  )
+  let remote_live_ids : Map[String, Bool] = Map::new()
+  for e in remote_merged.open_tabs {
+    if e.deleted_at_ms.is_none() { remote_live_ids.set(e.id, true) }
+  }
+  let archive_locally : Array[LwwEntry] = []
+  let local_to_merge : Array[LwwEntry] = []
+  for entry in local_entries {
+    let clean = match sanitize_open_tab_entry(entry, incognito_space_ids) {
+      Some(c) => c
+      None => continue
+    }
+    let unchanged = is_unchanged_since_last_sync(clean, last_sync_ms, last_synced_entry_ts)
+    if clean.deleted_at_ms.is_some() {
+      if !unchanged { local_to_merge.push(clean) }
+    } else if remote_live_ids.get(clean.id).is_none() && unchanged {
+      archive_locally.push(clean)
+    } else {
+      local_to_merge.push(clean)
+    }
+  }
+  let mut local_max_ts = 0L
+  for e in local_to_merge {
+    let ts = lww_ts(e)
+    if ts > local_max_ts { local_max_ts = ts }
+  }
+  let all_sources : Array[DeviceOpenTabsInput] = []
+  for src in active_remotes { all_sources.push(src) }
+  all_sources.push(DeviceOpenTabsInput::{
+    device_id: local_device_id,
+    meta_updated_at_ms: now_ms,
+    doc: OpenTabsDoc::{
+      schema_version: OPEN_TABS_SCHEMA_VERSION,
+      updated_at_ms: local_max_ts,
+      open_tabs: local_to_merge,
+      extra: [],
+    },
+  })
+  let merged_doc = merge_open_tabs_docs(
+    all_sources,
+    now_ms,
+    incognito_space_ids=incognito_space_ids,
+  )
+  StaleReturnResult::{ merged_doc, archive_locally }
+}
+
+///| Closes all live Today entries belonging to a deleted local Space ID (matching decoded wire
+///| `space_id`), emitting zero-PII tombstones stamped strictly past each entry's previous time.
+pub fn close_open_tabs_for_deleted_space(
+  entries : Array[LwwEntry],
+  deleted_space_id : String,
+  now_ms : Int64,
+) -> Result[Array[LwwEntry], String] {
+  let out : Array[LwwEntry] = []
+  for entry in entries {
+    if entry.deleted_at_ms.is_none() && decoded_entry_space_id(entry) == Some(deleted_space_id) {
+      let ts = stamp_open_tab_edit(now_ms, lww_ts(entry))?
+      out.push(make_open_tab_tombstone_entry(entry.id, ts, ts))
+    } else {
+      out.push(entry)
+    }
+  }
+  Ok(out)
+}
+
+///| Splits live entries into `(visible_in_known_spaces, held_until_space_arrives)` using decoded
+///| local Space IDs. Malformed wire `space_id`s and unknown Spaces are held unseen.
+pub fn partition_open_tabs_by_known_spaces(
+  entries : Array[LwwEntry],
+  known_space_ids : Map[String, Bool],
+) -> (Array[LwwEntry], Array[LwwEntry]) {
+  let visible : Array[LwwEntry] = []
+  let held : Array[LwwEntry] = []
+  for entry in entries {
+    if entry.deleted_at_ms.is_some() { continue }
+    match decoded_entry_space_id(entry) {
+      Some(local_sid) if known_space_ids.get(local_sid).is_some() => visible.push(entry)
+      _ => held.push(entry)
+    }
+  }
+  (visible, held)
+}

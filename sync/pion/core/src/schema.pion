@@ -340,6 +340,37 @@ fn validate_lww_known_fields(
       let _ = opt_null_str(fields, "parent_id", ctx)?
       let _ = opt_null_i64(fields, "order", ctx)?
     }
+    "openTabs" => {
+      match opt_i64(fields, "updated_at_ms", ctx)? {
+        Some(v) if v >= 0L => ()
+        _ => return Err(ctx + " missing required non-negative integer 'updated_at_ms'")
+      }
+      if is_tombstone {
+        let _ = opt_null_str(fields, "title", ctx)?
+        let _ = opt_null_str(fields, "url", ctx)?
+        let _ = opt_null_str(fields, "space_id", ctx)?
+        let _ = opt_null_i64(fields, "last_active_ms", ctx)?
+      } else {
+        match opt_str(fields, "title", ctx)? {
+          Some(_) => ()
+          None => return Err(ctx + " missing required string 'title'")
+        }
+        match opt_str(fields, "url", ctx)? {
+          Some(s) if trim_ws(s) != "" => ()
+          _ => return Err(ctx + " missing required non-empty string 'url'")
+        }
+        match opt_str(fields, "space_id", ctx)? {
+          Some(s) if trim_ws(s) != "" => ()
+          _ => return Err(ctx + " missing required non-empty string 'space_id'")
+        }
+        match opt_i64(fields, "last_active_ms", ctx)? {
+          Some(v) if v >= 0L => ()
+          _ => return Err(ctx + " missing required non-negative integer 'last_active_ms'")
+        }
+      }
+      let _ = opt_null_str(fields, "favicon_url", ctx)?
+      let _ = opt_null_i64(fields, "order", ctx)?
+    }
     "extensions" => {
       let _ = opt_bool(fields, "enabled", ctx)?
     }
