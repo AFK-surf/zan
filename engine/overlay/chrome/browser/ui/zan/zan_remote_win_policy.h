@@ -2,8 +2,10 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_WIN_POLICY_H_
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <type_traits>
 #include <utility>
 
 namespace zan {
@@ -462,6 +464,58 @@ class WinRemoteWinPolicy {
   uint32_t total_recoveries_ = 0;
   uint32_t pre_reset_consecutive_failures_ = 0;
 };
+
+// Whether a remote UI surface is ready for `iv_remote_tick` to encode a new
+// frame (parity with macOS `RemoteHost::SurfaceReadyToTick`): able to produce
+// a frame, bound at current layout/scale, no frame in flight or queued in
+// `RemoteFlow`, and not waiting on a presentation receipt.
+inline constexpr bool IsRemoteSurfaceReadyToTick(bool show,
+                                                 bool needs_bind,
+                                                 bool flow_busy,
+                                                 bool flow_has_pending,
+                                                 bool watch_waiting) {
+  return show && !needs_bind && !flow_busy && !flow_has_pending &&
+         !watch_waiting;
+}
+
+template <typename SurfaceT>
+inline bool IsWinRemoteSurfaceReadyToTick(const SurfaceT& s, bool show) {
+  bool has_pending = false;
+  if constexpr (requires { s.flow.has_pending(); }) {
+    has_pending = s.flow.has_pending();
+  }
+  bool watch_waiting = false;
+  if constexpr (requires { s.watch->waiting(); }) {
+    watch_waiting = static_cast<bool>(s.watch) && s.watch->waiting();
+  }
+  return IsRemoteSurfaceReadyToTick(show, s.NeedsBind(), s.flow.busy(),
+                                    has_pending, watch_waiting);
+}
+
+// Guards `ZanRemoteWinApi::set_paused` via `struct_size` so newer hosts paired
+// with older `zan_remote.dll` builds (and test mocks without `set_paused`)
+// degrade cleanly without ABI mismatch.
+template <typename ApiPtr>
+inline bool SyncWinRemoteSurfacePause(const ApiPtr& api, int id, bool paused) {
+  if constexpr (requires {
+                  api->struct_size;
+                  api->set_paused;
+                }) {
+    using ApiT = std::remove_cvref_t<decltype(*api)>;
+    if (id > 0 && api &&
+        api->struct_size >=
+            offsetof(ApiT, set_paused) + sizeof(api->set_paused) &&
+        api->set_paused != nullptr) {
+      api->set_paused(id, paused ? 1 : 0);
+      return true;
+    }
+  } else {
+    (void)api;
+    (void)id;
+    (void)paused;
+  }
+  return false;
+}
 
 }  // namespace zan
 

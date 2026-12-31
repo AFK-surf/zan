@@ -903,11 +903,22 @@ void ZanShellView::BindEmptyNtpHost(views::View* multi_contents_view) {
   }
 }
 
+void ZanShellView::SyncInvarHostBounds() {
+  if (!invar_host_) {
+    return;
+  }
+  const gfx::Rect contents = GetContentsBounds();
+  if (ShouldSyncShellInvarHostBounds(
+          {invar_host_->x(), invar_host_->y(), invar_host_->width(),
+           invar_host_->height()},
+          {contents.x(), contents.y(), contents.width(), contents.height()})) {
+    invar_host_->SetBoundsRect(contents);
+  }
+}
+
 void ZanShellView::Layout(PassKey) {
   LayoutSuperclass<views::View>(this);
-  if (invar_host_) {
-    invar_host_->SetBoundsRect(GetContentsBounds());
-  }
+  SyncInvarHostBounds();
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
   }
@@ -933,6 +944,7 @@ void ZanShellView::ScheduleThemeBoundsNotification() {
 
 void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
   NoteFullscreenChange();
+  SyncInvarHostBounds();
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
     gfx::Point origin;
@@ -1164,6 +1176,7 @@ void ZanShellView::VisibilityChanged(views::View* /*starting_from*/,
       return;
     invar_sidebar_->CancelActiveTabDrag(/*immediate=*/true);
   }
+  SyncInvarHostBounds();
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
   }

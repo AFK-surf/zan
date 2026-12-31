@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_remote_win_api.h"
 #include "chrome/browser/ui/zan/zan_remote_win_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "gpu/ipc/service/zan/zan_submissions.h"
@@ -1107,6 +1108,55 @@ int TestWinRemoteFallbackSentryReportPolicy() {
   return 0;
 }
 
+std::vector<std::pair<int, int>> g_pause_calls;
+void RecordSetPaused(int sid, int paused) {
+  g_pause_calls.emplace_back(sid, paused);
+}
+
+int TestWinRemoteSurfaceReadyToTickAndPauseAbiPolicy() {
+  using zan::IsRemoteSurfaceReadyToTick;
+  using zan::SyncWinRemoteSurfacePause;
+
+  // All five gates (show, !needs_bind, !flow_busy, !flow_has_pending,
+  // !watch_waiting) must clear before a surface is ready to tick.
+  CHECK(IsRemoteSurfaceReadyToTick(true, false, false, false, false));
+  CHECK(!IsRemoteSurfaceReadyToTick(false, false, false, false, false));
+  CHECK(!IsRemoteSurfaceReadyToTick(true, true, false, false, false));
+  CHECK(!IsRemoteSurfaceReadyToTick(true, false, true, false, false));
+  CHECK(!IsRemoteSurfaceReadyToTick(true, false, false, true, false));
+  CHECK(!IsRemoteSurfaceReadyToTick(true, false, false, false, true));
+
+  // ABI struct_size guard: older zan_remote.dll tables truncated before
+  // set_paused must degrade cleanly without reading/calling set_paused.
+  g_pause_calls.clear();
+  ZanRemoteWinApi legacy_api = {};
+  legacy_api.struct_size = offsetof(ZanRemoteWinApi, set_paused);
+  legacy_api.set_paused = &RecordSetPaused;
+  CHECK(!SyncWinRemoteSurfacePause(&legacy_api, 4, true));
+  CHECK(g_pause_calls.empty());
+
+  ZanRemoteWinApi null_slot_api = {};
+  null_slot_api.struct_size = sizeof(ZanRemoteWinApi);
+  null_slot_api.set_paused = nullptr;
+  CHECK(!SyncWinRemoteSurfacePause(&null_slot_api, 4, true));
+  CHECK(!SyncWinRemoteSurfacePause(static_cast<const ZanRemoteWinApi*>(nullptr),
+                                   4, true));
+
+  ZanRemoteWinApi api = {};
+  api.struct_size = sizeof(ZanRemoteWinApi);
+  api.set_paused = &RecordSetPaused;
+  CHECK(!SyncWinRemoteSurfacePause(&api, 0, true));
+  CHECK(!SyncWinRemoteSurfacePause(&api, -1, false));
+  CHECK(g_pause_calls.empty());
+
+  CHECK(SyncWinRemoteSurfacePause(&api, 3, true));
+  CHECK(SyncWinRemoteSurfacePause(&api, 3, false));
+  CHECK(g_pause_calls.size() == 2);
+  CHECK(g_pause_calls[0] == std::make_pair(3, 1));
+  CHECK(g_pause_calls[1] == std::make_pair(3, 0));
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1135,6 +1185,8 @@ int main() {
   if (TestWinGpuInfoUpdateAndFallbackNativeTabsPolicy() != 0)
     return 1;
   if (TestWinRemoteFallbackSentryReportPolicy() != 0)
+    return 1;
+  if (TestWinRemoteSurfaceReadyToTickAndPauseAbiPolicy() != 0)
     return 1;
   std::printf("win_remote_policy_test: OK (%d checks passed)\n", g_checks);
   return 0;

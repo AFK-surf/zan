@@ -137,6 +137,8 @@ typedef struct {
   // Appended for standalone WebView2 DRM container (guarded via `struct_size`):
   // lazily initialized `iv_webview.h` ABI v1 function table (NULL on init error).
   const ZanWebViewApi* (*webview_api)(void);
+  // Appended for per-surface remote pause parity with macOS (guarded via `struct_size`):
+  void (*set_paused)(int sid, int paused);
 } ZanRemoteWinApi;
 
 typedef const ZanRemoteWinApi* (*zan_remote_win_v1_fn)(void);

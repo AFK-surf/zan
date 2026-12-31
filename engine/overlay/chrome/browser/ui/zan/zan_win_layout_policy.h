@@ -1219,6 +1219,32 @@ inline constexpr bool ShouldZanShellReplaceNativeTabs(
   return has_shell_view && has_active_sidebar && !needs_fallback_toolbar;
 }
 
+struct ShellHostLocalRect {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+
+  constexpr bool IsEmpty() const { return width <= 0 || height <= 0; }
+  constexpr bool operator==(const ShellHostLocalRect&) const = default;
+};
+
+// ZanShellView is mounted inside VerticalTabStripRegionView (FlexLayout) with
+// views::kViewIgnoredByLayoutKey = true, and LayoutZanSidebar mutates its
+// bounds inside DoPostLayoutVisualAdjustments() while invisible (e.g. 0-DIP
+// collapsed -> hover flyout calls SetBoundsRect(flyout_rect) while
+// !GetVisible(), then SetVisible(true), followed by origin-only slide frames
+// where size_changed is false). Because Chromium View::BoundsChanged skips
+// DeprecatedLayoutImmediately() while invisible or on origin-only moves and
+// FlexLayout skips kViewIgnoredByLayoutKey children on SetVisible(true),
+// ZanShellView must synchronize invar_host_'s local bounds in Layout(),
+// OnBoundsChanged(), and VisibilityChanged() before OnHostBoundsChanged().
+inline constexpr bool ShouldSyncShellInvarHostBounds(
+    const ShellHostLocalRect& current_host_bounds,
+    const ShellHostLocalRect& shell_contents_bounds) {
+  return current_host_bounds != shell_contents_bounds;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_WIN_LAYOUT_POLICY_H_
