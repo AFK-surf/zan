@@ -24,7 +24,7 @@ const COMMIT_1 = "3".repeat(40);
 const COMMIT_2 = "4".repeat(40);
 const NOOP_SLEEP = async () => {};
 
-const withMeta = (verdictBody, { seat = "Neon (High)", utc = "2026-12-24T02:05:11Z" } = {}) =>
+const withMeta = (verdictBody, { seat = "Carbon (High)", utc = "2026-12-24T02:05:11Z" } = {}) =>
   `- **Review seat**: ${seat}\n- **Verdict UTC**: ${utc}\n\n${verdictBody}`;
 
 function makeResponse(body, { status = 200, headers = {} } = {}) {
@@ -377,8 +377,8 @@ test("paginated comments, transient 502 retry/exhaustion, 403 no-retry, and trun
   );
 });
 
-test("verdict metadata, Review seat allowlist (astra/neon/fable only), and high-risk paths enforcement", async () => {
-  assert.deepEqual(ALLOWED_REVIEW_SEATS, ["astra", "neon", "fable"]);
+test("verdict metadata, Review seat allowlist (astra/carbon/fable only), and high-risk paths enforcement", async () => {
+  assert.deepEqual(ALLOWED_REVIEW_SEATS, ["astra", "carbon", "fable"]);
   for (const [ts, ok] of [
     ["2026-12-24T02:05:11Z", true],
     ["2026-12-24T02:05Z", true],
@@ -403,9 +403,9 @@ test("verdict metadata, Review seat allowlist (astra/neon/fable only), and high-
     ["bare APPROVE", `APPROVE ${PR_HEAD_A}`, /Review seat/],
     ["missing Review seat", `- **Verdict UTC**: 2026-12-24T02:05:11Z\nAPPROVE ${PR_HEAD_A}`, /Review seat/],
     ["empty Review seat", `- **Review seat**:   \n- **Verdict UTC**: 2026-12-24T02:05:11Z\nAPPROVE ${PR_HEAD_A}`, /Review seat/],
-    ["missing Verdict UTC", `- **Review seat**: Neon\nAPPROVE ${PR_HEAD_A}`, /Verdict UTC/],
-    ["non-UTC Verdict UTC", `- **Review seat**: Neon\n- **Verdict UTC**: 2026-12-24T10:05:11+08:00\nAPPROVE ${PR_HEAD_A}`, /Verdict UTC/],
-    ["invalid calendar", `- **Review seat**: Neon\n- **Verdict UTC**: 2026-02-30T12:00:00Z\nAPPROVE ${PR_HEAD_A}`, /Verdict UTC/],
+    ["missing Verdict UTC", `- **Review seat**: Carbon\nAPPROVE ${PR_HEAD_A}`, /Verdict UTC/],
+    ["non-UTC Verdict UTC", `- **Review seat**: Carbon\n- **Verdict UTC**: 2026-12-24T10:05:11+08:00\nAPPROVE ${PR_HEAD_A}`, /Verdict UTC/],
+    ["invalid calendar", `- **Review seat**: Carbon\n- **Verdict UTC**: 2026-02-30T12:00:00Z\nAPPROVE ${PR_HEAD_A}`, /Verdict UTC/],
   ]) {
     const r = await runCheck({
       pr: 1301,
@@ -419,11 +419,11 @@ test("verdict metadata, Review seat allowlist (astra/neon/fable only), and high-
 
   // Valid metadata formats + opt-out + native exempt
   for (const body of [
-    `- **Review seat**: Neon (High)\n- **Verdict UTC**: 2026-12-24T02:05:11Z\n\nAPPROVE ${PR_HEAD_A}`,
+    `- **Review seat**: Carbon (High)\n- **Verdict UTC**: 2026-12-24T02:05:11Z\n\nAPPROVE ${PR_HEAD_A}`,
     `- Review seat: codex/gpt-6.3-astra\n- Verdict UTC: 2026-12-24T02:05Z\nAPPROVE ${PR_HEAD_A}`,
     `Review seat: \`claude-fable-5-2\`\nVerdict UTC: \`2026-12-24T02:05:11Z\`\nAPPROVE ${PR_HEAD_A}`,
-    `* **Review seat:** gemini-4-neon\n* **Verdict UTC:** 2026-12-24T02:05Z\nAPPROVE ${PR_HEAD_A}`,
-    `Review seat: **agy/gemini-4-neon (high)**\nVerdict UTC: **2026-12-24T02:05Z**\nAPPROVE ${PR_HEAD_A}`,
+    `* **Review seat:** gemini-4-carbon\n* **Verdict UTC:** 2026-12-24T02:05Z\nAPPROVE ${PR_HEAD_A}`,
+    `Review seat: **agy/gemini-4-carbon (high)**\nVerdict UTC: **2026-12-24T02:05Z**\nAPPROVE ${PR_HEAD_A}`,
   ]) {
     const r = await runCheck({
       pr: 1302,
@@ -440,35 +440,39 @@ test("verdict metadata, Review seat allowlist (astra/neon/fable only), and high-
   }).promise).ok, true);
 
   // Review seat allowlist & banned/hybrid rejections
-  for (const seat of ["claude-fable-5-2", "gpt-6.3-astra", "gemini-4-neon", "agy/gemini-4-neon (high)", "codex/gpt-6.3-astra", "Neon (High)", "FABLE"]) {
+  for (const seat of ["claude-fable-5-2", "gpt-6.3-astra", "gemini-4-carbon", "agy/gemini-4-carbon (high)", "codex/gpt-6.3-astra", "Carbon (High)", "FABLE"]) {
     assert.equal(isAllowedReviewSeat(seat), true, seat);
     assert.equal(validateReviewSeat(seat).valid, true, seat);
   }
   const okSeat = await runCheck({
     pr: 1401,
     file: "engine/scripts/verify-engine-pr-approval.mjs",
-    comments: [{ id: 1, user: { login: "bot" }, created_at: "2026-12-25T12:00:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat: "codex/gpt-6.3-astra" }) }],
+    comments: [{ id: 1, user: { login: "bot" }, created_at: "2026-12-25T12:00:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat: "gemini-4-carbon" }) }],
   }).promise;
   assert.equal(okSeat.ok, true);
 
   for (const [seat, expectedPattern] of [
-    ["dsh/deepseek-v4-pro", /only astra \/ neon \/ fable are allowed/],
-    ["deepseek-v4", /only astra \/ neon \/ fable are allowed/],
-    ["claude-opus-5-6", /only astra \/ neon \/ fable are allowed/],
-    ["gemini-4-hydrogen", /only astra \/ neon \/ fable are allowed/],
+    ["gemini-4-neon", /banned model 'neon'.*only astra \/ carbon \/ fable are allowed/],
+    ["Neon (High)", /banned model 'neon'.*only astra \/ carbon \/ fable are allowed/],
+    ["dsh/deepseek-v4-pro", /only astra \/ carbon \/ fable are allowed/],
+    ["deepseek-v4", /only astra \/ carbon \/ fable are allowed/],
+    ["claude-opus-5-6", /only astra \/ carbon \/ fable are allowed/],
+    ["gemini-4-hydrogen", /only astra \/ carbon \/ fable are allowed/],
     ["deepseek-fable", /banned model/],
     ["dsh/fable", /banned model/],
-    ["ds/neon", /banned model/],
+    ["ds/carbon", /banned model/],
     ["dsv4-astra", /banned model/],
     ["claude-opus-5-6 + claude-fable-5-2", /banned model/],
-    ["gemini-4-hydrogen / gemini-4-neon", /banned model/],
+    ["gemini-4-hydrogen / gemini-4-carbon", /banned model/],
+    ["gemini-4-carbon + deepseek", /banned model/],
+    ["gemini-4-carbon / gemini-4-neon", /banned model/],
     ["claude-sonnet-4", /banned model/],
     ["claude-haiku-4", /banned model/],
     ["gemini-2.5-flash", /banned model/],
     ["", /empty/],
     ["   ", /empty/],
-    ["fabled-reviewer", /only astra \/ neon \/ fable are allowed/],
-    ["unknown-model", /only astra \/ neon \/ fable are allowed/],
+    ["fabled-reviewer", /only astra \/ carbon \/ fable are allowed/],
+    ["unknown-model", /only astra \/ carbon \/ fable are allowed/],
   ]) {
     const check = validateReviewSeat(seat);
     assert.equal(check.valid, false, seat);
@@ -477,10 +481,10 @@ test("verdict metadata, Review seat allowlist (astra/neon/fable only), and high-
   const badSeat = await runCheck({
     pr: 1402,
     file: "engine/scripts/verify-engine-pr-approval.mjs",
-    comments: [{ id: 2, user: { login: "bot" }, created_at: "2026-12-25T12:00:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat: "dsh/fable" }) }],
+    comments: [{ id: 2, user: { login: "bot" }, created_at: "2026-12-25T12:00:00Z", body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat: "gemini-4-neon" }) }],
   }).promise;
   assert.equal(badSeat.ok, false);
-  assert.match(badSeat.failures[0].reason, /only astra \/ neon \/ fable are allowed/);
+  assert.match(badSeat.failures[0].reason, /banned model 'neon'.*only astra \/ carbon \/ fable are allowed/);
 
   // updater/, installer/, ui/native/ enforce 0-review block, disallow deepseek, accept fable
   for (const file of ["updater/pion/src/machine_service.pion", "installer/pion/src/main.pion", "ui/native/zan_remote.m", "ui/native/zan_remote_win.cpp"]) {
