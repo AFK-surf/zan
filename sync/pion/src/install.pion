@@ -96,6 +96,14 @@ pub struct PendingAuthDoc {
   pub confirm_profile : Option[String]
 }
 
+pub struct StagedSwitchDoc {
+  pub from_email : String
+  pub to_email : String
+  pub target_device_id : String
+  pub expected_generation : Int64
+  pub photo_link : Option[String]
+}
+
 pub struct InstallStateDoc {
   pub schema_version : Int
   pub device_id : String
@@ -104,6 +112,7 @@ pub struct InstallStateDoc {
   pub migrated : Bool
   pub signed_out : Bool
   pub pending_auth : Option[PendingAuthDoc]
+  pub staged_switch : Option[StagedSwitchDoc]
   pub profile_dirs : Array[String]
   pub migrated_legacy_slots : Array[String]
   pub paused_foreign_dirs : Array[String]
@@ -117,7 +126,7 @@ pub struct InstallStateDoc {
 pub fn empty_install_state_doc(device_id : String) -> InstallStateDoc {
   InstallStateDoc::{
     schema_version: 1, device_id, account_email: None, auth_generation: 0L,
-    migrated: false, signed_out: false, pending_auth: None,
+    migrated: false, signed_out: false, pending_auth: None, staged_switch: None,
     profile_dirs: [], migrated_legacy_slots: [], paused_foreign_dirs: [],
     primary_profile_id: None, bound_data_dir: None, buckets_enabled: false, dir_bindings: Map::new(), dir_bucket_prefixes: Map::new(),
   }
@@ -179,6 +188,31 @@ fn parse_pending_auth_opt(f : Array[json::JsonField]) -> Result[Option[PendingAu
   }
 }
 
+fn parse_staged_switch_opt(f : Array[json::JsonField]) -> Result[Option[StagedSwitchDoc], String] {
+  match zan_sync_core::j_get_unique(f, "staged_switch", "install_state.json")? {
+    None | Some(json::JsonValue::JNull) => Ok(None)
+    Some(jv) => {
+      let sf = zan_sync_core::as_obj(jv, "staged_switch")?
+      let from_email = zan_sync_core::opt_str(sf, "from_email", "staged_switch")?.unwrap_or("")
+      let to_email = zan_sync_core::opt_str(sf, "to_email", "staged_switch")?.unwrap_or("")
+      let target_device_id = zan_sync_core::opt_str(sf, "target_device_id", "staged_switch")?.unwrap_or("")
+      if from_email.length() == 0 || to_email.length() == 0 || target_device_id.length() == 0 {
+        return Err("staged_switch requires non-empty from_email, to_email, and target_device_id")
+      }
+      Ok(Some(StagedSwitchDoc::{
+        from_email,
+        to_email,
+        target_device_id,
+        expected_generation: zan_sync_core::opt_i64(sf, "expected_generation", "staged_switch")?.unwrap_or(0L),
+        photo_link: match zan_sync_core::opt_null_str(sf, "photo_link", "staged_switch")? {
+          Some(p) if p.length() > 0 => Some(p)
+          _ => None
+        },
+      }))
+    }
+  }
+}
+
 pub fn parse_install_state_doc(raw : String) -> Result[InstallStateDoc, String] {
   let f = zan_sync_core::parse_obj(raw, "install_state.json")?
   let primary_profile_id = match zan_sync_core::opt_null_str(f, "primary_profile_id", "install_state.json")? {
@@ -196,6 +230,7 @@ pub fn parse_install_state_doc(raw : String) -> Result[InstallStateDoc, String] 
     migrated: zan_sync_core::opt_bool(f, "migrated", "install_state.json")?.unwrap_or(false),
     signed_out: zan_sync_core::opt_bool(f, "signed_out", "install_state.json")?.unwrap_or(false),
     pending_auth: parse_pending_auth_opt(f)?,
+    staged_switch: parse_staged_switch_opt(f)?,
     profile_dirs: parse_str_arr(f, "profile_dirs")?,
     migrated_legacy_slots: parse_str_arr(f, "migrated_legacy_slots")?,
     paused_foreign_dirs: parse_str_arr(f, "paused_foreign_dirs")?,
@@ -233,6 +268,16 @@ pub fn install_state_doc_to_json(d : InstallStateDoc) -> json::JsonValue {
     ]
     if pa.confirm_profile is Some(cp) && cp.length() > 0 { pf.push(json::JsonField::{ key: "confirm_profile", value: json::JsonValue::JStr(cp) }) }
     f.push(json::JsonField::{ key: "pending_auth", value: json::JsonValue::JObj(pf) })
+  }
+  if d.staged_switch is Some(sw) {
+    let sf : Array[json::JsonField] = [
+      json::JsonField::{ key: "from_email", value: json::JsonValue::JStr(sw.from_email) },
+      json::JsonField::{ key: "to_email", value: json::JsonValue::JStr(sw.to_email) },
+      json::JsonField::{ key: "target_device_id", value: json::JsonValue::JStr(sw.target_device_id) },
+      json::JsonField::{ key: "expected_generation", value: json::JsonValue::JInt(sw.expected_generation) },
+    ]
+    if sw.photo_link is Some(pl) && pl.length() > 0 { sf.push(json::JsonField::{ key: "photo_link", value: json::JsonValue::JStr(pl) }) }
+    f.push(json::JsonField::{ key: "staged_switch", value: json::JsonValue::JObj(sf) })
   }
   push_str_arr(f, "profile_dirs", d.profile_dirs)
   push_str_arr(f, "migrated_legacy_slots", d.migrated_legacy_slots)
@@ -336,6 +381,39 @@ pub fn install_keyring_account(w : World, cfg : SyncCliConfig) -> Result[String,
   ensure_dir_all(w, cfg.install_dir)?
   let canon = match fs::canonicalize(w, cfg.install_dir) { Ok(c) => c, Err(e) => return Err("canonicalize install-dir failed: " + e.message) }
   Ok("install:v1@" + crypto::sha256_hex(normalize_data_dir_key(canon).to_bytes()).slice(0, 16))
+}
+
+///| Disjoint staged-switch keyring slot (`install:v1@<hash>:staged-switch`) that never touches active credentials.
+pub fn staged_switch_keyring_account(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  Ok(install_keyring_account(w, cfg)? + ":staged-switch")
+}
+
+pub fn read_staged_switch_keyring_tokens(w : World, cfg : SyncCliConfig) -> Result[Option[String], String] {
+  let acct = staged_switch_keyring_account(w, cfg)?
+  match open_keyring(cfg).get_string(keyring_service(cfg), acct) {
+    Ok(v) => Ok(v)
+    Err(e) => Err("staged keyring read failed: " + e.message())
+  }
+}
+
+pub fn save_staged_switch_keyring_tokens(w : World, cfg : SyncCliConfig, tokens : zan_sync_core::OAuthTokens) -> Result[Unit, String] {
+  let acct = staged_switch_keyring_account(w, cfg)?
+  if cfg.keyring_file.length() > 0 {
+    let parent = path_parent(cfg.keyring_file)
+    if parent.length() > 0 { ensure_dir_all(w, parent)? }
+  }
+  match open_keyring(cfg).set_string(keyring_service(cfg), acct, zan_sync_core::stringify_stored_tokens(tokens)) {
+    Ok(_) => Ok(())
+    Err(e) => Err("staged keyring save failed: " + e.message())
+  }
+}
+
+pub fn delete_staged_switch_keyring_checked(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  let acct = staged_switch_keyring_account(w, cfg)?
+  match open_keyring(cfg).delete(keyring_service(cfg), acct) {
+    Ok(_) | Err(keyring::KeyringError::NotFound) => Ok(())
+    Err(e) => Err("staged keyring delete failed: " + e.message())
+  }
 }
 
 fn legacy_slot_for_profile(w : World, cfg : SyncCliConfig, profile_name : String) -> Result[String, String] {
@@ -466,29 +544,63 @@ pub fn ensure_install_migrated_locked(w : World, cfg : SyncCliConfig, gen_id : B
   Ok(next_ist)
 }
 
-///| Reconcile install-level `pending_auth` from any profile; discard stale generations without rollback.
-pub fn reconcile_install_pending_auth_locked(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+///| Scan profile subdirs under `<data_dir>/sync/profiles` for any bound account email different from `cur`.
+pub fn find_foreign_profile_email_locked(w : World, cfg : SyncCliConfig, cur : String) -> Result[Option[String], String] {
+  if cfg.data_dir.length() == 0 { return Ok(None) }
+  let sync_root = path_join(cfg.data_dir, "sync")
+  let pdir = path_join(sync_root, "profiles")
+  for nm in list_profile_subdir_names(w, sync_root)? {
+    let sp = path_join(path_join(pdir, nm), "state.json")
+    if read_optional_text(w, sp)? is Some(sraw) {
+      let sd = zan_sync_core::parse_sync_state_doc(sraw)?
+      if sd.account_email is Some(pe) && pe.length() > 0 && !emails_equal_ci(pe, cur) {
+        return Ok(Some(pe))
+      }
+    }
+  }
+  Ok(None)
+}
+
+///| Reconcile install-level `pending_auth` from any profile; discard stale generations without rollback
+///| and purge any orphaned or stale `:staged-switch` keyring slot left across a crash window.
+pub fn reconcile_install_pending_auth_locked(w : World, cfg : SyncCliConfig, purge_staged : Bool = true) -> Result[Unit, String] {
   if !is_install_mode(cfg) { return Ok(()) }
-  let ist = match load_install_state(w, cfg)? { Some(d) => d, None => return Ok(()) }
-  let pa = match ist.pending_auth { Some(p) => p, None => return Ok(()) }
-  if pa.expected_generation != ist.auth_generation {
-    return save_install_state(w, cfg, InstallStateDoc::{ ..ist, pending_auth: None })
+  let mut ist = match load_install_state(w, cfg)? { Some(d) => d, None => return Ok(()) }
+  if ist.pending_auth is Some(pa) {
+    if pa.expected_generation != ist.auth_generation {
+      ist = InstallStateDoc::{ ..ist, pending_auth: None }
+      save_install_state(w, cfg, ist)?
+    } else {
+      let svc = keyring_service(cfg)
+      let inst_acct = install_keyring_account(w, cfg)?
+      let kr_email = match open_keyring(cfg).get_string(svc, inst_acct) {
+        Ok(Some(raw)) => match zan_sync_core::parse_stored_tokens(raw) { Ok(t) => t.account_email, Err(_) => None }
+        Ok(None) => None
+        Err(e) => return Err("keyring read failed: " + e.message())
+      }
+      match kr_email {
+        Some(ke) if emails_equal_ci(ke, pa.target_email) =>
+        return commit_pending_auth_locked(w, cfg, ist, pa, purge_staged=purge_staged)
+        _ => {
+          ist = InstallStateDoc::{ ..ist, pending_auth: None }
+          save_install_state(w, cfg, ist)?
+        }
+      }
+    }
   }
-  let svc = keyring_service(cfg)
-  let inst_acct = install_keyring_account(w, cfg)?
-  let kr_email = match open_keyring(cfg).get_string(svc, inst_acct) {
-    Ok(Some(raw)) => match zan_sync_core::parse_stored_tokens(raw) { Ok(t) => t.account_email, Err(_) => None }
-    Ok(None) => None
-    Err(e) => return Err("keyring read failed: " + e.message())
-  }
-  match kr_email {
-    Some(ke) if emails_equal_ci(ke, pa.target_email) => commit_pending_auth_locked(w, cfg, ist, pa)
-    _ => save_install_state(w, cfg, InstallStateDoc::{ ..ist, pending_auth: None })
+  match ist.staged_switch {
+    None => if purge_staged { delete_staged_switch_keyring_checked(w, cfg) } else { Ok(()) }
+    Some(sw) if sw.expected_generation != ist.auth_generation => {
+      save_install_state(w, cfg, InstallStateDoc::{ ..ist, staged_switch: None })?
+      if purge_staged { delete_staged_switch_keyring_checked(w, cfg) } else { Ok(()) }
+    }
+    Some(_) => Ok(())
   }
 }
 
 pub fn commit_pending_auth_locked(
   w : World, cfg : SyncCliConfig, ist : InstallStateDoc, pa : PendingAuthDoc,
+  purge_staged : Bool = true,
 ) -> Result[Unit, String] {
   if pa.expected_generation != ist.auth_generation {
     return save_install_state(w, cfg, InstallStateDoc::{ ..ist, pending_auth: None })
@@ -520,14 +632,15 @@ pub fn commit_pending_auth_locked(
     InstallStateDoc::{
       ..ist, device_id: pa.target_device_id, account_email: Some(pa.target_email),
       auth_generation: ist.auth_generation + 1L, migrated: true, signed_out: false,
-      pending_auth: None, paused_foreign_dirs: paused,
+      pending_auth: None, staged_switch: None, paused_foreign_dirs: paused,
       primary_profile_id: None, bound_data_dir: ist.bound_data_dir,
       buckets_enabled: ist.buckets_enabled || ist.dir_bindings.length() > 0 || ist.primary_profile_id.is_some(),
       dir_bindings: Map::new(), dir_bucket_prefixes: Map::new(),
     },
     sync_profile_dir(cfg),
   )
-  save_install_state(w, cfg, next_ist)
+  save_install_state(w, cfg, next_ist)?
+  if purge_staged { delete_staged_switch_keyring_checked(w, cfg) } else { Ok(()) }
 }
 
 ///| Read installation keyring tokens; `signed_out` is checked first and cleans up leftover slots.

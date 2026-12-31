@@ -4184,6 +4184,329 @@ def run_all_tests(bin_path):
             assert any("/profiles/p_b_work/" in n for n in b_work_remote) and not any("/profiles/p_work/" in n for n in b_work_remote), b_work_remote
             print("[PASS] 17. Part 2B-3 hardening (P2-A/P2-B/P2-C) + #1735 --login-hint & account-switch gate")
 
+            # 18. Wave E Part 2C-1a: staged account switch (stage -> probe -> cancel/confirm)
+            #     + foreign profile combine (probe-profile -> confirm-profile-combine) + fail-closed
+            s_dir = os.path.join(tmp, "part2c1a_staged")
+            s_kr = os.path.join(tmp, "part2c1a_staged.kr.json")
+            os.makedirs(s_dir, exist_ok=True)
+            s_email_a = "p2c1a-a@example.com"
+            s_email_b = "p2c1a-b@example.com"
+            s_ts = int(time.time() * 1000)
+
+            def s_run(subcmd, extra=None):
+                args = [
+                    bin_path, subcmd, "--data-dir", s_dir, "--install-dir", s_dir,
+                    "--keyring-file", s_kr,
+                    "--auth-url", f"{base_url}/oauth2/auth",
+                    "--token-url", f"{base_url}/oauth2/token",
+                    "--api-base", f"{base_url}/drive/v3",
+                    "--upload-base", f"{base_url}/upload/drive/v3",
+                ] + (extra or [])
+                return run_cli(bin_path, args[1:], env=inst_env)
+
+            def s_login(profile="default", stage_switch=False, confirm=False):
+                cmd = [
+                    bin_path, "login", "--no-browser", "--data-dir", s_dir, "--install-dir", s_dir,
+                    "--profile", profile, "--keyring-file", s_kr,
+                    "--auth-url", f"{base_url}/oauth2/auth", "--token-url", f"{base_url}/oauth2/token",
+                    "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3",
+                ]
+                if stage_switch:
+                    cmd.append("--stage-switch")
+                if confirm:
+                    cmd.append("--confirm")
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=inst_env)
+                aline = p.stdout.readline().strip()
+                assert aline.startswith("AUTH_URL="), f"expected AUTH_URL, got {aline}"
+                qs_ = urllib.parse.parse_qs(urllib.parse.urlparse(aline[len("AUTH_URL="):]).query)
+                with urllib.request.urlopen(f"{qs_['redirect_uri'][0]}?code=p2c1a_code&state={qs_['state'][0]}", timeout=10) as resp_:
+                    assert resp_.status == 200
+                out_, err_ = p.communicate(timeout=15)
+                return p.returncode, out_, err_
+
+            def s_read_json(path):
+                with open(path, encoding="utf-8") as fh:
+                    return json.load(fh)
+
+            def s_write_json(path, obj):
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(obj, fh)
+
+            def s_read_text(path):
+                with open(path, encoding="utf-8") as fh:
+                    return fh.read()
+
+            def s_kr_entry_files(kdir):
+                return [p_ for p_ in kr_dir_files(kdir) if not os.path.basename(p_).startswith(".")]
+
+            def s_kr_snapshot(kdir):
+                snap = {}
+                for p_ in s_kr_entry_files(kdir):
+                    with open(p_, "rb") as fh:
+                        snap[p_] = fh.read()
+                return snap
+
+            # Scenario 1: A syncs -> login --stage-switch B -> probe-account (empty + has_data/deviceCount)
+            #             -> cancel-account-switch -> 0 Drive writes, staged cleared, A's next sync succeeds.
+            with state.lock:
+                state.about_email = s_email_a
+            rc, _, err = s_login(profile="default")
+            assert rc == 0, err
+            os.makedirs(pdir(s_dir, "default"), exist_ok=True)
+            s_write_json(os.path.join(pdir(s_dir, "default"), "outbox.json"), {
+                "account_email": s_email_a,
+                "meta": {"schema_version": 1, "device_name": "S1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": s_ts},
+                "spaces": {"updated_at_ms": s_ts, "spaces": [{"id": "sp_a1", "name": "SpaceA", "updated_at_ms": s_ts}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            })
+            assert s_run("sync", ["--profile", "default", "--enabled-scopes", "spaces"]).returncode == 0
+            # Also bind secondary profile "side" to A so Scenario 2/3 can test paused foreign profile.
+            os.makedirs(pdir(s_dir, "side"), exist_ok=True)
+            s_write_json(os.path.join(pdir(s_dir, "side"), "outbox.json"), {
+                "account_email": s_email_a,
+                "meta": {"schema_version": 1, "device_name": "S1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": s_ts},
+                "spaces": {"updated_at_ms": s_ts, "spaces": [{"id": "sp_side_a", "name": "SideA", "updated_at_ms": s_ts}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            })
+            assert s_run("sync", ["--profile", "side", "--enabled-scopes", "spaces"]).returncode == 0
+
+            ist_path = os.path.join(s_dir, "sync", "install_state.json")
+            ist_before = s_read_json(ist_path)
+            st_before = s_read_text(os.path.join(pdir(s_dir, "default"), "status.json"))
+            kr_before = s_kr_snapshot(s_kr)
+            assert len(kr_before) == 1
+
+            with state.lock:
+                state.about_email = s_email_b
+                state.drive_requests.clear()
+                a_count_before = len(state.account_files(s_email_a))
+                b_count_before = len(state.account_files(s_email_b))
+            rc_st, out_st, err_st = s_login(profile="default", stage_switch=True)
+            assert rc_st == 0, err_st
+            st_doc_out = json.loads(out_st)
+            assert st_doc_out["stagedSwitch"]["fromEmail"] == s_email_a
+            assert st_doc_out["stagedSwitch"]["toEmail"] == s_email_b
+            assert st_doc_out["stagedSwitch"]["expectedGeneration"] == ist_before["auth_generation"]
+            # Zero-pollution assertions
+            ist_staged = s_read_json(ist_path)
+            assert ist_staged["auth_generation"] == ist_before["auth_generation"]
+            assert ist_staged["account_email"] == s_email_a
+            assert s_read_text(os.path.join(pdir(s_dir, "default"), "status.json")) == st_before
+            kr_staged = s_kr_snapshot(s_kr)
+            for k_, v_ in kr_before.items():
+                assert kr_staged.get(k_) == v_, "active keyring slot must be untouched by --stage-switch"
+            staged_files = [k_ for k_ in kr_staged.keys() if k_ not in kr_before]
+            assert len(staged_files) == 1, f"expected 1 staged keyring file, got {staged_files}"
+
+            # probe-account on empty B
+            r_pa0 = s_run("probe-account", ["--profile", "default"])
+            assert r_pa0.returncode == 0, r_pa0.stderr
+            pa0 = json.loads(r_pa0.stdout)
+            assert pa0 == {
+                "probe": "empty", "fromEmail": s_email_a, "toEmail": s_email_b,
+                "deviceCount": 0, "expectedGeneration": ist_before["auth_generation"],
+            }, pa0
+
+            # Seed B with two remote devices (legacy + bucketed) plus staged.target_device_id (must be excluded)
+            staged_target_dev = ist_staged["staged_switch"]["target_device_id"]
+            state.add_file("v1/devices/dev_b1/spaces.json", b"{}", email=s_email_b)
+            state.add_file("v1/devices/dev_b1/meta.json", b"{}", email=s_email_b)
+            state.add_file("v1/profiles/side/devices/dev_b2/spaces.json", b"{}", email=s_email_b)
+            state.add_file(f"v1/devices/{staged_target_dev}/spaces.json", b"{}", email=s_email_b)
+            r_pa1 = s_run("probe-account", ["--profile", "default"])
+            assert r_pa1.returncode == 0, r_pa1.stderr
+            pa1 = json.loads(r_pa1.stdout)
+            assert pa1["probe"] == "has_data" and pa1["deviceCount"] == 2, pa1
+
+            # cancel-account-switch -> 0 Drive writes, staged cleared, A's next sync succeeds
+            r_can = s_run("cancel-account-switch", ["--profile", "default"])
+            assert r_can.returncode == 0, r_can.stderr
+            can_doc = json.loads(r_can.stdout)
+            assert can_doc["cancelled"] is True and can_doc["accountEmail"] == s_email_a and can_doc["authGeneration"] == ist_before["auth_generation"], can_doc
+            with state.lock:
+                stage_muts = [r for r in state.drive_requests if r[0] in ("POST", "PATCH", "PUT", "DELETE")]
+                assert len(stage_muts) == 0, f"stage/probe/cancel must make 0 Drive writes: {stage_muts}"
+                assert len(state.account_files(s_email_a)) == a_count_before
+                assert len(state.account_files(s_email_b)) == b_count_before + 4
+            assert s_kr_snapshot(s_kr) == kr_before, "cancel must remove staged keyring file and keep active untouched"
+            assert "staged_switch" not in s_read_json(ist_path)
+            # A's next regular sync succeeds cleanly
+            with state.lock:
+                state.about_email = s_email_a
+            assert s_run("sync", ["--profile", "default", "--enabled-scopes", "spaces"]).returncode == 0
+
+            # Scenario 2 + Scenario 4 fail-closed: stage B -> probe failure preserves staged_switch ->
+            # fail-closed guards -> confirm-account-switch -> B active, side paused, default sync succeeds
+            with state.lock:
+                state.about_email = s_email_b
+            rc_st2, _, err_st2 = s_login(profile="default", stage_switch=True)
+            assert rc_st2 == 0, err_st2
+            # Force 401 on Drive + 500 on token refresh so probe-account fails without clearing staged_switch
+            with state.lock:
+                state.force_401 = True
+                state.force_refresh_status = 500
+            r_pa_fail = s_run("probe-account", ["--profile", "default"])
+            assert r_pa_fail.returncode != 0
+            with state.lock:
+                state.force_401 = False
+                state.force_refresh_status = None
+            assert "staged_switch" in s_read_json(ist_path), "failed probe-account must preserve staged_switch for retry"
+            # Retry succeeds
+            r_pa_retry = s_run("probe-account", ["--profile", "default"])
+            assert r_pa_retry.returncode == 0, r_pa_retry.stderr
+            assert json.loads(r_pa_retry.stdout)["probe"] == "has_data"
+
+            # Fail-closed negative checks before confirm + P1-4 wrong --data-dir zero side effects
+            assert s_run("confirm-account-switch", ["--profile", "default", "--from-email", s_email_a, "--expected-email", s_email_b]).returncode != 0
+            assert s_run("confirm-account-switch", ["--profile", "default", "--confirm", "--from-email", "wrong@example.com", "--expected-email", s_email_b]).returncode != 0
+            assert s_run("confirm-account-switch", ["--profile", "default", "--confirm", "--from-email", s_email_a, "--expected-email", "wrong@example.com"]).returncode != 0
+            wrong_dd = os.path.join(tmp, "part2c1a_wrong_dd")
+            os.makedirs(wrong_dd, exist_ok=True)
+            ist_bound = s_read_json(ist_path)
+            ist_bound["data_dir"] = os.path.realpath(s_dir)
+            s_write_json(ist_path, ist_bound)
+            kr_pre_wrong = s_kr_snapshot(s_kr)
+            for bad_cmd in (
+                ["cancel-account-switch", "--data-dir", wrong_dd, "--install-dir", s_dir, "--profile", "default", "--keyring-file", s_kr],
+                ["confirm-account-switch", "--data-dir", wrong_dd, "--install-dir", s_dir, "--profile", "default", "--keyring-file", s_kr, "--confirm", "--from-email", s_email_a, "--expected-email", s_email_b],
+                ["confirm-profile-combine", "--data-dir", wrong_dd, "--install-dir", s_dir, "--profile", "side", "--keyring-file", s_kr, "--confirm", "--expected-email", s_email_a],
+            ):
+                assert run_cli(bin_path, bad_cmd, env=inst_env).returncode != 0
+            assert s_kr_snapshot(s_kr) == kr_pre_wrong, "wrong --data-dir must leave keyring untouched"
+            assert "staged_switch" in s_read_json(ist_path), "wrong --data-dir must leave staged_switch intact"
+
+            gen_pre_confirm = s_read_json(ist_path)["auth_generation"]
+            r_conf = s_run("confirm-account-switch", ["--profile", "default", "--confirm", "--from-email", s_email_a, "--expected-email", s_email_b])
+            assert r_conf.returncode == 0, r_conf.stderr
+            conf_doc = json.loads(r_conf.stdout)
+            assert conf_doc["state"] == "synced" and conf_doc["account_email"] == s_email_b, conf_doc
+            ist_after = s_read_json(ist_path)
+            assert ist_after["account_email"] == s_email_b
+            assert ist_after["auth_generation"] == gen_pre_confirm + 1
+            assert "staged_switch" not in ist_after
+            assert "side" in ist_after["paused_foreign_dirs"]
+            assert len(s_kr_entry_files(s_kr)) == 1, f"confirm must delete staged keyring file: {s_kr_entry_files(s_kr)}"
+            # default profile's next regular sync on B succeeds
+            s_write_json(os.path.join(pdir(s_dir, "default"), "outbox.json"), {
+                "account_email": s_email_b,
+                "meta": {"schema_version": 1, "device_name": "S1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": s_ts + 5000},
+                "spaces": {"updated_at_ms": s_ts + 5000, "spaces": [{"id": "sp_b_main", "name": "SpaceB", "updated_at_ms": s_ts + 5000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            })
+            assert s_run("sync", ["--profile", "default", "--enabled-scopes", "spaces"]).returncode == 0
+
+            # Regression: logout B -> login --stage-switch as same account B while "side" is paused on A
+            # must sign in directly without rotating device_id (no false stagedSwitch A->B, 0 staged slot, "side" stays paused on A)
+            dev_id_b = ist_after["device_id"]
+            assert s_run("logout", ["--profile", "default"]).returncode == 0
+            ist_out_b = s_read_json(ist_path)
+            assert ist_out_b.get("signed_out") is True and ist_out_b.get("account_email") == s_email_b, ist_out_b
+            with state.lock:
+                state.about_email = s_email_b
+            rc_relogin_b, out_relogin_b, err_relogin_b = s_login(profile="default", stage_switch=True)
+            assert rc_relogin_b == 0, err_relogin_b
+            relogin_b_doc = json.loads(out_relogin_b)
+            assert "stagedSwitch" not in relogin_b_doc, f"same-account relogin must not stage switch: {relogin_b_doc}"
+            assert relogin_b_doc.get("account_email") == s_email_b, relogin_b_doc
+            ist_relogin_b = s_read_json(ist_path)
+            assert ist_relogin_b.get("signed_out") is not True and ist_relogin_b.get("account_email") == s_email_b, ist_relogin_b
+            assert ist_relogin_b.get("device_id") == dev_id_b, f"same-account relogin must preserve device_id: {ist_relogin_b}"
+            assert "staged_switch" not in ist_relogin_b, ist_relogin_b
+            assert "side" in ist_relogin_b.get("paused_foreign_dirs", []), ist_relogin_b
+            assert len(s_kr_entry_files(s_kr)) == 1, f"same-account relogin must leave 0 staged slot: {s_kr_entry_files(s_kr)}"
+
+            # Scenario 3: paused foreign profile "side" -> probe-profile (false -> true) -> confirm-profile-combine -> sync succeeds
+            with state.lock:
+                state.drive_requests.clear()
+            r_pp0 = s_run("probe-profile", ["--profile", "side", "--profile-name", "Side Project"])
+            assert r_pp0.returncode == 0, r_pp0.stderr
+            pp0 = json.loads(r_pp0.stdout)
+            assert pp0["probe"] == "has_data" and pp0["email"] == s_email_b and pp0["profileId"] == "side" and pp0["hasMatchingProfile"] is False, pp0
+            # Seed v1/profiles.json with unsupported schema_version=2 -> probe-profile must fail-closed (no fallback)
+            bad_v2_fid = state.add_file("v1/profiles.json", json.dumps({
+                "schema_version": 2,
+                "profiles": [{"id": "p_side_v2", "name": "Side Project"}],
+            }).encode("utf-8"), email=s_email_b)
+            assert s_run("probe-profile", ["--profile", "side", "--profile-name", "Side Project"]).returncode != 0
+            with state.lock:
+                state.account_files(s_email_b).pop(bad_v2_fid, None)
+            # Seed v1/profiles.json with matching "  Side  Project " and deleted:true entry
+            state.add_file("v1/profiles.json", json.dumps({
+                "profiles": [
+                    {"id": "p_side_remote", "name": "  Side  Project "},
+                    {"id": "p_del_remote", "name": "Deleted Name", "deleted_at_ms": s_ts},
+                    {"id": "p_del_flag", "name": "Deleted Flag", "deleted": True},
+                ]
+            }).encode("utf-8"), email=s_email_b)
+            r_pp1 = s_run("probe-profile", ["--profile", "side", "--profile-name", "Side Project"])
+            assert r_pp1.returncode == 0, r_pp1.stderr
+            pp1 = json.loads(r_pp1.stdout)
+            assert pp1["probe"] == "has_data" and pp1["hasMatchingProfile"] is True, pp1
+            r_pp_del = s_run("probe-profile", ["--profile", "side", "--profile-name", "Deleted Flag"])
+            assert r_pp_del.returncode == 0 and json.loads(r_pp_del.stdout)["hasMatchingProfile"] is False, r_pp_del.stdout
+            with state.lock:
+                pp_muts = [r for r in state.drive_requests if r[0] in ("POST", "PATCH", "PUT", "DELETE")]
+            assert len(pp_muts) == 0, f"probe-profile must make 0 Drive writes: {pp_muts}"
+
+            # Scenario 4c: interrupted pending_auth rejects probe-profile & cancel-account-switch,
+            #              and crash recovery via sync cleans orphaned :staged-switch keyring slot
+            with state.lock:
+                state.about_email = s_email_a
+            rc_cr, _, err_cr = s_login(profile="default", stage_switch=True)
+            assert rc_cr == 0, err_cr
+            assert len(s_kr_entry_files(s_kr)) == 2
+            ist_cr = s_read_json(ist_path)
+            ist_cr["pending_auth"] = {
+                "target_email": s_email_b,
+                "target_device_id": ist_cr["device_id"],
+                "expected_generation": ist_cr["auth_generation"],
+                "confirm_profile": "default",
+            }
+            s_write_json(ist_path, ist_cr)
+            assert s_run("probe-profile", ["--profile", "side", "--profile-name", "Side Project"]).returncode != 0
+            assert s_run("cancel-account-switch", ["--profile", "default"]).returncode != 0
+            assert len(s_kr_entry_files(s_kr)) == 2, "rejected cancel under pending_auth must not delete staged slot"
+            # Sync reconciles pending_auth and purges orphaned :staged-switch keyring slot -> 1 slot left
+            with state.lock:
+                state.about_email = s_email_b
+            assert s_run("sync", ["--profile", "default", "--enabled-scopes", "spaces"]).returncode == 0
+            assert len(s_kr_entry_files(s_kr)) == 1, f"crash recovery must purge orphaned staged slot: {s_kr_entry_files(s_kr)}"
+            assert "staged_switch" not in s_read_json(ist_path) and "pending_auth" not in s_read_json(ist_path)
+
+            # Fail-closed on confirm-profile-combine
+            assert s_run("confirm-profile-combine", ["--profile", "side", "--expected-email", s_email_b]).returncode != 0
+            assert s_run("confirm-profile-combine", ["--profile", "side", "--confirm", "--expected-email", s_email_a]).returncode != 0
+
+            # Confirm combine isolates "side", removes it from paused_foreign_dirs, and next regular sync succeeds
+            r_comb = s_run("confirm-profile-combine", ["--profile", "side", "--confirm", "--expected-email", s_email_b])
+            assert r_comb.returncode == 0, r_comb.stderr
+            comb_doc = json.loads(r_comb.stdout)
+            assert comb_doc["state"] == "synced" and comb_doc["account_email"] == s_email_b, comb_doc
+            assert "side" not in s_read_json(ist_path)["paused_foreign_dirs"]
+            assert s_run("sync", ["--profile", "side", "--enabled-scopes", "spaces"]).returncode == 0
+
+            # Scenario 4b: stale generation rejection + logout clears staged_switch & staged keyring slot
+            with state.lock:
+                state.about_email = s_email_a
+            rc_st3, _, err_st3 = s_login(profile="default", stage_switch=True)
+            assert rc_st3 == 0, err_st3
+            assert len(s_kr_entry_files(s_kr)) == 2
+            ist_stale = s_read_json(ist_path)
+            ist_stale["auth_generation"] = ist_stale["auth_generation"] + 10
+            s_write_json(ist_path, ist_stale)
+            assert s_run("probe-account", ["--profile", "default"]).returncode != 0
+            assert s_run("confirm-account-switch", ["--profile", "default", "--confirm", "--from-email", s_email_b, "--expected-email", s_email_a]).returncode != 0
+            assert s_run("logout", ["--profile", "default"]).returncode == 0
+            assert "staged_switch" not in s_read_json(ist_path)
+            assert len(s_kr_entry_files(s_kr)) == 0, f"logout must delete both active and staged keyring files: {s_kr_entry_files(s_kr)}"
+
+            # Regression: corrupt secondary profile state.json must NOT block normal login (without --stage-switch)
+            side_st_path = os.path.join(pdir(s_dir, "side"), "state.json")
+            with open(side_st_path, "w", encoding="utf-8") as fh:
+                fh.write("{corrupt-json")
+            with state.lock:
+                state.about_email = s_email_b
+            rc_norm, _, err_norm = s_login(profile="default", stage_switch=False)
+            assert rc_norm == 0, f"corrupt side/state.json must not block normal login: {err_norm}"
+            print("[PASS] 18. Wave E Part 2C-1a staged switch + probe-account/profile + cancel/confirm/combine E2E")
+
     finally:
         server.shutdown()
         server.server_close()

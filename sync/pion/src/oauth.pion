@@ -74,6 +74,7 @@ fn write_login_error_status(
   w : World, cfg : SyncCliConfig, doc : zan_sync_core::SyncStateDoc,
   email : Option[String], msg : String, start_gen : Int64, last_error_offline : Bool = false,
 ) -> Unit {
+  if cfg.stage_switch { return }
   if !is_install_mode(cfg) {
     write_error_preserving_status(w, cfg, doc, email, msg, last_error_offline=last_error_offline)
     return
@@ -90,6 +91,11 @@ fn write_login_error_status(
 fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let start_mono = proc::monotonic_ms(w)
   let (state_doc, start_gen, ist_opt) = match with_install_lock(w, cfg, fn() {
+    if is_install_mode(cfg) {
+      if load_install_state(w, cfg)? is Some(pre_ist) {
+        let _ = check_install_data_dir_match(w, pre_ist, cfg)?
+      }
+    }
     reconcile_pending_switch(w, cfg)?
     let (gen, iopt) = if is_install_mode(cfg) {
       let ist = ensure_install_migrated_locked(w, cfg, false)?
@@ -405,12 +411,73 @@ fn finish_install_login(
     _ => return Err((400, "Bad Request", "cannot confirm signed-in Google account identity"))
   }
   let res = with_install_lock(w, cfg, fn() {
+    if load_install_state(w, cfg)? is Some(pre_ist) {
+      let _ = check_install_data_dir_match(w, pre_ist, cfg)?
+    }
     reconcile_install_pending_auth_locked(w, cfg)?
     let ist = ensure_install_migrated_locked(w, cfg, true)?
     if ist.auth_generation != start_gen {
       return Err("sign-in superseded by another account change; please try again")
     }
     let cur_st = load_or_init_state(w, cfg, false)?
+    let stage_from_email : Option[String] = if !cfg.stage_switch {
+      None
+    } else {
+      match ist.account_email {
+        Some(prev) if prev.length() > 0 =>
+        if !emails_equal_ci(prev, cur) { Some(prev) } else { None }
+        _ => if ist.signed_out {
+          match cur_st.account_email {
+            Some(prev) if prev.length() > 0 =>
+            if !emails_equal_ci(prev, cur) { Some(prev) } else { None }
+            _ => find_foreign_profile_email_locked(w, cfg, cur)?
+          }
+        } else { None }
+      }
+    }
+    if cfg.stage_switch && stage_from_email is Some(from_email) {
+      let target_device_id = match rand::random_hex(w, 16) {
+        Ok(h) => h
+        Err(e) => return Err("device_id CSPRNG: " + e.message)
+      }
+      save_staged_switch_keyring_tokens(w, cfg, tokens)?
+      let sw = StagedSwitchDoc::{
+        from_email,
+        to_email: cur,
+        target_device_id,
+        expected_generation: ist.auth_generation,
+        photo_link: about_photo_link,
+      }
+      if save_install_state(w, cfg, InstallStateDoc::{ ..ist, staged_switch: Some(sw) }) is Err(e) {
+        let _ = delete_staged_switch_keyring_checked(w, cfg)
+        return Err(e)
+      }
+      let cur_status = if ist.signed_out {
+        zan_sync_core::default_sync_status(ist.device_id)
+      } else {
+        match read_optional_text(w, sync_path(cfg, "status.json"))? {
+          Some(raw) => zan_sync_core::parse_status(raw)?
+          None => zan_sync_core::SyncStatus::{
+            ..zan_sync_core::default_sync_status(if cur_st.device_id.length() > 0 { cur_st.device_id } else { ist.device_id }),
+            consecutive_failures: cur_st.consecutive_failures,
+          }
+        }
+      }
+      let status_fields = match zan_sync_core::status_to_json(cur_status) {
+        json::JsonValue::JObj(fs) => fs
+        _ => []
+      }
+      status_fields.push(json::JsonField::{
+        key: "stagedSwitch",
+        value: json::JsonValue::JObj([
+          json::JsonField::{ key: "fromEmail", value: json::JsonValue::JStr(sw.from_email) },
+          json::JsonField::{ key: "toEmail", value: json::JsonValue::JStr(sw.to_email) },
+          json::JsonField::{ key: "expectedGeneration", value: json::JsonValue::JInt(sw.expected_generation) },
+        ]),
+      })
+      log_sync_event(w, cfg, "login", "staged_switch", DiagOutcome::Ok, http=200, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
+      return Ok(json::stringify(json::JsonValue::JObj(status_fields)) + "\n")
+    }
     let is_inst_switch = match ist.account_email { Some(prev) if !emails_equal_ci(prev, cur) => true, _ => false }
     if is_inst_switch {
       let new_id = match rand::random_hex(w, 16) { Ok(h) => h, Err(e) => return Err("device_id CSPRNG: " + e.message) }
@@ -425,6 +492,7 @@ fn finish_install_login(
         return Err(e)
       }
       commit_pending_auth_locked(w, cfg, InstallStateDoc::{ ..ist, pending_auth: Some(pa) }, pa)?
+      delete_staged_switch_keyring_checked(w, cfg)?
     } else {
       save_keyring_tokens(w, cfg, tokens)?
       let mut paused = ist.paused_foreign_dirs
@@ -447,11 +515,12 @@ fn finish_install_login(
       let next_ist = register_profile_dir(
         InstallStateDoc::{
           ..ist, account_email: Some(cur), auth_generation: ist.auth_generation + 1L,
-          migrated: true, signed_out: false, pending_auth: None, paused_foreign_dirs: paused,
+          migrated: true, signed_out: false, pending_auth: None, staged_switch: None, paused_foreign_dirs: paused,
         },
         sync_profile_dir(cfg),
       )
       save_install_state(w, cfg, next_ist)?
+      delete_staged_switch_keyring_checked(w, cfg)?
     }
     let final_ist = match load_install_state(w, cfg)? { Some(d) => d, None => return Err("install_state.json missing after commit") }
     let final_st = load_or_init_state(w, cfg, false)?
@@ -479,11 +548,13 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     let start_mono = proc::monotonic_ms(w)
     let mut inst_dev_id = ""
     let mut all_status_err : Option[String] = None
+    let mut staged_kr_err : Option[String] = None
     if is_install_mode(cfg) {
-      reconcile_install_pending_auth_locked(w, cfg)?
+      reconcile_install_pending_auth_locked(w, cfg, purge_staged=false)?
       let ist = ensure_install_migrated_locked(w, cfg, false)?
       inst_dev_id = ist.device_id
-      save_install_state(w, cfg, InstallStateDoc::{ ..ist, signed_out: true, auth_generation: ist.auth_generation + 1L, pending_auth: None })?
+      save_install_state(w, cfg, InstallStateDoc::{ ..ist, signed_out: true, auth_generation: ist.auth_generation + 1L, pending_auth: None, staged_switch: None })?
+      if delete_staged_switch_keyring_checked(w, cfg) is Err(e) { staged_kr_err = Some(e) }
       if write_signed_out_all_profiles(w, cfg, ist.device_id) is Err(e) { all_status_err = Some(e) }
     }
     delete_keyring_checked(w, cfg)?
@@ -536,6 +607,10 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     if all_status_err is Some(ase) {
       log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
       return Err("signed out, but failed to update profile statuses: " + ase)
+    }
+    if staged_kr_err is Some(ske) {
+      log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
+      return Err("signed out, but failed to clean staged switch credentials: " + ske)
     }
     if state_res is Err(se) {
       log_sync_event(w, cfg, "logout", "state", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
@@ -637,4 +712,64 @@ pub fn refresh_access_token_locked(
     return Ok(stored)
   }
   do_refresh_access_token(w, cfg, stored, cmd)
+}
+
+///| Refresh OAuth access token ONLY in the staged-switch keyring slot; never touches active credentials.
+pub fn refresh_staged_switch_token_locked(
+  w : World,
+  cfg : SyncCliConfig,
+  expected_email : Option[String],
+  old_access_token : String,
+  cmd : String = "probe-account",
+) -> Result[zan_sync_core::OAuthTokens, RefreshTokenErr] {
+  match load_install_state(w, cfg) {
+    Ok(Some(ist)) => match ist.staged_switch {
+      Some(sw) if sw.expected_generation == ist.auth_generation => {
+        if expected_email is Some(exp) && !emails_equal_ci(exp, sw.to_email) {
+          return Err(RefreshTokenErr::Reauth(401, "staged switch account changed"))
+        }
+      }
+      _ => return Err(RefreshTokenErr::Reauth(401, "staged account switch is missing or stale"))
+    }
+    Ok(None) => return Err(RefreshTokenErr::Reauth(401, "installation state missing"))
+    Err(e) => return Err(RefreshTokenErr::Other(0, "corrupt install_state.json: " + e))
+  }
+  let raw = match read_staged_switch_keyring_tokens(w, cfg) {
+    Ok(Some(r)) => r
+    Ok(None) => return Err(RefreshTokenErr::Reauth(401, "staged switch credentials missing"))
+    Err(e) => return Err(RefreshTokenErr::Other(0, e))
+  }
+  let stored = match zan_sync_core::parse_stored_tokens(raw) {
+    Ok(t) => t
+    Err(e) => return Err(RefreshTokenErr::Other(0, e))
+  }
+  if expected_email is Some(exp) && stored.account_email is Some(se) && !emails_equal_ci(exp, se) {
+    return Err(RefreshTokenErr::Reauth(401, "staged switch account changed"))
+  }
+  if stored.access_token.length() > 0 && stored.access_token != old_access_token &&
+  (stored.expires_at_ms == 0L || clock_now_ms(w) + 60000L < stored.expires_at_ms) {
+    return Ok(stored)
+  }
+  let start_mono = proc::monotonic_ms(w)
+  if stored.refresh_token.length() == 0 { return Err(RefreshTokenErr::Reauth(0, "missing refresh token")) }
+  if cfg.client_id.length() == 0 || cfg.client_secret.length() == 0 { return Err(RefreshTokenErr::Other(0, "missing OAuth client credentials")) }
+  let body = zan_sync_core::build_token_refresh_body(stored.refresh_token, cfg.client_id, Some(cfg.client_secret))
+  let (code, text) = match post_oauth_form(w, cfg.token_url, body) {
+    Ok(v) => v
+    Err(OAuthFormErr::Offline(e)) => return Err(RefreshTokenErr::Offline(e))
+    Err(OAuthFormErr::Other(http_code, e)) => return Err(RefreshTokenErr::Other(http_code, e))
+  }
+  if code == 400 || code == 401 { return Err(RefreshTokenErr::Reauth(code, "staged sign-in expired (" + code.to_string() + ")")) }
+  if code != 200 { return Err(RefreshTokenErr::Other(code, "staged token refresh failed (" + code.to_string() + ")")) }
+  let next = match zan_sync_core::parse_oauth_token_response(
+    text, clock_now_ms(w), existing_refresh_token=stored.refresh_token, existing_email=stored.account_email,
+  ) {
+    Ok(t) => t
+    Err(e) => return Err(RefreshTokenErr::Other(200, e))
+  }
+  if save_staged_switch_keyring_tokens(w, cfg, next) is Err(e) {
+    return Err(RefreshTokenErr::Other(200, "after staged token refresh: " + e))
+  }
+  log_sync_event(w, cfg, cmd, "staged_token_refresh", DiagOutcome::Ok, http=200, dur_ms=elapsed_dur_ms(w, start_mono))
+  Ok(next)
 }

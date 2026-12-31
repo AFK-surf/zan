@@ -88,6 +88,9 @@ fn thaw_cli_config(c : SessionCfg) -> SyncCliConfig {
     space_id: c.space_id,
     from_bucket: c.from_bucket,
     to_bucket: c.to_bucket,
+    stage_switch: false,
+    from_email: None,
+    profile_name: None,
   }
 }
 
@@ -104,6 +107,7 @@ struct SyncSession {
   start_mono_ms : Int64
   auth : Mutex[AuthBox]
   retry : dal::RetryPolicy
+  staged_slot : Bool
 }
 
 fn new_sync_session(
@@ -113,6 +117,7 @@ fn new_sync_session(
   start_mono_ms : Int64,
   tokens : zan_sync_core::OAuthTokens,
   refreshed_once : Bool,
+  staged_slot : Bool = false,
 ) -> SyncSession {
   SyncSession::{
     w,
@@ -121,6 +126,7 @@ fn new_sync_session(
     start_mono_ms,
     auth: Mutex::new(AuthBox::{ tokens, refreshed_once, refresh_err: None }),
     retry: dal::RetryPolicy::default(),
+    staged_slot,
   }
 }
 
@@ -280,7 +286,12 @@ fn call_drive_with_keep[T](
           if a.tokens.access_token != used_token { return Ok(()) }
           if !a.refreshed_once {
             a.refreshed_once = true
-            match refresh_access_token_locked(s.w, thaw_cli_config(s.cfg), a.tokens.account_email, used_token, cmd=s.cmd) {
+            let ref_res = if s.staged_slot {
+              refresh_staged_switch_token_locked(s.w, thaw_cli_config(s.cfg), a.tokens.account_email, used_token, cmd=s.cmd)
+            } else {
+              refresh_access_token_locked(s.w, thaw_cli_config(s.cfg), a.tokens.account_email, used_token, cmd=s.cmd)
+            }
+            match ref_res {
               Ok(nt) => {
                 a.tokens = nt
                 a.refresh_err = None
@@ -3022,9 +3033,10 @@ fn run_delete_remote_locked(w : World, cfg : SyncCliConfig) -> Result[String, St
       cfg,
       InstallStateDoc::{
         ..cur_ist, auth_generation: cur_ist.auth_generation + 1L,
-        migrated: true, signed_out: true, pending_auth: None,
+        migrated: true, signed_out: true, pending_auth: None, staged_switch: None,
       },
     )?
+    let _ = delete_staged_switch_keyring_checked(w, cfg)
     if write_signed_out_all_profiles(w, cfg, cur_ist.device_id) is Err(e) { all_status_err = Some(e) }
   }
   delete_keyring_checked(w, cfg)?
