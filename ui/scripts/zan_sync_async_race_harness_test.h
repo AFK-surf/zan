@@ -42,6 +42,15 @@ struct HelperUnlinkOp {
   bool ui_delivered = false;
 };
 
+struct ProfileProvisionOp {
+  uint64_t id = 0;
+  MissingLocalProfilePlanItem item;
+  std::string account_email;
+  uint64_t auth_generation = 0;
+  std::function<void(bool, std::string, std::string)> done;
+  bool completed = false;
+};
+
 class SyncAsyncRaceHarness {
  public:
   SyncAsyncRaceHarness() {
@@ -70,7 +79,51 @@ class SyncAsyncRaceHarness {
       if (active > max_concurrent_helper_unlinks_) max_concurrent_helper_unlinks_ = active;
     });
     ctrl_.SetQueueDrainedCallback([this]() { ++drain_count_; });
+    ctrl_.SetNowMsFn([this]() { return now_ms_; });
+    ctrl_.SetProfileProvisionRetryCallback([this](int64_t delay_ms) { provision_retry_delays_.push_back(delay_ms); });
+    ctrl_.SetProvisionedProfileBoundCallback([this](const std::string& dir, const std::string& bid) {
+      bound_profiles_.emplace_back(dir, bid);
+    });
   }
+
+  void EnableLocalProfileProvisioning() {
+    ctrl_.SetCreateLocalProfileFn([this](const MissingLocalProfilePlanItem& item, const std::string& email, uint64_t gen,
+                                         std::function<void(bool, std::string, std::string)> done) {
+      ProfileProvisionOp op;
+      op.id = ++next_op_id_;
+      op.item = item;
+      op.account_email = email;
+      op.auth_generation = gen;
+      op.done = std::move(done);
+      provision_ops_.push_back(std::move(op));
+      ++profile_provision_attempts_;
+    });
+  }
+
+  std::optional<uint64_t> FinishNextProfileProvision(bool ok, std::string local_dir = {}, std::string err = {}) {
+    for (auto& op : provision_ops_) {
+      if (!op.completed) {
+        op.completed = true;
+        if (ok && local_dir.empty()) local_dir = "Profile " + std::to_string(++next_profile_num_);
+        if (ok) local_profile_dirs_[MapProfileDirToSyncSlug(local_dir)] = true;
+        auto cb = std::move(op.done);
+        if (cb) cb(ok, std::move(local_dir), std::move(err));
+        return op.id;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void AdvanceClockMs(int64_t delta_ms) { now_ms_ += delta_ms; }
+  size_t PendingProfileProvisions() const {
+    size_t n = 0;
+    for (const auto& op : provision_ops_) if (!op.completed) ++n;
+    return n;
+  }
+  uint64_t profile_provision_attempts() const { return profile_provision_attempts_; }
+  const std::vector<int64_t>& provision_retry_delays() const { return provision_retry_delays_; }
+  const std::vector<std::pair<std::string, std::string>>& bound_profiles() const { return bound_profiles_; }
+  const std::deque<ProfileProvisionOp>& provision_ops() const { return provision_ops_; }
 
   InstallSyncControllerCore& ctrl() { return ctrl_; }
   const InstallSyncControllerCore& ctrl() const { return ctrl_; }
@@ -204,11 +257,17 @@ class SyncAsyncRaceHarness {
   std::map<std::string, bool> local_profile_dirs_;
   std::deque<GlobalWriteOp> global_ops_;
   std::deque<HelperUnlinkOp> unlink_ops_;
+  std::deque<ProfileProvisionOp> provision_ops_;
   uint64_t next_op_id_ = 0;
+  uint64_t next_profile_num_ = 10;
+  int64_t now_ms_ = 1000;
   uint64_t global_disk_commits_ = 0;
   uint64_t helper_unlink_attempts_ = 0;
   uint64_t helper_unlink_commits_ = 0;
+  uint64_t profile_provision_attempts_ = 0;
   uint64_t drain_count_ = 0;
+  std::vector<int64_t> provision_retry_delays_;
+  std::vector<std::pair<std::string, std::string>> bound_profiles_;
   size_t max_concurrent_global_writes_ = 0;
   size_t max_concurrent_helper_unlinks_ = 0;
 };

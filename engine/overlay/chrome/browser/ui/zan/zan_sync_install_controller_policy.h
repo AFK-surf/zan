@@ -322,13 +322,20 @@ class InstallSyncControllerCore {
   using PersistDoneCallback = std::function<void(bool ok, std::string error)>;
   using PersistFn = std::function<void(const InstallSyncConfig&, PersistDoneCallback)>;
   using UnlinkHelperFn = std::function<void(const std::string&, const std::string&, const std::string&, PersistDoneCallback)>;
+  using CreateLocalProfileFn = std::function<void(const MissingLocalProfilePlanItem&, const std::string&, uint64_t,
+                                                  std::function<void(bool, std::string, std::string)>)>;
   using MutateFn = std::function<bool(InstallSyncConfig&)>;
+  static constexpr uint32_t kMaxProfileProvisionFailures = 5;
 
   InstallSyncControllerCore() = default;
   explicit InstallSyncControllerCore(PersistFn fn) : persist_fn_(std::move(fn)) {}
 
   void SetPersistFn(PersistFn fn) { persist_fn_ = std::move(fn); }
   void SetUnlinkHelperFn(UnlinkHelperFn fn) { unlink_helper_fn_ = std::move(fn); }
+  void SetCreateLocalProfileFn(CreateLocalProfileFn fn) { create_local_profile_fn_ = std::move(fn); }
+  void SetProfileProvisionRetryCallback(std::function<void(int64_t)> cb) { on_provision_retry_needed_ = std::move(cb); }
+  void SetProvisionedProfileBoundCallback(std::function<void(const std::string&, const std::string&)> cb) { on_profile_bound_ = std::move(cb); }
+  void SetNowMsFn(std::function<int64_t()> fn) { now_ms_fn_ = std::move(fn); }
   void SetQueueDrainedCallback(std::function<void()> cb) { on_queue_drained_ = std::move(cb); }
   void SetRefreshRetryCallback(std::function<void(int64_t)> cb) { on_refresh_retry_needed_ = std::move(cb); }
   void SetScanRetryCallback(std::function<void(int64_t)> cb) { on_scan_retry_needed_ = std::move(cb); }
@@ -586,6 +593,7 @@ class InstallSyncControllerCore {
                            SyncEmailsEqualIgnoreCase(observed_profile_index_->account_email, eff_email);
     if (same_acct && index.updated_at_ms < observed_profile_index_->doc.updated_at_ms)
       return Reject(InstallDecisionKind::kRejectStaleGeneration, done, {}, "stale_profile_index");
+    const bool index_advanced = !same_acct || index.updated_at_ms > observed_profile_index_->doc.updated_at_ms;
     InboxProfileIndexDoc merged = index;
     if (same_acct) {
       for (const auto& prev : observed_profile_index_->doc.profiles) {
@@ -601,8 +609,26 @@ class InstallSyncControllerCore {
         }
         if (!found) merged.profiles.push_back(prev);
       }
+      for (const auto& prev_so : observed_profile_index_->doc.space_owners) {
+        const int64_t pts = SyncLwwEffectiveTs(prev_so.updated_at_ms, prev_so.deleted_at_ms);
+        bool found = false;
+        for (auto& cur_so : merged.space_owners) {
+          if (cur_so.space_id != prev_so.space_id) continue;
+          found = true;
+          const int64_t cts = SyncLwwEffectiveTs(cur_so.updated_at_ms, cur_so.deleted_at_ms);
+          if (pts > cts || (pts == cts && prev_so.deleted_at_ms > 0 && cur_so.deleted_at_ms <= 0)) cur_so = prev_so;
+          break;
+        }
+        if (!found) merged.space_owners.push_back(prev_so);
+      }
     }
     observed_profile_index_ = ObservedProfileIndex{eff_email, observed_auth_gen, std::move(merged)};
+    if (index_advanced) {
+      for (auto& s : provision_slots_)
+        if (!s.in_flight && SyncEmailsEqualIgnoreCase(s.account_email, eff_email)) {
+          s.consecutive_failures = 0; s.next_retry_after_ms = 0;
+        }
+    }
     std::vector<std::string> targets;
     auto scan = [&](const std::vector<ProfileBucketBinding>& bs) {
       for (const auto& b : bs) {
@@ -615,7 +641,11 @@ class InstallSyncControllerCore {
     };
     scan(cfg_.bucket_bindings);
     if (write_in_flight_) scan(in_flight_candidate_.bucket_bindings);
-    if (targets.empty()) { if (done) done(true, "ok"); return {InstallDecisionKind::kAccept, false, false, false, {}, "ok"}; }
+    if (targets.empty()) {
+      PumpMissingLocalProfiles();
+      if (done) done(true, "ok");
+      return {InstallDecisionKind::kAccept, false, false, false, {}, "ok"};
+    }
     std::vector<PendingIntent*> existing;
     std::vector<std::string> fresh_targets;
     for (const auto& bid : targets) {
@@ -642,8 +672,70 @@ class InstallSyncControllerCore {
       if (bar) pi.dones.push_back(make_slot());
       EnqueuePending(std::move(pi));
     }
+    PumpMissingLocalProfiles();
     return {HasPendingWrite() ? InstallDecisionKind::kDeferWritePending : InstallDecisionKind::kAccept,
             true, true, false, targets.front(), "unlinked_remote_delete"};
+  }
+  bool ShouldHoldRemoteSpace(std::string_view local_profile_dir, std::string_view space_id,
+                             const InboxProfileIndexDoc* observed_index = nullptr) const {
+    const InboxProfileIndexDoc* idx = observed_index;
+    if (IsObservedIndexForCurrentAccount(cfg_) &&
+        (!observed_index || observed_index->updated_at_ms <= observed_profile_index_->doc.updated_at_ms)) {
+      idx = &observed_profile_index_->doc;
+    }
+    return idx ? ShouldHoldRemoteSpaceForOwnerIsolation(cfg_, local_profile_dir, *idx, space_id) : false;
+  }
+  bool ShouldFilterRemoteSpacePatchEntry(std::string_view local_profile_dir, std::string_view space_id,
+                                         bool is_tombstone, const InboxProfileIndexDoc* observed_index = nullptr) const {
+    if (is_tombstone || space_id.empty()) return false;
+    return ShouldHoldRemoteSpace(local_profile_dir, space_id, observed_index);
+  }
+  void PumpMissingLocalProfiles() {
+    if (!create_local_profile_fn_ || shutting_down_ || !hydrated_ || !cfg_.feature_enabled || !cfg_.enabled ||
+        has_uncommitted_high_water_generation() || scan_state_ != ScanCompleteness::kComplete ||
+        !IsObservedIndexForCurrentAccount(cfg_) || cfg_.account_email.empty())
+      return;
+    const std::string email = cfg_.account_email;
+    const uint64_t gen = EffectiveAuthGeneration();
+    const int64_t now = NowMs();
+    if (last_provision_pump_gen_ != gen) {
+      for (auto& s : provision_slots_) {
+        s.consecutive_failures = 0; s.next_retry_after_ms = 0;
+        if (!s.in_flight) { s.created_local_dir.clear(); s.created_auth_gen = 0; }
+      }
+      last_provision_pump_gen_ = gen;
+    }
+    provision_slots_.erase(std::remove_if(provision_slots_.begin(), provision_slots_.end(), [&](const ProfileProvisionSlot& s) {
+      return !s.in_flight && !SyncEmailsEqualIgnoreCase(s.account_email, email);
+    }), provision_slots_.end());
+    const auto missing = ComputeMissingRemoteProfiles(
+        cfg_, write_in_flight_ ? &in_flight_candidate_ : nullptr, observed_profile_index_->doc, email);
+    int64_t earliest_future_retry_ms = 0;
+    for (const auto& item : missing) {
+      if (IsBucketBoundLocally(cfg_, item.bucket_id)) continue;
+      ProfileProvisionSlot& slot = UpsertProvisionSlot(email, item.bucket_id);
+      if (slot.in_flight || slot.consecutive_failures >= kMaxProfileProvisionFailures) continue;
+      if (slot.next_retry_after_ms > 0 && now < slot.next_retry_after_ms) {
+        if (earliest_future_retry_ms == 0 || slot.next_retry_after_ms < earliest_future_retry_ms)
+          earliest_future_retry_ms = slot.next_retry_after_ms;
+        continue;
+      }
+      slot.in_flight = true;
+      const std::string bid = item.bucket_id;
+      if (!slot.created_local_dir.empty() && slot.created_auth_gen == gen &&
+          FindProfileBucketBinding(cfg_, slot.created_local_dir) == nullptr &&
+          (!write_in_flight_ || FindProfileBucketBinding(in_flight_candidate_, slot.created_local_dir) == nullptr)) {
+        EnqueueProvisionedBind(bid, email, gen, slot.created_local_dir);
+        continue;
+      }
+      slot.created_local_dir.clear();
+      slot.created_auth_gen = 0;
+      create_local_profile_fn_(item, email, gen, [this, bid, email, gen](bool ok, std::string local_dir, std::string err) {
+        OnLocalProfileProvisioned(bid, email, gen, ok, std::move(local_dir), std::move(err));
+      });
+    }
+    if (earliest_future_retry_ms > now && on_provision_retry_needed_ && !shutting_down_)
+      on_provision_retry_needed_(earliest_future_retry_ms - now);
   }
   bool CanApplySyncInboxResult(std::string_view local_profile_dir, uint64_t op_auth_generation,
                                const InboxProfileIndexDoc* observed_index = nullptr) const {
@@ -1104,6 +1196,21 @@ class InstallSyncControllerCore {
         const std::string slug = MapProfileDirToSyncSlug(pi.dir);
         if (cand.auth_generation < high_water_generation_) { *err = "generation_pending"; return EvalOutcome::kReject; }
         if (scan_state_ != ScanCompleteness::kComplete || cand.primary_profile_slug.empty()) { *err = "scan_incomplete"; return EvalOutcome::kReject; }
+        if (pi.bool_arg) {
+          if (!cand.feature_enabled || !cand.enabled || cand.auth_generation != pi.target_gen ||
+              cand.account_email.empty() || !SyncEmailsEqualIgnoreCase(cand.account_email, pi.obs_email)) {
+            *err = "stale_generation"; return EvalOutcome::kReject;
+          }
+          if (!IsObservedIndexForCurrentAccount(cand) ||
+              IsProfileIdTombstonedInIndex(observed_profile_index_->doc, pi.arg) ||
+              FindRemoteUnlinkRecord(cand, pi.arg, pi.obs_email) != nullptr) {
+            *err = "unlinked_remote_delete"; return EvalOutcome::kReject;
+          }
+          if (IsBucketBoundLocally(cand, pi.arg)) return EvalOutcome::kNoOpOk;
+          if (FindProfileBucketBinding(cand, pi.dir) != nullptr) { *err = "dir_already_bound"; return EvalOutcome::kReject; }
+          if (!ResolveOrAssignSyncBucket(cand, pi.dir, pi.arg).has_value()) { *err = "invalid_profile"; return EvalOutcome::kReject; }
+          return EvalOutcome::kPersist;
+        }
         if (FindProfileBucketBinding(cand, pi.dir) != nullptr) return EvalOutcome::kNoOpOk;
         if (IsForeignPausedSlug(slug, pi.obs_email)) { *err = "paused_mismatch"; return EvalOutcome::kReject; }
         if (IsLegacyConflictSlug(slug)) { *err = "legacy_root_conflict"; return EvalOutcome::kReject; }
@@ -1280,6 +1387,11 @@ class InstallSyncControllerCore {
       if (pi.verify_epoch > refresh_verified_epoch_) refresh_verified_epoch_ = pi.verify_epoch;
     } else if (ok && pi.kind == IntentKind::kConfirmForeign) {
       ClearConfirmedSlugInMemory(pi.arg);
+    } else if (ok && pi.kind == IntentKind::kBindBucket && pi.bool_arg && on_profile_bound_) {
+      if (const ProfileBucketBinding* b = FindProfileBucketBinding(cfg_, pi.dir);
+          b && install_sync_detail::BucketIdEqualsIgnoreCase(b->bucket_id, pi.arg)) {
+        on_profile_bound_(pi.dir, pi.arg);
+      }
     }
     RecomputeMemoryFlagsFromCommitted();
   }
@@ -1386,6 +1498,82 @@ class InstallSyncControllerCore {
       if (!notified && CanNotifyDrained()) FireQueueDrained();
     }
   }
+  int64_t NowMs() const { return now_ms_fn_ ? now_ms_fn_() : 0; }
+  struct ProfileProvisionSlot {
+    std::string account_email, bucket_id, created_local_dir;
+    uint64_t created_auth_gen = 0;
+    bool in_flight = false;
+    uint32_t consecutive_failures = 0;
+    int64_t next_retry_after_ms = 0;
+  };
+  ProfileProvisionSlot& UpsertProvisionSlot(std::string_view email, std::string_view bid) {
+    for (auto& s : provision_slots_)
+      if (SyncEmailsEqualIgnoreCase(s.account_email, email) && install_sync_detail::BucketIdEqualsIgnoreCase(s.bucket_id, bid))
+        return s;
+    provision_slots_.push_back({std::string(email), std::string(bid), {}, 0, false, 0, 0});
+    return provision_slots_.back();
+  }
+  void RecordProvisionFailure(const std::string& email, const std::string& bid) {
+    ProfileProvisionSlot& s = UpsertProvisionSlot(email, bid);
+    if (s.consecutive_failures < kMaxProfileProvisionFailures) ++s.consecutive_failures;
+    const int64_t delay = ComputeHelperRefreshRetryDelayMs(s.consecutive_failures);
+    s.next_retry_after_ms = NowMs() + delay;
+    if (s.consecutive_failures < kMaxProfileProvisionFailures && on_provision_retry_needed_ && !shutting_down_)
+      on_provision_retry_needed_(delay);
+  }
+  void EnqueueProvisionedBind(const std::string& bid, const std::string& email, uint64_t gen, std::string local_dir) {
+    PendingIntent pi;
+    pi.kind = IntentKind::kBindBucket; pi.bool_arg = true;
+    pi.target_gen = gen; pi.obs_email = email; pi.dir = std::move(local_dir); pi.arg = bid;
+    pi.dones.push_back([this, email, bid, gen](bool bok, std::string berr) {
+      ProfileProvisionSlot& slot = UpsertProvisionSlot(email, bid);
+      slot.in_flight = false;
+      if (shutting_down_) { slot.created_local_dir.clear(); slot.created_auth_gen = 0; return; }
+      if (bok) {
+        slot.created_local_dir.clear(); slot.created_auth_gen = 0;
+        slot.consecutive_failures = 0; slot.next_retry_after_ms = 0;
+        return;
+      }
+      if (berr == "stale_generation" || berr == "account_mismatch" || berr == "unlinked_remote_delete" ||
+          berr == "dir_already_bound" || gen != EffectiveAuthGeneration() ||
+          !SyncEmailsEqualIgnoreCase(cfg_.account_email, email)) {
+        slot.created_local_dir.clear(); slot.created_auth_gen = 0;
+        return;
+      }
+      RecordProvisionFailure(email, bid);
+    });
+    EnqueuePending(std::move(pi));
+  }
+  void OnLocalProfileProvisioned(const std::string& bid, const std::string& email, uint64_t gen,
+                                 bool ok, std::string local_dir, std::string /*err*/) {
+    ProfileProvisionSlot& s = UpsertProvisionSlot(email, bid);
+    if (shutting_down_) { s.in_flight = false; s.created_local_dir.clear(); s.created_auth_gen = 0; return; }
+    if (has_uncommitted_high_water_generation() || gen != EffectiveAuthGeneration() ||
+        !cfg_.feature_enabled || !cfg_.enabled || cfg_.account_email.empty() ||
+        !SyncEmailsEqualIgnoreCase(cfg_.account_email, email)) {
+      s.in_flight = false; s.created_local_dir.clear(); s.created_auth_gen = 0; return;
+    }
+    if (!IsObservedIndexForCurrentAccount(cfg_) ||
+        IsProfileIdTombstonedInIndex(observed_profile_index_->doc, bid) ||
+        FindRemoteUnlinkRecord(cfg_, bid, email) != nullptr) {
+      s.in_flight = false; s.created_local_dir.clear(); s.created_auth_gen = 0; return;
+    }
+    if (!ok || local_dir.empty() || MapProfileDirToSyncSlug(local_dir).empty()) {
+      s.in_flight = false;
+      RecordProvisionFailure(email, bid);
+      return;
+    }
+    if (IsBucketBoundLocally(cfg_, bid)) {
+      s.in_flight = false; s.created_local_dir.clear(); s.created_auth_gen = 0;
+      s.consecutive_failures = 0; s.next_retry_after_ms = 0;
+      return;
+    }
+    // Retain `created_local_dir` and keep `in_flight = true` across `kBindBucket` so
+    // transient disk write failures retry binding the SAME directory (zero orphan dirs).
+    s.created_local_dir = local_dir;
+    s.created_auth_gen = gen;
+    EnqueueProvisionedBind(bid, email, gen, std::move(local_dir));
+  }
   void EmitScanRetry() {
     if (on_scan_retry_needed_) {
       on_scan_retry_needed_(ComputeHelperRefreshRetryDelayMs(++scan_retry_count_));
@@ -1402,17 +1590,23 @@ class InstallSyncControllerCore {
   uint64_t persisted_write_count_ = 0, high_water_generation_ = 0, scan_generation_ = 0;
   uint64_t next_scan_id_ = 0, active_scan_id_ = 0, drain_notify_seq_ = 0, retry_emit_count_ = 0;
   uint64_t refresh_required_epoch_ = 0, refresh_verified_epoch_ = 0, helper_refresh_started_epoch_ = 0;
+  uint64_t last_provision_pump_gen_ = 0;
   uint32_t helper_refresh_retry_count_ = 0, scan_retry_count_ = 0;
   ScanCompleteness scan_state_ = ScanCompleteness::kNotStarted;
   HelperInstallStateSnapshot committed_helper_snapshot_;
   std::optional<ObservedProfileIndex> observed_profile_index_;
+  std::vector<ProfileProvisionSlot> provision_slots_;
   std::vector<std::string> expected_scan_slugs_, paused_foreign_slugs_, legacy_conflict_slugs_;
   std::vector<ProfileScanObservation> active_scan_observations_, committed_scan_observations_;
   PersistFn persist_fn_;
   UnlinkHelperFn unlink_helper_fn_;
+  CreateLocalProfileFn create_local_profile_fn_;
   std::function<void()> on_queue_drained_;
   std::function<void(int64_t)> on_refresh_retry_needed_;
   std::function<void(int64_t)> on_scan_retry_needed_;
+  std::function<void(int64_t)> on_provision_retry_needed_;
+  std::function<void(const std::string&, const std::string&)> on_profile_bound_;
+  std::function<int64_t()> now_ms_fn_;
   PendingIntent in_flight_intent_;
   std::deque<PendingIntent> write_queue_;
 };

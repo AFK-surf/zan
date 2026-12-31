@@ -14,10 +14,16 @@
 #include "base/rand_util.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/task/thread_pool.h"
+#include "base/time/time.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_avatar_icon_util.h"
+#include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_sync_bridge.h"
+#include "chrome/browser/ui/zan/zan_sync_coordinator.h"
 #include "chrome/browser/ui/zan/zan_updater_bridge.h"
 
 namespace zan {
@@ -109,7 +115,14 @@ ZanSyncInstallController::ZanSyncInstallController() {
                                  const std::string& email, InstallSyncControllerCore::PersistDoneCallback done) {
     RunHelperUnlinkProfile(slug, bid, email, std::move(done));
   });
-  core_.SetQueueDrainedCallback([this]() { NotifyChanged(); });
+  core_.SetCreateLocalProfileFn([this](const MissingLocalProfilePlanItem& item, const std::string& email, uint64_t gen,
+                                       std::function<void(bool, std::string, std::string)> done) {
+    CreateLocalProfileForSync(item, email, gen, std::move(done));
+  });
+  core_.SetNowMsFn([]() { return (base::TimeTicks::Now() - base::TimeTicks()).InMilliseconds(); });
+  core_.SetProfileProvisionRetryCallback([this](int64_t delay_ms) { ScheduleProfileProvisionRetry(delay_ms); });
+  core_.SetProvisionedProfileBoundCallback([this](const std::string& dir, const std::string& bid) { OnProvisionedProfileBound(dir, bid); });
+  core_.SetQueueDrainedCallback([this]() { core_.PumpMissingLocalProfiles(); NotifyChanged(); });
   core_.SetRefreshRetryCallback([this](int64_t delay_ms) { ScheduleHelperRefreshRetry(last_user_data_dir_, delay_ms); });
   core_.SetScanRetryCallback([this](int64_t delay_ms) {
     ScheduleDiskScanRetry(last_user_data_dir_, delay_ms);
@@ -573,6 +586,74 @@ bool ZanSyncInstallController::CanApplySyncInboxResult(
     const InboxProfileIndexDoc* observed_index) const {
   return !IsMultiProfileSyncEnabled() ||
          (!IsBrowserShuttingDown() && core_.CanApplySyncInboxResult(local_profile_dir, op_auth_generation, observed_index));
+}
+
+bool ZanSyncInstallController::ShouldHoldRemoteSpace(
+    std::string_view local_profile_dir, std::string_view space_id,
+    const InboxProfileIndexDoc* observed_index) const {
+  if (!IsMultiProfileSyncEnabled()) return false;
+  if (IsBrowserShuttingDown()) return true;
+  return core_.ShouldHoldRemoteSpace(local_profile_dir, space_id, observed_index);
+}
+
+bool ZanSyncInstallController::ShouldFilterRemoteSpacePatchEntry(
+    std::string_view local_profile_dir, std::string_view space_id,
+    bool is_tombstone, const InboxProfileIndexDoc* observed_index) const {
+  if (!IsMultiProfileSyncEnabled()) return false;
+  if (is_tombstone || space_id.empty()) return false;
+  if (IsBrowserShuttingDown()) return true;
+  return core_.ShouldFilterRemoteSpacePatchEntry(local_profile_dir, space_id, false, observed_index);
+}
+
+void ZanSyncInstallController::CreateLocalProfileForSync(
+    const MissingLocalProfilePlanItem& item, const std::string& /*account_email*/, uint64_t /*auth_generation*/,
+    std::function<void(bool ok, std::string local_profile_dir, std::string error)> done) {
+  if (IsBrowserShuttingDown()) { core_.MarkShuttingDown(); if (done) done(false, {}, "shutting_down"); return; }
+  ProfileManager* pm = g_browser_process ? g_browser_process->profile_manager() : nullptr;
+  if (!pm) { if (done) done(false, {}, "profile_manager_unavailable"); return; }
+  const std::u16string name16 = base::UTF8ToUTF16(item.display_name.empty() ? item.bucket_id : item.display_name);
+  auto shared_done = std::make_shared<std::function<void(bool, std::string, std::string)>>(std::move(done));
+  ProfileManager::CreateMultiProfileAsync(
+      name16, profiles::GetPlaceholderAvatarIndex(), /*is_hidden=*/false,
+      base::BindOnce(
+          [](base::WeakPtr<ZanSyncInstallController> self,
+             std::shared_ptr<std::function<void(bool, std::string, std::string)>> cb, Profile* created) {
+            if (!self || IsBrowserShuttingDown()) {
+              if (self) self->core_.MarkShuttingDown();
+              if (cb && *cb) (*cb)(false, {}, "shutting_down");
+              return;
+            }
+            if (!created) { if (cb && *cb) (*cb)(false, {}, "create_profile_failed"); return; }
+            const std::string local_dir = created->GetBaseName().AsUTF8Unsafe();
+            if (cb && *cb) (*cb)(!local_dir.empty(), local_dir, local_dir.empty() ? "invalid_profile_dir" : std::string());
+          },
+          weak_factory_.GetWeakPtr(), std::move(shared_done)));
+}
+
+void ZanSyncInstallController::ScheduleProfileProvisionRetry(int64_t delay_ms) {
+  if (IsBrowserShuttingDown()) return;
+  const base::TimeDelta d = base::Milliseconds(delay_ms > 0 ? delay_ms : 1000);
+  if (profile_provision_retry_timer_.IsRunning() &&
+      d >= (profile_provision_retry_timer_.desired_run_time() - base::TimeTicks::Now())) return;
+  profile_provision_retry_timer_.Start(
+      FROM_HERE, d,
+      base::BindOnce(&ZanSyncInstallController::OnProfileProvisionRetryTimer, weak_factory_.GetWeakPtr()));
+}
+
+void ZanSyncInstallController::OnProfileProvisionRetryTimer() {
+  if (IsBrowserShuttingDown()) { core_.MarkShuttingDown(); return; }
+  core_.PumpMissingLocalProfiles();
+}
+
+void ZanSyncInstallController::OnProvisionedProfileBound(
+    const std::string& local_profile_dir, const std::string& /*bucket_id*/) {
+  if (IsBrowserShuttingDown() || last_user_data_dir_.empty()) return;
+  ProfileManager* pm = g_browser_process ? g_browser_process->profile_manager() : nullptr;
+  if (!pm) return;
+  if (Profile* p = pm->GetProfileByPath(last_user_data_dir_.Append(base::FilePath::FromUTF8Unsafe(local_profile_dir)))) {
+    (void)ZanSyncCoordinator::ForProfile(p);
+  }
+  NotifyChanged();
 }
 
 void ZanSyncInstallController::RunHelperUnlinkProfile(

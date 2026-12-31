@@ -66,7 +66,15 @@ struct SyncHelperCommandInput {
 };
 
 struct InboxProfileEntry { std::string id, name; int64_t updated_at_ms = 0, deleted_at_ms = 0; std::optional<int64_t> order; };
-struct InboxProfileIndexDoc { int schema_version = 1; int64_t updated_at_ms = 0; std::string primary_profile_id; std::vector<InboxProfileEntry> profiles; };
+struct InboxSpaceOwnerEntry { std::string space_id, profile_id; int64_t updated_at_ms = 0, deleted_at_ms = 0; };
+struct InboxProfileIndexDoc {
+  int schema_version = 1;
+  int64_t updated_at_ms = 0;
+  std::string primary_profile_id;
+  std::vector<InboxProfileEntry> profiles;
+  std::vector<InboxSpaceOwnerEntry> space_owners;
+};
+struct MissingLocalProfilePlanItem { std::string bucket_id, display_name; std::optional<int64_t> order; };
 
 struct BrowserWideSignOutPlan {
   uint64_t new_auth_generation = 0;
@@ -386,7 +394,7 @@ inline bool HasCaseCollidingId(const std::vector<std::string>& seen, std::string
 }
 
 inline bool ParseProfileIndexEntry(sync_policy_detail::JsonScanner& sc, bool is_space_owner,
-                                   InboxProfileEntry* out_prof, std::string* out_id) {
+                                   InboxProfileEntry* out_prof, InboxSpaceOwnerEntry* out_owner, std::string* out_id) {
   if (!sc.Consume('{')) return false;
   bool has_id = false, has_upd = false, has_name = false, has_pid = false;
   std::string id, name, pid;
@@ -413,6 +421,7 @@ inline bool ParseProfileIndexEntry(sync_policy_detail::JsonScanner& sc, bool is_
   if (!has_id || !has_upd) return false;
   if (is_space_owner) {
     if (!IsValidIndexSpaceId(id) || (del_ms == 0 && (!has_pid || pid.empty() || ValidateSyncProfileId(pid).empty()))) return false;
+    if (out_owner) *out_owner = {id, std::move(pid), upd_ms, del_ms};
   } else {
     if (id.empty() || ValidateSyncProfileId(id).empty() || (del_ms == 0 && !has_name)) return false;
     if (out_prof) *out_prof = {id, std::move(name), upd_ms, del_ms, order};
@@ -446,12 +455,13 @@ inline std::optional<InboxProfileIndexDoc> ParseInboxProfileIndexDoc(std::string
         if (!sc.Consume('[')) return std::nullopt;
         if (!sc.Consume(']')) {
           while (true) {
-            InboxProfileEntry pe; std::string eid;
-            if (!install_sync_detail::ParseProfileIndexEntry(sc, is_owner, is_owner ? nullptr : &pe, &eid)) return std::nullopt;
+            InboxProfileEntry pe; InboxSpaceOwnerEntry so; std::string eid;
+            if (!install_sync_detail::ParseProfileIndexEntry(sc, is_owner, is_owner ? nullptr : &pe, is_owner ? &so : nullptr, &eid)) return std::nullopt;
             auto& id_list = is_owner ? seen_space_ids : seen_prof_ids;
             if (install_sync_detail::HasCaseCollidingId(id_list, eid)) return std::nullopt;
             id_list.push_back(std::move(eid));
-            if (!is_owner) doc.profiles.push_back(std::move(pe));
+            if (is_owner) doc.space_owners.push_back(std::move(so));
+            else doc.profiles.push_back(std::move(pe));
             if (sc.Consume(']')) break;
             if (!sc.Consume(',')) return std::nullopt;
           }
@@ -490,6 +500,114 @@ inline bool IsBindingRemoteDeletedInIndex(const ProfileBucketBinding& binding, c
     return IsProfileIdTombstonedInIndex(index, index.primary_profile_id);
   }
   return IsProfileIdTombstonedInIndex(index, binding.bucket_id);
+}
+
+inline bool IsBucketBoundLocally(const InstallSyncConfig& cfg, std::string_view bucket_id) {
+  for (const auto& b : cfg.bucket_bindings)
+    if (install_sync_detail::BucketIdEqualsIgnoreCase(b.bucket_id, bucket_id)) return true;
+  return false;
+}
+
+// Computes remote live non-primary profiles missing local profile bindings.
+// Matches strictly by `entry.id` (never merges different IDs with identical `display_name`).
+inline std::vector<MissingLocalProfilePlanItem> ComputeMissingRemoteProfiles(
+    const InstallSyncConfig& committed, const InstallSyncConfig* in_flight,
+    const InboxProfileIndexDoc& index, std::string_view account_email) {
+  std::vector<InboxProfileEntry> winners;
+  for (const auto& p : index.profiles) {
+    if (p.id.empty() || ValidateSecondaryBucketId(p.id).empty()) continue;
+    if (install_sync_detail::BucketIdEqualsIgnoreCase(p.id, index.primary_profile_id)) continue;
+    const int64_t pts = SyncLwwEffectiveTs(p.updated_at_ms, p.deleted_at_ms);
+    bool merged = false;
+    for (auto& w : winners) {
+      if (!install_sync_detail::BucketIdEqualsIgnoreCase(w.id, p.id)) continue;
+      merged = true;
+      const int64_t wts = SyncLwwEffectiveTs(w.updated_at_ms, w.deleted_at_ms);
+      if (pts > wts || (pts == wts && p.deleted_at_ms > 0 && w.deleted_at_ms <= 0)) w = p;
+      break;
+    }
+    if (!merged) winners.push_back(p);
+  }
+  std::vector<MissingLocalProfilePlanItem> out;
+  for (const auto& w : winners) {
+    if (w.deleted_at_ms > 0) continue;
+    if (IsBucketBoundLocally(committed, w.id) || (in_flight && IsBucketBoundLocally(*in_flight, w.id))) continue;
+    if (FindRemoteUnlinkRecord(committed, w.id, account_email) != nullptr ||
+        (in_flight && FindRemoteUnlinkRecord(*in_flight, w.id, account_email) != nullptr)) continue;
+    out.push_back({w.id, w.name, w.order});
+  }
+  std::sort(out.begin(), out.end(), [](const MissingLocalProfilePlanItem& a, const MissingLocalProfilePlanItem& b) {
+    const int64_t oa = a.order.value_or(kSyncMaxSafeJsonInt), ob = b.order.value_or(kSyncMaxSafeJsonInt);
+    return oa != ob ? oa < ob : a.bucket_id < b.bucket_id;
+  });
+  return out;
+}
+
+enum class SpaceOwnerLookupKind { kUnowned, kTombstoned, kOwned };
+struct SpaceOwnerLookupResult {
+  SpaceOwnerLookupKind kind = SpaceOwnerLookupKind::kUnowned;
+  std::string bucket_id;
+};
+
+inline SpaceOwnerLookupResult LookupAuthoritativeSpaceOwner(
+    const InboxProfileIndexDoc& index, std::string_view space_id) {
+  if (space_id.empty()) return {};
+  const InboxSpaceOwnerEntry* best = nullptr;
+  int64_t best_ts = -1;
+  for (const auto& so : index.space_owners) {
+    if (so.space_id != space_id) continue;
+    const int64_t ts = SyncLwwEffectiveTs(so.updated_at_ms, so.deleted_at_ms);
+    if (!best || ts > best_ts || (ts == best_ts && so.deleted_at_ms > 0 && best->deleted_at_ms <= 0)) {
+      best = &so; best_ts = ts;
+    }
+  }
+  if (!best) return {};
+  if (best->deleted_at_ms > 0) return {SpaceOwnerLookupKind::kTombstoned, {}};
+  if (best->profile_id.empty()) return {};
+  return {SpaceOwnerLookupKind::kOwned, best->profile_id};
+}
+
+inline std::optional<std::string> ResolveAuthoritativeSpaceOwnerBucket(
+    const InboxProfileIndexDoc& index, std::string_view space_id) {
+  const auto res = LookupAuthoritativeSpaceOwner(index, space_id);
+  return res.kind == SpaceOwnerLookupKind::kOwned ? std::optional<std::string>(res.bucket_id) : std::nullopt;
+}
+
+// Fail-closed `space_owners` isolation gate: holds live remote spaces whose owner
+// entry is tombstoned (`kTombstoned`) or owned by any unprovisioned, unbound, other,
+// or remote-deleted/unlinked bucket so they never leak/resurrect into `Default`.
+inline bool ShouldHoldRemoteSpaceForOwnerIsolation(
+    const InstallSyncConfig& cfg, std::string_view target_local_profile_dir,
+    const InboxProfileIndexDoc& index, std::string_view space_id) {
+  const auto lookup = LookupAuthoritativeSpaceOwner(index, space_id);
+  if (lookup.kind == SpaceOwnerLookupKind::kUnowned) return false;
+  if (lookup.kind == SpaceOwnerLookupKind::kTombstoned) return true;
+  const std::string& owner = lookup.bucket_id;
+  const ProfileBucketBinding* b = FindProfileBucketBinding(cfg, target_local_profile_dir);
+  if (!b) return true;
+  const bool owner_is_primary = !index.primary_profile_id.empty()
+      ? install_sync_detail::BucketIdEqualsIgnoreCase(owner, index.primary_profile_id)
+      : install_sync_detail::BucketIdEqualsIgnoreCase(owner, kPrimarySyncBucketId);
+  if (owner_is_primary) {
+    const bool target_is_primary =
+        b->is_primary || install_sync_detail::BucketIdEqualsIgnoreCase(b->bucket_id, kPrimarySyncBucketId);
+    return !target_is_primary || IsUnlinkedRemoteDeleteActiveForAccount(cfg, *b) ||
+           IsProfileIdTombstonedInIndex(index, index.primary_profile_id);
+  }
+  if (IsProfileIdTombstonedInIndex(index, owner)) return true;
+  if (b->is_primary || !install_sync_detail::BucketIdEqualsIgnoreCase(b->bucket_id, owner)) return true;
+  return IsUnlinkedRemoteDeleteActiveForAccount(cfg, *b) ||
+         b->foreign_account_paused || b->legacy_root_conflict_paused;
+}
+
+// Pure inbox patch entry filter: always allows deletion tombstones (`is_tombstone == true`)
+// so cross-bucket move Step 3 tombstones can clear stale copies in old profiles, while
+// strictly holding live entries owned by unprovisioned/unbound/other/unlinked buckets.
+inline bool ShouldFilterRemoteSpacePatchEntry(
+    const InstallSyncConfig& cfg, std::string_view target_local_profile_dir,
+    const InboxProfileIndexDoc& index, std::string_view space_id, bool is_tombstone) {
+  if (is_tombstone || space_id.empty()) return false;
+  return ShouldHoldRemoteSpaceForOwnerIsolation(cfg, target_local_profile_dir, index, space_id);
 }
 
 }  // namespace zan
