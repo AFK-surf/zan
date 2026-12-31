@@ -4161,50 +4161,50 @@ bool ZanInvarSidebar::RunTopToolbarIntent(ToolbarIntent intent,
   }
 }
 
-void ZanInvarSidebar::PushSnapshot() {
+void ZanInvarSidebar::FlushPendingFaviconSyncs() {
+  if (pending_favicon_sync_wcs_.empty()) return;
+  base::flat_set<uintptr_t> pending;
+  pending.swap(pending_favicon_sync_wcs_);
+  const uintptr_t model_key = std::exchange(pending_favicon_sync_model_key_, 0);
+  if (!observed_model_ || model_key != reinterpret_cast<uintptr_t>(observed_model_.get())) return;
+  std::vector<content::WebContents*> live;
+  live.reserve(pending.size());
+  for (int i = 0; i < observed_model_->count(); ++i)
+    if (auto* wc = observed_model_->GetWebContentsAt(i);
+        wc && pending.contains(reinterpret_cast<uintptr_t>(wc))) live.push_back(wc);
+  if (!live.empty())
+    SyncDeferredFaviconsForWebContents(live, observed_model_->GetActiveWebContents(), GetFaviconScopeKey(),
+                                       base::BindRepeating(&ZanInvarSidebar::OnAsyncFaviconPushed, weak_factory_.GetWeakPtr()));
+}
+
+void ZanInvarSidebar::PushSnapshot() { PushSnapshotInternal(false); }
+
+void ZanInvarSidebar::PushSnapshotInternal(bool from_selection_only) {
   ClearPendingSnapshot();
   // (inside a batch: one push at its end, HandleTabBatch)
-  if (snapshot_batch_.Hold()) {
-    ++snapshot_counters_.held;
-    return;
-  }
-  if (surface_id_ <= 0 || !SurfaceLoader()->is_loaded()) {
-    return;
-  }
+  if (snapshot_batch_.Hold()) { ++snapshot_counters_.held; return; }
+  if (surface_id_ <= 0 || !SurfaceLoader()->is_loaded()) return;
+  FlushPendingFaviconSyncs();
   ++snapshot_counters_.push_builds;
   std::vector<std::pair<uintptr_t, uint8_t>> live_audio_bits;
   base::DictValue snap = BuildSnapshot(&live_audio_bits);
   SyncTopToolbar(snap);
   std::optional<std::string> encoded = base::WriteJson(snap);
-  if (!encoded) {
-    return;
-  }
+  if (!encoded) return;
   ++snapshot_counters_.encodes; CommitTabAudioBaseline(live_audio_bits);
-  if (!snapshot_gate_.ShouldPush(*encoded)) {
-    return;
-  }
+  if (!snapshot_gate_.ShouldPush(*encoded)) return;
   snapshot_coalesce_policy_.RecordPush(
-      base::TimeTicks::Now().since_origin().InMilliseconds());
+      base::TimeTicks::Now().since_origin().InMilliseconds(), from_selection_only);
   ++snapshot_counters_.pushes;
-  // The library takes the snapshot across the ABI and the shell and overlay
-  // are told of it: any of them can close the window and this sidebar with it
-  // (a batch's last push included), so nothing here is touched after one that
-  // has.
   auto weak = weak_factory_.GetWeakPtr();
   SurfaceLoader()->push_snapshot()(
       surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
-  if (!weak) {
-    return;
-  }
+  if (!weak) return;
   if (shell_view_) {
     shell_view_->NotifyOverlaySnapshotUpdated(snap);
-    if (!weak) {
-      return;
-    }
+    if (!weak) return;
   }
   initial_snapshot_pushed_ = true;
-  // (each push and what snapshots cost so far, for a run started with
-  // --enable-logging=stderr --vmodule=zan_invar_sidebar=2; silent otherwise)
   VLOG(2) << "zan snapshot push bytes=" << encoded->size()
           << " builds=" << snapshot_counters_.builds
           << " encodes=" << snapshot_counters_.encodes
@@ -4970,20 +4970,10 @@ void ZanInvarSidebar::OnTabStripModelChanged(
                            tab_strip_model ? tab_strip_model->count() : 0);
 }
 
-void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
-                                     TabChangeType change_type) {
+void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab, TabChangeType change_type) {
   bool audio_changed = false, fast_visible = !tab || !observed_model_;
   if (tab) {
     content::WebContents* wc = tab->GetContents();
-    if (ShouldSyncFaviconAndMediaOnTabChange(
-            change_type == TabChangeType::kLoadingOnly
-                ? SidebarTabChangeKind::kLoadingOnly
-                : SidebarTabChangeKind::kAll)) {
-      SyncTabFavicon(wc, GetFaviconScopeKey());
-      EnsureTabMediaSessionObserved(wc);
-    }
-    KeepPinCurrent(tab);
-    if (wc) audio_changed = RecordTabAudioChanged(wc, wc->IsCurrentlyAudible(), wc->IsAudioMuted());
     if (!fast_visible) {
       fast_visible = !wc || wc == observed_model_->GetActiveWebContents();
       if (!fast_visible) {
@@ -4994,6 +4984,16 @@ void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
         }
       }
     }
+    const auto kind = change_type == TabChangeType::kLoadingOnly ? SidebarTabChangeKind::kLoadingOnly : SidebarTabChangeKind::kAll;
+    if (ShouldSyncFaviconAndMediaOnTabChange(kind)) EnsureTabMediaSessionObserved(wc);
+    if (ShouldSyncFaviconImmediatelyOnTabChange(kind, fast_visible)) SyncTabFavicon(wc, GetFaviconScopeKey());
+    else if (ShouldDeferFaviconOnTabChange(kind, fast_visible) && wc && observed_model_) {
+      const uintptr_t mk = reinterpret_cast<uintptr_t>(observed_model_.get());
+      if (pending_favicon_sync_model_key_ != mk) { pending_favicon_sync_wcs_.clear(); pending_favicon_sync_model_key_ = mk; }
+      pending_favicon_sync_wcs_.insert(reinterpret_cast<uintptr_t>(wc));
+    }
+    KeepPinCurrent(tab);
+    if (wc) audio_changed = RecordTabAudioChanged(wc, wc->IsCurrentlyAudible(), wc->IsAudioMuted());
   }
   ScheduleCoalescedSnapshotWithTier(ClassifyTabChangeCoalesceTier(fast_visible, audio_changed, snapshot_batch_.depth > 0));
 }
@@ -5006,7 +5006,7 @@ void ZanInvarSidebar::EnsureTabMediaSessionObserved(content::WebContents* wc) {
     tab_media_observers_.emplace(key, std::make_unique<TabMediaSessionObserver>(wc, this, key, session));
 }
 
-void ZanInvarSidebar::RemoveTabMediaSessionObserver(uintptr_t key) { tab_media_observers_.erase(key); tab_audio_bits_.erase(key); }
+void ZanInvarSidebar::RemoveTabMediaSessionObserver(uintptr_t key) { tab_media_observers_.erase(key); tab_audio_bits_.erase(key); pending_favicon_sync_wcs_.erase(key); }
 
 #if CHROME_VERSION_MAJOR >= 160
 void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabHandle tab_handle) {

@@ -492,6 +492,18 @@ inline bool IsWinRemoteSurfaceReadyToTick(const SurfaceT& s, bool show) {
                                     has_pending, watch_waiting);
 }
 
+// Whether unpausing a Windows remote surface at the end of `Resolve()` must
+// suppress an immediate 0 ms wake (`pacing_settling_ = true`) so any backlog
+// accumulated while a frame was in flight paces onto VSync instead of
+// spinning back-to-back draws. Cold/idle first wakes stay 0 ms because the
+// surface is not paused.
+inline constexpr bool ShouldSuppressImmediateWinRemoteUnpauseWake(
+    bool settling,
+    bool deferred_wake,
+    bool presented_frame) {
+  return settling || deferred_wake || presented_frame;
+}
+
 // Guards `ZanRemoteWinApi::set_paused` via `struct_size` so newer hosts paired
 // with older `zan_remote.dll` builds (and test mocks without `set_paused`)
 // degrade cleanly without ABI mismatch.

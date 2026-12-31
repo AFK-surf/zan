@@ -1157,6 +1157,122 @@ int TestWinRemoteSurfaceReadyToTickAndPauseAbiPolicy() {
   return 0;
 }
 
+int TestWinRemoteUnpauseWakePacingPolicy() {
+  using zan::ShouldSuppressImmediateWinRemoteUnpauseWake;
+
+  // Exhaustive 2^3 = 8-state truth table for post-Resolve unpause pacing.
+  static_assert(!ShouldSuppressImmediateWinRemoteUnpauseWake(false, false, false));
+  static_assert(ShouldSuppressImmediateWinRemoteUnpauseWake(true, false, false));
+  static_assert(ShouldSuppressImmediateWinRemoteUnpauseWake(false, true, false));
+  static_assert(ShouldSuppressImmediateWinRemoteUnpauseWake(false, false, true));
+  static_assert(ShouldSuppressImmediateWinRemoteUnpauseWake(true, true, false));
+  static_assert(ShouldSuppressImmediateWinRemoteUnpauseWake(true, false, true));
+  static_assert(ShouldSuppressImmediateWinRemoteUnpauseWake(false, true, true));
+  static_assert(ShouldSuppressImmediateWinRemoteUnpauseWake(true, true, true));
+
+  // Behavioral simulation matching RemoteHostWin::OnWakeOnUiThread + Resolve:
+  // - Cold/idle wake (surface not paused) schedules immediately at 0 ms.
+  // - Backlogged invalidation during an in-flight draw (`presented_frame=true`)
+  //   suppresses immediate wake on unpause and paces onto VSync.
+  // - Idle after present leaves `pacing_settling` false so next wake is 0 ms.
+  // - Non-present resolves (kUnbind/kRelease/dirty/skipped: presented_frame=false)
+  //   keep immediate unpause wake when neither settling nor deferred_wake is set.
+  struct FakeWinRemotePacing {
+    bool paused = false;
+    bool backlog = false;
+    bool pacing_settling = false;
+    bool wake_pending = false;
+    bool wake_immediate = false;
+    int schedule0_calls = 0;
+    int schedule_vsync_calls = 0;
+
+    void OnWakeOnUiThread() {
+      wake_pending = true;
+      if (pacing_settling) return;
+      wake_immediate = true;
+      ++schedule0_calls;
+    }
+
+    void SetPaused(bool next_paused) {
+      const bool was_paused = paused;
+      paused = next_paused;
+      if (was_paused && !paused && backlog) {
+        backlog = false;
+        OnWakeOnUiThread();
+      }
+    }
+
+    void SchedulePendingWake() {
+      if (!wake_pending) return;
+      if (wake_immediate) {
+        ++schedule0_calls;
+      } else {
+        ++schedule_vsync_calls;
+      }
+      wake_pending = false;
+      wake_immediate = false;
+    }
+
+    void ResolveUnpause(bool settling, bool presented_frame) {
+      const bool deferred_wake = wake_pending && !wake_immediate;
+      const bool suppress_immediate = ShouldSuppressImmediateWinRemoteUnpauseWake(
+          settling, deferred_wake, presented_frame);
+      const bool prev = suppress_immediate
+                            ? std::exchange(pacing_settling, true)
+                            : pacing_settling;
+      SetPaused(false);
+      if (suppress_immediate) pacing_settling = prev;
+      SchedulePendingWake();
+    }
+  };
+
+  // 1. Cold/idle first wake: surface not paused -> immediate 0 ms.
+  {
+    FakeWinRemotePacing h;
+    h.OnWakeOnUiThread();
+    CHECK(h.schedule0_calls == 1);
+    CHECK(h.schedule_vsync_calls == 0);
+  }
+
+  // 2. Backlogged invalidation during presented frame -> paced to VSync, 0 immediate.
+  {
+    FakeWinRemotePacing h;
+    h.SetPaused(true);
+    h.backlog = true;
+    h.ResolveUnpause(/*settling=*/false, /*presented_frame=*/true);
+    CHECK(!h.paused);
+    CHECK(!h.pacing_settling);
+    CHECK(h.schedule0_calls == 0);
+    CHECK(h.schedule_vsync_calls == 1);
+  }
+
+  // 3. Presented frame with no backlog -> returns to idle, next wake is 0 ms.
+  {
+    FakeWinRemotePacing h;
+    h.SetPaused(true);
+    h.ResolveUnpause(/*settling=*/false, /*presented_frame=*/true);
+    CHECK(!h.paused);
+    CHECK(!h.pacing_settling);
+    CHECK(h.schedule0_calls == 0);
+    CHECK(h.schedule_vsync_calls == 0);
+    h.OnWakeOnUiThread();
+    CHECK(h.schedule0_calls == 1);
+    CHECK(h.schedule_vsync_calls == 0);
+  }
+
+  // 4. Non-present resolve (kUnbind/kRelease/dirty/skipped) with backlog -> immediate.
+  {
+    FakeWinRemotePacing h;
+    h.SetPaused(true);
+    h.backlog = true;
+    h.ResolveUnpause(/*settling=*/false, /*presented_frame=*/false);
+    CHECK(!h.paused);
+    CHECK(h.schedule0_calls >= 1);
+    CHECK(h.schedule_vsync_calls == 0);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1187,6 +1303,8 @@ int main() {
   if (TestWinRemoteFallbackSentryReportPolicy() != 0)
     return 1;
   if (TestWinRemoteSurfaceReadyToTickAndPauseAbiPolicy() != 0)
+    return 1;
+  if (TestWinRemoteUnpauseWakePacingPolicy() != 0)
     return 1;
   std::printf("win_remote_policy_test: OK (%d checks passed)\n", g_checks);
   return 0;

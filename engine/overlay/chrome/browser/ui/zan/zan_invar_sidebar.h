@@ -12,6 +12,7 @@
 
 #include "base/callback_list.h"
 #include "base/containers/flat_map.h"
+#include "base/containers/flat_set.h"
 #include "base/files/file_path.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
@@ -461,6 +462,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void ApplyTransferredPlacementOrDefault(const std::string& profile_id,
                                           int tab_id);
   void RebindActiveTabStripObserver();
+  void FlushPendingFaviconSyncs();
+  void PushSnapshotInternal(bool from_selection_only);
   void MaybeReconcileOrphanedProfiles();
   void ReconcileActiveSpaceId();
   void ImportSessionPlacements();
@@ -1362,6 +1365,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::flat_map<uintptr_t, std::unique_ptr<TabMediaSessionObserver>>
       tab_media_observers_;
   base::flat_map<uintptr_t, uint8_t> tab_audio_bits_;
+  uintptr_t pending_favicon_sync_model_key_ = 0;
+  base::flat_set<uintptr_t> pending_favicon_sync_wcs_;
   mutable std::optional<std::vector<std::pair<uintptr_t, uint8_t>>>
       audio_baseline_capture_;
   std::set<std::string> restoring_archive_ids_;
@@ -1422,9 +1427,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
     snapshot_gate_.ClearPending();
     snapshot_coalesce_policy_.ClearPending();
   }
-  void ScheduleCoalescedSnapshotWithTier(SidebarSnapshotCoalesceTier tier) {
+  void ScheduleCoalescedSnapshotWithTier(SidebarSnapshotCoalesceTier tier,
+                                         bool from_selection_only = false) {
     const auto action = snapshot_coalesce_policy_.RequestSchedule(
-        tier, base::TimeTicks::Now().since_origin().InMilliseconds());
+        tier, base::TimeTicks::Now().since_origin().InMilliseconds(),
+        from_selection_only);
     if (action == SidebarSnapshotScheduleAction::kNoOp) {
       return;
     }
@@ -1435,14 +1442,19 @@ class ZanInvarSidebar : public TabStripModelObserver,
             : kSidebarSnapshotCoalesceWindowMs;
     snapshot_coalesce_timer_.Start(
         FROM_HERE, base::Milliseconds(delay_ms),
-        base::BindOnce(&ZanInvarSidebar::PushSnapshot,
+        base::BindOnce(&ZanInvarSidebar::OnCoalescedSnapshotTimer,
                        weak_factory_.GetWeakPtr()));
+  }
+  void OnCoalescedSnapshotTimer() {
+    PushSnapshotInternal(snapshot_coalesce_policy_.pending_from_selection_only);
   }
   void ResetSnapshotGate() {
     snapshot_coalesce_timer_.Stop();
     snapshot_gate_.Reset();
     snapshot_coalesce_policy_.Reset();
     tab_audio_bits_.clear();
+    pending_favicon_sync_model_key_ = 0;
+    pending_favicon_sync_wcs_.clear();
   }
   void SyncSurfaceBridges(bool prefetch_favicons) {
     SyncAllOpenTabFavicons();
@@ -1473,6 +1485,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
       default:
         break;
     }
+    const bool from_selection_only =
+        kind == SidebarTabStripChangeKind::kSelectionOnly;
     if (snapshot_coalesce_policy_.DecideTabStripChange({
             .change_kind = kind,
             .active_tab_changed = selection.active_tab_changed(),
@@ -1481,9 +1495,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
             .inside_batch = snapshot_batch_.depth > 0,
             .now_ms = base::TimeTicks::Now().since_origin().InMilliseconds(),
         }) == SidebarSnapshotPushAction::kScheduleCoalesced) {
-      ScheduleCoalescedSnapshot();
+      ScheduleCoalescedSnapshotWithTier(SidebarSnapshotCoalesceTier::kFast,
+                                        from_selection_only);
     } else {
-      PushSnapshot();
+      PushSnapshotInternal(from_selection_only);
     }
   }
   void SyncTabFavicon(content::WebContents* wc, const std::string& scope);

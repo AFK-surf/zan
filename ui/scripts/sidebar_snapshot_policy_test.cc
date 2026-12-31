@@ -36,7 +36,7 @@ struct FakeSidebarSnapshotDriver {
   int last_pushed_active_title_rev = 0;
   int last_pushed_bg_title_rev = 0;
 
-  void PushSnapshot() {
+  void PushSnapshot(bool from_selection_only = false) {
     timer_running = false;
     gate.ClearPending();
     policy.ClearPending();
@@ -54,7 +54,7 @@ struct FakeSidebarSnapshotDriver {
     if (!gate.ShouldPush(payload)) {
       return;
     }
-    policy.RecordPush(now_ms);
+    policy.RecordPush(now_ms, from_selection_only);
     ++counters.pushes;
     last_pushed_tab_count = tab_count;
     last_pushed_active_tab_id = active_tab_id;
@@ -77,8 +77,10 @@ struct FakeSidebarSnapshotDriver {
 
   void ScheduleCoalescedSnapshot(
       zan::SidebarSnapshotCoalesceTier tier =
-          zan::SidebarSnapshotCoalesceTier::kFast) {
-    const auto action = policy.RequestSchedule(tier, now_ms);
+          zan::SidebarSnapshotCoalesceTier::kFast,
+      bool from_selection_only = false) {
+    const auto action =
+        policy.RequestSchedule(tier, now_ms, from_selection_only);
     if (action == zan::SidebarSnapshotScheduleAction::kNoOp) {
       return;
     }
@@ -101,7 +103,7 @@ struct FakeSidebarSnapshotDriver {
     assert(target_ms >= now_ms);
     while (timer_running && timer_fire_ms <= target_ms) {
       now_ms = timer_fire_ms;
-      PushSnapshot();
+      PushSnapshot(policy.pending_from_selection_only);
     }
     now_ms = target_ms;
   }
@@ -109,6 +111,8 @@ struct FakeSidebarSnapshotDriver {
   void OnTabStripChanged(zan::SidebarTabStripChangeKind kind,
                          bool active_changed,
                          bool closing_all = false) {
+    const bool from_selection_only =
+        kind == zan::SidebarTabStripChangeKind::kSelectionOnly;
     const auto action = policy.DecideTabStripChange({
         .change_kind = kind,
         .active_tab_changed = active_changed,
@@ -118,9 +122,10 @@ struct FakeSidebarSnapshotDriver {
         .now_ms = now_ms,
     });
     if (action == zan::SidebarSnapshotPushAction::kScheduleCoalesced) {
-      ScheduleCoalescedSnapshot();
+      ScheduleCoalescedSnapshot(zan::SidebarSnapshotCoalesceTier::kFast,
+                                from_selection_only);
     } else {
-      PushSnapshot();
+      PushSnapshot(from_selection_only);
     }
   }
 
@@ -908,9 +913,13 @@ void Test10000StepRandomizedInterleavedInvariants() {
         dirty_fast_since_ms = d.now_ms;
       }
     } else if (op < 97) {
-      // Interactive tab switch (0ms immediate PushNow).
+      // Interactive tab switch (leading edge 0ms, rapid burst 16ms).
       d.active_tab_id = (d.active_tab_id % d.tab_count) + 1;
       d.OnTabStripChanged(zan::SidebarTabStripChangeKind::kSelectionOnly, true);
+      if (d.last_pushed_active_tab_id != d.active_tab_id &&
+          !dirty_fast_since_ms.has_value()) {
+        dirty_fast_since_ms = d.now_ms;
+      }
     } else {
       // Direct bypass (PopupClosed).
       d.DirectBypassPushSnapshot();
@@ -926,6 +935,77 @@ void Test10000StepRandomizedInterleavedInvariants() {
   assert(d.last_pushed_active_tab_id == d.active_tab_id);
   assert(d.last_pushed_active_title_rev == d.active_title_rev);
   assert(d.last_pushed_bg_title_rev == d.bg_title_rev);
+}
+
+void Test200SelectionBurstCoalescesTo60HzAndConverges() {
+  FakeSidebarSnapshotDriver d;
+  d.tab_count = 200;
+  d.active_tab_id = 1;
+  d.AdvanceTo(0);
+
+  // 200 continuous kSelectionOnly switches at 2 ms intervals (total 400 ms).
+  for (int i = 1; i <= 200; ++i) {
+    d.AdvanceTo(static_cast<int64_t>(i - 1) * 2);
+    d.active_tab_id = i;
+    d.OnTabStripChanged(zan::SidebarTabStripChangeKind::kSelectionOnly,
+                        /*active_changed=*/true);
+  }
+  d.AdvanceTo(420);
+  assert(!d.timer_running);
+  assert(d.counters.pushes <= 30);
+  assert(d.last_pushed_active_tab_id == 200);
+
+  // Trailing timer flush preserves selection cooldown: a switch 2 ms after a
+  // trailing selection flush must coalesce instead of leaking a 0 ms push.
+  FakeSidebarSnapshotDriver d2;
+  d2.tab_count = 10;
+  d2.active_tab_id = 1;
+  d2.AdvanceTo(0);
+  d2.OnTabStripChanged(zan::SidebarTabStripChangeKind::kSelectionOnly, true);
+  assert(d2.counters.pushes == 1);
+  d2.AdvanceTo(2);
+  d2.active_tab_id = 2;
+  d2.OnTabStripChanged(zan::SidebarTabStripChangeKind::kSelectionOnly, true);
+  assert(d2.counters.pushes == 1 && d2.timer_running &&
+         d2.policy.pending_from_selection_only);
+  d2.AdvanceTo(18);
+  assert(d2.counters.pushes == 2 && !d2.timer_running);
+  d2.AdvanceTo(20);
+  d2.active_tab_id = 3;
+  d2.OnTabStripChanged(zan::SidebarTabStripChangeKind::kSelectionOnly, true);
+  assert(d2.counters.pushes == 2 && d2.timer_running);
+  d2.AdvanceTo(36);
+  assert(d2.counters.pushes == 3 && d2.last_pushed_active_tab_id == 3);
+}
+
+void TestSelectionClockRollbackFailsOpenAndFaviconDeferMatrix() {
+  // Clock rollback on kSelectionOnly must fail open to kPushNow.
+  zan::SidebarSnapshotCoalescePolicy p;
+  p.RecordPush(1000, /*from_selection_only=*/true);
+  assert(p.DecideTabStripChange({
+             .change_kind = zan::SidebarTabStripChangeKind::kSelectionOnly,
+             .active_tab_changed = true,
+             .remaining_tab_count = 5,
+             .now_ms = 1005,
+         }) == zan::SidebarSnapshotPushAction::kScheduleCoalesced);
+  assert(p.DecideTabStripChange({
+             .change_kind = zan::SidebarTabStripChangeKind::kSelectionOnly,
+             .active_tab_changed = true,
+             .remaining_tab_count = 5,
+             .now_ms = 999,
+         }) == zan::SidebarSnapshotPushAction::kPushNow);
+
+  // Exhaustive 2x2 matrix for immediate vs deferred favicon sync on OnTabChangedAt.
+  using Kind = zan::SidebarTabChangeKind;
+  static_assert(zan::ShouldSyncFaviconImmediatelyOnTabChange(Kind::kAll, true));
+  static_assert(!zan::ShouldSyncFaviconImmediatelyOnTabChange(Kind::kAll, false));
+  static_assert(!zan::ShouldSyncFaviconImmediatelyOnTabChange(Kind::kLoadingOnly, true));
+  static_assert(!zan::ShouldSyncFaviconImmediatelyOnTabChange(Kind::kLoadingOnly, false));
+
+  static_assert(!zan::ShouldDeferFaviconOnTabChange(Kind::kAll, true));
+  static_assert(zan::ShouldDeferFaviconOnTabChange(Kind::kAll, false));
+  static_assert(!zan::ShouldDeferFaviconOnTabChange(Kind::kLoadingOnly, true));
+  static_assert(!zan::ShouldDeferFaviconOnTabChange(Kind::kLoadingOnly, false));
 }
 
 }  // namespace
@@ -944,6 +1024,8 @@ int main() {
   TestDualTierTransitionsAndPreemption();
   Test50BackgroundTabTitleSoakReducesRateToAtMost5Hz();
   Test10000StepRandomizedInterleavedInvariants();
+  Test200SelectionBurstCoalescesTo60HzAndConverges();
+  TestSelectionClockRollbackFailsOpenAndFaviconDeferMatrix();
   std::cout << "sidebar_snapshot_policy_test: PASS\n";
   return 0;
 }

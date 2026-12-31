@@ -53,6 +53,11 @@ bool SyncFaviconForWebContents(
     content::WebContents* wc,
     const std::string& scope,
     base::OnceClosure on_async_pushed = base::NullCallback());
+size_t SyncDeferredFaviconsForWebContents(
+    std::span<content::WebContents* const> tabs,
+    content::WebContents* active_wc,
+    const std::string& scope,
+    base::RepeatingClosure on_async_pushed = base::NullCallback());
 void ForgetFaviconSource(const content::WebContents* wc);
 void ForgetFaviconScope(const std::string& scope);
 bool IsFaviconHostCached(const std::string& scope,
