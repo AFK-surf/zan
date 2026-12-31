@@ -2663,11 +2663,96 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Record mobile job deadline
+        id: mobile-deadline
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'deadline_epoch=%s\n' "$(( $(date +%s) + 145 ))" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
         timeout-minutes: 1
         env:
           GIT_HTTP_LOW_SPEED_LIMIT: '1000'
           GIT_HTTP_LOW_SPEED_TIME: '20'
+
+      # Overlap Ubuntu apt-get for mobile/packaging/host_entry (invar/packages/host [link.linux]
+      # needs GTK4/Epoxy/Fontconfig headers+libs at test link time) with the ~70s of workspace
+      # fmt/check/test, packaging checks, sim-smoke self-tests, and host_entry type-check.
+      - name: Start background mobile host_entry apt-install
+        id: host-entry-apt-bg
+        shell: bash
+        env:
+          APT_DEADLINE_EPOCH: ${{ steps.mobile-deadline.outputs.deadline_epoch }}
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          bg="$t/mobile-host-apt-bg.sh"
+          log="$t/mobile-host-apt.log"
+          rc_file="$t/mobile-host-apt.rc"
+          rc_tmp="$t/mobile-host-apt.rc.tmp"
+          pid_file="$t/mobile-host-apt.pid"
+          rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log"
+          deadline_epoch="${APT_DEADLINE_EPOCH:-}"
+          if ! [[ "$deadline_epoch" =~ ^[1-9][0-9]{8,10}$ ]] || [ "$deadline_epoch" -gt $(( $(date +%s) + 145 )) ]; then
+            echo "::error title=mobile host_entry apt-install::invalid APT_DEADLINE_EPOCH: ${deadline_epoch:-empty}" >&2
+            exit 1
+          fi
+          cat > "$bg" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          rc_file="$t/mobile-host-apt.rc"
+          rc_tmp="$t/mobile-host-apt.rc.tmp"
+          rc=1
+          child_pid=""
+          write_rc() {
+            printf '%s\n' "$rc" > "$rc_tmp"
+            mv -f -- "$rc_tmp" "$rc_file"
+          }
+          stop_child() {
+            local pid="$child_pid"
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+              kill -TERM "$pid" 2>/dev/null || true
+              local w=0
+              while [ "$w" -lt 70 ] && kill -0 "$pid" 2>/dev/null; do
+                sleep 0.1
+                w=$((w + 1))
+              done
+              if kill -0 "$pid" 2>/dev/null; then
+                kill -KILL "$pid" 2>/dev/null || true
+              fi
+            fi
+            [ -z "$pid" ] || wait "$pid" 2>/dev/null || true
+            child_pid=""
+          }
+          on_signal() {
+            local sig="$1"
+            stop_child
+            if [ "$sig" = "INT" ]; then
+              rc=130
+            else
+              rc=143
+            fi
+            exit "$rc"
+          }
+          trap write_rc EXIT
+          trap 'on_signal TERM' TERM
+          trap 'on_signal INT' INT
+          APT_UPDATE_TIMEOUT=45 APT_INSTALL_TIMEOUT=90 APT_DEADLINE_EPOCH="$APT_DEADLINE_EPOCH" \
+            bash .github/scripts/apt-install.sh libgtk-4-dev libepoxy-dev libfontconfig1-dev &
+          child_pid=$!
+          child_rc=0
+          wait "$child_pid" || child_rc=$?
+          child_pid=""
+          rc="$child_rc"
+          exit "$rc"
+          EOF
+          chmod +x "$bg"
+          nohup env RUNNER_TRACKING_ID= APT_DEADLINE_EPOCH="$deadline_epoch" bash "$bg" </dev/null >"$log" 2>&1 &
+          pid=$!
+          disown "$pid" 2>/dev/null || true
+          printf '%s' "$pid" > "$pid_file"
 
       - name: Load pinned mobile Pion revision and Linux C toolchain id
         id: deps
@@ -2714,15 +2799,102 @@ jobs:
           set -euo pipefail
           bash mobile/scripts/sim-smoke.sh --self-test
 
-      - name: Type-check and test mobile host_entry wrapper
+      - name: Type-check mobile host_entry wrapper
         env:
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
         run: |
           set -euo pipefail
-          bash .github/scripts/apt-install.sh libgtk-4-dev libepoxy-dev libfontconfig1-dev
           export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
           export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
           "$PIONC" check --locked --json mobile/packaging/host_entry
+
+      - name: Join background mobile host_entry apt-install
+        if: always() && steps.host-entry-apt-bg.outcome == 'success'
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+          APT_DEADLINE_EPOCH: ${{ steps.mobile-deadline.outputs.deadline_epoch }}
+        run: |
+          set -euo pipefail
+          t="$RUNNER_TEMP"
+          rc_file="$t/mobile-host-apt.rc"
+          rc_tmp="$t/mobile-host-apt.rc.tmp"
+          pid_file="$t/mobile-host-apt.pid"
+          log="$t/mobile-host-apt.log"
+          bg="$t/mobile-host-apt-bg.sh"
+          pid="$(cat "$pid_file" 2>/dev/null || echo "")"
+          if ! [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            pid=""
+          fi
+          stop_bg() {
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+              kill -TERM "$pid" 2>/dev/null || true
+              local w=0
+              while [ "$w" -lt 90 ] && kill -0 "$pid" 2>/dev/null; do
+                sleep 0.1
+                w=$((w + 1))
+              done
+              if kill -0 "$pid" 2>/dev/null; then
+                kill -KILL "$pid" 2>/dev/null || true
+              fi
+            fi
+          }
+          cleanup() {
+            rm -f -- "$rc_file" "$rc_tmp" "$pid_file" "$log" "$bg"
+          }
+          if [ "$JOB_STATUS" != "success" ]; then
+            stop_bg
+            [ ! -f "$log" ] || cat "$log"
+            cleanup
+            exit 0
+          fi
+          deadline_epoch="${APT_DEADLINE_EPOCH:-}"
+          if ! [[ "$deadline_epoch" =~ ^[1-9][0-9]{8,10}$ ]] || [ "$deadline_epoch" -gt $(( $(date +%s) + 145 )) ]; then
+            stop_bg
+            [ ! -f "$log" ] || cat "$log"
+            cleanup
+            echo "::error title=mobile host_entry apt-install::invalid APT_DEADLINE_EPOCH: ${deadline_epoch:-empty}"
+            exit 1
+          fi
+          join_deadline=$((deadline_epoch + 5))
+          t0="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+          while [ ! -f "$rc_file" ]; do
+            if [ "$(date +%s)" -ge "$join_deadline" ]; then
+              stop_bg
+              [ ! -f "$log" ] || cat "$log"
+              cleanup
+              echo "::error title=mobile host_entry apt-install::timed out at join deadline (${join_deadline})"
+              exit 1
+            fi
+            if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+              sleep 0.1
+              if [ ! -f "$rc_file" ]; then
+                [ ! -f "$log" ] || cat "$log"
+                cleanup
+                echo "::error title=mobile host_entry apt-install::exited without writing mobile-host-apt.rc"
+                exit 1
+              fi
+              break
+            fi
+            sleep 0.1
+          done
+          t1="$(perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000' 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+          [ ! -f "$log" ] || cat "$log"
+          rc="$(cat "$rc_file" | tr -d '[:space:]')"
+          cleanup
+          if [ "$rc" != "0" ]; then
+            echo "::error title=mobile host_entry apt-install::failed with exit code ${rc:-missing}"
+            exit 1
+          fi
+          echo "Join mobile host_entry apt-install ok in $((t1 - t0))ms"
+
+      - name: Test mobile host_entry wrapper
+        env:
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          set -euo pipefail
+          export PION_SRC="$PWD/.pion" PIONC="$PWD/.pion/out/pionc2"
+          export PION_QBE="$PWD/.pion/out/qbe" PION_RT_LIB="$PWD/.pion/out/libpionrt.a"
           "$PIONC" test --locked --json mobile/packaging/host_entry
 
       # Keeps only the git checkouts mobile/pion.lock and mobile/packaging/host_entry/pion.lock lock and what this run used, then main saves it.
