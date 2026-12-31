@@ -14,7 +14,6 @@
 #include <deque>
 #include <iostream>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -22,6 +21,32 @@
 #include <vector>
 
 namespace {
+
+inline void AppendU64(std::string& out, uint64_t v) {
+  std::array<char, 24> buf{};
+  size_t n = 0;
+  do {
+    buf[n++] = static_cast<char>('0' + (v % 10));
+    v /= 10;
+  } while (v != 0);
+  while (n > 0) {
+    out.push_back(buf[--n]);
+  }
+}
+
+inline void AppendI64(std::string& out, int64_t v) {
+  if (v < 0) {
+    out.push_back('-');
+    const uint64_t mag = static_cast<uint64_t>(-(v + 1)) + 1ULL;
+    AppendU64(out, mag);
+    return;
+  }
+  AppendU64(out, static_cast<uint64_t>(v));
+}
+
+inline void AppendBool(std::string& out, bool v) {
+  out.push_back(v ? '1' : '0');
+}
 
 constexpr std::array<std::string_view, 3> kProfiles = {
     "Default", "Profile 1", "Profile 2"};
@@ -353,26 +378,41 @@ struct ExpectedOracle {
     return false;
   }
 
-  std::string QueueSignature() const {
-    std::ostringstream os;
+  void AppendQueueSignature(std::string& out) const {
     auto encode = [&](const OracleIntent& e) {
-      os << static_cast<int>(e.kind) << ':' << e.target_gen << ':'
-         << e.verify_epoch << ':' << e.bool_arg << ':' << e.dir << ':'
-         << e.arg << ':' << e.snap.valid << ':' << e.snap.signed_out << ':'
-         << e.snap.account_email << ':' << e.snap.paused_foreign_dirs.size();
+      AppendI64(out, static_cast<int>(e.kind));
+      out.push_back(':');
+      AppendU64(out, e.target_gen);
+      out.push_back(':');
+      AppendU64(out, e.verify_epoch);
+      out.push_back(':');
+      AppendBool(out, e.bool_arg);
+      out.push_back(':');
+      out.append(e.dir);
+      out.push_back(':');
+      out.append(e.arg);
+      out.push_back(':');
+      AppendBool(out, e.snap.valid);
+      out.push_back(':');
+      AppendBool(out, e.snap.signed_out);
+      out.push_back(':');
+      out.append(e.snap.account_email);
+      out.push_back(':');
+      AppendU64(out, e.snap.paused_foreign_dirs.size());
     };
     if (has_in_flight_write) {
-      os << "F[";
+      out.append("F[");
       encode(in_flight_write);
-      os << ']';
+      out.push_back(']');
     }
-    os << "Q" << queue.size() << '[';
+    out.push_back('Q');
+    AppendU64(out, queue.size());
+    out.push_back('[');
     for (const auto& e : queue) {
       encode(e);
-      os << ',';
+      out.push_back(',');
     }
-    os << ']';
-    return os.str();
+    out.push_back(']');
   }
 };
 
@@ -411,10 +451,15 @@ struct Harness {
   bool current_sync_done_ok = false;
   uint64_t persist_call_count = 0;
 
+  bool record_trace = false;
+  bool replay_mode = false;
   std::vector<std::string> trace;
   std::vector<Violation> violations;
 
-  explicit Harness(PersistMode mode) : persist_mode(mode) { BindCallbacks(); }
+  explicit Harness(PersistMode mode, bool record_trace_in = false)
+      : persist_mode(mode), record_trace(record_trace_in) {
+    BindCallbacks();
+  }
 
   void BindCallbacks() {
     ctrl.SetPersistFn(
@@ -483,8 +528,9 @@ struct Harness {
     }
   }
 
-  void BeginStep(std::string label) {
-    retry_emits_in_step = 0;
+  void ResetStep() { retry_emits_in_step = 0; }
+
+  void PushTrace(std::string label) {
     if (trace.size() > 64) {
       trace.erase(trace.begin());
     }
@@ -493,8 +539,11 @@ struct Harness {
 
   // Event wrappers mirroring ZanSyncInstallController.
   void EvHydrate(const zan::InstallSyncConfig& cfg, bool readable) {
-    BeginStep("Hydrate(readable=" + std::string(readable ? "1" : "0") +
-              ",gen=" + std::to_string(cfg.auth_generation) + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("Hydrate(readable=" + std::string(readable ? "1" : "0") +
+                ",gen=" + std::to_string(cfg.auth_generation) + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     oracle.OnHydrate(cfg, readable);
     (void)ctrl.HydrateFromGlobal(cfg, readable);
@@ -502,7 +551,10 @@ struct Harness {
   }
 
   void EvBeginScan(const std::vector<std::string>& dirs) {
-    BeginStep("BeginScan(n=" + std::to_string(dirs.size()) + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("BeginScan(n=" + std::to_string(dirs.size()) + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     const auto sid = ctrl.BeginProfileScan(dirs);
     if (sid.has_value()) last_scan_id = *sid;
@@ -510,7 +562,10 @@ struct Harness {
   }
 
   void EvCancelScan(uint64_t scan_id) {
-    BeginStep("CancelScan(id=" + std::to_string(scan_id) + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("CancelScan(id=" + std::to_string(scan_id) + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     ctrl.CancelProfileScan(scan_id);
     CheckInvariantsAfterStep(drain_before);
@@ -518,8 +573,11 @@ struct Harness {
 
   void EvReportScanObservation(uint64_t scan_id, uint64_t gen,
                                const zan::ProfileScanObservation& obs) {
-    BeginStep("ReportScanObservation(id=" + std::to_string(scan_id) + ",gen=" +
-              std::to_string(gen) + ",dir=" + obs.local_profile_dir + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("ReportScanObservation(id=" + std::to_string(scan_id) + ",gen=" +
+                std::to_string(gen) + ",dir=" + obs.local_profile_dir + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     const uint64_t iid = oracle.next_intent_id++;
     const bool had_inflight = oracle.has_in_flight_write;
@@ -529,7 +587,7 @@ struct Harness {
     oi.id = iid;
     oi.kind = OracleIntentKind::kScanComplete;
     oi.target_gen = gen;
-    oracle.queue.push_back(oi);
+    oracle.queue.push_back(std::move(oi));
     const auto d = ctrl.ReportProfileScanObservation(
         scan_id, gen, obs, [this, iid, had_inflight](bool ok, std::string) {
           const bool is_sync = (current_sync_call_id == iid);
@@ -551,11 +609,14 @@ struct Harness {
       uint64_t scan_id, uint64_t gen,
       const std::vector<zan::ProfileScanObservation>& obs,
       const zan::HelperInstallStateSnapshot& snap) {
-    BeginStep("CompleteScanWithHelper(id=" + std::to_string(scan_id) +
-              ",gen=" + std::to_string(gen) + ",obs=" +
-              std::to_string(obs.size()) + ",snap_valid=" +
-              std::string(snap.valid ? "1" : "0") + ",snap_gen=" +
-              std::to_string(snap.auth_generation) + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("CompleteScanWithHelper(id=" + std::to_string(scan_id) +
+                ",gen=" + std::to_string(gen) + ",obs=" +
+                std::to_string(obs.size()) + ",snap_valid=" +
+                std::string(snap.valid ? "1" : "0") + ",snap_gen=" +
+                std::to_string(snap.auth_generation) + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     const uint64_t iid = oracle.next_intent_id++;
     const bool had_inflight = oracle.has_in_flight_write;
@@ -568,10 +629,20 @@ struct Harness {
     oi.target_gen = snap.valid ? (std::max)(gen, snap.auth_generation) : gen;
     oi.snap = snap;
     oi.scan_obs = obs;
-    oracle.queue.push_back(oi);
+    oracle.queue.push_back(std::move(oi));
 
     const uint64_t persist_before = persist_call_count;
-    const zan::InstallSyncConfig cfg_before_scan = ctrl.config();
+    const bool check_i8 =
+        !replay_mode &&
+        (ctrl.config().migrated || ctrl.config().explicitly_disabled);
+    const bool pre_explicitly_disabled = ctrl.config().explicitly_disabled;
+    const bool pre_feature_enabled = ctrl.config().feature_enabled;
+    const bool pre_enabled = ctrl.config().enabled;
+    const bool pre_tabs = ctrl.config().tabs;
+    const bool pre_history = ctrl.config().history;
+    const bool pre_spaces = ctrl.config().spaces;
+    const bool pre_bookmarks = ctrl.config().bookmarks;
+    const bool pre_extensions = ctrl.config().extensions;
     const auto d = ctrl.CompleteProfileScanWithHelper(
         scan_id, gen, obs, snap,
         [this, iid, had_inflight](bool ok, std::string) {
@@ -584,22 +655,21 @@ struct Harness {
                                         /*erase_only=*/is_sync && had_inflight);
         });
     current_sync_call_id = 0;
-    if (current_sync_done_fired && current_sync_done_ok &&
-        (cfg_before_scan.migrated || cfg_before_scan.explicitly_disabled)) {
+    if (check_i8 && current_sync_done_fired && current_sync_done_ok) {
       const auto& after = ctrl.config();
       const bool disabled_violated =
-          cfg_before_scan.explicitly_disabled &&
+          pre_explicitly_disabled &&
           (!after.explicitly_disabled ||
-           after.feature_enabled != cfg_before_scan.feature_enabled ||
-           after.enabled != cfg_before_scan.enabled);
+           after.feature_enabled != pre_feature_enabled ||
+           after.enabled != pre_enabled);
       if (disabled_violated ||
-          after.feature_enabled != cfg_before_scan.feature_enabled ||
-          after.tabs != cfg_before_scan.tabs ||
-          after.history != cfg_before_scan.history ||
-          after.spaces != cfg_before_scan.spaces ||
-          after.bookmarks != cfg_before_scan.bookmarks ||
-          after.extensions != cfg_before_scan.extensions ||
-          (!snap.valid && after.enabled != cfg_before_scan.enabled)) {
+          after.feature_enabled != pre_feature_enabled ||
+          after.tabs != pre_tabs ||
+          after.history != pre_history ||
+          after.spaces != pre_spaces ||
+          after.bookmarks != pre_bookmarks ||
+          after.extensions != pre_extensions ||
+          (!snap.valid && after.enabled != pre_enabled)) {
         RecordViolation("I8", "sync scan commit overwrote prefs despite "
                               "migrated||explicitly_disabled");
       }
@@ -622,8 +692,11 @@ struct Harness {
   }
 
   void EvBeginHelperRefresh(bool force) {
-    BeginStep("BeginHelperRefresh(force=" + std::string(force ? "1" : "0") +
-              ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("BeginHelperRefresh(force=" + std::string(force ? "1" : "0") +
+                ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     retry_timer_armed = false;
     oracle.OnBeginHelperRefresh(force);
@@ -638,10 +711,13 @@ struct Harness {
 
   void EvFinishHelperRefresh(const zan::HelperInstallStateSnapshot& snap,
                              std::string_view tag) {
-    BeginStep("FinishHelperRefresh(" + std::string(tag) + ",valid=" +
-              std::string(snap.valid ? "1" : "0") + ",gen=" +
-              std::to_string(snap.auth_generation) + ",out=" +
-              std::string(snap.signed_out ? "1" : "0") + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("FinishHelperRefresh(" + std::string(tag) + ",valid=" +
+                std::string(snap.valid ? "1" : "0") + ",gen=" +
+                std::to_string(snap.auth_generation) + ",out=" +
+                std::string(snap.signed_out ? "1" : "0") + ")");
+    }
     if (in_flight_helper_reads <= 0) return;
     const uint64_t drain_before = drain_notify_count;
     --in_flight_helper_reads;
@@ -670,8 +746,11 @@ struct Harness {
   void EvResolveOrAssignBucket(std::string_view profile,
                                std::string_view sec_id,
                                std::string_view obs_email) {
-    BeginStep("ResolveOrAssignBucket(" + std::string(profile) + "," +
-              std::string(obs_email) + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("ResolveOrAssignBucket(" + std::string(profile) + "," +
+                std::string(obs_email) + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     const bool blocked_hwg = oracle.HasUncommittedHighWater();
     const bool blocked_verify = oracle.NeedsVerification();
@@ -693,7 +772,7 @@ struct Harness {
       oi.id = iid;
       oi.kind = OracleIntentKind::kBindBucket;
       oi.dir = std::string(profile);
-      oracle.queue.push_back(oi);
+      oracle.queue.push_back(std::move(oi));
     }
 
     const zan::InstallDecision d = ctrl.ResolveOrAssignBucketForProfile(
@@ -739,8 +818,11 @@ struct Harness {
   }
 
   void EvConfirmForeignAccount(std::string_view profile, uint64_t gen) {
-    BeginStep("ConfirmForeignAccount(" + std::string(profile) + ",gen=" +
-              std::to_string(gen) + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("ConfirmForeignAccount(" + std::string(profile) + ",gen=" +
+                std::to_string(gen) + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     const bool blocked_hwg = oracle.HasUncommittedHighWater();
     const bool blocked_verify = oracle.NeedsVerification();
@@ -753,7 +835,7 @@ struct Harness {
     oi.kind = OracleIntentKind::kConfirmForeign;
     oi.target_gen = gen;
     oi.dir = std::string(profile);
-    oracle.queue.push_back(oi);
+    oracle.queue.push_back(std::move(oi));
 
     const zan::InstallDecision d = ctrl.ConfirmForeignAccount(
         profile, gen, [this, iid, had_inflight](bool ok, std::string) {
@@ -784,7 +866,10 @@ struct Harness {
   }
 
   void EvCancelForeignAccount(std::string_view profile) {
-    BeginStep("CancelForeignAccount(" + std::string(profile) + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("CancelForeignAccount(" + std::string(profile) + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     const zan::InstallSyncConfig cfg_before = ctrl.config();
     const uint64_t writes_before = ctrl.persisted_write_count();
@@ -802,10 +887,13 @@ struct Harness {
 
   void EvSignOutBrowserWide(
       std::optional<uint64_t> min_target_gen = std::nullopt) {
-    BeginStep(min_target_gen.has_value()
-                  ? "SignOutBrowserWide(min=" +
-                        std::to_string(*min_target_gen) + ")"
-                  : "SignOutBrowserWide()");
+    ResetStep();
+    if (record_trace) {
+      PushTrace(min_target_gen.has_value()
+                    ? "SignOutBrowserWide(min=" +
+                          std::to_string(*min_target_gen) + ")"
+                    : std::string("SignOutBrowserWide()"));
+    }
     const uint64_t drain_before = drain_notify_count;
     const uint64_t eff = oracle.EffectiveGen();
     if (min_target_gen.has_value() && *min_target_gen > 0 &&
@@ -823,7 +911,7 @@ struct Harness {
     oi.id = iid;
     oi.kind = OracleIntentKind::kSignOut;
     oi.target_gen = target_gen;
-    oracle.queue.push_back(oi);
+    oracle.queue.push_back(std::move(oi));
 
     (void)ctrl.SignOutBrowserWide(
         [this, iid](bool ok, std::string) {
@@ -835,8 +923,11 @@ struct Harness {
   }
 
   void EvUnlinkRemoteDeletedBucket(std::string_view bucket, uint64_t gen) {
-    BeginStep("UnlinkRemoteDeletedBucket(" + std::string(bucket) + ",gen=" +
-              std::to_string(gen) + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("UnlinkRemoteDeletedBucket(" + std::string(bucket) + ",gen=" +
+                std::to_string(gen) + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     const uint64_t iid = oracle.next_intent_id++;
     const bool had_inflight = oracle.has_in_flight_write;
@@ -847,7 +938,7 @@ struct Harness {
     oi.kind = OracleIntentKind::kUnlinkRemote;
     oi.target_gen = gen;
     oi.dir = std::string(bucket);
-    oracle.queue.push_back(oi);
+    oracle.queue.push_back(std::move(oi));
 
     const auto d = ctrl.UnlinkRemoteDeletedBucket(
         bucket, gen, [this, iid, had_inflight](bool ok, std::string) {
@@ -867,7 +958,10 @@ struct Harness {
   }
 
   void EvSetFeatureEnabled(bool enabled) {
-    BeginStep("SetFeatureEnabled(" + std::string(enabled ? "1" : "0") + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("SetFeatureEnabled(" + std::string(enabled ? "1" : "0") + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     const bool was_hydrated = ctrl.hydrated();
     const uint64_t gen_before = oracle.EffectiveGen();
@@ -879,7 +973,7 @@ struct Harness {
     oi.id = iid;
     oi.kind = OracleIntentKind::kSetFeatureEnabled;
     oi.bool_arg = enabled;
-    oracle.queue.push_back(oi);
+    oracle.queue.push_back(std::move(oi));
     const auto d = ctrl.SetFeatureEnabled(
         enabled, [this, iid, had_inflight](bool ok, std::string) {
           const bool is_sync = (current_sync_call_id == iid);
@@ -904,8 +998,11 @@ struct Harness {
   }
 
   void EvSetScope(std::string_view scope, bool enabled) {
-    BeginStep("SetScope(" + std::string(scope) + "," +
-              std::string(enabled ? "1" : "0") + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("SetScope(" + std::string(scope) + "," +
+                std::string(enabled ? "1" : "0") + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     const bool was_hydrated = ctrl.hydrated();
     const bool had_pending_before = ctrl.has_pending_writes();
@@ -919,7 +1016,7 @@ struct Harness {
     oi.kind = OracleIntentKind::kSetScope;
     oi.arg = std::string(scope);
     oi.bool_arg = enabled;
-    oracle.queue.push_back(oi);
+    oracle.queue.push_back(std::move(oi));
     const auto d = ctrl.SetScope(
         scope, enabled, [this, iid, had_inflight](bool ok, std::string) {
           const bool is_sync = (current_sync_call_id == iid);
@@ -950,13 +1047,16 @@ struct Harness {
 
   void EvSetSyncEnabled(bool enabled, uint64_t expected_gen,
                         std::string_view email = {}) {
-    BeginStep("SetSyncEnabled(" + std::string(enabled ? "1" : "0") + ",gen=" +
-              std::to_string(expected_gen) + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("SetSyncEnabled(" + std::string(enabled ? "1" : "0") + ",gen=" +
+                std::to_string(expected_gen) + ")");
+    }
     const uint64_t drain_before = drain_notify_count;
     const bool was_hydrated = ctrl.hydrated();
     const uint64_t eff_before = oracle.EffectiveGen();
-    const auto cfg_before = ctrl.config();
-    const auto committed_snap_before = ctrl.committed_helper_snapshot();
+    const bool had_account_email_before = !ctrl.config().account_email.empty();
+    const auto& committed_snap_before = ctrl.committed_helper_snapshot();
     bool has_pending_signout_at_next = false;
     bool has_pending_own_helper_at_next = false;
     auto inspect_pending = [&](const OracleIntent& e) {
@@ -981,7 +1081,7 @@ struct Harness {
         committed_snap_before.auth_generation == expected_gen + 1 &&
         zan::SyncEmailsEqualIgnoreCase(committed_snap_before.account_email,
                                        email) &&
-        !cfg_before.account_email.empty();
+        had_account_email_before;
     const uint64_t iid = oracle.next_intent_id++;
     const bool had_inflight = oracle.has_in_flight_write;
     current_sync_call_id = iid;
@@ -992,7 +1092,7 @@ struct Harness {
     oi.target_gen = expected_gen;
     oi.bool_arg = enabled;
     oi.dir = std::string(email);
-    oracle.queue.push_back(oi);
+    oracle.queue.push_back(std::move(oi));
     const auto d = ctrl.SetSyncEnabled(
         enabled, expected_gen,
         [this, iid, had_inflight](bool ok, std::string) {
@@ -1028,7 +1128,11 @@ struct Harness {
   }
 
   void EvCompleteInFlightWrite(bool ok) {
-    BeginStep("CompleteInFlightWrite(ok=" + std::string(ok ? "1" : "0") + ")");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("CompleteInFlightWrite(ok=" + std::string(ok ? "1" : "0") +
+                ")");
+    }
     if (pending_writes.empty()) return;
     const uint64_t drain_before = drain_notify_count;
     const bool was_scan_commit =
@@ -1040,7 +1144,17 @@ struct Harness {
         oracle.in_flight_write.bool_arg;
     const bool scan_had_helper =
         was_scan_commit && oracle.in_flight_write.snap.valid;
-    const zan::InstallSyncConfig cfg_before_write = ctrl.config();
+    const bool check_i8 =
+        !replay_mode && ok && was_scan_commit &&
+        (ctrl.config().migrated || ctrl.config().explicitly_disabled);
+    const bool pre_explicitly_disabled = ctrl.config().explicitly_disabled;
+    const bool pre_feature_enabled = ctrl.config().feature_enabled;
+    const bool pre_enabled = ctrl.config().enabled;
+    const bool pre_tabs = ctrl.config().tabs;
+    const bool pre_history = ctrl.config().history;
+    const bool pre_spaces = ctrl.config().spaces;
+    const bool pre_bookmarks = ctrl.config().bookmarks;
+    const bool pre_extensions = ctrl.config().extensions;
     InFlightWrite cur = std::move(pending_writes.front());
     pending_writes.pop_front();
     oracle.OnPersistCompleted(ok, cur.candidate);
@@ -1050,22 +1164,21 @@ struct Harness {
       RecordViolation("I7", "SetSyncEnabled(true) commit produced enabled=true "
                             "with empty account_email");
     }
-    if (ok && was_scan_commit &&
-        (cfg_before_write.migrated || cfg_before_write.explicitly_disabled)) {
+    if (check_i8) {
       const auto& after = ctrl.config();
       const bool disabled_violated =
-          cfg_before_write.explicitly_disabled &&
+          pre_explicitly_disabled &&
           (!after.explicitly_disabled ||
-           after.feature_enabled != cfg_before_write.feature_enabled ||
-           after.enabled != cfg_before_write.enabled);
+           after.feature_enabled != pre_feature_enabled ||
+           after.enabled != pre_enabled);
       if (disabled_violated ||
-          after.feature_enabled != cfg_before_write.feature_enabled ||
-          after.tabs != cfg_before_write.tabs ||
-          after.history != cfg_before_write.history ||
-          after.spaces != cfg_before_write.spaces ||
-          after.bookmarks != cfg_before_write.bookmarks ||
-          after.extensions != cfg_before_write.extensions ||
-          (!scan_had_helper && after.enabled != cfg_before_write.enabled)) {
+          after.feature_enabled != pre_feature_enabled ||
+          after.tabs != pre_tabs ||
+          after.history != pre_history ||
+          after.spaces != pre_spaces ||
+          after.bookmarks != pre_bookmarks ||
+          after.extensions != pre_extensions ||
+          (!scan_had_helper && after.enabled != pre_enabled)) {
         RecordViolation("I8", "scan commit overwrote prefs despite "
                               "migrated||explicitly_disabled");
       }
@@ -1075,7 +1188,10 @@ struct Harness {
   }
 
   void EvFireRetryTimer() {
-    BeginStep("FireRetryTimer()");
+    ResetStep();
+    if (record_trace) {
+      PushTrace("FireRetryTimer()");
+    }
     if (!retry_timer_armed) return;
     const uint64_t drain_before = drain_notify_count;
     retry_timer_armed = false;
@@ -1092,6 +1208,21 @@ struct Harness {
   void CheckInvariantsAfterStep(uint64_t drain_before) {
     const auto& cfg = ctrl.config();
     const uint64_t eff_gen = ctrl.effective_auth_generation();
+
+    if (replay_mode) {
+      if (!oracle.NeedsVerification() && !oracle.HasUncommittedHighWater() &&
+          !ctrl.has_pending_writes()) {
+        in_failure_backoff_streak = false;
+        last_retry_delay_ms = 0;
+      }
+      prev_cfg_gen = cfg.auth_generation;
+      prev_eff_gen = eff_gen;
+      if (locked_primary_slug.empty() && !cfg.primary_profile_slug.empty()) {
+        locked_primary_slug = cfg.primary_profile_slug;
+      }
+      if (cfg.migrated) prev_migrated = true;
+      return;
+    }
 
     // Two-way consistency between SUT flags and independent ExpectedOracle
     // (kills self-certification tautologies: R6 idle-force-no-bump,
@@ -1157,48 +1288,25 @@ struct Harness {
     prev_cfg_gen = cfg.auth_generation;
     prev_eff_gen = eff_gen;
 
-    // I1: Uncommitted high-water generation (driven by independent oracle!)
-    //     blocks upload, binding (including unbound Profile 2), and confirm.
-    if (oracle.HasUncommittedHighWater()) {
-      for (const auto p : kProfiles) {
-        for (const auto e : kEmails) {
-          if (!ctrl.ShouldBlockUpload(p, e)) {
-            RecordViolation("I1", "ShouldBlockUpload=false while "
-                                  "oracle.HasUncommittedHighWater()==true");
-          }
-        }
-      }
-      const size_t b_cnt = cfg.bucket_bindings.size();
-      const size_t q_cnt = ctrl.pending_write_count();
-      const bool wif = ctrl.write_in_flight();
-      const auto probe_bind = ctrl.ResolveOrAssignBucketForProfile(
-          "Profile 2", "p_aabbccdd11223344", "alice@example.com");
-      if (probe_bind.allow_upload || probe_bind.state_mutated ||
-          probe_bind.should_persist || cfg.bucket_bindings.size() != b_cnt ||
-          ctrl.pending_write_count() != q_cnt || ctrl.write_in_flight() != wif) {
-        RecordViolation("I1", "ResolveOrAssignBucket probe violated I1 gate");
-      }
-      const auto probe_confirm =
-          ctrl.ConfirmForeignAccount("Profile 1", eff_gen);
-      if (probe_confirm.kind !=
-              zan::InstallDecisionKind::kRejectStaleGeneration ||
-          ctrl.pending_write_count() != q_cnt || ctrl.write_in_flight() != wif) {
-        RecordViolation("I1", "ConfirmForeignAccount probe not rejected under I1");
-      }
+    // I1 & I2: Uncommitted high-water generation (I1) or unverified forced
+    // refresh (I2) — both driven by independent oracle! — block upload,
+    // binding (including unbound Profile 2), confirm, and (for I2) wakeup.
+    const bool blocked_hwg = oracle.HasUncommittedHighWater();
+    const bool blocked_verify = oracle.NeedsVerification();
+    if (blocked_verify && drain_notify_count != drain_before) {
+      RecordViolation("I2", "on_queue_drained_ fired during step while "
+                            "oracle.NeedsVerification()==true");
     }
-
-    // I2: Unverified forced refresh (driven by independent oracle!)
-    //     blocks upload, binding (including unbound Profile 2), confirm, and wakeup.
-    if (oracle.NeedsVerification()) {
-      if (drain_notify_count != drain_before) {
-        RecordViolation("I2", "on_queue_drained_ fired during step while "
-                              "oracle.NeedsVerification()==true");
-      }
+    if (blocked_hwg || blocked_verify) {
+      const char* inv = blocked_hwg ? "I1" : "I2";
+      const char* reason = blocked_hwg
+                               ? "oracle.HasUncommittedHighWater()==true"
+                               : "oracle.NeedsVerification()==true";
       for (const auto p : kProfiles) {
         for (const auto e : kEmails) {
           if (!ctrl.ShouldBlockUpload(p, e)) {
-            RecordViolation("I2", "ShouldBlockUpload=false while "
-                                  "oracle.NeedsVerification()==true");
+            RecordViolation(inv, std::string("ShouldBlockUpload=false while ") +
+                                     reason);
           }
         }
       }
@@ -1210,14 +1318,18 @@ struct Harness {
       if (probe_bind.allow_upload || probe_bind.state_mutated ||
           probe_bind.should_persist || cfg.bucket_bindings.size() != b_cnt ||
           ctrl.pending_write_count() != q_cnt || ctrl.write_in_flight() != wif) {
-        RecordViolation("I2", "ResolveOrAssignBucket probe violated I2 gate");
+        RecordViolation(
+            inv, std::string("ResolveOrAssignBucket probe violated ") + inv +
+                     " gate");
       }
       const auto probe_confirm =
           ctrl.ConfirmForeignAccount("Profile 1", eff_gen);
       if (probe_confirm.kind !=
               zan::InstallDecisionKind::kRejectStaleGeneration ||
           ctrl.pending_write_count() != q_cnt || ctrl.write_in_flight() != wif) {
-        RecordViolation("I2", "ConfirmForeignAccount probe not rejected under I2");
+        RecordViolation(
+            inv, std::string("ConfirmForeignAccount probe not rejected under ") +
+                     inv);
       }
     }
 
@@ -1562,7 +1674,7 @@ bool RunRandomFuzzer(uint64_t* out_total_steps,
           0x20261230ULL ^ (static_cast<uint64_t>(r + 1) * 0x9e3779b97f4a7c15ULL) ^
           (static_cast<uint64_t>(s + 1) * 0xbf58476d1ce4e5b9ULL);
       Rng rng(seed);
-      Harness h(reg.mode);
+      Harness h(reg.mode, /*record_trace_in=*/true);
 
       zan::InstallSyncConfig init;
       const bool start_disabled = (s == 0 && (r == 1 || r == 4));
@@ -1823,36 +1935,47 @@ enum class BfsAction : uint8_t {
   kLegacyScanWithActiveHelper,
 };
 
+constexpr size_t kBfsMaxDepth = 5;
+
 struct BfsNode {
-  std::vector<BfsAction> path;
+  std::array<BfsAction, kBfsMaxDepth> path{};
+  uint8_t len = 0;
 };
 
 void SetupCriticalRoot(Harness& h, int root_variant) {
-  zan::InstallSyncConfig init;
-  init.feature_enabled = true;
-  init.enabled = true;
-  init.account_email = "alice@example.com";
-  init.auth_generation = 5;
-  init.primary_profile_slug = "default";
-  init.bucket_bindings.push_back(
-      {"Profile 1", "p_1111222233334444", "", false, true, false, false});
-  h.EvHydrate(init, true);
-  h.EvBeginScan({"Default", "Profile 1"});
-  h.EvCompleteScanWithHelper(
-      h.last_scan_id, 5,
-      {zan::ProfileScanObservation{"Default", "alice@example.com", false},
-       zan::ProfileScanObservation{"Profile 1", "alice@example.com", false}},
-      {});
-
-  if (root_variant == 0) {
-    // Variant 0: gen6 unpause write already in flight (from normal refresh).
-    h.EvBeginHelperRefresh(false);
+  static const zan::InstallSyncConfig kInit = [] {
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.enabled = true;
+    init.account_email = "alice@example.com";
+    init.auth_generation = 5;
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back(
+        {"Profile 1", "p_1111222233334444", "", false, true, false, false});
+    return init;
+  }();
+  static const std::vector<std::string> kScanDirs = {"Default", "Profile 1"};
+  static const std::vector<zan::ProfileScanObservation> kScanObs = {
+      zan::ProfileScanObservation{"Default", "alice@example.com", false},
+      zan::ProfileScanObservation{"Profile 1", "alice@example.com", false}};
+  static const zan::HelperInstallStateSnapshot kEmptySnap{};
+  static const zan::HelperInstallStateSnapshot kGen6 = [] {
     zan::HelperInstallStateSnapshot gen6;
     gen6.valid = true;
     gen6.auth_generation = 6;
     gen6.account_email = "alice@example.com";
     gen6.primary_root_slug = "default";
-    h.EvFinishHelperRefresh(gen6, "root_gen6");
+    return gen6;
+  }();
+
+  h.EvHydrate(kInit, true);
+  h.EvBeginScan(kScanDirs);
+  h.EvCompleteScanWithHelper(h.last_scan_id, 5, kScanObs, kEmptySnap);
+
+  if (root_variant == 0) {
+    // Variant 0: gen6 unpause write already in flight (from normal refresh).
+    h.EvBeginHelperRefresh(false);
+    h.EvFinishHelperRefresh(kGen6, "root_gen6");
   } else if (root_variant == 1) {
     // Variant 1: SignOut (gen6) write already in flight.
     h.EvSignOutBrowserWide();
@@ -1863,12 +1986,7 @@ void SetupCriticalRoot(Harness& h, int root_variant) {
   } else {
     // Variant 3: gen6 unpause write AND forced helper refresh both in flight.
     h.EvBeginHelperRefresh(false);
-    zan::HelperInstallStateSnapshot gen6;
-    gen6.valid = true;
-    gen6.auth_generation = 6;
-    gen6.account_email = "alice@example.com";
-    gen6.primary_root_slug = "default";
-    h.EvFinishHelperRefresh(gen6, "root_gen6");
+    h.EvFinishHelperRefresh(kGen6, "root_gen6");
     h.EvBeginHelperRefresh(true);
   }
 }
@@ -1955,72 +2073,173 @@ void ApplyBfsAction(Harness& h, BfsAction act) {
 }
 
 std::string CanonicalStateKey(const Harness& h) {
-  std::ostringstream os;
+  std::string out;
+  out.reserve(384);
   const auto& c = h.ctrl.config();
   const unsigned scope_mask =
       (c.tabs ? 1u : 0u) | (c.history ? 2u : 0u) | (c.spaces ? 4u : 0u) |
       (c.bookmarks ? 8u : 0u) | (c.extensions ? 16u : 0u);
-  os << h.ctrl.hydrated() << '|' << static_cast<int>(h.ctrl.scan_state()) << '|'
-     << h.ctrl.active_scan_observation_count() << '|'
-     << h.ctrl.expected_scan_slug_count() << '|'
-     << h.last_scan_id << '|' << h.prev_migrated << '|'
-     << h.locked_primary_slug << '|' << c.auth_generation << '|'
-     << h.oracle.high_water_gen << '|' << h.oracle.EffectiveGen() << '|'
-     << c.migrated << '|' << c.feature_enabled << '|' << c.enabled << '|'
-     << c.explicitly_disabled << '|' << c.has_explicit_scopes << '|'
-     << scope_mask << '|' << c.account_email << '|' << c.last_synced_email
-     << '|' << c.device_id << '|' << c.primary_profile_slug << '|'
-     << h.oracle.started_epoch << '|' << h.oracle.required_epoch << '|'
-     << h.oracle.verified_epoch << '|' << h.ctrl.helper_refresh_in_flight()
-     << '|' << h.ctrl.helper_refresh_rerun_needed() << '|'
-     << h.retry_timer_armed << '|' << h.in_failure_backoff_streak << '|'
-     << h.last_retry_delay_ms << '|' << h.oracle.QueueSignature() << '|'
-     << c.bucket_bindings.size();
+  AppendBool(out, h.ctrl.hydrated());
+  out.push_back('|');
+  AppendI64(out, static_cast<int>(h.ctrl.scan_state()));
+  out.push_back('|');
+  AppendU64(out, h.ctrl.active_scan_observation_count());
+  out.push_back('|');
+  AppendU64(out, h.ctrl.expected_scan_slug_count());
+  out.push_back('|');
+  AppendU64(out, h.last_scan_id);
+  out.push_back('|');
+  AppendBool(out, h.prev_migrated);
+  out.push_back('|');
+  out.append(h.locked_primary_slug);
+  out.push_back('|');
+  AppendU64(out, c.auth_generation);
+  out.push_back('|');
+  AppendU64(out, h.oracle.high_water_gen);
+  out.push_back('|');
+  AppendU64(out, h.oracle.EffectiveGen());
+  out.push_back('|');
+  AppendBool(out, c.migrated);
+  out.push_back('|');
+  AppendBool(out, c.feature_enabled);
+  out.push_back('|');
+  AppendBool(out, c.enabled);
+  out.push_back('|');
+  AppendBool(out, c.explicitly_disabled);
+  out.push_back('|');
+  AppendBool(out, c.has_explicit_scopes);
+  out.push_back('|');
+  AppendU64(out, scope_mask);
+  out.push_back('|');
+  out.append(c.account_email);
+  out.push_back('|');
+  out.append(c.last_synced_email);
+  out.push_back('|');
+  out.append(c.device_id);
+  out.push_back('|');
+  out.append(c.primary_profile_slug);
+  out.push_back('|');
+  AppendU64(out, h.oracle.started_epoch);
+  out.push_back('|');
+  AppendU64(out, h.oracle.required_epoch);
+  out.push_back('|');
+  AppendU64(out, h.oracle.verified_epoch);
+  out.push_back('|');
+  AppendBool(out, h.ctrl.helper_refresh_in_flight());
+  out.push_back('|');
+  AppendBool(out, h.ctrl.helper_refresh_rerun_needed());
+  out.push_back('|');
+  AppendBool(out, h.retry_timer_armed);
+  out.push_back('|');
+  AppendBool(out, h.in_failure_backoff_streak);
+  out.push_back('|');
+  AppendI64(out, h.last_retry_delay_ms);
+  out.push_back('|');
+  h.oracle.AppendQueueSignature(out);
+  out.push_back('|');
+  AppendU64(out, c.bucket_bindings.size());
   for (const auto& b : c.bucket_bindings) {
-    os << ';' << b.local_profile_dir << ':' << b.bucket_id << ':'
-       << b.is_primary << ':' << b.foreign_account_email << ':'
-       << b.foreign_account_paused << ':' << b.legacy_root_conflict_paused
-       << ':' << b.unlinked_remote_delete;
+    out.push_back(';');
+    out.append(b.local_profile_dir);
+    out.push_back(':');
+    out.append(b.bucket_id);
+    out.push_back(':');
+    AppendBool(out, b.is_primary);
+    out.push_back(':');
+    out.append(b.foreign_account_email);
+    out.push_back(':');
+    AppendBool(out, b.foreign_account_paused);
+    out.push_back(':');
+    AppendBool(out, b.legacy_root_conflict_paused);
+    out.push_back(':');
+    AppendBool(out, b.unlinked_remote_delete);
   }
   const auto& hs = h.ctrl.committed_helper_snapshot();
-  os << "|H" << hs.valid << ':' << hs.migrated << ':' << hs.signed_out << ':'
-     << hs.auth_generation << ':' << hs.account_email << ':'
-     << hs.primary_root_slug << ':' << hs.paused_foreign_dirs.size();
-  for (const auto& pd : hs.paused_foreign_dirs) os << ',' << pd;
-  os << "|O" << h.oracle.committed_scan_obs.size();
-  for (const auto& obs : h.oracle.committed_scan_obs) {
-    os << ';' << obs.local_profile_dir << ':' << obs.account_email << ':'
-       << obs.has_legacy_root_data << ':' << obs.has_legacy_sync_prefs;
+  out.append("|H");
+  AppendBool(out, hs.valid);
+  out.push_back(':');
+  AppendBool(out, hs.migrated);
+  out.push_back(':');
+  AppendBool(out, hs.signed_out);
+  out.push_back(':');
+  AppendU64(out, hs.auth_generation);
+  out.push_back(':');
+  out.append(hs.account_email);
+  out.push_back(':');
+  out.append(hs.primary_root_slug);
+  out.push_back(':');
+  AppendU64(out, hs.paused_foreign_dirs.size());
+  for (const auto& pd : hs.paused_foreign_dirs) {
+    out.push_back(',');
+    out.append(pd);
   }
-  return os.str();
+  out.append("|O");
+  AppendU64(out, h.oracle.committed_scan_obs.size());
+  for (const auto& obs : h.oracle.committed_scan_obs) {
+    out.push_back(';');
+    out.append(obs.local_profile_dir);
+    out.push_back(':');
+    out.append(obs.account_email);
+    out.push_back(':');
+    AppendBool(out, obs.has_legacy_root_data);
+    out.push_back(':');
+    AppendBool(out, obs.has_legacy_sync_prefs);
+  }
+  return out;
 }
 
 bool RunBoundedBfs(uint64_t* out_states_explored,
                    uint64_t* out_transitions_checked,
                    uint64_t* out_liveness_checks) {
-  constexpr size_t kMaxDepth = 5;
   uint64_t states_explored = 0;
   uint64_t transitions = 0;
   uint64_t liveness_checks = 0;
 
+  auto replay_with_trace = [&](int variant, const BfsNode& node,
+                               std::optional<bool> liveness_fail_first) {
+    Harness diag(PersistMode::kAsync, /*record_trace_in=*/true);
+    SetupCriticalRoot(diag, variant);
+    for (uint8_t i = 0; i < node.len; ++i) {
+      ApplyBfsAction(diag, node.path[i]);
+    }
+    if (liveness_fail_first.has_value()) {
+      diag.VerifyLivenessAndRecover(*liveness_fail_first,
+                                    /*assert_profile1_unblocked=*/true);
+    }
+    return diag;
+  };
+
   for (int variant = 0; variant < 4; ++variant) {
     std::unordered_set<std::string> visited;
+    visited.reserve(16384);
     std::deque<BfsNode> queue;
-    queue.push_back(BfsNode{{}});
+    queue.push_back(BfsNode{});
 
     while (!queue.empty()) {
-      BfsNode node = std::move(queue.front());
+      const BfsNode node = queue.front();
       queue.pop_front();
 
+      // Parent prefix was already invariant-checked when popped; replay it in
+      // fast tracker-only mode and run full invariant checks on the new step
+      // (or on SetupCriticalRoot for the root node).
       Harness h(PersistMode::kAsync);
-      SetupCriticalRoot(h, variant);
-      for (const BfsAction act : node.path) {
-        ApplyBfsAction(h, act);
+      if (node.len == 0) {
+        SetupCriticalRoot(h, variant);
+      } else {
+        h.replay_mode = true;
+        SetupCriticalRoot(h, variant);
+        for (uint8_t i = 0; i + 1 < node.len; ++i) {
+          ApplyBfsAction(h, node.path[i]);
+        }
+        h.replay_mode = false;
+        ApplyBfsAction(h, node.path[static_cast<size_t>(node.len - 1)]);
       }
       if (!h.violations.empty()) {
         std::cerr << "FAIL in BFS variant=" << variant
-                  << " depth=" << node.path.size() << "\n";
-        PrintViolation(h.violations.front());
+                  << " depth=" << static_cast<unsigned>(node.len) << "\n";
+        const Harness diag = replay_with_trace(variant, node, std::nullopt);
+        PrintViolation(!diag.violations.empty() ? diag.violations.front()
+                                                : h.violations.front());
         *out_states_explored = states_explored;
         *out_transitions_checked = transitions;
         *out_liveness_checks = liveness_checks;
@@ -2031,74 +2250,92 @@ bool RunBoundedBfs(uint64_t* out_states_explored,
       if (!visited.insert(key).second) continue;
       ++states_explored;
 
+      // Enqueue children before reusing `h` for the first liveness probe.
+      if (node.len < kBfsMaxDepth) {
+        auto enqueue = [&](BfsAction act) {
+          ++transitions;
+          BfsNode child = node;
+          child.path[child.len++] = act;
+          queue.push_back(child);
+        };
+        enqueue(BfsAction::kBeginRefreshForce);
+        if (!h.ctrl.helper_refresh_in_flight()) {
+          enqueue(BfsAction::kBeginRefreshNormal);
+        }
+        if (h.in_flight_helper_reads > 0) {
+          enqueue(BfsAction::kFinishRefreshSameGen);
+          enqueue(BfsAction::kFinishRefreshHigherActive);
+          enqueue(BfsAction::kFinishRefreshHigherSignedOut);
+          enqueue(BfsAction::kFinishRefreshInvalid);
+          enqueue(BfsAction::kFinishRefreshStale);
+        }
+        if (!h.pending_writes.empty()) {
+          enqueue(BfsAction::kWriteOk);
+          enqueue(BfsAction::kWriteFail);
+        }
+        if (h.retry_timer_armed) {
+          enqueue(BfsAction::kFireRetry);
+        }
+        if (h.ctrl.config().feature_enabled && !h.ctrl.config().enabled) {
+          enqueue(BfsAction::kSetSyncEnabledOn);
+          enqueue(BfsAction::kSetSyncEnabledOnPrevGen);
+        }
+        if (node.len <= 2 && !h.ctrl.config().account_email.empty()) {
+          enqueue(BfsAction::kSignOutSameGen);
+        }
+        if (node.len <= 1) {
+          enqueue(BfsAction::kSignOut);
+          enqueue(BfsAction::kResolveProfile1);
+          enqueue(BfsAction::kConfirmProfile1);
+          enqueue(BfsAction::kSetFeatureOff);
+          enqueue(BfsAction::kSetFeatureOn);
+          enqueue(BfsAction::kSetScopeTabsOn);
+          enqueue(BfsAction::kSetSyncEnabledOn);
+          enqueue(BfsAction::kSetSyncEnabledOff);
+          enqueue(BfsAction::kLegacyScanWithActiveHelper);
+        }
+      }
+
       // Verify I5 liveness & strict unblocked convergence from EVERY distinct
-      // reachable state (both ok & fail settle paths).
-      for (const bool fail_first : {false, true}) {
-        ++liveness_checks;
-        Harness probe(PersistMode::kAsync);
-        SetupCriticalRoot(probe, variant);
-        for (const BfsAction act : node.path) {
-          ApplyBfsAction(probe, act);
-        }
-        probe.VerifyLivenessAndRecover(fail_first,
-                                       /*assert_profile1_unblocked=*/true);
-        if (!probe.violations.empty()) {
-          std::cerr << "FAIL in BFS liveness variant=" << variant
-                    << " depth=" << node.path.size()
-                    << " fail_first=" << fail_first << "\n";
-          PrintViolation(probe.violations.front());
-          *out_states_explored = states_explored;
-          *out_transitions_checked = transitions;
-          *out_liveness_checks = liveness_checks;
-          return false;
-        }
+      // reachable state (both ok & fail settle paths). Reuse `h` for
+      // fail_first=false; replay prefix in tracker-only mode for fail_first=true.
+      ++liveness_checks;
+      h.VerifyLivenessAndRecover(/*fail_inflight_first=*/false,
+                                 /*assert_profile1_unblocked=*/true);
+      if (!h.violations.empty()) {
+        std::cerr << "FAIL in BFS liveness variant=" << variant
+                  << " depth=" << static_cast<unsigned>(node.len)
+                  << " fail_first=0\n";
+        const Harness diag = replay_with_trace(variant, node, false);
+        PrintViolation(!diag.violations.empty() ? diag.violations.front()
+                                                : h.violations.front());
+        *out_states_explored = states_explored;
+        *out_transitions_checked = transitions;
+        *out_liveness_checks = liveness_checks;
+        return false;
       }
 
-      if (node.path.size() >= kMaxDepth) continue;
-
-      std::vector<BfsAction> next_actions;
-      next_actions.push_back(BfsAction::kBeginRefreshForce);
-      if (!h.ctrl.helper_refresh_in_flight()) {
-        next_actions.push_back(BfsAction::kBeginRefreshNormal);
+      ++liveness_checks;
+      Harness probe(PersistMode::kAsync);
+      probe.replay_mode = true;
+      SetupCriticalRoot(probe, variant);
+      for (uint8_t i = 0; i < node.len; ++i) {
+        ApplyBfsAction(probe, node.path[i]);
       }
-      if (h.in_flight_helper_reads > 0) {
-        next_actions.push_back(BfsAction::kFinishRefreshSameGen);
-        next_actions.push_back(BfsAction::kFinishRefreshHigherActive);
-        next_actions.push_back(BfsAction::kFinishRefreshHigherSignedOut);
-        next_actions.push_back(BfsAction::kFinishRefreshInvalid);
-        next_actions.push_back(BfsAction::kFinishRefreshStale);
-      }
-      if (!h.pending_writes.empty()) {
-        next_actions.push_back(BfsAction::kWriteOk);
-        next_actions.push_back(BfsAction::kWriteFail);
-      }
-      if (h.retry_timer_armed) {
-        next_actions.push_back(BfsAction::kFireRetry);
-      }
-      if (h.ctrl.config().feature_enabled && !h.ctrl.config().enabled) {
-        next_actions.push_back(BfsAction::kSetSyncEnabledOn);
-        next_actions.push_back(BfsAction::kSetSyncEnabledOnPrevGen);
-      }
-      if (node.path.size() <= 2 && !h.ctrl.config().account_email.empty()) {
-        next_actions.push_back(BfsAction::kSignOutSameGen);
-      }
-      if (node.path.size() <= 1) {
-        next_actions.push_back(BfsAction::kSignOut);
-        next_actions.push_back(BfsAction::kResolveProfile1);
-        next_actions.push_back(BfsAction::kConfirmProfile1);
-        next_actions.push_back(BfsAction::kSetFeatureOff);
-        next_actions.push_back(BfsAction::kSetFeatureOn);
-        next_actions.push_back(BfsAction::kSetScopeTabsOn);
-        next_actions.push_back(BfsAction::kSetSyncEnabledOn);
-        next_actions.push_back(BfsAction::kSetSyncEnabledOff);
-        next_actions.push_back(BfsAction::kLegacyScanWithActiveHelper);
-      }
-
-      for (const BfsAction act : next_actions) {
-        ++transitions;
-        BfsNode child = node;
-        child.path.push_back(act);
-        queue.push_back(std::move(child));
+      probe.replay_mode = false;
+      probe.VerifyLivenessAndRecover(/*fail_inflight_first=*/true,
+                                     /*assert_profile1_unblocked=*/true);
+      if (!probe.violations.empty()) {
+        std::cerr << "FAIL in BFS liveness variant=" << variant
+                  << " depth=" << static_cast<unsigned>(node.len)
+                  << " fail_first=1\n";
+        const Harness diag = replay_with_trace(variant, node, true);
+        PrintViolation(!diag.violations.empty() ? diag.violations.front()
+                                                : probe.violations.front());
+        *out_states_explored = states_explored;
+        *out_transitions_checked = transitions;
+        *out_liveness_checks = liveness_checks;
+        return false;
       }
     }
   }
