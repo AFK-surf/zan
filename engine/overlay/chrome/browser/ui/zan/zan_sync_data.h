@@ -9,6 +9,7 @@
 
 #include "base/files/file_path.h"
 #include "base/values.h"
+#include "chrome/browser/ui/zan/zan_sync_install_policy.h"
 #include "chrome/browser/ui/zan/zan_sync_policy.h"
 
 class Profile;
@@ -69,11 +70,13 @@ struct SyncInboxData {
   bool has_history_deletes = false;
   bool has_bookmarks = false;
   bool has_extensions = false;
+  bool has_profile_index = false;
   base::DictValue spaces;
   base::ListValue history_visits;
   base::ListValue history_deletes;
   base::DictValue bookmarks;
   base::DictValue extensions;
+  InboxProfileIndexDoc profile_index;
 };
 
 SyncInboxData ParseSyncInboxData(const base::DictValue& root,

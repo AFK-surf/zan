@@ -770,7 +770,8 @@ base::DictValue ZanSyncCoordinator::StatusToDict() const {
     dict.Set("legacyRootConflictPaused",
              binding ? binding->legacy_root_conflict_paused : false);
     dict.Set("unlinkedRemoteDelete",
-             binding ? binding->unlinked_remote_delete : false);
+             binding ? IsUnlinkedRemoteDeleteActiveForAccount(icfg, *binding)
+                     : false);
     if (!icfg.last_synced_email.empty()) {
       dict.Set("lastSyncedEmail", icfg.last_synced_email);
     }
@@ -2025,6 +2026,17 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
             "sync_inbox_invalid", std::move(result.status));
         return;
       }
+      if (IsMultiProfileSyncEnabled()) {
+        auto* ic = ZanSyncInstallController::GetInstance();
+        if (result.inbox_data.has_profile_index)
+          ic->ObserveInboxProfileIndex(GetZanUserDataDir(), result.inbox_data.profile_index, pre_op_install_auth_gen_, result.status.account_email);
+        if (!ic->CanApplySyncInboxResult(profile_id_, pre_op_install_auth_gen_, result.inbox_data.has_profile_index ? &result.inbox_data.profile_index : nullptr)) {
+          (void)scheduler_.CancelInFlightSync(sync_epoch);
+          RefreshInstallPaused();
+          FinishOperation(op, false, base::Value("sync_install_blocked"));
+          return;
+        }
+      }
       if (result.inbox_spaces_patch.has_value()) {
         auto* store = ZanSharedStore::GetInstance();
         if (!store) {
@@ -2112,6 +2124,14 @@ void ZanSyncCoordinator::OnInboxMerged(LoginSessionOperation op,
                                              result.status.account_email)) {
       (void)scheduler_.CancelInFlightSync(sync_epoch);
       FinishOperation(op, false, base::Value("sync_account_changed"));
+      return;
+    }
+    if (IsMultiProfileSyncEnabled() &&
+        !ZanSyncInstallController::GetInstance()->CanApplySyncInboxResult(
+            profile_id_, pre_op_install_auth_gen_, result.inbox_data.has_profile_index ? &result.inbox_data.profile_index : nullptr)) {
+      (void)scheduler_.CancelInFlightSync(sync_epoch);
+      RefreshInstallPaused();
+      FinishOperation(op, false, base::Value("sync_install_blocked"));
       return;
     }
     (void)scheduler_.OnSyncSuccess(sync_epoch, now_ms);

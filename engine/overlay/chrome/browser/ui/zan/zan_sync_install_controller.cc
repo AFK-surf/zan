@@ -15,12 +15,18 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/task/thread_pool.h"
+#include "chrome/browser/browser_process.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_sync_bridge.h"
+#include "chrome/browser/ui/zan/zan_updater_bridge.h"
 
 namespace zan {
 
 namespace {
+
+bool IsBrowserShuttingDown() {
+  return !g_browser_process || g_browser_process->IsShuttingDown();
+}
 
 constexpr size_t kMaxInstallStateJsonBytes = 256 * 1024;
 constexpr size_t kMaxProfileStateJsonBytes = 512 * 1024;
@@ -99,6 +105,10 @@ ZanSyncInstallController::ZanSyncInstallController() {
   core_.SetPersistFn([this](const InstallSyncConfig& cand, InstallSyncControllerCore::PersistDoneCallback done) {
     PersistInstallConfig(cand, std::move(done));
   });
+  core_.SetUnlinkHelperFn([this](const std::string& slug, const std::string& bid,
+                                 const std::string& email, InstallSyncControllerCore::PersistDoneCallback done) {
+    RunHelperUnlinkProfile(slug, bid, email, std::move(done));
+  });
   core_.SetQueueDrainedCallback([this]() { NotifyChanged(); });
   core_.SetRefreshRetryCallback([this](int64_t delay_ms) { ScheduleHelperRefreshRetry(last_user_data_dir_, delay_ms); });
   core_.SetScanRetryCallback([this](int64_t delay_ms) {
@@ -139,7 +149,26 @@ InstallSyncConfig ZanSyncInstallController::InstallSyncConfigFromDict(const base
                              bd->FindBool("legacyRootConflictPaused").value_or(false),
                              bd->FindBool("unlinkedRemoteDelete").value_or(false)};
       if (const auto* fe = bd->FindString("foreignAccountEmail")) b.foreign_account_email = ValidateExpectedSyncEmail(*fe);
+      const std::string ue = bd->FindString("unlinkedAccountEmail") ? ValidateExpectedSyncEmail(*bd->FindString("unlinkedAccountEmail")) : std::string();
+      const bool hp = bd->FindBool("helperUnlinkPending").value_or(false);
+      if (!ue.empty() || hp) cfg.remote_unlinks.push_back({*bid, ue, hp});
       cfg.bucket_bindings.push_back(std::move(b));
+    }
+  }
+  if (const base::ListValue* rlist = d->FindList("remoteUnlinks")) {
+    for (const base::Value& item : *rlist) {
+      const base::DictValue* rd = item.GetIfDict();
+      if (!rd) continue;
+      const auto* bid = rd->FindString("bucketId");
+      if (!bid || !IsValidSyncBucketArg(*bid)) continue;
+      const std::string ae = rd->FindString("accountEmail") ? ValidateExpectedSyncEmail(*rd->FindString("accountEmail")) : std::string();
+      const bool hp = rd->FindBool("helperUnlinkPending").value_or(false);
+      bool dup = false;
+      for (auto& ex : cfg.remote_unlinks)
+        if (install_sync_detail::BucketIdEqualsIgnoreCase(ex.bucket_id, *bid) && SyncEmailsEqualIgnoreCase(ex.account_email, ae)) {
+          ex.helper_unlink_pending = ex.helper_unlink_pending || hp; dup = true; break;
+        }
+      if (!dup) cfg.remote_unlinks.push_back({*bid, ae, hp});
     }
   }
   return cfg;
@@ -166,6 +195,17 @@ base::DictValue ZanSyncInstallController::InstallSyncConfigToDict(const InstallS
     bindings.Append(std::move(bd));
   }
   d.Set("bucketBindings", std::move(bindings));
+  if (!cfg.remote_unlinks.empty()) {
+    base::ListValue rlist;
+    for (const auto& ur : cfg.remote_unlinks) {
+      base::DictValue rd;
+      rd.Set("bucketId", ur.bucket_id);
+      if (!ur.account_email.empty()) rd.Set("accountEmail", ur.account_email);
+      if (ur.helper_unlink_pending) rd.Set("helperUnlinkPending", true);
+      rlist.Append(std::move(rd));
+    }
+    d.Set("remoteUnlinks", std::move(rlist));
+  }
   return d;
 }
 
@@ -520,8 +560,50 @@ void ZanSyncInstallController::SignOutBrowserWide(
   NotifyChanged();
 }
 
+void ZanSyncInstallController::ObserveInboxProfileIndex(
+    const base::FilePath& user_data_dir, const InboxProfileIndexDoc& index,
+    uint64_t observed_auth_gen, std::string_view account_email) {
+  if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown()) return;
+  if (!user_data_dir.empty()) last_user_data_dir_ = user_data_dir;
+  if (core_.ObserveProfileIndex(index, observed_auth_gen, account_email).state_mutated) NotifyChanged();
+}
+
+bool ZanSyncInstallController::CanApplySyncInboxResult(
+    std::string_view local_profile_dir, uint64_t op_auth_generation,
+    const InboxProfileIndexDoc* observed_index) const {
+  return !IsMultiProfileSyncEnabled() ||
+         (!IsBrowserShuttingDown() && core_.CanApplySyncInboxResult(local_profile_dir, op_auth_generation, observed_index));
+}
+
+void ZanSyncInstallController::RunHelperUnlinkProfile(
+    const std::string& profile_slug, const std::string& bucket_id,
+    const std::string& account_email, InstallSyncControllerCore::PersistDoneCallback done) {
+  if (IsBrowserShuttingDown()) { core_.MarkShuttingDown(); if (done) done(false, "shutting_down"); return; }
+  if (last_user_data_dir_.empty()) { if (done) done(false, "missing_install_dir"); return; }
+  SyncInstallArgs args{last_user_data_dir_.AsUTF8Unsafe(), bucket_id, core_.config().primary_profile_slug};
+  auto shared_done = std::make_shared<InstallSyncControllerCore::PersistDoneCallback>(std::move(done));
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+      base::BindOnce([](base::FilePath udd, base::FilePath exe, std::string slug, std::string email, SyncInstallArgs a) {
+        return RunSyncCommandBlocking("unlink-profile", udd, exe, slug, {}, false, base::TimeDelta(), false, email, nullptr, {}, false, a);
+      }, last_user_data_dir_, GetZanExecutableDir(), profile_slug, account_email, std::move(args)),
+      base::BindOnce(
+          [](base::WeakPtr<ZanSyncInstallController> self,
+             std::shared_ptr<InstallSyncControllerCore::PersistDoneCallback> cb, SyncStatusInfo st) {
+            if (!self || IsBrowserShuttingDown()) {
+              if (self) self->core_.MarkShuttingDown();
+              if (cb && *cb) (*cb)(false, "shutting_down");
+              return;
+            }
+            const bool ok = (st.state == "ok");
+            if (cb && *cb) (*cb)(ok, ok ? std::string() : st.message);
+          },
+          weak_factory_.GetWeakPtr(), std::move(shared_done)));
+}
+
 void ZanSyncInstallController::PersistInstallConfig(
     const InstallSyncConfig& candidate, InstallSyncControllerCore::PersistDoneCallback done) {
+  if (IsBrowserShuttingDown()) { core_.MarkShuttingDown(); if (done) done(false, "shutting_down"); return; }
   if (!core_.hydrated()) { if (done) done(false, "not_hydrated"); return; }
   auto* store = ZanSharedStore::GetInstance();
   if (!store) { if (done) done(false, "sync_store_unavailable"); return; }

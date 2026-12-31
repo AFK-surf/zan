@@ -706,7 +706,7 @@ pub fn verify_profile_bucket_binding(
       _ => return Err("bucket binding conflict: profile '" + cfg.profile + "' requires explicit --bucket after account switch")
     }
   }
-  if allow_paused_rebind && is_paused_foreign_dir(ist, cfg.profile) && ist.dir_bindings.get(cfg.profile).is_none() {
+  if allow_paused_rebind && ist.dir_bindings.get(cfg.profile).is_none() {
     return Ok(())
   }
   let bound_b = match ist.dir_bindings.get(cfg.profile) {
@@ -857,4 +857,39 @@ pub fn resolve_and_check_bucket_binding(
     sync_profile_dir(cfg),
   )
   Ok(ResolvedBucketBinding::{ logical_bucket, bucket_prefix, primary_profile_id: eff_primary, next_ist })
+}
+
+///| Single-writer atomic unlink of a non-primary profile binding in `install_state.json`
+///| under `install.lock`. Never deletes any local profile directory or user data.
+pub fn run_unlink_profile(
+  w : World, cfg : SyncCliConfig, lock_timeout_ms : Int64 = INSTALL_LOCK_DEFAULT_TIMEOUT_MS,
+) -> Result[String, String] {
+  if !is_install_mode(cfg) { return Err("unlink-profile requires --install-dir") }
+  let slug = zan_sync_core::validate_profile_id(cfg.profile)?
+  if slug == "default" { return Err("refusing to unlink primary profile") }
+  with_install_lock(w, cfg, fn() {
+    let ist = match load_install_state(w, cfg)? { Some(d) => d, None => return Ok("{\"unlinked\":false}\n") }
+    let _ = check_install_data_dir_match(w, ist, cfg)?
+    if cfg.expected_email is Some(exp) {
+      if ist.signed_out { return Err("unlink-profile rejected: installation is signed out") }
+      match ist.account_email { Some(ae) if emails_equal_ci(ae, exp) => (), _ => return Err("unlink-profile rejected: account email mismatch") }
+    }
+    let bound_b = ist.dir_bindings.get(slug)
+    let bound_pfx = ist.dir_bucket_prefixes.get(slug)
+    let is_primary_binding = bound_pfx == Some("") || bound_b == Some("primary") ||
+    (ist.primary_profile_id is Some(ep) && bound_b == Some(ep))
+    if is_primary_binding { return Err("refusing to unlink primary profile") }
+    if cfg.bucket is Some(req_b) && bound_b is Some(bb) && bb != req_b {
+      return Err("unlink-profile rejected: bucket_mismatch")
+    }
+    if bound_b.is_none() && bound_pfx.is_none() {
+      return Ok("{\"unlinked\":false}\n")
+    }
+    let next_bindings : Map[String, String] = Map::new()
+    for k in ist.dir_bindings.keys() { if k != slug { if ist.dir_bindings.get(k) is Some(v) { next_bindings.set(k, v) } } }
+    let next_prefixes : Map[String, String] = Map::new()
+    for k in ist.dir_bucket_prefixes.keys() { if k != slug { if ist.dir_bucket_prefixes.get(k) is Some(v) { next_prefixes.set(k, v) } } }
+    save_install_state(w, cfg, InstallStateDoc::{ ..ist, dir_bindings: next_bindings, dir_bucket_prefixes: next_prefixes })?
+    Ok("{\"unlinked\":true}\n")
+  }, timeout_ms=lock_timeout_ms)
 }
