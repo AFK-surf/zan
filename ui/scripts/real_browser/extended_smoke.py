@@ -67,6 +67,111 @@ def pointer():
     return move, lambda point: mouse.press(coords=point), move, lambda point: mouse.release(coords=point)
 
 
+def _control_rect(desktop, node):
+    if sys.platform == "darwin":
+        return desktop.bounds(node)
+    rect = node.rectangle()
+    return rect.left, rect.top, rect.width(), rect.height()
+
+
+def _assert_visible_in_window(desktop, node, bounds, label):
+    x, y, width, height = _control_rect(desktop, node)
+    if width <= 0 or height <= 0:
+        raise AssertionError(f"{label} has degenerate size {width}x{height}")
+    win_left, win_top = bounds["left"], bounds["top"]
+    win_right, win_bottom = win_left + bounds["width"], win_top + bounds["height"]
+    cx, cy = x + width / 2.0, y + height / 2.0
+    if not (win_left <= cx <= win_right and win_top <= cy <= win_bottom):
+        raise AssertionError(
+            f"{label} center ({cx:.1f}, {cy:.1f}) outside window bounds {bounds}"
+        )
+
+
+def _toggle_sidebar_shortcut(b):
+    b.desktop.focus()
+    if sys.platform == "darwin":
+        from mac import Q
+        _send_chord(b, 1, Q.kCGEventFlagMaskCommand, "^+s")
+    else:
+        _send_chord(b, 1, 0, "^+s")
+
+
+def _guard_hidden_topbar_flyout(b, wait, widths, hover, shown):
+    # Regression guard for #1854: with the Top Address Toolbar hidden and the sidebar
+    # collapsed (0-DIP, railInPlace=false), hovering the left window edge twice in a row
+    # must fly out a laid-out sidebar (non-zero bounds inside the window and hit-testable
+    # split tab rows, not an empty shadow box), then restore docked sidebar and toolbar state.
+    collapsed_before = sum(widths())
+    _toggle_sidebar_shortcut(b)
+    wait("sidebar restored before hidden-topbar hover guard", shown, b.proc)
+    docked_width = layout.wait_stable(
+        b,
+        wait,
+        "page width returned to docked width before hidden-topbar hover guard",
+        lambda: w if shown() and 0 < (w := sum(widths())) < collapsed_before else None,
+    )
+
+    layout.open_layout(b)
+    initial_toolbar = layout.switch_value(b, wait, layout.TOOLBAR, "Shown", "Hidden")
+    layout.set_toolbar(b, wait, False)
+
+    bounds = layout.window_bounds(b)
+    left, y = bounds["left"], bounds["top"] + bounds["height"] // 2
+    on_page = (left + bounds["width"] * 5 // 8, y)
+    away = itertools.cycle((on_page, (on_page[0] + 2, on_page[1] + 1)))
+
+    hover(on_page)
+    b.click("Toggle Sidebar", control_type="Button", invoke=True)
+    wait("sidebar collapsed with hidden top toolbar", lambda: not shown(), b.proc)
+    layout.wait_stable(
+        b,
+        wait,
+        "page width stabilized with hidden top toolbar and collapsed sidebar",
+        lambda: w if (hover(next(away)) or True) and (w := sum(widths())) > docked_width else None,
+    )
+
+    edge = itertools.cycle((left + dx, y) for dx in (2, 5, 9, 12))
+    for cycle in (1, 2):
+        wait(
+            f"hidden-topbar hover {cycle} flies sidebar out",
+            lambda: hover(next(edge)) or shown(),
+            b.proc,
+        )
+        rows = tabs.settled_tab_rows(
+            b,
+            wait,
+            ("Origin", "Partner"),
+            pinned=False,
+            predicate=lambda found: tabs.is_split_pair(b.desktop, found["Origin"], found["Partner"]),
+        )
+        tabs_nodes = b.desktop.find("Tabs")
+        if not tabs_nodes:
+            raise AssertionError(f"Hidden-topbar flyout {cycle} missing Tabs container")
+        _assert_visible_in_window(b.desktop, tabs_nodes[0], bounds, f"Hidden-topbar flyout {cycle} Tabs")
+        for title in ("Origin", "Partner"):
+            row = rows[title]
+            _assert_visible_in_window(b.desktop, row, bounds, f"Hidden-topbar flyout {cycle} tab {title}")
+            b.desktop.require_own_point(tuple(map(round, b.desktop.row_point(row))))
+        if cycle == 1:
+            wait(
+                "hidden-topbar flyout 1 closes when pointer returns to page",
+                lambda: hover(next(away)) or not shown(),
+                b.proc,
+            )
+
+    b.click("Toggle Sidebar", control_type="Button", invoke=True)
+    layout.wait_stable(
+        b,
+        wait,
+        "sidebar stays docked at docked width after hidden-topbar restore",
+        lambda: w if (hover(next(away)) or True) and shown() and abs((w := sum(widths())) - docked_width) <= 2 else None,
+        settle=.25,
+    )
+    if initial_toolbar:
+        layout.open_layout(b)
+        layout.set_toolbar(b, wait, True)
+
+
 def flyout_split(b, wait, base):
     # With the sidebar collapsed, hovering the window's edge flies it out over the page. A tab
     # dragged out of it closes the flyout under the held drag; dropped on the page's far edge it
@@ -111,6 +216,7 @@ def flyout_split(b, wait, base):
     finally:
         release(drop)
     wait("two visible narrower pages", lambda: all(0 < w < full for w in widths()), b.proc)
+    _guard_hidden_topbar_flyout(b, wait, widths, hover, shown)
 
 
 def tearoff(b, wait, base):
