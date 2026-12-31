@@ -1041,7 +1041,7 @@ inline bool IsAllowedSyncSubcommand(std::string_view subcommand) {
          subcommand == "unlink-profile" || subcommand == "move-space" ||
          subcommand == "probe-account" || subcommand == "cancel-account-switch" ||
          subcommand == "confirm-account-switch" || subcommand == "probe-profile" ||
-         subcommand == "confirm-profile-combine";
+         subcommand == "confirm-profile-combine" || subcommand == "reconcile";
 }
 
 // Dedicated exit code emitted by `zan-sync unlink-profile` on `bucket_mismatch`.
@@ -1366,6 +1366,15 @@ inline std::optional<std::string> ResolveSyncRpcSubcommand(
   if (method == "syncDeleteCloudData") return std::string("delete-remote");
   if (method == "syncCancelSignIn") return std::string("cancel-login");
   return std::nullopt;
+}
+
+inline bool IsStagedSwitchSyncRpcMethod(std::string_view method) {
+  return method == "syncCancelAccountSwitch" ||
+         method == "syncConfirmAccountSwitch" ||
+         method == "syncRetryAccountProbe" ||
+         method == "syncProbeProfileCombine" ||
+         method == "syncCancelProfileCombine" ||
+         method == "syncConfirmProfileCombine";
 }
 
 // Preserves `"paused_reauth"` (and non-empty account/device identity) when a

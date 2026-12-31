@@ -44,8 +44,10 @@ struct InstallSyncConfig {
 
 struct HelperInstallStateSnapshot {
   bool valid = false, migrated = false, signed_out = false;
+  bool has_pending_auth = false, has_staged_switch = false;
   std::string account_email, device_id, primary_root_slug;
-  uint64_t auth_generation = 0;
+  std::string staged_from_email, staged_to_email;
+  uint64_t auth_generation = 0, staged_expected_generation = 0;
   std::vector<std::string> paused_foreign_dirs;
   std::vector<std::pair<std::string, std::string>> dir_bindings;
 };
@@ -388,6 +390,7 @@ inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput
     argv.emplace_back(k); argv.emplace_back(v);
   };
   argv.emplace_back(in.subcommand);
+  if (in.subcommand == "reconcile" && in.install_args.install_dir.empty()) return {};
   if (!in.user_data_dir.empty()) kv("--data-dir", in.user_data_dir);
   if (!in.install_args.install_dir.empty()) kv("--install-dir", in.install_args.install_dir);
   kv("--profile", in.profile_slug);
@@ -439,11 +442,14 @@ inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput
 }
 
 // Strict parser for `login --stage-switch` stdout JSON (`stagedSwitch` object).
-inline std::optional<StagedSwitchOutput> ParseStagedSwitchLoginJson(std::string_view raw_json) {
+enum class StagedLoginJsonKind { kNoStagedSwitch, kStagedSwitch, kInvalid };
+
+inline StagedLoginJsonKind ParseStagedSwitchLoginJsonStrict(
+    std::string_view raw_json, StagedSwitchOutput* out) {
   const std::string_view trimmed = sync_policy_detail::TrimAsciiWhitespace(raw_json);
-  if (trimmed.empty() || !IsSafeSyncJsonPayload(trimmed)) return std::nullopt;
+  if (trimmed.empty() || !IsSafeSyncJsonPayload(trimmed)) return StagedLoginJsonKind::kInvalid;
   sync_policy_detail::JsonScanner sc(trimmed);
-  StagedSwitchOutput out;
+  StagedSwitchOutput parsed;
   bool found_staged = false;
   bool bad_staged = false;
   const bool ok = sync_policy_detail::ForEachObjectField(sc, [&](const std::string& key) -> bool {
@@ -462,12 +468,22 @@ inline std::optional<StagedSwitchOutput> ParseStagedSwitchLoginJson(std::string_
     te = ValidateExpectedSyncEmail(te);
     if (fe.empty() || te.empty() || SyncEmailsEqualIgnoreCase(fe, te)) { bad_staged = true; return false; }
     found_staged = true;
-    out.from_email = std::move(fe);
-    out.to_email = std::move(te);
-    out.expected_generation = static_cast<uint64_t>(gen);
+    parsed.from_email = std::move(fe);
+    parsed.to_email = std::move(te);
+    parsed.expected_generation = static_cast<uint64_t>(gen);
     return true;
   });
-  if (!ok || bad_staged || !sc.AtEnd() || !found_staged) return std::nullopt;
+  if (!ok || bad_staged || !sc.AtEnd()) return StagedLoginJsonKind::kInvalid;
+  if (!found_staged) return StagedLoginJsonKind::kNoStagedSwitch;
+  if (out) *out = std::move(parsed);
+  return StagedLoginJsonKind::kStagedSwitch;
+}
+
+inline std::optional<StagedSwitchOutput> ParseStagedSwitchLoginJson(std::string_view raw_json) {
+  StagedSwitchOutput out;
+  if (ParseStagedSwitchLoginJsonStrict(raw_json, &out) != StagedLoginJsonKind::kStagedSwitch) {
+    return std::nullopt;
+  }
   return out;
 }
 
@@ -537,6 +553,43 @@ inline bool ParseCancelAccountSwitchJson(std::string_view raw_json) {
   return ok && sc.AtEnd() && has_cancelled && cancelled;
 }
 
+struct ReconcileOutput {
+  bool committed = false;
+  std::string confirm_profile, account_email;
+};
+
+inline std::optional<ReconcileOutput> ParseReconcileOutputJson(std::string_view raw_json) {
+  const std::string_view trimmed = sync_policy_detail::TrimAsciiWhitespace(raw_json);
+  if (trimmed.empty() || !IsSafeSyncJsonPayload(trimmed)) return std::nullopt;
+  sync_policy_detail::JsonScanner sc(trimmed);
+  ReconcileOutput out;
+  bool has_reconciled = false, reconciled = false;
+  const bool ok = sync_policy_detail::ForEachObjectField(sc, [&](const std::string& key) -> bool {
+    if (key == "reconciled") { has_reconciled = true; return sc.ParseBool(&reconciled); }
+    if (key == "committed") return sc.ParseBool(&out.committed);
+    if (key == "confirmProfile") return sc.ParseString(&out.confirm_profile);
+    if (key == "accountEmail") return sc.ParseString(&out.account_email);
+    return sc.SkipValue(1);
+  });
+  if (!ok || !sc.AtEnd() || !has_reconciled || !reconciled) return std::nullopt;
+  if (out.committed) {
+    out.account_email = ValidateExpectedSyncEmail(out.account_email);
+    if (out.account_email.empty()) return std::nullopt;
+    if (!out.confirm_profile.empty()) {
+      out.confirm_profile = ValidateSyncProfileId(out.confirm_profile);
+      if (out.confirm_profile.empty()) return std::nullopt;
+    }
+  } else {
+    out.confirm_profile.clear();
+    out.account_email.clear();
+  }
+  return out;
+}
+
+inline bool ParseReconcileJson(std::string_view raw_json) {
+  return ParseReconcileOutputJson(raw_json).has_value();
+}
+
 inline SyncStatusInfo ResolveStagedLoginCommandResult(
     int exit_code, bool timed_out, bool cancelled, bool aborted,
     const SyncStatusInfo& disk_status, std::string_view captured_stdout,
@@ -562,11 +615,15 @@ inline SyncStatusInfo ResolveStagedLoginCommandResult(
     out.staged_switch_error = "sync_output_truncated";
     return out;
   }
-  if (auto sw = ParseStagedSwitchLoginJson(captured_stdout)) {
+  StagedSwitchOutput sw;
+  const StagedLoginJsonKind kind = ParseStagedSwitchLoginJsonStrict(captured_stdout, &sw);
+  if (kind == StagedLoginJsonKind::kStagedSwitch) {
     out.staged_switch_active = true;
-    out.staged_from_email = std::move(sw->from_email);
-    out.staged_to_email = std::move(sw->to_email);
-    out.staged_expected_generation = sw->expected_generation;
+    out.staged_from_email = std::move(sw.from_email);
+    out.staged_to_email = std::move(sw.to_email);
+    out.staged_expected_generation = sw.expected_generation;
+  } else if (kind == StagedLoginJsonKind::kInvalid) {
+    out.staged_switch_error = "staged_switch_invalid_output";
   }
   return out;
 }
@@ -616,6 +673,46 @@ inline SyncProfileProjection ProjectSyncProfileItemState(
   if (is_syncing) return {"syncing", {}};
   if (!is_loaded) return {"syncs_when_opened", {}};
   return {"synced", {}};
+}
+
+enum class PendingSwitchViewAction { kKeep, kClear, kShowAccount };
+
+// Pure view-projection rule for `pendingSwitch`: preserves a valid same-generation
+// staged account switch even when `snap.signed_out == true`.
+inline PendingSwitchViewAction ResolvePendingSwitchViewAction(
+    bool feature_enabled,
+    bool enabled,
+    uint64_t cfg_auth_generation,
+    std::string_view cfg_account_email,
+    const HelperInstallStateSnapshot& snap,
+    std::string_view cur_kind,
+    std::string_view cur_from_email,
+    std::string_view cur_to_email,
+    uint64_t cur_expected_generation) {
+  if (!feature_enabled || (snap.valid && snap.has_pending_auth)) {
+    return PendingSwitchViewAction::kClear;
+  }
+  if (snap.valid && snap.has_staged_switch &&
+      snap.staged_expected_generation == cfg_auth_generation) {
+    const bool same = cur_kind == "account" &&
+                      SyncEmailsEqualIgnoreCase(cur_from_email, snap.staged_from_email) &&
+                      SyncEmailsEqualIgnoreCase(cur_to_email, snap.staged_to_email) &&
+                      cur_expected_generation == snap.staged_expected_generation;
+    return same ? PendingSwitchViewAction::kKeep : PendingSwitchViewAction::kShowAccount;
+  }
+  if (snap.valid && snap.signed_out) {
+    return PendingSwitchViewAction::kClear;
+  }
+  if (cur_kind == "account" && snap.valid &&
+      (!snap.has_staged_switch || snap.staged_expected_generation != cfg_auth_generation)) {
+    return PendingSwitchViewAction::kClear;
+  }
+  if (cur_kind == "profile" &&
+      (!enabled || cfg_account_email.empty() ||
+       !SyncEmailsEqualIgnoreCase(cur_to_email, cfg_account_email))) {
+    return PendingSwitchViewAction::kClear;
+  }
+  return PendingSwitchViewAction::kKeep;
 }
 
 namespace install_sync_detail {

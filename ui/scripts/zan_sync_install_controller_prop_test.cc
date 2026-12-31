@@ -254,7 +254,10 @@ struct ExpectedOracle {
     const uint64_t completed_epoch = started_epoch;
     const bool will_rerun = completed_epoch < required_epoch;
     in_flight = will_rerun;
-    if (will_rerun) started_epoch = required_epoch;
+    if (will_rerun) {
+      started_epoch = required_epoch;
+      return completed_epoch;
+    }
     if (snap.valid && snap.auth_generation >= EffectiveGen()) {
       high_water_gen = (std::max)(high_water_gen, snap.auth_generation);
       OracleIntent oi;
@@ -2537,6 +2540,408 @@ bool RunStartupScanFailureInjectionFuzz(uint64_t* out_runs,
   return true;
 }
 
+bool RunMinimalSwitchGateAndSpaceMoveAdversarialSuite(
+    uint64_t* out_reconcile_runs, uint64_t* out_move_runs) {
+  auto make_healthy_cfg = [](const std::string& email, uint64_t gen) {
+    zan::InstallSyncConfig cfg;
+    cfg.migrated = true;
+    cfg.feature_enabled = true;
+    cfg.enabled = true;
+    cfg.spaces = true;
+    cfg.account_email = email;
+    cfg.last_synced_email = email;
+    cfg.primary_profile_slug = "default";
+    cfg.auth_generation = gen;
+    cfg.bucket_bindings.push_back({"Default", "primary", {}, true, false, false, false});
+    cfg.bucket_bindings.push_back({"Profile 1", "p_1111222233334444", {}, false, false, false, false});
+    return cfg;
+  };
+  auto make_scan_obs = [](const std::string& email) {
+    return std::vector<zan::ProfileScanObservation>{
+        {"Default", email, false, false, {}},
+        {"Profile 1", email, false, false, {}},
+    };
+  };
+
+  // 1. Invert R3's 500/500 pending_auth stall into a strict finite-step liveness invariant.
+  constexpr uint64_t kReconcileRuns = 500;
+  Rng rng(0x2c1b0202ULL);
+  for (uint64_t run = 0; run < kReconcileRuns; ++run) {
+    const bool commit_to_bob = (run % 2 == 0);
+    const bool inject_stale_g4_during_refresh = rng.Chance(2, 3);
+    const uint32_t reconcile_transient_fails = rng.Range(3);
+
+    zan::InstallSyncConfig disk_cfg = make_healthy_cfg("alice@example.com", 4);
+    zan::HelperInstallStateSnapshot disk_snap;
+    disk_snap.valid = true;
+    disk_snap.migrated = true;
+    disk_snap.account_email = "alice@example.com";
+    disk_snap.auth_generation = 4;
+    disk_snap.has_pending_auth = true;
+
+    // Simulate browser restart with residual pending_auth on disk.
+    zan::InstallSyncControllerCore ctrl;
+    std::deque<std::pair<zan::InstallSyncConfig, zan::InstallSyncControllerCore::PersistDoneCallback>> writes;
+    ctrl.SetPersistFn([&](const zan::InstallSyncConfig& cand,
+                          zan::InstallSyncControllerCore::PersistDoneCallback done) {
+      writes.emplace_back(cand, std::move(done));
+    });
+    (void)ctrl.HydrateFromGlobal(disk_cfg, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    if (!sid) { std::cerr << "FAIL: BeginProfileScan failed\n"; return false; }
+    (void)ctrl.CompleteProfileScanWithHelper(*sid, 4, make_scan_obs("alice@example.com"), disk_snap);
+    while (!writes.empty()) {
+      auto [cand, done] = std::move(writes.front());
+      writes.pop_front();
+      disk_cfg = cand;
+      done(true, {});
+    }
+
+    // While pending_auth is on disk, upload MUST be blocked and non-reconcile ops MUST fail closed.
+    if (!ctrl.ShouldBlockUpload("Default") || !ctrl.NeedsPendingAuthReconcile()) {
+      std::cerr << "FAIL: expected upload blocked & reconcile needed on startup\n";
+      return false;
+    }
+    std::string reject_err;
+    if (ctrl.BeginSwitchOp(zan::SwitchOpKind::kConfirmAccountSwitch,
+                           "alice@example.com", "bob@example.com", "Default", {}, 4, &reject_err).has_value() ||
+        reject_err != "pending_auth_reconcile_required") {
+      std::cerr << "FAIL: non-reconcile op must be rejected under pending_auth\n";
+      return false;
+    }
+
+    // Optional stale g4 refresh started BEFORE reconcile finishes; must be discarded by will_rerun!
+    bool stale_refresh_in_flight = false;
+    if (inject_stale_g4_during_refresh) {
+      stale_refresh_in_flight = ctrl.BeginHelperRefresh(false);
+    }
+
+    // Run reconcile (with optional transient failures + backoff) until it succeeds.
+    uint32_t fails_left = reconcile_transient_fails;
+    bool converged = false;
+    for (int step = 0; step < 32; ++step) {
+      if (ctrl.NeedsPendingAuthReconcile()) {
+        auto op = ctrl.BeginSwitchOp(zan::SwitchOpKind::kReconcile);
+        if (!op) { std::cerr << "FAIL: BeginSwitchOp(kReconcile) failed\n"; return false; }
+        if (!ctrl.ShouldBlockUpload("Default")) {
+          std::cerr << "FAIL: upload unblocked during reconcile\n";
+          return false;
+        }
+        const bool ok = (fails_left == 0);
+        if (!ok) --fails_left;
+        if (ok) {
+          disk_snap.has_pending_auth = false;
+          if (commit_to_bob) {
+            disk_snap.account_email = "bob@example.com";
+            disk_snap.auth_generation = 5;
+            disk_snap.paused_foreign_dirs = {"profile-1"};
+          }
+        }
+        const auto plan = (ok && commit_to_bob)
+                              ? ctrl.FinishSwitchOp(op->op_id, ok, "default", "bob@example.com")
+                              : ctrl.FinishSwitchOp(op->op_id, ok);
+        if (!plan.matched || !ctrl.ShouldBlockUpload("Default")) {
+          std::cerr << "FAIL: refresh barrier must keep upload blocked after FinishSwitchOp\n";
+          return false;
+        }
+        if (!ok) {
+          if (plan.should_refresh_now || plan.retry_delay_ms <= 0) {
+            std::cerr << "FAIL: failed reconcile must backoff, not busy-loop refresh\n";
+            return false;
+          }
+          continue;
+        }
+        if (!plan.should_refresh_now) {
+          std::cerr << "FAIL: succeeded reconcile must request refresh\n";
+          return false;
+        }
+        if (stale_refresh_in_flight) {
+          // Stale g4 snapshot arrives AFTER FinishSwitchOp bumped refresh_required_epoch_:
+          // will_rerun MUST return kDispatchNow BEFORE applying stale g4!
+          zan::HelperInstallStateSnapshot stale_g4;
+          stale_g4.valid = true;
+          stale_g4.migrated = true;
+          stale_g4.account_email = "alice@example.com";
+          stale_g4.auth_generation = 4;
+          stale_g4.has_pending_auth = true;
+          const auto rstep = ctrl.FinishHelperRefresh(stale_g4);
+          if (rstep.action != zan::HelperRefreshAction::kDispatchNow || !writes.empty()) {
+            std::cerr << "FAIL: will_rerun must discard stale g4 snapshot without writing\n";
+            return false;
+          }
+          stale_refresh_in_flight = false;
+        } else {
+          (void)ctrl.BeginHelperRefresh(false);
+        }
+        // Fresh post-reconcile snapshot arrives.
+        const auto fstep = ctrl.FinishHelperRefresh(disk_snap);
+        if (fstep.action == zan::HelperRefreshAction::kDispatchNow) {
+          (void)ctrl.FinishHelperRefresh(disk_snap);
+        }
+        while (!writes.empty()) {
+          auto [cand, done] = std::move(writes.front());
+          writes.pop_front();
+          disk_cfg = cand;
+          done(true, {});
+        }
+      }
+      const std::string want_email = commit_to_bob ? "bob@example.com" : "alice@example.com";
+      const uint64_t want_gen = commit_to_bob ? 5 : 4;
+      if (!ctrl.ShouldBlockUpload("Default") &&
+          (!commit_to_bob || ctrl.ShouldBlockUpload("Profile 1")) &&
+          ctrl.config().account_email == want_email &&
+          ctrl.config().auth_generation == want_gen &&
+          !ctrl.has_pending_auth_on_disk()) {
+        converged = true;
+        break;
+      }
+    }
+    if (!converged) {
+      std::cerr << "FAIL: pending_auth reconcile did not converge on run " << run << "\n";
+      return false;
+    }
+  }
+
+  // 2. UI close / disable / sign-out concurrent with confirm-profile-combine must NEVER release slot early.
+  {
+    zan::InstallSyncControllerCore ctrl;
+    (void)ctrl.HydrateFromGlobal(make_healthy_cfg("alice@example.com", 4), true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    zan::HelperInstallStateSnapshot snap;
+    snap.valid = true; snap.migrated = true; snap.account_email = "alice@example.com"; snap.auth_generation = 4;
+    (void)ctrl.CompleteProfileScanWithHelper(*sid, 4, make_scan_obs("alice@example.com"), snap);
+    auto op = ctrl.BeginSwitchOp(zan::SwitchOpKind::kConfirmProfileCombine,
+                                 "old@example.com", "alice@example.com", "Profile 1", {}, 4);
+    if (!op) { std::cerr << "FAIL: BeginSwitchOp(kConfirmProfileCombine) failed\n"; return false; }
+    (void)ctrl.SetFeatureEnabled(false);
+    (void)ctrl.SetSyncEnabled(false, 4);
+    if (!ctrl.has_in_flight_switch_op() || ctrl.in_flight_switch_op()->op_id != op->op_id) {
+      std::cerr << "FAIL: SetFeatureEnabled(false)/SetSyncEnabled(false) must not release in_flight_switch_op_\n";
+      return false;
+    }
+    std::string busy_err;
+    if (ctrl.BeginSwitchOp(zan::SwitchOpKind::kProbeAccount, {}, {}, {}, {}, 0, &busy_err).has_value() ||
+        busy_err != "switch_op_in_flight") {
+      std::cerr << "FAIL: concurrent switch op must be rejected while confirm is in flight\n";
+      return false;
+    }
+    const auto plan = ctrl.FinishSwitchOp(op->op_id, true);
+    if (!plan.matched || ctrl.has_in_flight_switch_op() || !ctrl.needs_helper_verification()) {
+      std::cerr << "FAIL: FinishSwitchOp must raise refresh barrier and release slot\n";
+      return false;
+    }
+    (void)ctrl.SetFeatureEnabled(true);
+    (void)ctrl.SetSyncEnabled(true, 4, {}, "alice@example.com");
+    if (!ctrl.ShouldBlockUpload("Default")) {
+      std::cerr << "FAIL: upload must stay blocked until post-switch refresh commits\n";
+      return false;
+    }
+    (void)ctrl.BeginHelperRefresh(false);
+    (void)ctrl.FinishHelperRefresh(snap);
+    if (ctrl.ShouldBlockUpload("Default")) {
+      std::cerr << "FAIL: upload must unblock after fresh snapshot commits\n";
+      return false;
+    }
+  }
+
+  // 3. QueueSpaceMove / OnMoveSpaceFinished / retry interleaved with account switch & sign-out.
+  constexpr uint64_t kMoveRuns = 500;
+  for (uint64_t run = 0; run < kMoveRuns; ++run) {
+    zan::InstallSyncControllerCore ctrl;
+    int64_t now_ms = 1000;
+    int state_changed_count = 0;
+    ctrl.SetNowMsFn([&]() { return now_ms; });
+    ctrl.SetMoveSpaceStateChangedCallback([&]() { ++state_changed_count; });
+    struct DispatchedMove {
+      uint64_t move_id = 0, gen = 0;
+      std::string email;
+      std::shared_ptr<std::atomic<bool>> cancel_flag;
+      zan::InstallSyncControllerCore::MoveSpaceDoneCallback cb;
+    };
+    std::vector<DispatchedMove> dispatched;
+    ctrl.SetMoveSpaceHelperFn(
+        [&](uint64_t mid, uint64_t gen, const std::string&, const zan::SyncMoveSpaceArgs&,
+            const std::string& email, std::shared_ptr<std::atomic<bool>> cancel,
+            zan::InstallSyncControllerCore::MoveSpaceDoneCallback cb) {
+          dispatched.push_back({mid, gen, email, std::move(cancel), std::move(cb)});
+        });
+    (void)ctrl.HydrateFromGlobal(make_healthy_cfg("alice@example.com", 4), true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    zan::HelperInstallStateSnapshot snap;
+    snap.valid = true; snap.migrated = true; snap.account_email = "alice@example.com"; snap.auth_generation = 4;
+    (void)ctrl.CompleteProfileScanWithHelper(*sid, 4, make_scan_obs("alice@example.com"), snap);
+
+    if (!ctrl.QueueSpaceMove("sp-1", "Default", "Profile 1", now_ms) || dispatched.size() != 1) {
+      std::cerr << "FAIL: initial QueueSpaceMove failed\n";
+      return false;
+    }
+    // Optional transient retry before switch/sign-out.
+    if (run % 3 == 0) {
+      auto first = std::move(dispatched.back());
+      dispatched.pop_back();
+      first.cb(false, "transient_net", 0);
+      now_ms += 10000;
+      if (!ctrl.PumpSpaceMoves(now_ms) || dispatched.size() != 1) {
+        std::cerr << "FAIL: space move retry did not re-dispatch\n";
+        return false;
+      }
+    }
+    auto in_flight_alice = std::move(dispatched.back());
+    dispatched.pop_back();
+
+    // Interleave with either account switch or sign-out while Alice's move is in flight.
+    const bool do_switch = (run % 2 == 0);
+    if (do_switch) {
+      auto sop = ctrl.BeginSwitchOp(zan::SwitchOpKind::kConfirmAccountSwitch,
+                                    "alice@example.com", "bob@example.com", "Default", {}, 4);
+      if (!sop) { std::cerr << "FAIL: BeginSwitchOp during move failed\n"; return false; }
+      if (!in_flight_alice.cancel_flag->load(std::memory_order_acquire)) {
+        std::cerr << "FAIL: BeginSwitchOp(confirm) must cancel in-flight old-gen move\n";
+        return false;
+      }
+      // Late old-gen move finishes while switch op is still in flight -> must NOT unlock gate!
+      if (run % 4 == 0) {
+        in_flight_alice.cb(true, {}, 5000);
+        if (!ctrl.has_in_flight_switch_op() || !ctrl.ShouldBlockUpload("Default")) {
+          std::cerr << "FAIL: late OnMoveSpaceFinished unlocked switch gate\n";
+          return false;
+        }
+      }
+      const auto plan = ctrl.FinishSwitchOp(sop->op_id, true);
+      if (!plan.matched) { std::cerr << "FAIL: FinishSwitchOp mismatch\n"; return false; }
+      zan::HelperInstallStateSnapshot bob_snap;
+      bob_snap.valid = true; bob_snap.migrated = true;
+      bob_snap.account_email = "bob@example.com"; bob_snap.auth_generation = 5;
+      (void)ctrl.BeginHelperRefresh(false);
+      (void)ctrl.FinishHelperRefresh(bob_snap);
+
+      // If old-gen Alice move is STILL draining after Bob's snapshot landed, upload & new moves MUST stay blocked!
+      if (run % 4 != 0) {
+        if (!ctrl.ShouldBlockUpload("Default") || ctrl.PumpSpaceMoves(now_ms)) {
+          std::cerr << "FAIL: draining cancelled move must block upload and new moves\n";
+          return false;
+        }
+        const int before_notify = state_changed_count;
+        in_flight_alice.cb(true, {}, 5000);
+        if (state_changed_count <= before_notify) {
+          std::cerr << "FAIL: clearing last draining cancelled move must fire on_space_move_state_changed_\n";
+          return false;
+        }
+      }
+      if (!dispatched.empty()) {
+        std::cerr << "FAIL: old-gen Alice move was forwarded across account switch to Bob\n";
+        return false;
+      }
+      if (ctrl.ShouldBlockUpload("Default") || ctrl.config().account_email != "bob@example.com") {
+        std::cerr << "FAIL: Bob upload must unblock after draining move + fresh snapshot\n";
+        return false;
+      }
+    } else {
+      (void)ctrl.SignOutBrowserWide();
+      if (!in_flight_alice.cancel_flag->load(std::memory_order_acquire)) {
+        std::cerr << "FAIL: SignOut must cancel in-flight move\n";
+        return false;
+      }
+      in_flight_alice.cb(true, {}, 5000);
+      if (!dispatched.empty() || !ctrl.ShouldBlockUpload("Default")) {
+        std::cerr << "FAIL: late move callback after SignOut must not forward or unblock\n";
+        return false;
+      }
+    }
+  }
+
+  // 4. Signed-out A (signed_out=true) -> staged login B -> view preserved -> confirm B -> enabled=true & upload unblocked.
+  {
+    zan::InstallSyncConfig cfg = make_healthy_cfg("alice@example.com", 4);
+    cfg.account_email.clear();
+    cfg.enabled = false;
+    cfg.explicitly_disabled = true;
+    zan::InstallSyncControllerCore ctrl;
+    (void)ctrl.HydrateFromGlobal(cfg, true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    zan::HelperInstallStateSnapshot staged_snap;
+    staged_snap.valid = true;
+    staged_snap.migrated = true;
+    staged_snap.signed_out = true;
+    staged_snap.auth_generation = 4;
+    staged_snap.has_staged_switch = true;
+    staged_snap.staged_from_email = "alice@example.com";
+    staged_snap.staged_to_email = "bob@example.com";
+    staged_snap.staged_expected_generation = 4;
+    (void)ctrl.CompleteProfileScanWithHelper(*sid, 4, make_scan_obs("alice@example.com"), staged_snap);
+    if (zan::ResolvePendingSwitchViewAction(
+            ctrl.config().feature_enabled, ctrl.config().enabled, ctrl.config().auth_generation,
+            ctrl.config().account_email, ctrl.committed_helper_snapshot(), "", "", "", 0) !=
+        zan::PendingSwitchViewAction::kShowAccount) {
+      std::cerr << "FAIL: signed_out=true with valid same-gen staged_switch must show account view\n";
+      return false;
+    }
+    auto op = ctrl.BeginSwitchOp(zan::SwitchOpKind::kConfirmAccountSwitch,
+                                 "alice@example.com", "bob@example.com", "Default", {}, 4);
+    if (!op) { std::cerr << "FAIL: BeginSwitchOp(confirm from signed_out) failed\n"; return false; }
+    const auto plan = ctrl.FinishSwitchOp(op->op_id, true);
+    if (!plan.matched || !plan.should_refresh_now) {
+      std::cerr << "FAIL: FinishSwitchOp(confirm from signed_out) unexpected plan\n";
+      return false;
+    }
+    zan::HelperInstallStateSnapshot bob_snap;
+    bob_snap.valid = true; bob_snap.migrated = true; bob_snap.signed_out = false;
+    bob_snap.account_email = "bob@example.com"; bob_snap.auth_generation = 5;
+    bob_snap.paused_foreign_dirs = {"profile-1"};
+    (void)ctrl.BeginHelperRefresh(false);
+    (void)ctrl.FinishHelperRefresh(bob_snap);
+    bool enable_ok = false;
+    (void)ctrl.SetSyncEnabled(true, op->auth_generation,
+                              [&](bool ok, std::string) { enable_ok = ok; },
+                              op->to_email);
+    if (!enable_ok || !ctrl.config().enabled ||
+        ctrl.config().account_email != "bob@example.com" ||
+        ctrl.ShouldBlockUpload("Default") || !ctrl.ShouldBlockUpload("Profile 1")) {
+      std::cerr << "FAIL: signed_out -> staged B -> confirm B did not enable & unblock Default\n";
+      return false;
+    }
+  }
+
+  // 5. Reconcile backoff under persistent has_pending_auth_on_disk() for 10 consecutive rounds (no zero-delay hot loop).
+  {
+    zan::InstallSyncControllerCore ctrl;
+    (void)ctrl.HydrateFromGlobal(make_healthy_cfg("alice@example.com", 4), true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    zan::HelperInstallStateSnapshot stuck_snap;
+    stuck_snap.valid = true; stuck_snap.migrated = true;
+    stuck_snap.account_email = "alice@example.com"; stuck_snap.auth_generation = 4;
+    stuck_snap.has_pending_auth = true;
+    (void)ctrl.CompleteProfileScanWithHelper(*sid, 4, make_scan_obs("alice@example.com"), stuck_snap);
+    int64_t prev_delay = 0;
+    for (int round = 0; round < 10; ++round) {
+      auto op = ctrl.BeginSwitchOp(zan::SwitchOpKind::kReconcile);
+      if (!op) { std::cerr << "FAIL: reconcile round " << round << " BeginSwitchOp failed\n"; return false; }
+      const auto fplan = ctrl.FinishSwitchOp(op->op_id, true);
+      if (!fplan.matched || !fplan.should_refresh_now) {
+        std::cerr << "FAIL: reconcile round " << round << " FinishSwitchOp failed\n";
+        return false;
+      }
+      (void)ctrl.BeginHelperRefresh(false);
+      const auto rstep = ctrl.FinishHelperRefresh(stuck_snap);
+      if (rstep.action != zan::HelperRefreshAction::kScheduleRetry ||
+          rstep.retry_delay_ms <= 0 || rstep.retry_delay_ms < prev_delay) {
+        std::cerr << "FAIL: persistent pending_auth must schedule non-decreasing backoff (round="
+                  << round << ", delay=" << rstep.retry_delay_ms << ", prev=" << prev_delay << ")\n";
+        return false;
+      }
+      prev_delay = rstep.retry_delay_ms;
+    }
+    if (prev_delay < 15000) {
+      std::cerr << "FAIL: backoff did not escalate over 10 rounds: " << prev_delay << "\n";
+      return false;
+    }
+  }
+
+  *out_reconcile_runs = kReconcileRuns;
+  *out_move_runs = kMoveRuns;
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2561,6 +2966,12 @@ int main() {
     return EXIT_FAILURE;
   }
 
+  uint64_t reconcile_runs = 0;
+  uint64_t move_runs = 0;
+  if (!RunMinimalSwitchGateAndSpaceMoveAdversarialSuite(&reconcile_runs, &move_runs)) {
+    return EXIT_FAILURE;
+  }
+
   const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::steady_clock::now() - t0)
                       .count();
@@ -2572,6 +2983,8 @@ int main() {
             << ", bfs_liveness_checks=" << bfs_liveness
             << ", scan_fail_fuzz_runs=" << scan_fuzz_runs
             << ", scan_fail_fuzz_stuck=" << scan_fuzz_stuck
+            << ", reconcile_liveness_runs=" << reconcile_runs
+            << ", space_move_interleave_runs=" << move_runs
             << ", violations=0, elapsed_ms=" << ms << ")\n";
   return EXIT_SUCCESS;
 }

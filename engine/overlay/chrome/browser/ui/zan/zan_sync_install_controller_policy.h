@@ -332,6 +332,35 @@ inline bool IsPermanentSpaceMoveError(std::string_view err) {
          err == "stale_generation" || err == "account_mismatch" || err == "bucket_mismatch";
 }
 
+enum class SwitchOpKind {
+  kProbeAccount,
+  kProbeProfile,
+  kCancelAccountSwitch,
+  kConfirmAccountSwitch,
+  kConfirmProfileCombine,
+  kReconcile,
+};
+
+struct InFlightSwitchOp {
+  uint64_t op_id = 0;
+  SwitchOpKind kind = SwitchOpKind::kReconcile;
+  uint64_t auth_generation = 0;
+  uint64_t expected_generation = 0;
+  std::string from_email;
+  std::string to_email;
+  std::string profile_dir;
+  std::string profile_slug;
+  std::string profile_name;
+  std::shared_ptr<std::atomic<bool>> cancel_flag;
+};
+
+struct SwitchOpFinishPlan {
+  bool matched = false;
+  SwitchOpKind kind = SwitchOpKind::kReconcile;
+  bool should_refresh_now = false;
+  int64_t retry_delay_ms = 0;
+};
+
 class InstallSyncControllerCore {
  public:
   using PersistDoneCallback = std::function<void(bool ok, std::string error)>;
@@ -365,6 +394,7 @@ class InstallSyncControllerCore {
   bool shutting_down() const { return shutting_down_; }
   void MarkShuttingDown() {
     shutting_down_ = true;
+    CancelInFlightSwitchOpIfAny();
     ClearSpaceMoves("shutting_down");
     if (pumping_) return;
     while (!write_queue_.empty()) {
@@ -403,11 +433,14 @@ class InstallSyncControllerCore {
     const uint64_t completed_epoch = helper_refresh_started_epoch_, notify_before = drain_notify_seq_, retries_before = retry_emit_count_;
     const bool was_unverified = needs_helper_verification(), will_rerun = completed_epoch < refresh_required_epoch_;
     helper_refresh_in_flight_ = will_rerun;
-    if (will_rerun) helper_refresh_started_epoch_ = refresh_required_epoch_;
+    if (will_rerun) {
+      helper_refresh_started_epoch_ = refresh_required_epoch_;
+      return {HelperRefreshAction::kDispatchNow, 0};
+    }
     if (snap.valid) (void)ApplyHelperSnapshotInternal(snap, completed_epoch, {});
-    if (will_rerun) return {HelperRefreshAction::kDispatchNow, 0};
     if (HasPendingWrite()) return {HelperRefreshAction::kNone, 0};
-    if (needs_helper_verification() || has_uncommitted_high_water_generation()) {
+    if (needs_helper_verification() || has_uncommitted_high_water_generation() ||
+        has_pending_auth_on_disk()) {
       if (retry_emit_count_ != retries_before) return {HelperRefreshAction::kNone, 0};
       return {HelperRefreshAction::kScheduleRetry, ComputeHelperRefreshRetryDelayMs(++helper_refresh_retry_count_)};
     }
@@ -415,6 +448,90 @@ class InstallSyncControllerCore {
     if (CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves();
     if (was_unverified && drain_notify_seq_ == notify_before && CanNotifyDrained()) FireQueueDrained();
     return {HelperRefreshAction::kNone, 0};
+  }
+  const std::optional<InFlightSwitchOp>& in_flight_switch_op() const { return in_flight_switch_op_; }
+  bool has_in_flight_switch_op() const { return in_flight_switch_op_.has_value(); }
+  bool has_pending_auth_on_disk() const {
+    return committed_helper_snapshot_.valid && committed_helper_snapshot_.has_pending_auth;
+  }
+  bool NeedsPendingAuthReconcile() const {
+    return hydrated_ && !shutting_down_ && !in_flight_switch_op_.has_value() &&
+           !HasPendingWrite() && has_pending_auth_on_disk();
+  }
+  void CancelInFlightSwitchOpIfAny() {
+    if (in_flight_switch_op_ && in_flight_switch_op_->cancel_flag) {
+      in_flight_switch_op_->cancel_flag->store(true, std::memory_order_release);
+    }
+  }
+  std::optional<InFlightSwitchOp> BeginSwitchOp(
+      SwitchOpKind kind,
+      std::string_view from_email = {},
+      std::string_view to_email = {},
+      std::string_view profile_dir = {},
+      std::string_view profile_name = {},
+      uint64_t expected_generation = 0,
+      std::string* out_error = nullptr) {
+    auto fail = [&](const char* e) -> std::optional<InFlightSwitchOp> {
+      if (out_error) *out_error = e;
+      return std::nullopt;
+    };
+    if (shutting_down_) return fail("shutting_down");
+    if (!hydrated_) return fail("not_hydrated");
+    if (in_flight_switch_op_.has_value()) return fail("switch_op_in_flight");
+    if (kind != SwitchOpKind::kReconcile && has_pending_auth_on_disk()) {
+      return fail("pending_auth_reconcile_required");
+    }
+    if (kind == SwitchOpKind::kConfirmAccountSwitch ||
+        kind == SwitchOpKind::kConfirmProfileCombine ||
+        kind == SwitchOpKind::kReconcile) {
+      ClearSpaceMoves("switch_op_started");
+    }
+    InFlightSwitchOp op;
+    op.op_id = ++next_switch_op_id_;
+    op.kind = kind;
+    op.auth_generation = EffectiveAuthGeneration();
+    op.expected_generation = expected_generation;
+    op.from_email = std::string(from_email);
+    op.to_email = std::string(to_email);
+    op.profile_dir = std::string(profile_dir);
+    op.profile_slug = profile_dir.empty() ? std::string() : MapProfileDirToSyncSlug(profile_dir);
+    op.profile_name = std::string(profile_name);
+    op.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    in_flight_switch_op_ = op;
+    return op;
+  }
+  SwitchOpFinishPlan FinishSwitchOp(uint64_t op_id,
+                                    bool ok,
+                                    std::string_view confirmed_slug = {},
+                                    std::string_view confirmed_email = {}) {
+    SwitchOpFinishPlan plan;
+    if (!in_flight_switch_op_.has_value() || in_flight_switch_op_->op_id != op_id) {
+      return plan;
+    }
+    plan.matched = true;
+    plan.kind = in_flight_switch_op_->kind;
+    if (ok) {
+      if (plan.kind == SwitchOpKind::kConfirmAccountSwitch) {
+        ClearConfirmedSlugInMemory(in_flight_switch_op_->profile_slug,
+                                   in_flight_switch_op_->to_email);
+      } else if (plan.kind == SwitchOpKind::kConfirmProfileCombine) {
+        ClearConfirmedSlugInMemory(in_flight_switch_op_->profile_slug);
+      } else if (plan.kind == SwitchOpKind::kReconcile &&
+                 !confirmed_slug.empty() && !confirmed_email.empty()) {
+        ClearConfirmedSlugInMemory(confirmed_slug, confirmed_email);
+      }
+    }
+    // Raise refresh barrier BEFORE releasing the serial switch slot so
+    // ShouldBlockUpload stays true seamlessly until the fresh snapshot commits.
+    ++refresh_required_epoch_;
+    in_flight_switch_op_.reset();
+    if (plan.kind == SwitchOpKind::kReconcile && !ok) {
+      plan.should_refresh_now = false;
+      plan.retry_delay_ms = ComputeHelperRefreshRetryDelayMs(++helper_refresh_retry_count_);
+      return plan;
+    }
+    plan.should_refresh_now = true;
+    return plan;
   }
   size_t pending_write_count() const { return write_queue_.size(); }
   uint64_t persisted_write_count() const { return persisted_write_count_; }
@@ -935,25 +1052,34 @@ class InstallSyncControllerCore {
 
   bool OnMoveSpaceFinished(uint64_t move_id, uint64_t auth_generation, bool ok, std::string err_msg,
                            int64_t owner_updated_at_ms = 0, std::optional<int64_t> now_ms = std::nullopt) {
+    const bool was_draining = HasDrainingCancelledSpaceMoveHelper();
     ReleaseActiveSpaceMoveHelper(move_id);
+    const bool drain_cleared = was_draining && !HasDrainingCancelledSpaceMoveHelper();
+    auto notify_if_drained = [&]() {
+      if (drain_cleared && on_space_move_state_changed_) on_space_move_state_changed_();
+    };
     if (!IsSpaceMoveEffectivelyEnabled()) {
       ClearSpaceMoves("disabled_on_finish");
+      notify_if_drained();
       return false;
     }
     if (auth_generation != EffectiveAuthGeneration()) {
       if (!pumping_space_moves_ && CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves(now_ms);
+      notify_if_drained();
       return false;
     }
     size_t idx = space_moves_.size();
     for (size_t i = 0; i < space_moves_.size(); ++i) if (space_moves_[i].move_id == move_id) { idx = i; break; }
     if (idx == space_moves_.size()) {
       if (!pumping_space_moves_ && CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves(now_ms);
+      notify_if_drained();
       return false;
     }
     auto& entry = space_moves_[idx];
     if (!entry.in_flight || entry.auth_generation != auth_generation ||
         !SyncEmailsEqualIgnoreCase(entry.account_email, cfg_.account_email)) {
       if (!pumping_space_moves_ && CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves(now_ms);
+      notify_if_drained();
       return false;
     }
     entry.in_flight = false;
@@ -998,6 +1124,8 @@ class InstallSyncControllerCore {
   bool ShouldBlockUpload(std::string_view local_profile_dir, std::string_view observed_profile_email = {}) const {
     if (shutting_down_ || !cfg_.feature_enabled || !cfg_.enabled || HasPendingWrite() ||
         has_uncommitted_high_water_generation() || needs_helper_verification() ||
+        in_flight_switch_op_.has_value() || has_pending_auth_on_disk() ||
+        HasDrainingCancelledSpaceMoveHelper() ||
         scan_state_ != ScanCompleteness::kComplete || cfg_.primary_profile_slug.empty())
       return true;
     const std::string slug = MapProfileDirToSyncSlug(local_profile_dir);
@@ -1195,11 +1323,14 @@ class InstallSyncControllerCore {
     }
     return changed;
   }
-  void ClearConfirmedSlugInMemory(std::string_view slug) {
+  void ClearConfirmedSlugInMemory(std::string_view slug,
+                                  std::string_view confirmed_email = {}) {
     if (committed_helper_snapshot_.valid) RemoveSlug(committed_helper_snapshot_.paused_foreign_dirs, slug);
+    const std::string target_email =
+        confirmed_email.empty() ? cfg_.account_email : std::string(confirmed_email);
     for (auto& obs : committed_scan_observations_)
       if (install_sync_detail::BucketIdEqualsIgnoreCase(MapProfileDirToSyncSlug(obs.local_profile_dir), slug))
-        obs.account_email = cfg_.account_email;
+        obs.account_email = target_email;
   }
   void RecomputeMemoryFlagsFromCommitted() {
     paused_foreign_slugs_.clear();
@@ -1612,7 +1743,12 @@ class InstallSyncControllerCore {
   }
 
   void HandlePostDrainRetry() {
-    if (!needs_helper_verification() && !has_uncommitted_high_water_generation()) { helper_refresh_retry_count_ = 0; return; }
+    if (!needs_helper_verification() && !has_uncommitted_high_water_generation() &&
+        !has_pending_auth_on_disk()) {
+      helper_refresh_retry_count_ = 0;
+      return;
+    }
+    if (!needs_helper_verification() && !has_uncommitted_high_water_generation()) return;
     if (!helper_refresh_in_flight_ && on_refresh_retry_needed_) {
       ++retry_emit_count_;
       on_refresh_retry_needed_(ComputeHelperRefreshRetryDelayMs(++helper_refresh_retry_count_));
@@ -1830,9 +1966,16 @@ class InstallSyncControllerCore {
     for (const auto& pi : write_queue_) if (disables(pi)) return false;
     return true;
   }
+  bool HasDrainingCancelledSpaceMoveHelper() const {
+    for (const auto& h : active_space_move_helpers_) {
+      if (h.cancel_flag && h.cancel_flag->load(std::memory_order_acquire)) return true;
+    }
+    return false;
+  }
   bool CanDispatchSpaceMoveNow() const {
     return IsSpaceMoveEffectivelyEnabled() && scan_state_ == ScanCompleteness::kComplete &&
-           !needs_helper_verification();
+           !needs_helper_verification() && !in_flight_switch_op_.has_value() &&
+           !has_pending_auth_on_disk() && !HasDrainingCancelledSpaceMoveHelper();
   }
   bool IsSpaceMoveHelperActive(std::string_view space_id) const {
     for (const auto& h : active_space_move_helpers_) if (h.space_id == space_id) return true;
@@ -1928,6 +2071,8 @@ class InstallSyncControllerCore {
   std::function<int64_t()> now_ms_fn_;
   PendingIntent in_flight_intent_;
   std::deque<PendingIntent> write_queue_;
+  std::optional<InFlightSwitchOp> in_flight_switch_op_;
+  uint64_t next_switch_op_id_ = 0;
 };
 
 }  // namespace zan

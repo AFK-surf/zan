@@ -6774,7 +6774,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
-  if (auto sub = ResolveSyncRpcSubcommand(method)) {
+  if (ResolveSyncRpcSubcommand(method) || IsStagedSwitchSyncRpcMethod(method)) {
     ZanSyncCoordinator* sync =
         active_browser
             ? ZanSyncCoordinator::ForProfile(active_browser->GetProfile())
@@ -6783,12 +6783,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("sync_unavailable"));
       return;
     }
-    const bool is_del = (*sub == "delete-remote");
-    const bool confirm = is_del && params.FindBool("confirm").value_or(false);
-    const std::string* email =
-        is_del ? params.FindString("expectedEmail") : nullptr;
-    sync->RunRpc(
-        std::move(*sub), confirm, email ? *email : std::string(),
+    sync->HandleSyncRpc(
+        method, params,
         base::BindOnce(&ZanInvarSidebar::ReplyForMount,
                        weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_,
                        req_id));
