@@ -139,6 +139,7 @@ updater_win_sfx_pr=false
 updater_mac=false
 installer=false
 ui=false
+ui_offline=false
 ui_mac_pr=false
 ui_win_pr=false
 browser=false
@@ -265,6 +266,24 @@ while :; do
       ui=true
       browser=true
       ;;
+    ui/scripts/real_browser/multi_profile_sync_e2e.py|\
+    ui/scripts/real_browser/pin_sync_two_profiles.py|\
+    ui/scripts/real_browser/sync_five_scopes_e2e.py|\
+    ui/scripts/real_browser/*_test.py)
+      # Dispatch-only sync E2E scripts (run only via workflow_dispatch sync_five_scopes) and
+      # direct real_browser offline Python unit tests: run native-ui-offline for syntax/unit checks
+      # without triggering native-ui, native-ui-win, or desktop browser VMs.
+      case "${p#ui/scripts/real_browser/}" in
+        */*)
+          ui=true
+          browser=true
+          ;;
+        *)
+          ui_offline=true
+          continue
+          ;;
+      esac
+      ;;
     ui/scripts/*_test.py|ui/scripts/*_test.cc|ui/scripts/*_test.cc.in)
       # an offline test beside its runners: the native UI jobs run it (native-ui-offline on Linux, native-ui-win) and
       # the real browser cases never read it
@@ -388,7 +407,9 @@ if [[ "${updater_win_updater}" == true || "${updater_win_sync}" == true ]]; then
   updater_win=true
 fi
 ui_mac=$ui
-ui_offline=$ui
+if [[ "${ui}" == true ]]; then
+  ui_offline=true
+fi
 ui_win=$ui
 if [[ "${EVENT_NAME}" == push ]]; then
   updater_mac=true

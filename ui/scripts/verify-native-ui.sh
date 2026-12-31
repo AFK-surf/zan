@@ -361,6 +361,9 @@ for src in cc_tests:
     tasks.append((name, src, [CasBuild([*base_cxx, *flags, *srcs, *libs, "-o", out_bin], out_bin), CppTestRun([out_bin])], True))
 for script in py_tests:
     tasks.append((os.path.basename(script)[:-3], script, [[sys.executable, script]], True))
+real_browser_py_tests = sorted(glob.glob(f"{root}/ui/scripts/real_browser/*_test.py"))
+for script in real_browser_py_tests:
+    tasks.append((f"real_browser_{os.path.basename(script)[:-3]}", script, [[sys.executable, script]], True))
 crash_upload_script = f"{root}/ui/scripts/real_browser/test_crash_upload.py"
 tasks.append((
     "test_crash_upload",
@@ -368,18 +371,20 @@ tasks.append((
     [[sys.executable, crash_upload_script, "--self-test"]],
     True,
 ))
-layout_test_script = f"{root}/ui/scripts/real_browser/layout_test.py"
 tasks.append((
-    "real_browser_layout_test",
-    layout_test_script,
-    [[sys.executable, layout_test_script]],
-    True,
-))
-win_gpu_fallback_probe_test = f"{root}/ui/scripts/real_browser/win_gpu_fallback_probe_test.py"
-tasks.append((
-    "win_gpu_fallback_probe_test",
-    win_gpu_fallback_probe_test,
-    [[sys.executable, win_gpu_fallback_probe_test]],
+    "real_browser_syntax_check",
+    f"{root}/ui/scripts/real_browser/sync_five_scopes_e2e.py",
+    [[
+        sys.executable,
+        "-c",
+        (
+            "import ast, glob, sys; "
+            "paths = sorted(glob.glob(sys.argv[1])); "
+            "assert paths, 'no real_browser/*.py found'; "
+            "[ast.parse(open(p, encoding='utf-8').read(), filename=p) for p in paths]"
+        ),
+        f"{root}/ui/scripts/real_browser/*.py",
+    ]],
     True,
 ))
 
