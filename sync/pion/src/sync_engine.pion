@@ -851,6 +851,21 @@ fn lww_entry_ts(e : zan_sync_core::LwwEntry) -> Int64 {
   match e.deleted_at_ms { Some(d) if d > e.updated_at_ms => d, _ => e.updated_at_ms }
 }
 
+fn lww_latest_by_id(entries : Array[zan_sync_core::LwwEntry]) -> Map[String, zan_sync_core::LwwEntry] {
+  let latest : Map[String, zan_sync_core::LwwEntry] = Map::new()
+  for e in entries {
+    let keep = match latest.get(e.id) {
+      Some(prev) => {
+        let ta = lww_entry_ts(e); let tb = lww_entry_ts(prev)
+        ta > tb || (ta == tb && e.deleted_at_ms.is_some() && prev.deleted_at_ms.is_none())
+      }
+      None => true
+    }
+    if keep { latest.set(e.id, e) }
+  }
+  latest
+}
+
 ///| Strictly gate outbound `space_owners` advancements on proven uploaded bucket content:
 ///| - Already-committed entries (`<=` existing own `index.json` version with same owner) and
 ///|   tombstones pass through.
@@ -867,32 +882,13 @@ pub fn filter_index_for_uploaded_spaces(
   settled_primary : Option[String],
   existing_own_index : Option[zan_sync_core::ProfileIndexDoc],
 ) -> zan_sync_core::ProfileIndexDoc {
-  let existing_owners : Map[String, zan_sync_core::LwwEntry] = Map::new()
-  if existing_own_index is Some(ex) {
-    for eo in ex.space_owners {
-      let keep = match existing_owners.get(eo.id) {
-        Some(prev) => {
-          let ta = lww_entry_ts(eo); let tb = lww_entry_ts(prev)
-          ta > tb || (ta == tb && eo.deleted_at_ms.is_some() && prev.deleted_at_ms.is_none())
-        }
-        None => true
-      }
-      if keep { existing_owners.set(eo.id, eo) }
-    }
+  let existing_owners = match existing_own_index {
+    Some(ex) => lww_latest_by_id(ex.space_owners)
+    None => Map::new()
   }
   let live_uploaded_ts : Map[String, Int64] = Map::new()
   if sc_spaces && uploaded_spaces is Some(sp_doc) {
-    let latest_sp : Map[String, zan_sync_core::LwwEntry] = Map::new()
-    for sp in sp_doc.spaces {
-      let keep = match latest_sp.get(sp.id) {
-        Some(prev) => {
-          let ta = lww_entry_ts(sp); let tb = lww_entry_ts(prev)
-          ta > tb || (ta == tb && sp.deleted_at_ms.is_some() && prev.deleted_at_ms.is_none())
-        }
-        None => true
-      }
-      if keep { latest_sp.set(sp.id, sp) }
-    }
+    let latest_sp = lww_latest_by_id(sp_doc.spaces)
     for sid in latest_sp.keys() {
       if latest_sp.get(sid) is Some(sp) && sp.deleted_at_ms.is_none() {
         live_uploaded_ts.set(sid, sp.updated_at_ms)
@@ -932,6 +928,112 @@ pub fn filter_index_for_uploaded_spaces(
     }
   }
   zan_sync_core::ProfileIndexDoc::{ ..doc, space_owners: kept }
+}
+
+///| Synthesizes a monotonic baseline `ProfileIndexDoc` in multi-profile bucket mode when
+///| the host's `outbox.json` omits `profile_index` (e.g., Chromium `BuildSyncOutboxJson`).
+///| Preserves existing live profile metadata (zero-jitter steady-state `idx_cached`),
+///| fails closed (`None`) if the current profile is tombstoned in `existing_own_index` or
+///| `pre_step2_index`, leaves already-owned `space_owners` timestamps untouched on edits,
+///| and only claims unowned or strictly-newer cross-bucket spaces.
+pub fn synthesize_baseline_profile_index(
+  logical_bucket : String,
+  bucket_prefix : String,
+  settled_primary : Option[String],
+  profile_dir : String,
+  sc_spaces : Bool,
+  uploaded_spaces : Option[zan_sync_core::SpacesDoc],
+  existing_own_index : Option[zan_sync_core::ProfileIndexDoc],
+  pre_step2_index : Option[zan_sync_core::ProfileIndexDoc],
+  now_ms : Int64,
+) -> Option[zan_sync_core::ProfileIndexDoc] {
+  let eff_cur_bucket = if bucket_prefix.length() == 0 {
+    settled_primary.unwrap_or(logical_bucket)
+  } else {
+    logical_bucket
+  }
+  let primary_profile_id = match settled_primary {
+    Some(p) if p.length() > 0 => p
+    _ => if bucket_prefix.length() == 0 { eff_cur_bucket } else { "primary" }
+  }
+  if zan_sync_core::validate_profile_id(eff_cur_bucket).is_err() ||
+  zan_sync_core::validate_profile_id(primary_profile_id).is_err() {
+    return None
+  }
+  let safe_now_ms = if now_ms > 0L { now_ms } else { 1L }
+
+  let existing_own_profiles = match existing_own_index {
+    Some(ex) => lww_latest_by_id(ex.profiles)
+    None => Map::new()
+  }
+  if pre_step2_index is Some(pre) {
+    if lww_latest_by_id(pre.profiles).get(eff_cur_bucket) is Some(pre_p) && pre_p.deleted_at_ms.is_some() {
+      return None
+    }
+  }
+  let profiles : Array[zan_sync_core::LwwEntry] = []
+  match existing_own_profiles.get(eff_cur_bucket) {
+    Some(ex_p) => {
+      if ex_p.deleted_at_ms.is_some() { return None }
+      profiles.push(ex_p)
+    }
+    None => {
+      let trimmed = zan_sync_core::trim_ws(profile_dir)
+      let chosen_name = if trimmed.length() > 0 { trimmed } else { eff_cur_bucket }
+      match zan_sync_core::make_profile_live_entry(eff_cur_bucket, chosen_name, None, safe_now_ms) {
+        Ok(pe) => profiles.push(pe)
+        Err(_) => return None
+      }
+    }
+  }
+
+  let all_known_owners : Array[zan_sync_core::LwwEntry] = []
+  if existing_own_index is Some(ex) { for so in ex.space_owners { all_known_owners.push(so) } }
+  if pre_step2_index is Some(pre) { for so in pre.space_owners { all_known_owners.push(so) } }
+  let known_owners = lww_latest_by_id(all_known_owners)
+  let seen_owner_ci : Map[String, String] = Map::new()
+  for sid in known_owners.keys() {
+    let lk = zan_sync_core::ascii_lower(sid)
+    if !seen_owner_ci.contains(lk) { seen_owner_ci.set(lk, sid) }
+  }
+
+  let space_owners : Array[zan_sync_core::LwwEntry] = []
+  if sc_spaces && uploaded_spaces is Some(sp_doc) {
+    let latest_sp = lww_latest_by_id(sp_doc.spaces)
+    let sids : Array[String] = []
+    for sid in latest_sp.keys() { sids.push(sid) }
+    zan_sync_core::sort_strings(sids)
+    for sid in sids {
+      if latest_sp.get(sid) is Some(sp) && sp.deleted_at_ms.is_none() {
+        match known_owners.get(sp.id) {
+          Some(ko) => {
+            let already_owned_here = ko.deleted_at_ms.is_none() &&
+            zan_sync_core::j_get_str(ko.raw_fields, "profile_id") == Some(eff_cur_bucket)
+            if already_owned_here || lww_entry_ts(ko) >= sp.updated_at_ms { continue }
+          }
+          None => ()
+        }
+        let lk = zan_sync_core::ascii_lower(sp.id)
+        match seen_owner_ci.get(lk) {
+          Some(prev_id) if prev_id != sp.id => continue
+          _ => ()
+        }
+        if zan_sync_core::make_space_owner_live_entry(sp.id, eff_cur_bucket, sp.updated_at_ms) is Ok(so) {
+          space_owners.push(so)
+          seen_owner_ci.set(lk, sp.id)
+        }
+      }
+    }
+  }
+
+  Some(zan_sync_core::ProfileIndexDoc::{
+    schema_version: zan_sync_core::PROFILE_INDEX_SCHEMA_VERSION,
+    updated_at_ms: 0L,
+    primary_profile_id,
+    profiles,
+    space_owners,
+    extra: [],
+  })
 }
 
 let PENDING_MOVE_PRUNE_TTL_MS : Int64 = 86_400_000L
@@ -2166,6 +2268,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let mut logical_bucket = ""
   let mut settled_primary : Option[String] = match inst_state_opt { Some(ist) => ist.primary_profile_id, None => None }
   let mut remote_own_index : Option[(dal::GdrivePathEntry, zan_sync_core::ProfileIndexDoc)] = None
+  let mut remote_own_index_digest : Option[String] = None
   let own_index_obs_fids : Array[String] = []
   let peer_cache = load_peer_cache(w, cfg, sess_email(sess).unwrap_or(""))
   let own_index_path = own_dev_pfx + zan_sync_core::PROFILE_INDEX_FILE_NAME
@@ -2185,6 +2288,9 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
                   return Err(fail_local(w, cfg, st, sess_email(sess), "remote " + p + " exceeds 32 MiB limit", cmd="sync", stage="index", start_mono_ms=start_mono))
                 }
                 let rr = try_drive(sess, cfg, st, read_bytes(sess, e.file_id, None), stage="index")?
+                if obs.is_empty() && e.file_id == win.file_id {
+                  remote_own_index_digest = Some(crypto::sha256_hex(rr.data))
+                }
                 let doc = match zan_sync_core::parse_profile_index_doc(rr.data.to_string()) {
                   Ok(d) => d
                   Err(pe) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + pe, cmd="sync", stage="index", start_mono_ms=start_mono))
@@ -2328,7 +2434,17 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     let own_idx_src : Array[(String, zan_sync_core::ProfileIndexDoc)] = []
     if existing_own_opt is Some(ex) { own_idx_src.push((st.device_id, ex)) }
     let mut has_local_idx_update = false
-    if parsed_outbox is Some(ob) && ob.profile_index is Some(local_idx) {
+    let local_idx_opt : Option[zan_sync_core::ProfileIndexDoc] = match parsed_outbox {
+      Some(ob) => match ob.profile_index {
+        Some(local_idx) => Some(local_idx)
+        None => synthesize_baseline_profile_index(
+          logical_bucket, bucket_prefix, settled_primary, cfg.profile,
+          sc.spaces, uploaded_sp_opt, existing_own_opt, pre_step2_index, clock_now_ms(w),
+        )
+      }
+      None => None
+    }
+    if local_idx_opt is Some(local_idx) {
       let filtered_idx = filter_index_for_uploaded_spaces(
         local_idx, sc.spaces, uploaded_sp_opt, logical_bucket, bucket_prefix, settled_primary, existing_own_opt,
       )
@@ -2354,7 +2470,10 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       if own_index_obs_fids.is_empty() {
         if remote_canonical.get(own_index_path) is Some(entry) && entry.version is Some(ver) && ver.length() > 0 {
           let expected = zan_sync_core::content_cache_entry(entry.file_id, ver, idx_digest)
-          if st.content_hashes.get(own_index_path) is Some(c) && c == expected {
+          let content_unchanged = (st.content_hashes.get(own_index_path) is Some(c) && c == expected) ||
+          remote_own_index_digest == Some(idx_digest)
+          if content_unchanged {
+            st.content_hashes.set(own_index_path, expected)
             step2_cache.own_index = Some((own_index_path, CachedMeta::{ file_id: entry.file_id, version: entry.version, size: idx_bytes.length().to_int64() }, merged_own))
             idx_cached = true
           }

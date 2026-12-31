@@ -3133,7 +3133,7 @@ def run_all_tests(bin_path):
             }, open(os.path.join(pdir(sw_dir, "p2"), "outbox.json"), "w"))
             assert sync_bucket(sw_dir, sw_kr, "p2", "p2").returncode == 0
             with state.lock:
-                sw_b_p2_hits = [f["name"] for f in state.account_files(sw_b_email).values() if b"sp_sw_b_p2_only" in f["content"]]
+                sw_b_p2_hits = [f["name"] for f in state.account_files(sw_b_email).values() if b"sp_sw_b_p2_only" in f["content"] and not f["name"].endswith("/index.json")]
             assert len(sw_b_p2_hits) >= 1 and all("/profiles/p2/" in n for n in sw_b_p2_hits), sw_b_p2_hits
             # Before `work` confirms: sync on `work` refused with 0 Drive calls
             with state.lock:
@@ -3173,7 +3173,7 @@ def run_all_tests(bin_path):
             with state.lock:
                 sw_b_files = state.account_files(sw_b_email)
                 sw_b_blobs = b"".join(f["content"] for f in sw_b_files.values())
-                sw_b_work_hits = [f["name"] for f in sw_b_files.values() if b"sp_sw_b_work_only" in f["content"]]
+                sw_b_work_hits = [f["name"] for f in sw_b_files.values() if b"sp_sw_b_work_only" in f["content"] and not f["name"].endswith("/index.json")]
             assert b"sp_sw_a_only" not in sw_b_blobs, "A's parked outbox must NOT leak to B"
             assert len(sw_b_work_hits) >= 1 and all("/profiles/work/" in n for n in sw_b_work_hits), sw_b_work_hits
 
@@ -4543,6 +4543,107 @@ def run_all_tests(bin_path):
             rc_norm, _, err_norm = s_login(profile="default", stage_switch=False)
             assert rc_norm == 0, f"corrupt side/state.json must not block normal login: {err_norm}"
             print("[PASS] 18. Wave E Part 2C-1a staged switch + probe-account/profile + cancel/confirm/combine E2E")
+
+            # 19) Issue #1872: Multi-profile sync without outbox.profile_index (real Chromium outbox shape)
+            #     synthesizes baseline index.json -> steady-state 0 PUTs -> move-space Default <-> Profile 1 round-trip;
+            #     single-profile mode (no --install-dir/--bucket) still writes 0 index.json.
+            b19_single_email = "b19-single@example.com"
+            with state.lock:
+                state.about_email = b19_single_email
+            sp_dir = os.path.join(tmp, "b19_single")
+            sp_kr = os.path.join(tmp, "b19_single.kr")
+            assert do_login(bin_path, base_url, sp_dir, sp_kr, profile="default")[0] == 0
+            b19_ts = int(time.time() * 1000) - 30000
+            json.dump({
+                "account_email": b19_single_email,
+                "meta": {"schema_version": 1, "device_name": "Single", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": b19_ts},
+                "spaces": {"updated_at_ms": b19_ts, "spaces": [{"id": "sp_single", "name": "Single", "updated_at_ms": b19_ts}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            }, open(os.path.join(pdir(sp_dir, "default"), "outbox.json"), "w"))
+            r_b19_single = run_cli(bin_path, common_sync + ["--data-dir", sp_dir, "--profile", "default", "--keyring-file", sp_kr, "--enabled-scopes", "spaces"], env=sync_env)
+            assert r_b19_single.returncode == 0, r_b19_single.stderr
+            with state.lock:
+                single_names = [f["name"] for f in state.account_files(b19_single_email).values()]
+            assert not any(n.endswith("/index.json") for n in single_names), f"single-profile mode must not write index.json: {single_names}"
+
+            b19_email = "b19-multi@example.com"
+            with state.lock:
+                state.about_email = b19_email
+            b19_dir = os.path.join(tmp, "b19_multi")
+            b19_kr = os.path.join(tmp, "b19_multi.kr")
+            assert do_inst_login(b19_dir, b19_kr, profile="default", confirm=False)[0] == 0
+            b19_dev = json.load(open(os.path.join(b19_dir, "sync", "install_state.json")))["device_id"]
+            os.makedirs(pdir(b19_dir, "default"), exist_ok=True)
+            os.makedirs(pdir(b19_dir, "profile_1"), exist_ok=True)
+            b19_def_ob = {
+                "account_email": b19_email,
+                "meta": {"schema_version": 1, "device_name": "ChromiumHost", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": b19_ts},
+                "spaces": {
+                    "updated_at_ms": b19_ts,
+                    "spaces": [
+                        {"id": "sp_def_keep", "name": "DefaultKeep", "updated_at_ms": b19_ts},
+                        {"id": "sp_rt", "name": "RoundTrip", "updated_at_ms": b19_ts},
+                    ],
+                    "favorites": [{"id": "fav_rt", "space_id": "sp_rt", "title": "RTFav", "url": "https://rt.example", "updated_at_ms": b19_ts}],
+                    "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": [],
+                },
+            }
+            b19_p1_ob = {
+                "account_email": b19_email,
+                "meta": {"schema_version": 1, "device_name": "ChromiumHost", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": b19_ts},
+                "spaces": {
+                    "updated_at_ms": b19_ts + 100,
+                    "spaces": [{"id": "sp_p1_keep", "name": "P1Keep", "updated_at_ms": b19_ts + 100}],
+                    "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": [],
+                },
+            }
+            json.dump(b19_def_ob, open(os.path.join(pdir(b19_dir, "default"), "outbox.json"), "w"))
+            json.dump(b19_p1_ob, open(os.path.join(pdir(b19_dir, "profile_1"), "outbox.json"), "w"))
+            assert mv_run(b19_dir, b19_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(b19_dir, b19_kr, "sync", ["--profile", "profile_1", "--bucket", "profile_1", "--enabled-scopes", "spaces"]).returncode == 0
+
+            b19_idx_path = f"v1/devices/{b19_dev}/index.json"
+            with state.lock:
+                b19_idx_rec = next((f for f in state.account_files(b19_email).values() if f["name"] == b19_idx_path), None)
+            assert b19_idx_rec is not None, "multi-profile sync without outbox.profile_index must publish index.json"
+            b19_idx = json.loads(b19_idx_rec["content"].decode("utf-8"))
+            assert b19_idx["primary_profile_id"] == "primary", b19_idx
+            assert {p["id"] for p in b19_idx["profiles"]} == {"primary", "profile_1"}, b19_idx
+            b19_owners = {o["id"]: o["profile_id"] for o in b19_idx["space_owners"]}
+            assert b19_owners == {"sp_def_keep": "primary", "sp_rt": "primary", "sp_p1_keep": "profile_1"}, b19_owners
+
+            # Steady-state second sync on both profiles must hit idx_cached (0 index.json or spaces.json Drive writes)
+            b19_idx_fid = b19_idx_rec["id"]
+            b19_idx_ver = b19_idx_rec["version"]
+            with state.lock:
+                state.drive_requests.clear()
+            assert mv_run(b19_dir, b19_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(b19_dir, b19_kr, "sync", ["--profile", "profile_1", "--bucket", "profile_1", "--enabled-scopes", "spaces"]).returncode == 0
+            with state.lock:
+                b19_idx_after_steady = next(f for f in state.account_files(b19_email).values() if f["name"] == b19_idx_path)
+                b19_idx_muts = [r for r in state.drive_requests if r[0] in ("POST", "PATCH", "PUT", "DELETE") and b19_idx_fid in r[1]]
+            assert len(b19_idx_muts) == 0 and b19_idx_after_steady["version"] == b19_idx_ver, (
+                f"steady-state multi-profile sync must issue 0 index.json Drive writes: muts={b19_idx_muts} ver={b19_idx_ver}->{b19_idx_after_steady['version']}"
+            )
+
+            # Move sp_rt: primary (Default) -> profile_1
+            r_b19_fwd = mv_run(b19_dir, b19_kr, "move-space", ["--space-id", "sp_rt", "--from-bucket", "primary", "--to-bucket", "profile_1", "--expected-email", b19_email])
+            assert r_b19_fwd.returncode == 0, r_b19_fwd.stderr
+            assert json.loads(r_b19_fwd.stdout)["moved"] is True
+            # Stale Default outbox sync must NOT hijack sp_rt back from profile_1
+            assert mv_run(b19_dir, b19_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(b19_dir, b19_kr, "sync", ["--profile", "profile_1", "--bucket", "profile_1", "--enabled-scopes", "spaces"]).returncode == 0
+            with state.lock:
+                b19_idx_fwd = json.loads(next(f for f in state.account_files(b19_email).values() if f["name"] == b19_idx_path)["content"].decode("utf-8"))
+            assert {o["id"]: o["profile_id"] for o in b19_idx_fwd["space_owners"]}.get("sp_rt") == "profile_1", b19_idx_fwd
+
+            # Move sp_rt back: profile_1 -> primary (Default)
+            r_b19_back = mv_run(b19_dir, b19_kr, "move-space", ["--space-id", "sp_rt", "--from-bucket", "profile_1", "--to-bucket", "primary", "--expected-email", b19_email])
+            assert r_b19_back.returncode == 0, r_b19_back.stderr
+            assert json.loads(r_b19_back.stdout)["moved"] is True
+            with state.lock:
+                b19_idx_back = json.loads(next(f for f in state.account_files(b19_email).values() if f["name"] == b19_idx_path)["content"].decode("utf-8"))
+            assert {o["id"]: o["profile_id"] for o in b19_idx_back["space_owners"]}.get("sp_rt") == "primary", b19_idx_back
+            print("[PASS] 19. Issue #1872 baseline index.json synthesis (no outbox.profile_index) + steady-state 0 PUTs + Default <-> Profile 1 move-space round-trip")
 
     finally:
         server.shutdown()
