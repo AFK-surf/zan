@@ -50,7 +50,7 @@ jobs:
       # goes through cas_syntax_check, which validates its command, headers and search paths.
       - name: Identify the syntax cache slot
         run: |
-          clang_id="$(clang++ --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          clang_id="$(python3 -B ui/scripts/cpp_host_harness.py --toolchain-id clang++)"
           echo "SYNTAX_PREFIX=zan-pr-redlines-v1-${RUNNER_ARCH}-${clang_id}-" >> "$GITHUB_ENV"
 
       # Only readers fall back to older snapshots. A new main snapshot starts empty
