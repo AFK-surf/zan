@@ -281,6 +281,12 @@ extra_cc_srcs = {
     "profile_gate_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
     "peek_motion_policy_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
+extra_cc_flags = {
+    # Heavy property fuzzer + exhaustive BFS model checker: -O1 cuts ASan/UBSan
+    # runtime ~5-6x with only ~3s extra cold-compile time (net win on both cold
+    # and warm CAS without slowing cold compiles of all other C++20 tests).
+    "zan_sync_install_controller_prop_test.cc": ["-O1"],
+}
 def darwin_cc_libs(src_path):
     if sys.platform != "darwin":
         return []
@@ -296,6 +302,7 @@ def darwin_cc_libs(src_path):
 # so they do not tail-run alone on one core after shorter tests finish.
 RUN_FIRST = (
     "check-pr-budget.sh",
+    "zan_sync_install_controller_prop_test.cc",
     "cpp_host_harness_test.py",
     "native_ci_test.py",
     "store_io_test.py",
@@ -330,8 +337,9 @@ for src in cc_tests:
     name = base[:-3]
     out_bin = os.path.join(gate_dir, name)
     srcs = [*extra_cc_srcs.get(base, []), src]
+    flags = extra_cc_flags.get(base, [])
     libs = darwin_cc_libs(src)
-    tasks.append((name, src, [CasBuild([*base_cxx, *srcs, *libs, "-o", out_bin], out_bin), [out_bin]], True))
+    tasks.append((name, src, [CasBuild([*base_cxx, *flags, *srcs, *libs, "-o", out_bin], out_bin), [out_bin]], True))
 for script in py_tests:
     tasks.append((os.path.basename(script)[:-3], script, [[sys.executable, script]], True))
 crash_upload_script = f"{root}/ui/scripts/real_browser/test_crash_upload.py"
