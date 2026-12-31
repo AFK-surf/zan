@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.12] - 2026-12-31
+
+### Fixed
+- **Collapsed sidebar hover recovery on Windows and macOS (#1856, #1859, fixes #1854)**: Keeps the sidebar surface bounds synchronized across layout and visibility transitions so hovering the left edge in collapsed mode no longer reveals an empty shadow frame, clears stale hover state on collapse, and aligns Windows remote surface pause gating with macOS.
+
+### Added & Improved
+- **Optional multi-profile Sync foundations (#1851, #1853, #1858)**: Adds async local profile provisioning, ownership-aware cross-profile Space moves in the Sync helper with monotonic pending-move ledger hardening, and `--login-hint` backend support. Multi-profile Sync remains off by default.
+
+### Engine
+- Rebuilt `darwin-arm64` (`2d5c6946`, `160.7 MiB` / `168,537,793 B`) and `win32-x64` (`2d5c6946`, `210.9 MiB` / `221,199,367 B`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.12-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads to Sentry).
+
 ## [0.6.11] - 2026-12-31
 
 ### Added & Improved
