@@ -2047,6 +2047,29 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
         }
         base::DictValue patch = std::move(*result.inbox_spaces_patch);
         result.inbox_spaces_patch.reset();
+        if (IsMultiProfileSyncEnabled()) {
+          auto* ic = ZanSyncInstallController::GetInstance();
+          const InboxProfileIndexDoc* idx = result.inbox_data.has_profile_index ? &result.inbox_data.profile_index : nullptr;
+          auto filter_list = [&](const char* key, bool is_spaces) {
+            base::ListValue* list = patch.FindList(key);
+            if (!list) return;
+            list->EraseIf([&](const base::Value& item) {
+              const base::DictValue* d = item.GetIfDict();
+              if (!d) return false;
+              const auto del_ms = d->FindDouble("deleted_at_ms");
+              const auto del_at = d->FindDouble("deletedAt");
+              const bool is_tombstone = (del_ms && *del_ms > 0.0) || (del_at && *del_at > 0.0);
+              const std::string* sid = is_spaces ? d->FindString("id")
+                                                 : (d->FindString("spaceId") ? d->FindString("spaceId") : d->FindString("space_id"));
+              return sid && ic->ShouldFilterRemoteSpacePatchEntry(profile_id_, *sid, is_tombstone, idx);
+            });
+          };
+          filter_list("spaces", /*is_spaces=*/true);
+          filter_list("favorites", /*is_spaces=*/false);
+          filter_list("folders", /*is_spaces=*/false);
+          filter_list("pinnedTabs", /*is_spaces=*/false);
+          filter_list("archivedTabs", /*is_spaces=*/false);
+        }
         store->MergeSyncedSpaces(
             profile_id_, std::move(patch), kSyncStoreOriginId,
             active_op_cancel_, active_op_export_sync_rev_,

@@ -59,6 +59,13 @@ class ZanSyncInstallController {
   bool CanApplySyncInboxResult(std::string_view local_profile_dir,
                                uint64_t op_auth_generation,
                                const InboxProfileIndexDoc* observed_index = nullptr) const;
+  bool ShouldHoldRemoteSpace(std::string_view local_profile_dir,
+                             std::string_view space_id,
+                             const InboxProfileIndexDoc* observed_index = nullptr) const;
+  bool ShouldFilterRemoteSpacePatchEntry(std::string_view local_profile_dir,
+                                         std::string_view space_id,
+                                         bool is_tombstone,
+                                         const InboxProfileIndexDoc* observed_index = nullptr) const;
   static InstallSyncConfig InstallSyncConfigFromDict(const base::DictValue* install_dict);
   static base::DictValue InstallSyncConfigToDict(const InstallSyncConfig& cfg);
   static HelperInstallStateSnapshot ParseHelperInstallStateJson(std::string_view raw_json);
@@ -90,6 +97,13 @@ class ZanSyncInstallController {
                               const std::string& bucket_id,
                               const std::string& account_email,
                               InstallSyncControllerCore::PersistDoneCallback done);
+  void CreateLocalProfileForSync(const MissingLocalProfilePlanItem& item,
+                                 const std::string& account_email,
+                                 uint64_t auth_generation,
+                                 std::function<void(bool ok, std::string local_profile_dir, std::string error)> done);
+  void ScheduleProfileProvisionRetry(int64_t delay_ms);
+  void OnProfileProvisionRetryTimer();
+  void OnProvisionedProfileBound(const std::string& local_profile_dir, const std::string& bucket_id);
   void PersistInstallConfig(const InstallSyncConfig& candidate, InstallSyncControllerCore::PersistDoneCallback done);
   void NotifyChanged();
 
@@ -99,6 +113,7 @@ class ZanSyncInstallController {
   std::string last_requesting_profile_dir_;
   base::OneShotTimer scan_retry_timer_;
   base::OneShotTimer helper_refresh_retry_timer_;
+  base::OneShotTimer profile_provision_retry_timer_;
   base::RepeatingClosureList change_callbacks_;
   base::WeakPtrFactory<ZanSyncInstallController> weak_factory_{this};
 };
