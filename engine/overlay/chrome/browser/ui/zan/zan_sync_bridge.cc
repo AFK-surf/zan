@@ -1031,8 +1031,13 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                          user_cancelled || aborted, {},
                                          captured_stdout, captured_stdout_truncated);
   }
+  if (subcommand == "reconcile") {
+    return ResolveReconcileCommandResult(
+        exit_code, timed_out, user_cancelled || aborted,
+        captured_stdout, captured_stdout_truncated);
+  }
   if (subcommand == "probe-account" || subcommand == "probe-profile" ||
-      subcommand == "cancel-account-switch" || subcommand == "reconcile") {
+      subcommand == "cancel-account-switch") {
     SyncStatusInfo st;
     if (timed_out || user_cancelled || aborted || exit_code != 0 ||
         captured_stdout_truncated) {
@@ -1044,18 +1049,6 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                               : (captured_stdout_truncated
                                      ? "sync_output_truncated"
                                      : "sync_command_failed"));
-      return st;
-    }
-    if (subcommand == "reconcile") {
-      if (auto r = ParseReconcileOutputJson(captured_stdout)) {
-        st.state = "ok";
-        st.staged_switch_active = r->committed;
-        st.device_id = std::move(r->confirm_profile);
-        st.account_email = std::move(r->account_email);
-      } else {
-        st.state = "error";
-        st.message = "reconcile_invalid_output";
-      }
       return st;
     }
     if (subcommand == "probe-account") {

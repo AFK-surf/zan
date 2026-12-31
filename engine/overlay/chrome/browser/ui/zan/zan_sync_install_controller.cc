@@ -830,31 +830,15 @@ void ZanSyncInstallController::PersistInstallConfig(
 void ZanSyncInstallController::NotifyChanged() { change_callbacks_.Notify(); }
 
 void ZanSyncInstallController::SyncPendingSwitchViewFromCommitted() {
-  const InstallSyncConfig& cfg = core_.config();
-  const HelperInstallStateSnapshot& snap = core_.committed_helper_snapshot();
-  const PendingSwitchViewAction act = ResolvePendingSwitchViewAction(
-      cfg.feature_enabled, cfg.enabled, cfg.auth_generation, cfg.account_email, snap,
-      pending_switch_view_ ? std::string_view(pending_switch_view_->kind) : std::string_view(),
-      pending_switch_view_ ? std::string_view(pending_switch_view_->from_email) : std::string_view(),
-      pending_switch_view_ ? std::string_view(pending_switch_view_->to_email) : std::string_view(),
-      pending_switch_view_ ? pending_switch_view_->expected_generation : 0);
-  if (act == PendingSwitchViewAction::kClear) {
-    if (pending_switch_view_.has_value()) {
-      pending_switch_view_.reset();
-      NotifyChanged();
-    }
-  } else if (act == PendingSwitchViewAction::kShowAccount) {
-    PendingSwitchView v;
-    v.kind = "account";
-    v.from_email = snap.staged_from_email;
-    v.to_email = snap.staged_to_email;
-    v.probe = "checking";
-    v.expected_generation = snap.staged_expected_generation;
-    pending_switch_view_ = std::move(v);
-    NotifyChanged();
-    if (!core_.has_in_flight_switch_op() && !last_user_data_dir_.empty()) {
-      RetryAccountProbe(last_user_data_dir_);
-    }
+  const PendingSwitchViewSyncPlan plan = PlanPendingSwitchViewSync(
+      core_.config(), core_.committed_helper_snapshot(), pending_switch_view_,
+      core_.needs_helper_verification(), core_.has_in_flight_switch_op(),
+      core_.has_pending_writes());
+  if (!plan.view_changed) return;
+  pending_switch_view_ = plan.next_view;
+  NotifyChanged();
+  if (plan.should_start_account_probe && !last_user_data_dir_.empty()) {
+    RetryAccountProbe(last_user_data_dir_);
   }
 }
 
@@ -923,17 +907,17 @@ void ZanSyncInstallController::CancelAccountSwitch(
   auto reply_err = [&](std::string e) { if (callback) std::move(callback).Run(false, std::move(e)); };
   if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown() || user_data_dir.empty()) return reply_err("sync_unavailable");
   last_user_data_dir_ = user_data_dir;
-  if (const auto& cur = core_.in_flight_switch_op();
-      cur && (cur->kind == SwitchOpKind::kProbeAccount || cur->kind == SwitchOpKind::kProbeProfile)) {
-    if (deferred_switch_action_) return reply_err("switch_action_busy");
-    core_.CancelInFlightSwitchOpIfAny();
+  const SwitchActionStartPlan plan = PlanCancelAccountSwitchStart(
+      core_.config(), core_.in_flight_switch_op(), !deferred_switch_action_.is_null());
+  if (plan.kind == SwitchActionPlanKind::kReject) return reply_err(plan.error);
+  if (plan.kind == SwitchActionPlanKind::kDeferAfterCancelProbe) {
+    if (plan.cancel_in_flight_probe) core_.CancelInFlightSwitchOpIfAny();
     deferred_switch_action_ = base::BindOnce(&ZanSyncInstallController::CancelAccountSwitch,
                                              weak_factory_.GetWeakPtr(), user_data_dir, std::move(callback));
     return;
   }
-  const std::string pdir = core_.config().primary_profile_slug.empty() ? std::string("Default") : core_.config().primary_profile_slug;
   std::string err;
-  auto op = core_.BeginSwitchOp(SwitchOpKind::kCancelAccountSwitch, {}, {}, pdir, {}, 0, &err);
+  auto op = core_.BeginSwitchOp(SwitchOpKind::kCancelAccountSwitch, {}, {}, plan.profile_dir, {}, 0, &err);
   if (!op) return reply_err(std::move(err));
   RunSwitchHelperOp(std::move(*op), "cancel-account-switch", false, {}, {}, std::move(callback));
 }
@@ -944,27 +928,24 @@ void ZanSyncInstallController::ConfirmAccountSwitch(
   auto reply_err = [&](std::string e) { if (callback) std::move(callback).Run(false, std::move(e)); };
   if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown() || user_data_dir.empty()) return reply_err("sync_unavailable");
   last_user_data_dir_ = user_data_dir;
-  const std::string fe = ValidateExpectedSyncEmail(from_email), te = ValidateExpectedSyncEmail(to_email);
-  if (!confirm || fe.empty() || te.empty() || SyncEmailsEqualIgnoreCase(fe, te) ||
-      !pending_switch_view_ || pending_switch_view_->kind != "account" ||
-      !SyncEmailsEqualIgnoreCase(pending_switch_view_->from_email, fe) ||
-      !SyncEmailsEqualIgnoreCase(pending_switch_view_->to_email, te)) {
-    return reply_err("confirm_account_switch_mismatch");
-  }
-  if (const auto& cur = core_.in_flight_switch_op();
-      cur && (cur->kind == SwitchOpKind::kProbeAccount || cur->kind == SwitchOpKind::kProbeProfile)) {
-    if (deferred_switch_action_) return reply_err("switch_action_busy");
-    core_.CancelInFlightSwitchOpIfAny();
-    deferred_switch_action_ = base::BindOnce(&ZanSyncInstallController::ConfirmAccountSwitch, weak_factory_.GetWeakPtr(),
-                                             user_data_dir, std::string(requesting_profile_dir), confirm, fe, te, std::move(callback));
+  const SwitchActionStartPlan plan = PlanConfirmAccountSwitchStart(
+      pending_switch_view_, core_.in_flight_switch_op(), !deferred_switch_action_.is_null(),
+      requesting_profile_dir, confirm, from_email, to_email);
+  if (plan.kind == SwitchActionPlanKind::kReject) return reply_err(plan.error);
+  if (plan.kind == SwitchActionPlanKind::kDeferAfterCancelProbe) {
+    if (plan.cancel_in_flight_probe) core_.CancelInFlightSwitchOpIfAny();
+    deferred_switch_action_ = base::BindOnce(&ZanSyncInstallController::ConfirmAccountSwitch,
+                                             weak_factory_.GetWeakPtr(), user_data_dir,
+                                             std::string(requesting_profile_dir), confirm,
+                                             plan.from_email, plan.to_email, std::move(callback));
     return;
   }
-  const std::string pdir = !MapProfileDirToSyncSlug(requesting_profile_dir).empty() ? std::string(requesting_profile_dir) : std::string("Default");
   std::string err;
-  auto op = core_.BeginSwitchOp(SwitchOpKind::kConfirmAccountSwitch, fe, te, pdir, {}, pending_switch_view_->expected_generation, &err);
+  auto op = core_.BeginSwitchOp(SwitchOpKind::kConfirmAccountSwitch, plan.from_email, plan.to_email,
+                                plan.profile_dir, {}, plan.expected_generation, &err);
   if (!op) return reply_err(std::move(err));
-  SyncStagedSwitchArgs staged; staged.from_email = fe;
-  RunSwitchHelperOp(std::move(*op), "confirm-account-switch", true, te, std::move(staged), std::move(callback));
+  SyncStagedSwitchArgs staged; staged.from_email = plan.from_email;
+  RunSwitchHelperOp(std::move(*op), "confirm-account-switch", true, plan.to_email, std::move(staged), std::move(callback));
 }
 
 void ZanSyncInstallController::ProbeProfileCombine(
@@ -973,73 +954,59 @@ void ZanSyncInstallController::ProbeProfileCombine(
   auto reply_err = [&](std::string e) { if (callback) std::move(callback).Run(false, std::move(e)); };
   if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown() || user_data_dir.empty()) return reply_err("sync_unavailable");
   last_user_data_dir_ = user_data_dir;
-  const InstallSyncConfig& cfg = core_.config();
-  if (!cfg.enabled || cfg.account_email.empty()) return reply_err("sync_not_enabled");
-  if (pending_switch_view_ && pending_switch_view_->kind == "account") return reply_err("account_switch_pending");
-  const ProfileBucketBinding* b = FindProfileBucketBinding(cfg, profile_dir);
-  if (!b || !b->foreign_account_paused || MapProfileDirToSyncSlug(profile_dir).empty()) return reply_err("profile_not_paused_mismatch");
-  const std::string valid_name = profile_name.empty() ? std::string() : ValidateSyncProfileNameArg(profile_name);
+  const SwitchActionStartPlan plan = PlanProbeProfileCombineStart(
+      core_.config(), pending_switch_view_, profile_dir, profile_name);
+  if (plan.kind == SwitchActionPlanKind::kReject) return reply_err(plan.error);
   std::string err;
-  auto op = core_.BeginSwitchOp(SwitchOpKind::kProbeProfile, b->foreign_account_email, cfg.account_email,
-                                profile_dir, valid_name, cfg.auth_generation, &err);
+  auto op = core_.BeginSwitchOp(SwitchOpKind::kProbeProfile, plan.from_email, plan.to_email,
+                                plan.profile_dir, plan.profile_name, plan.expected_generation, &err);
   if (!op) return reply_err(std::move(err));
-  pending_switch_view_ = PendingSwitchView{
-      "profile", b->foreign_account_email, cfg.account_email, std::string(profile_dir),
-      valid_name.empty() ? std::string(profile_dir) : valid_name, "checking", 0, false, cfg.auth_generation};
-  NotifyChanged();
-  SyncStagedSwitchArgs staged; staged.profile_name = valid_name;
+  if (plan.update_view) {
+    pending_switch_view_ = plan.next_view;
+    NotifyChanged();
+  }
+  SyncStagedSwitchArgs staged; staged.profile_name = plan.profile_name;
   RunSwitchHelperOp(std::move(*op), "probe-profile", false, {}, std::move(staged), std::move(callback));
 }
 
 void ZanSyncInstallController::CancelProfileCombine(
     std::string_view profile_dir, PersistCallback callback) {
-  if (const auto& cur = core_.in_flight_switch_op(); cur) {
-    if (cur->kind == SwitchOpKind::kConfirmProfileCombine) {
-      if (callback) std::move(callback).Run(false, "confirm_in_flight");
-      return;
-    }
-    if (cur->kind == SwitchOpKind::kProbeProfile) core_.CancelInFlightSwitchOpIfAny();
+  const SwitchActionStartPlan plan = PlanCancelProfileCombine(
+      pending_switch_view_, core_.in_flight_switch_op(), profile_dir);
+  if (plan.kind == SwitchActionPlanKind::kReject) {
+    if (callback) std::move(callback).Run(false, plan.error);
+    return;
   }
-  if (pending_switch_view_ && pending_switch_view_->kind == "profile" &&
-      (profile_dir.empty() || pending_switch_view_->profile_id == profile_dir)) {
-    pending_switch_view_.reset();
+  if (plan.cancel_in_flight_probe) core_.CancelInFlightSwitchOpIfAny();
+  if (plan.update_view) {
+    pending_switch_view_ = plan.next_view;
     NotifyChanged();
   }
   if (callback) std::move(callback).Run(true, {});
 }
 
 void ZanSyncInstallController::ConfirmProfileCombine(
-    const base::FilePath& user_data_dir,
-    std::string_view profile_dir,
-    bool confirm,
-    std::string_view expected_email,
-    PersistCallback callback) {
-  if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown() || user_data_dir.empty()) {
-    if (callback) std::move(callback).Run(false, "sync_unavailable");
-    return;
-  }
+    const base::FilePath& user_data_dir, std::string_view profile_dir,
+    bool confirm, std::string_view expected_email, PersistCallback callback) {
   auto reply_err = [&](std::string e) { if (callback) std::move(callback).Run(false, std::move(e)); };
+  if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown() || user_data_dir.empty()) return reply_err("sync_unavailable");
   last_user_data_dir_ = user_data_dir;
-  const std::string ve = ValidateExpectedSyncEmail(expected_email);
-  const InstallSyncConfig& cfg = core_.config();
-  const ProfileBucketBinding* b = FindProfileBucketBinding(cfg, profile_dir);
-  if (!confirm || MapProfileDirToSyncSlug(profile_dir).empty() || ve.empty() ||
-      cfg.account_email.empty() || !SyncEmailsEqualIgnoreCase(ve, cfg.account_email) ||
-      !pending_switch_view_ || pending_switch_view_->kind != "profile" ||
-      pending_switch_view_->profile_id != profile_dir || !b || !b->foreign_account_paused) {
-    return reply_err("confirm_profile_combine_invalid_args");
-  }
-  if (const auto& cur = core_.in_flight_switch_op(); cur && cur->kind == SwitchOpKind::kProbeProfile) {
-    if (deferred_switch_action_) return reply_err("switch_action_busy");
-    core_.CancelInFlightSwitchOpIfAny();
-    deferred_switch_action_ = base::BindOnce(&ZanSyncInstallController::ConfirmProfileCombine, weak_factory_.GetWeakPtr(),
-                                             user_data_dir, std::string(profile_dir), confirm, ve, std::move(callback));
+  const SwitchActionStartPlan plan = PlanConfirmProfileCombineStart(
+      core_.config(), pending_switch_view_, core_.in_flight_switch_op(),
+      !deferred_switch_action_.is_null(), profile_dir, confirm, expected_email);
+  if (plan.kind == SwitchActionPlanKind::kReject) return reply_err(plan.error);
+  if (plan.kind == SwitchActionPlanKind::kDeferAfterCancelProbe) {
+    if (plan.cancel_in_flight_probe) core_.CancelInFlightSwitchOpIfAny();
+    deferred_switch_action_ = base::BindOnce(&ZanSyncInstallController::ConfirmProfileCombine,
+                                             weak_factory_.GetWeakPtr(), user_data_dir,
+                                             plan.profile_dir, confirm, plan.to_email, std::move(callback));
     return;
   }
   std::string err;
-  auto op = core_.BeginSwitchOp(SwitchOpKind::kConfirmProfileCombine, {}, ve, profile_dir, {}, cfg.auth_generation, &err);
+  auto op = core_.BeginSwitchOp(SwitchOpKind::kConfirmProfileCombine, {}, plan.to_email,
+                                plan.profile_dir, {}, plan.expected_generation, &err);
   if (!op) return reply_err(std::move(err));
-  RunSwitchHelperOp(std::move(*op), "confirm-profile-combine", true, ve, {}, std::move(callback));
+  RunSwitchHelperOp(std::move(*op), "confirm-profile-combine", true, plan.to_email, {}, std::move(callback));
 }
 
 void ZanSyncInstallController::RunSwitchHelperOp(
@@ -1069,97 +1036,63 @@ void ZanSyncInstallController::OnSwitchHelperOpFinished(
     if (rpc_cb) std::move(rpc_cb).Run(false, "shutting_down");
     return;
   }
-  const bool ok = (st.state == "ok");
-  if ((op.kind == SwitchOpKind::kConfirmAccountSwitch ||
-       op.kind == SwitchOpKind::kConfirmProfileCombine) && ok) {
+  auto* store = ZanSharedStore::GetInstance();
+  const SwitchHelperOpOutcomePlan outcome = PlanSwitchHelperOpOutcome(
+      op, st, pending_switch_view_, store && ZanSharedStore::IsSafeProfileId(op.profile_dir));
+  if (outcome.need_clear_tombstones) {
     // Keep `in_flight_switch_op_` held across tombstone clearing so no external
     // snapshot can unlock uploads before legacy LWW tombstones are purged.
-    auto* store = ZanSharedStore::GetInstance();
     const std::string pid = op.profile_dir;
-    if (!store || !ZanSharedStore::IsSafeProfileId(pid)) {
-      const SwitchOpFinishPlan plan = core_.FinishSwitchOp(op.op_id, false);
-      if (plan.should_refresh_now && !last_user_data_dir_.empty()) {
-        RefreshHelperSnapshotAsync(last_user_data_dir_, /*force_rerun=*/false);
-      }
-      NotifyChanged();
-      if (rpc_cb) std::move(rpc_cb).Run(false, "tombstone_clear_failed");
-      if (deferred_switch_action_) std::move(deferred_switch_action_).Run();
-      return;
-    }
     store->ClearSyncTombstones(
         pid, kSyncStoreOriginId,
         base::BindOnce(&ZanSyncInstallController::OnConfirmTombstonesCleared,
                        weak_factory_.GetWeakPtr(), std::move(op), std::move(rpc_cb)));
     return;
   }
-  const SwitchOpFinishPlan plan =
-      (op.kind == SwitchOpKind::kReconcile && ok && st.staged_switch_active)
-          ? core_.FinishSwitchOp(op.op_id, ok, st.device_id, st.account_email)
-          : core_.FinishSwitchOp(op.op_id, ok);
+  const SwitchOpFinishPlan plan = core_.FinishSwitchOp(
+      op.op_id, outcome.finish_op_ok,
+      outcome.reconcile_confirmed_slug, outcome.reconcile_confirmed_email);
   if (!plan.matched) {
     if (rpc_cb) std::move(rpc_cb).Run(false, "stale_switch_op");
     return;
   }
-  if (op.kind == SwitchOpKind::kProbeAccount) {
-    if (pending_switch_view_ && pending_switch_view_->kind == "account" &&
-        SyncEmailsEqualIgnoreCase(pending_switch_view_->from_email, op.from_email) &&
-        SyncEmailsEqualIgnoreCase(pending_switch_view_->to_email, op.to_email)) {
-      pending_switch_view_->probe = ok ? st.probe_state : "failed";
-      pending_switch_view_->device_count = ok ? st.probe_device_count : 0;
-    }
-  } else if (op.kind == SwitchOpKind::kProbeProfile) {
-    if (pending_switch_view_ && pending_switch_view_->kind == "profile" &&
-        pending_switch_view_->profile_id == op.profile_dir) {
-      pending_switch_view_->probe = ok ? st.probe_state : "failed";
-      pending_switch_view_->device_count = ok ? st.probe_device_count : 0;
-      pending_switch_view_->has_matching_profile = ok && st.probe_has_matching_profile;
-    }
-  } else if (op.kind == SwitchOpKind::kCancelAccountSwitch && ok) {
-    pending_switch_view_.reset();
-  } else if (op.kind == SwitchOpKind::kReconcile && plan.retry_delay_ms > 0) {
+  if (outcome.update_view) pending_switch_view_ = outcome.next_view;
+  if (op.kind == SwitchOpKind::kReconcile && plan.retry_delay_ms > 0) {
     ScheduleReconcileRetry(plan.retry_delay_ms);
   }
-  if (plan.should_refresh_now && !last_user_data_dir_.empty()) {
-    RefreshHelperSnapshotAsync(last_user_data_dir_, /*force_rerun=*/false);
-  }
-  NotifyChanged();
-  if (rpc_cb) std::move(rpc_cb).Run(ok, ok ? std::string() : st.message);
-  if (deferred_switch_action_) std::move(deferred_switch_action_).Run();
+  CompleteSwitchOpAndRunDeferred(plan, outcome.rpc_ok, outcome.rpc_error, std::move(rpc_cb));
 }
 
 void ZanSyncInstallController::OnConfirmTombstonesCleared(
-    InFlightSwitchOp op,
-    PersistCallback rpc_cb,
-    bool ok,
-    uint64_t /*version*/,
-    std::string error,
-    base::DictValue /*applied_patch*/) {
+    InFlightSwitchOp op, PersistCallback rpc_cb, bool ok,
+    uint64_t /*version*/, std::string error, base::DictValue /*applied_patch*/) {
   if (IsBrowserShuttingDown()) {
     core_.MarkShuttingDown();
     (void)core_.FinishSwitchOp(op.op_id, false);
     if (rpc_cb) std::move(rpc_cb).Run(false, "shutting_down");
     return;
   }
-  if (!ok) {
-    const SwitchOpFinishPlan plan = core_.FinishSwitchOp(op.op_id, false);
-    if (plan.should_refresh_now && !last_user_data_dir_.empty()) {
-      RefreshHelperSnapshotAsync(last_user_data_dir_, /*force_rerun=*/false);
-    }
-    NotifyChanged();
-    if (rpc_cb) std::move(rpc_cb).Run(false, error.empty() ? "tombstone_clear_failed" : error);
-    if (deferred_switch_action_) std::move(deferred_switch_action_).Run();
-    return;
-  }
-  pending_switch_view_.reset();
-  const SwitchOpFinishPlan plan = core_.FinishSwitchOp(op.op_id, true);
+  const ConfirmTombstonesOutcomePlan outcome = PlanConfirmTombstonesOutcome(
+      op, ok, error, core_.config().enabled);
+  if (outcome.clear_view) pending_switch_view_.reset();
+  const SwitchOpFinishPlan plan = core_.FinishSwitchOp(op.op_id, outcome.finish_op_ok);
+  CompleteSwitchOpAndRunDeferred(
+      plan, outcome.rpc_ok, outcome.rpc_error, std::move(rpc_cb),
+      outcome.enable_sync_after, op.auth_generation, op.to_email);
+}
+
+void ZanSyncInstallController::CompleteSwitchOpAndRunDeferred(
+    const SwitchOpFinishPlan& plan, bool rpc_ok, std::string rpc_error,
+    PersistCallback rpc_cb, bool enable_sync_after,
+    uint64_t enable_gen, std::string enable_email) {
   if (plan.should_refresh_now && !last_user_data_dir_.empty()) {
     RefreshHelperSnapshotAsync(last_user_data_dir_, /*force_rerun=*/false);
   }
   NotifyChanged();
-  if (op.kind == SwitchOpKind::kConfirmAccountSwitch && !core_.config().enabled) {
-    SetSyncEnabled(true, op.auth_generation, std::move(rpc_cb), op.to_email);
+  if (enable_sync_after) {
+    SetSyncEnabled(true, enable_gen, std::move(rpc_cb), enable_email);
   } else if (rpc_cb) {
-    std::move(rpc_cb).Run(true, {});
+    std::move(rpc_cb).Run(rpc_ok, std::move(rpc_error));
   }
   if (deferred_switch_action_) std::move(deferred_switch_action_).Run();
 }

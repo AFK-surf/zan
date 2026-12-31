@@ -66,6 +66,10 @@ struct SyncStatusInfo {
   std::string probe_state;
   int probe_device_count = 0;
   bool probe_has_matching_profile = false;
+  // Populated in-memory by `reconcile` helper stdout JSON; never persisted.
+  bool reconcile_committed = false;
+  std::string reconcile_confirm_profile;
+  std::string reconcile_account_email;
 };
 
 inline constexpr std::string_view kSyncAvatarFileName = "avatar.img";
