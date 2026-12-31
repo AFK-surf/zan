@@ -478,12 +478,14 @@ pub fn plan_cross_bucket_space_move(
   space_id : String, from_profile_id : String, to_profile_id : String,
   profiles : Array[LwwEntry], now_ms : Int64, prev_owner_ts : Int64,
   src_space_lww_ts : Int64 = 0L, dst_space_lww_ts : Int64 = 0L,
-  order : Option[Int64] = None,
+  order : Option[Int64] = None, src_live_space_count : Int = 2,
 ) -> Result[CrossBucketMovePlan, String] {
   let sid = validate_index_space_id(space_id)?
   let from_pid = validate_profile_id(from_profile_id)?
   let to_pid = validate_profile_id(to_profile_id)?
   if from_pid == to_pid { return Err("cross-bucket move requires distinct source and destination profile_id") }
+  // Reject moving the last live space (concurrent 2-device last-2-spaces race is bounded in follow-up UI/lock gate).
+  if src_live_space_count <= 1 { return Err("cross-bucket move cannot move the last live space out of source profile") }
   let live_profs = live_profile_set(profiles)
   if live_profs.get(to_pid).is_none() { return Err("cross-bucket move target profile is deleted or not in catalog") }
   let _ = validate_non_neg_ts(now_ms, "cross-bucket move now_ms")?

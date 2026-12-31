@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -57,12 +58,16 @@ struct LegacyRootScanResult {
 struct SyncInstallArgs {
   std::string install_dir, bucket_id, primary_profile_slug;
 };
+struct SyncMoveSpaceArgs {
+  std::string space_id, from_bucket, to_bucket;
+};
 
 struct SyncHelperCommandInput {
   std::string_view subcommand, user_data_dir, profile_slug, scopes_csv;
   bool confirm = false, no_browser = false;
   std::string_view expected_email, loopback_base, loopback_keyring_file;
   SyncInstallArgs install_args;
+  std::string_view move_space_id, move_from_bucket, move_to_bucket;
 };
 
 struct InboxProfileEntry { std::string id, name; int64_t updated_at_ms = 0, deleted_at_ms = 0; std::optional<int64_t> order; };
@@ -358,11 +363,16 @@ inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput
   }
   if (!in.scopes_csv.empty()) kv("--enabled-scopes", in.scopes_csv);
   if (in.confirm) argv.emplace_back("--confirm");
-  if ((in.subcommand == "delete-remote" || in.subcommand == "unlink-profile") &&
+  if ((in.subcommand == "delete-remote" || in.subcommand == "unlink-profile" || in.subcommand == "move-space") &&
       !in.expected_email.empty()) {
     if (const std::string ve = ValidateExpectedSyncEmail(in.expected_email); !ve.empty()) {
       kv("--expected-email", ve);
     }
+  }
+  if (in.subcommand == "move-space") {
+    if (!in.move_space_id.empty()) kv("--space-id", in.move_space_id);
+    if (IsValidSyncBucketArg(in.move_from_bucket)) kv("--from-bucket", in.move_from_bucket);
+    if (IsValidSyncBucketArg(in.move_to_bucket)) kv("--to-bucket", in.move_to_bucket);
   }
   return argv;
 }
@@ -476,8 +486,9 @@ inline std::optional<InboxProfileIndexDoc> ParseInboxProfileIndexDoc(std::string
   return doc;
 }
 
-inline bool IsProfileIdTombstonedInIndex(const InboxProfileIndexDoc& index, std::string_view profile_id) {
-  if (profile_id.empty()) return false;
+// Returns 1 if profile_id is live in index.profiles, -1 if tombstoned, 0 if missing.
+inline int LookupProfileStatusInIndex(const InboxProfileIndexDoc& index, std::string_view profile_id) {
+  if (profile_id.empty()) return 0;
   bool found = false, best_deleted = false;
   int64_t best_ts = -1;
   for (const auto& p : index.profiles) {
@@ -488,7 +499,11 @@ inline bool IsProfileIdTombstonedInIndex(const InboxProfileIndexDoc& index, std:
       found = true; best_ts = eff_ts; best_deleted = is_del;
     }
   }
-  return found && best_deleted;
+  return !found ? 0 : (best_deleted ? -1 : 1);
+}
+
+inline bool IsProfileIdTombstonedInIndex(const InboxProfileIndexDoc& index, std::string_view profile_id) {
+  return LookupProfileStatusInIndex(index, profile_id) < 0;
 }
 
 // Primary-bucket alias hard isolation: cloud primary identity is exclusively `index.primary_profile_id`.
@@ -547,6 +562,7 @@ enum class SpaceOwnerLookupKind { kUnowned, kTombstoned, kOwned };
 struct SpaceOwnerLookupResult {
   SpaceOwnerLookupKind kind = SpaceOwnerLookupKind::kUnowned;
   std::string bucket_id;
+  int64_t updated_at_ms = 0;
 };
 
 inline SpaceOwnerLookupResult LookupAuthoritativeSpaceOwner(
@@ -562,9 +578,9 @@ inline SpaceOwnerLookupResult LookupAuthoritativeSpaceOwner(
     }
   }
   if (!best) return {};
-  if (best->deleted_at_ms > 0) return {SpaceOwnerLookupKind::kTombstoned, {}};
+  if (best->deleted_at_ms > 0) return {SpaceOwnerLookupKind::kTombstoned, {}, best_ts};
   if (best->profile_id.empty()) return {};
-  return {SpaceOwnerLookupKind::kOwned, best->profile_id};
+  return {SpaceOwnerLookupKind::kOwned, best->profile_id, best->updated_at_ms};
 }
 
 inline std::optional<std::string> ResolveAuthoritativeSpaceOwnerBucket(
@@ -592,9 +608,9 @@ inline bool ShouldHoldRemoteSpaceForOwnerIsolation(
     const bool target_is_primary =
         b->is_primary || install_sync_detail::BucketIdEqualsIgnoreCase(b->bucket_id, kPrimarySyncBucketId);
     return !target_is_primary || IsUnlinkedRemoteDeleteActiveForAccount(cfg, *b) ||
-           IsProfileIdTombstonedInIndex(index, index.primary_profile_id);
+           (!index.primary_profile_id.empty() && LookupProfileStatusInIndex(index, index.primary_profile_id) != 1);
   }
-  if (IsProfileIdTombstonedInIndex(index, owner)) return true;
+  if (LookupProfileStatusInIndex(index, owner) != 1) return true;
   if (b->is_primary || !install_sync_detail::BucketIdEqualsIgnoreCase(b->bucket_id, owner)) return true;
   return IsUnlinkedRemoteDeleteActiveForAccount(cfg, *b) ||
          b->foreign_account_paused || b->legacy_root_conflict_paused;
@@ -608,6 +624,23 @@ inline bool ShouldFilterRemoteSpacePatchEntry(
     const InboxProfileIndexDoc& index, std::string_view space_id, bool is_tombstone) {
   if (is_tombstone || space_id.empty()) return false;
   return ShouldHoldRemoteSpaceForOwnerIsolation(cfg, target_local_profile_dir, index, space_id);
+}
+
+// Collects `space_id -> owner_updated_at_ms` for spaces authoritatively owned by
+// `target_local_profile_dir` (active, bound, non-tombstoned, non-unlinked).
+inline std::map<std::string, int64_t> CollectAuthoritativelyOwnedSpacesForProfile(
+    const InstallSyncConfig& cfg, std::string_view target_local_profile_dir,
+    const InboxProfileIndexDoc& index) {
+  std::map<std::string, int64_t> out;
+  for (const auto& so : index.space_owners) {
+    if (so.space_id.empty() || out.contains(so.space_id)) continue;
+    const auto lookup = LookupAuthoritativeSpaceOwner(index, so.space_id);
+    if (lookup.kind != SpaceOwnerLookupKind::kOwned || lookup.updated_at_ms <= 0) continue;
+    if (!ShouldHoldRemoteSpaceForOwnerIsolation(cfg, target_local_profile_dir, index, so.space_id)) {
+      out[so.space_id] = lookup.updated_at_ms;
+    }
+  }
+  return out;
 }
 
 }  // namespace zan

@@ -2387,7 +2387,8 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
     std::string profile_id,
     base::DictValue incoming,
     std::shared_ptr<std::atomic<bool>> cancel_flag,
-    std::optional<uint64_t> export_sync_rev) {
+    std::optional<uint64_t> export_sync_rev,
+    std::map<std::string, int64_t> owned_space_min_ts) {
   IoWriteResult out;
   auto col_changed_since_export = [&](std::string_view scope,
                                       std::string_view col) {
@@ -2561,7 +2562,7 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
     return out_list;
   };
   std::vector<base::DictValue> local_prof_spaces;
-  std::set<std::string> other_prof_space_ids;
+  std::set<std::string> other_prof_live_space_ids;
   if (const base::ListValue* gs = prev_global.FindList("spaces")) {
     for (const base::Value& v : *gs) {
       const base::DictValue* d = v.GetIfDict();
@@ -2570,7 +2571,7 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
         local_prof_spaces.push_back(d->Clone());
       } else if (const std::string* oid = d->FindString("id");
                  oid && !oid->empty()) {
-        other_prof_space_ids.insert(*oid);
+        other_prof_live_space_ids.insert(*oid);
       }
     }
   }
@@ -2580,13 +2581,16 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
           : base::DictValue();
   std::vector<const base::DictValue*> raw_sp_tombs;
   std::map<std::string, base::DictValue> sp_tombs;
+  std::map<std::string, int64_t> other_prof_tomb_ts;
   if (const base::ListValue* tl = g_tombs.FindList("spaces")) {
     for (const base::Value& tv : *tl) {
       const base::DictValue* td = tv.GetIfDict();
       const std::string* id = td ? td->FindString("id") : nullptr;
       if (!id || id->empty()) continue;
       if (NormalizeSpaceProfileId(*td) != profile_id) {
-        other_prof_space_ids.insert(*id);
+        const int64_t eff = dict_eff_ts(*td);
+        auto [it, ins] = other_prof_tomb_ts.emplace(*id, eff);
+        if (!ins && eff > it->second) it->second = eff;
         continue;
       }
       const int64_t del = SafeIntMs(*td, "deleted_at_ms");
@@ -2637,8 +2641,19 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
   {
     auto [inc_order, inc_dedup] = dedup_inc(
         incoming.FindList("spaces"),
-        [&](const std::string& id, const base::DictValue&, int64_t) {
-          return !other_prof_space_ids.contains(id);
+        [&](const std::string& id, const base::DictValue& d, int64_t rd) {
+          std::optional<int64_t> ot_ts;
+          if (auto it = other_prof_tomb_ts.find(id); it != other_prof_tomb_ts.end()) {
+            ot_ts = it->second;
+          }
+          std::optional<int64_t> auth_ts;
+          if (auto it = owned_space_min_ts.find(id); it != owned_space_min_ts.end()) {
+            auth_ts = it->second;
+          }
+          return ShouldAcceptIncomingSpaceAcrossProfiles(
+              other_prof_live_space_ids.contains(id), ot_ts,
+              orig_local_space_ids.contains(id), rd > 0,
+              SafeIntMs(d, "updated_at_ms"), auth_ts);
         });
     for (const std::string& id : inc_order) {
       apply_lww_inc(id, *inc_dedup[id], live_spaces, sp_tombs, remote_won_sp,
@@ -5346,7 +5361,8 @@ void ZanSharedStore::MergeSyncedSpaces(
     uintptr_t origin_id,
     std::shared_ptr<std::atomic<bool>> cancel_flag,
     std::optional<uint64_t> export_sync_rev,
-    MergeCallback callback) {
+    MergeCallback callback,
+    std::map<std::string, int64_t> owned_space_min_ts) {
   if (!IsSafeProfileId(profile_id)) {
     std::move(callback).Run(false, version_, "invalid_profile_id",
                             base::DictValue(), false);
@@ -5363,7 +5379,8 @@ void ZanSharedStore::MergeSyncedSpaces(
       base::BindOnce(&ZanSharedStore::MergeSyncedSpacesOnIo,
                      base::Unretained(this), std::move(root), profile_id,
                      std::move(normalized_spaces_patch),
-                     std::move(cancel_flag), export_sync_rev),
+                     std::move(cancel_flag), export_sync_rev,
+                     std::move(owned_space_min_ts)),
       base::BindOnce(
           [](ZanSharedStore* self, std::string pid, uintptr_t origin,
              MergeCallback cb, IoWriteResult res) {

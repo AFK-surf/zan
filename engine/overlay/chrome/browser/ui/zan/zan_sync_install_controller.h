@@ -66,6 +66,9 @@ class ZanSyncInstallController {
                                          std::string_view space_id,
                                          bool is_tombstone,
                                          const InboxProfileIndexDoc* observed_index = nullptr) const;
+  std::map<std::string, int64_t> CollectAuthoritativelyOwnedSpaces(
+      std::string_view local_profile_dir,
+      const InboxProfileIndexDoc* observed_index = nullptr) const;
   static InstallSyncConfig InstallSyncConfigFromDict(const base::DictValue* install_dict);
   static base::DictValue InstallSyncConfigToDict(const InstallSyncConfig& cfg);
   static HelperInstallStateSnapshot ParseHelperInstallStateJson(std::string_view raw_json);

@@ -172,7 +172,8 @@ class ZanSharedStore {
                          uintptr_t origin_id,
                          std::shared_ptr<std::atomic<bool>> cancel_flag,
                          std::optional<uint64_t> export_sync_rev,
-                         MergeCallback callback);
+                         MergeCallback callback,
+                         std::map<std::string, int64_t> owned_space_min_ts = {});
 
   // Atomically clears LWW `syncTombstones` (and any inline deleted rows with
   // positive integer `deleted_at_ms`) belonging to `profile_id` across
@@ -274,7 +275,8 @@ class ZanSharedStore {
       std::string profile_id,
       base::DictValue incoming,
       std::shared_ptr<std::atomic<bool>> cancel_flag,
-      std::optional<uint64_t> export_sync_rev = std::nullopt);
+      std::optional<uint64_t> export_sync_rev = std::nullopt,
+      std::map<std::string, int64_t> owned_space_min_ts = {});
   IoWriteResult ClearSyncTombstonesOnIo(base::FilePath root,
                                         std::string profile_id);
   // Writes `candidate` as the state of `profile_id` and keeps it (every

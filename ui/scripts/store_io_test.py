@@ -647,7 +647,7 @@ struct ZanSharedStore {
   IoWriteResult MoveSpaceIntoFolderOnIo(base::FilePath root, string space_id, string to_space_id, string folder_id);
   IoWriteResult DeleteFolderOnIo(base::FilePath root, string profile_id, string folder_id, bool only_if_empty);
   IoWriteResult RestoreFolderOnIo(base::FilePath root, string profile_id, base::DictValue snapshot);
-  IoWriteResult MergeSyncedSpacesOnIo(base::FilePath root, string profile_id, base::DictValue incoming, std::shared_ptr<std::atomic<bool>> cancel_flag, std::optional<uint64_t> export_sync_rev = std::nullopt);
+  IoWriteResult MergeSyncedSpacesOnIo(base::FilePath root, string profile_id, base::DictValue incoming, std::shared_ptr<std::atomic<bool>> cancel_flag, std::optional<uint64_t> export_sync_rev = std::nullopt, std::map<string, int64_t> owned_space_min_ts = {});
   IoWriteResult ClearSyncTombstonesOnIo(base::FilePath root, string profile_id);
   bool CommitProfileOnIo(const base::FilePath& root, const string& profile_id, base::DictValue candidate, string* error); void BumpSyncRevOnIo(std::string_view scope, std::string_view col); void RollbackProfileOnIo(const base::FilePath& root, const string& profile_id, FileStatus prev_status, const base::DictValue* prev_prof, const char* op_name, IoWriteResult* out);
   void OnFolderWriteDone(string profile_id, uintptr_t origin_id, WriteCallback callback, IoWriteResult result);

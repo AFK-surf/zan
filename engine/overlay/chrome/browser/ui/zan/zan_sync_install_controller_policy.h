@@ -690,6 +690,16 @@ class InstallSyncControllerCore {
     if (is_tombstone || space_id.empty()) return false;
     return ShouldHoldRemoteSpace(local_profile_dir, space_id, observed_index);
   }
+  std::map<std::string, int64_t> CollectAuthoritativelyOwnedSpaces(
+      std::string_view local_profile_dir, const InboxProfileIndexDoc* observed_index = nullptr) const {
+    const InboxProfileIndexDoc* idx = observed_index;
+    if (IsObservedIndexForCurrentAccount(cfg_) &&
+        (!observed_index || observed_index->updated_at_ms <= observed_profile_index_->doc.updated_at_ms)) {
+      idx = &observed_profile_index_->doc;
+    }
+    return idx ? CollectAuthoritativelyOwnedSpacesForProfile(cfg_, local_profile_dir, *idx)
+               : std::map<std::string, int64_t>{};
+  }
   void PumpMissingLocalProfiles() {
     if (!create_local_profile_fn_ || shutting_down_ || !hydrated_ || !cfg_.feature_enabled || !cfg_.enabled ||
         has_uncommitted_high_water_generation() || scan_state_ != ScanCompleteness::kComplete ||
