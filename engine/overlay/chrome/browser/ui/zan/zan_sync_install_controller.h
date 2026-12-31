@@ -52,6 +52,13 @@ class ZanSyncInstallController {
   InstallDecision CancelForeignAccount(std::string_view local_profile_dir);
   void SignOutBrowserWide(PersistCallback callback = {},
                           std::optional<uint64_t> min_target_gen = std::nullopt);
+  void ObserveInboxProfileIndex(const base::FilePath& user_data_dir,
+                                const InboxProfileIndexDoc& index,
+                                uint64_t observed_auth_gen,
+                                std::string_view account_email = {});
+  bool CanApplySyncInboxResult(std::string_view local_profile_dir,
+                               uint64_t op_auth_generation,
+                               const InboxProfileIndexDoc* observed_index = nullptr) const;
   static InstallSyncConfig InstallSyncConfigFromDict(const base::DictValue* install_dict);
   static base::DictValue InstallSyncConfigToDict(const InstallSyncConfig& cfg);
   static HelperInstallStateSnapshot ParseHelperInstallStateJson(std::string_view raw_json);
@@ -79,6 +86,10 @@ class ZanSyncInstallController {
   void DispatchHelperSnapshotRead(const base::FilePath& user_data_dir);
   void ScheduleHelperRefreshRetry(const base::FilePath& user_data_dir, int64_t delay_ms);
   void OnHelperRefreshRetryTimer(base::FilePath user_data_dir);
+  void RunHelperUnlinkProfile(const std::string& profile_slug,
+                              const std::string& bucket_id,
+                              const std::string& account_email,
+                              InstallSyncControllerCore::PersistDoneCallback done);
   void PersistInstallConfig(const InstallSyncConfig& candidate, InstallSyncControllerCore::PersistDoneCallback done);
   void NotifyChanged();
 

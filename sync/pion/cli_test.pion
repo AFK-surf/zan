@@ -809,3 +809,113 @@ test "open_tabs_flag_gating_pull_before_push_stale_return_and_bucket_isolation" 
   )
   assert(single_arch.is_empty() && single_doc.open_tabs.length() == 2, "single-device return with 0 active peers keeps its own tabs")
 }
+
+test "unlink_profile_single_writer_idempotent_locked_and_zero_local_delete" (w : World) {
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "unlk" }
+  let base = path_join(fs::temp_dir(w), "zan-sync-unlink-test-" + suffix)
+  let _ = fs::create_dir_all(w, base)
+  let base_cfg = SyncCliConfig::{ ..default_cli_config(), data_dir: base, install_dir: base, profile: "profile-1" }
+  let p1_dir = sync_profile_dir(base_cfg)
+  let p1_keep = path_join(p1_dir, "local-bookmarks.json")
+  assert(atomic_write_text(w, p1_keep, "{\"keep\":true}\n").is_ok(), "seed local profile file")
+
+  let bindings : Map[String, String] = Map::new()
+  bindings.set("default", "p_main")
+  bindings.set("profile-1", "p_sec1")
+  bindings.set("profile-2", "p_sec2")
+  let prefixes : Map[String, String] = Map::new()
+  prefixes.set("default", "")
+  prefixes.set("profile-1", "profiles/p_sec1/")
+  prefixes.set("profile-2", "profiles/p_sec2/")
+  let dd_key = resolve_data_dir_key_readonly(w, base)
+  let init_ist = InstallStateDoc::{
+    ..empty_install_state_doc("dev_unlk"),
+    account_email: Some("alice@example.com"),
+    auth_generation: 3L,
+    migrated: true,
+    signed_out: false,
+    primary_profile_id: Some("p_main"),
+    bound_data_dir: Some(dd_key),
+    buckets_enabled: true,
+    dir_bindings: bindings,
+    dir_bucket_prefixes: prefixes,
+  }
+  assert(save_install_state(w, base_cfg, init_ist).is_ok(), "seed install_state.json")
+
+  // 1. Account mismatch fails closed without mutating install_state.json
+  let bad_email = dispatch(w, ["zan-sync", "unlink-profile", "--data-dir", base, "--install-dir", base, "--profile-slug", "profile-1", "--expected-email", "bob@example.com"])
+  assert(bad_email.is_err(), "wrong expected-email rejected")
+
+  // 2. Primary profile is strictly protected from unlink
+  assert(dispatch(w, ["zan-sync", "unlink-profile", "--data-dir", base, "--install-dir", base, "--profile", "default"]).is_err(), "default primary rejected")
+
+  // 3. Bucket mismatch fails closed with dedicated exit code 3 without modifying install_state.json
+  let mm = dispatch(w, ["zan-sync", "unlink-profile", "--data-dir", base, "--install-dir", base, "--profile", "profile-1", "--bucket", "p_other", "--expected-email", "Alice@Example.com"])
+  match mm {
+    Err(e) => {
+      assert(e.contains("bucket_mismatch"), "bucket mismatch error mentions bucket_mismatch")
+      assert(exit_code_for_error(e) == 3, "bucket_mismatch maps to dedicated exit code 3")
+    }
+    Ok(_) => assert(false, "bucket mismatch must fail closed")
+  }
+  assert(exit_code_for_error("other error") == 1, "generic error maps to exit code 1")
+  let after_mm = match load_install_state(w, base_cfg) {
+    Ok(Some(d)) => d
+    _ => { assert(false, "reload install_state.json after bucket_mismatch"); empty_install_state_doc("") }
+  }
+  assert(after_mm.dir_bindings.get("profile-1") == Some("p_sec1"), "bucket mismatch must not mutate binding")
+
+  // 4. Lock protection: holding install.lock blocks run_unlink_profile cleanly
+  let lock_path = install_path(base_cfg, "install.lock")
+  let lock_opts = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true, nonblock: true, mode: 384 }
+  let lf = match fs::open(w, lock_path, lock_opts) {
+    Ok(f) => f
+    Err(e) => { assert(false, "open install.lock: " + e.message); panic("open lock failed") }
+  }
+  assert(fs::try_lock(w, lf) == Ok(true), "acquire install.lock")
+  let locked_res = run_unlink_profile(w, SyncCliConfig::{ ..base_cfg, expected_email: Some("alice@example.com") }, lock_timeout_ms=60L)
+  assert(locked_res.is_err(), "held install.lock blocks unlink-profile")
+  let _ = fs::close(w, lf)
+
+  // 5. Valid unlink atomically removes ONLY profile-1, keeps default & profile-2, zero local deletion
+  let ok1 = dispatch(w, ["zan-sync", "unlink-profile", "--data-dir", base, "--install-dir", base, "--profile-slug", "profile-1", "--bucket", "p_sec1", "--expected-email", "Alice@Example.com"])
+  assert(ok1 == Ok("{\"unlinked\":true}\n"), "valid unlink-profile succeeds")
+  let after = match load_install_state(w, base_cfg) {
+    Ok(Some(d)) => d
+    _ => { assert(false, "reload install_state.json"); empty_install_state_doc("") }
+  }
+  assert(after.dir_bindings.get("profile-1").is_none() && after.dir_bucket_prefixes.get("profile-1").is_none(), "profile-1 removed")
+  assert(after.dir_bindings.get("default") == Some("p_main") && after.dir_bucket_prefixes.get("default") == Some(""), "default untouched")
+  assert(after.dir_bindings.get("profile-2") == Some("p_sec2") && after.dir_bucket_prefixes.get("profile-2") == Some("profiles/p_sec2/"), "profile-2 untouched")
+  assert(read_optional_text(w, p1_keep) == Ok(Some("{\"keep\":true}\n")), "local profile dir and files 100% preserved")
+
+  // 5b. After unlink-profile: sync stays blocked (never auto-rebinds), while explicit login is allowed.
+  let managed_p1_st = zan_sync_core::SyncStateDoc::{
+    ..zan_sync_core::empty_sync_state_doc("dev_unlk"),
+    managed_bucket_id: Some("p_sec1"),
+  }
+  assert(verify_profile_bucket_binding(w, base_cfg, managed_p1_st, Some(after), allow_paused_rebind=false).is_err(), "sync after unlink-profile must not auto-rebind")
+  assert(verify_profile_bucket_binding(w, base_cfg, managed_p1_st, Some(after), allow_paused_rebind=true).is_ok(), "explicit login after unlink-profile is allowed")
+
+  // 6. Second unlink is idempotent
+  let ok2 = dispatch(w, ["zan-sync", "unlink-profile", "--data-dir", base, "--install-dir", base, "--profile-slug", "profile-1", "--expected-email", "alice@example.com"])
+  assert(ok2 == Ok("{\"unlinked\":false}\n"), "repeat unlink-profile is idempotent")
+
+  // 7. Legacy install_state without dir_bucket_prefixes still protects non-default primary bindings
+  let leg_bindings : Map[String, String] = Map::new()
+  leg_bindings.set("profile-main", "p_main")
+  leg_bindings.set("profile-alias", "primary")
+  leg_bindings.set("profile-sec", "p_sec9")
+  let leg_ist = InstallStateDoc::{
+    ..init_ist,
+    primary_profile_id: Some("p_main"),
+    dir_bindings: leg_bindings,
+    dir_bucket_prefixes: Map::new(),
+  }
+  assert(save_install_state(w, base_cfg, leg_ist).is_ok(), "seed legacy install_state without prefixes")
+  assert(dispatch(w, ["zan-sync", "unlink-profile", "--data-dir", base, "--install-dir", base, "--profile", "profile-main"]).is_err(), "non-default primary_profile_id protected without prefixes")
+  assert(dispatch(w, ["zan-sync", "unlink-profile", "--data-dir", base, "--install-dir", base, "--profile", "profile-alias"]).is_err(), "non-default literal primary protected without prefixes")
+  assert(dispatch(w, ["zan-sync", "unlink-profile", "--data-dir", base, "--install-dir", base, "--profile", "profile-sec"]).is_ok(), "secondary profile still unlinks without prefixes")
+
+  let _ = fs::remove_all(w, base)
+}

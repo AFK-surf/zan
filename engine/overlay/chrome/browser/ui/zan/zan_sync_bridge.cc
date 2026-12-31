@@ -515,7 +515,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                       const SyncInstallArgs& install_args) {
   const bool can_read_avatar =
       allow_avatar_read && subcommand != "logout" &&
-      subcommand != "delete-remote";
+      subcommand != "delete-remote" && subcommand != "unlink-profile";
   const SyncOAuthConfig oauth = ReadSyncOAuthConfigBlocking(exe_dir);
   if (!IsAllowedSyncSubcommand(subcommand)) {
     SyncStatusInfo err;
@@ -545,6 +545,11 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
       err.state = "error";
       err.message = "Please confirm deleting cloud data again.";
       return err;
+    }
+  } else if (subcommand == "unlink-profile" && !expected_email.empty()) {
+    valid_expected_email = ValidateExpectedSyncEmail(expected_email);
+    if (valid_expected_email.empty()) {
+      return ResolveUnlinkProfileCommandResult(1, false, false, "invalid_account_email");
     }
   }
 
@@ -862,6 +867,10 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     return can_read_avatar &&
            !(cancel_flag && cancel_flag->load(std::memory_order_acquire));
   };
+  if (subcommand == "unlink-profile") {
+    return ResolveUnlinkProfileCommandResult(exit_code, timed_out,
+                                             user_cancelled || aborted);
+  }
   if (timed_out) {
     SyncStatusInfo disk = ReadSyncStatusBlocking(
         user_data_dir, exe_dir, valid_profile, enabled, allow_avatar_now());

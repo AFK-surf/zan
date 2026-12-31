@@ -28,6 +28,8 @@ struct ProfileBucketBinding {
   bool legacy_root_conflict_paused = false, unlinked_remote_delete = false;
 };
 
+struct RemoteUnlinkRecord { std::string bucket_id, account_email; bool helper_unlink_pending = false; };
+
 struct InstallSyncConfig {
   int schema_version = 1;
   bool migrated = false, explicitly_disabled = false, feature_enabled = false, enabled = false;
@@ -36,6 +38,7 @@ struct InstallSyncConfig {
   std::string account_email, last_synced_email, device_id, primary_profile_slug;
   uint64_t auth_generation = 0;
   std::vector<ProfileBucketBinding> bucket_bindings;
+  std::vector<RemoteUnlinkRecord> remote_unlinks;
 };
 
 struct HelperInstallStateSnapshot {
@@ -61,6 +64,9 @@ struct SyncHelperCommandInput {
   std::string_view expected_email, loopback_base, loopback_keyring_file;
   SyncInstallArgs install_args;
 };
+
+struct InboxProfileEntry { std::string id, name; int64_t updated_at_ms = 0, deleted_at_ms = 0; std::optional<int64_t> order; };
+struct InboxProfileIndexDoc { int schema_version = 1; int64_t updated_at_ms = 0; std::string primary_profile_id; std::vector<InboxProfileEntry> profiles; };
 
 struct BrowserWideSignOutPlan {
   uint64_t new_auth_generation = 0;
@@ -201,6 +207,32 @@ inline bool UnlinkRemoteDeletedProfile(InstallSyncConfig& cfg, std::string_view 
   return false;
 }
 
+inline const RemoteUnlinkRecord* FindRemoteUnlinkRecord(
+    const InstallSyncConfig& cfg, std::string_view bucket_id, std::string_view account_email = {}) {
+  const std::string_view eff = !account_email.empty() ? account_email
+      : (!cfg.account_email.empty() ? std::string_view(cfg.account_email) : std::string_view(cfg.last_synced_email));
+  const RemoteUnlinkRecord* legacy = nullptr;
+  for (const auto& r : cfg.remote_unlinks) {
+    if (!install_sync_detail::BucketIdEqualsIgnoreCase(r.bucket_id, bucket_id)) continue;
+    if (eff.empty()) return &r;
+    if (SyncEmailsEqualIgnoreCase(r.account_email, eff)) return &r;
+    if (r.account_email.empty() && !legacy) legacy = &r;
+  }
+  return legacy;
+}
+inline bool IsHelperUnlinkPending(
+    const InstallSyncConfig& cfg, std::string_view bid, std::string_view account_email = {}) {
+  const RemoteUnlinkRecord* r = FindRemoteUnlinkRecord(cfg, bid, account_email);
+  return r && r->helper_unlink_pending;
+}
+inline bool IsUnlinkedRemoteDeleteActiveForAccount(const InstallSyncConfig& cfg, const ProfileBucketBinding& b) {
+  if (!b.unlinked_remote_delete) return false;
+  bool has_any = false;
+  for (const auto& r : cfg.remote_unlinks)
+    if (install_sync_detail::BucketIdEqualsIgnoreCase(r.bucket_id, b.bucket_id)) { has_any = true; break; }
+  return !has_any || FindRemoteUnlinkRecord(cfg, b.bucket_id) != nullptr;
+}
+
 inline bool ShouldBlockUploadForProfile(const InstallSyncConfig& cfg, std::string_view dir) {
   if (!cfg.feature_enabled || !cfg.enabled) return true;
   const ProfileBucketBinding* b = FindProfileBucketBinding(cfg, dir);
@@ -211,7 +243,8 @@ inline bool ShouldBlockUploadForProfile(const InstallSyncConfig& cfg, std::strin
            !install_sync_detail::BucketIdEqualsIgnoreCase(cfg.primary_profile_slug,
                                                           kReservedDefaultBucketId);
   }
-  return b->foreign_account_paused || b->legacy_root_conflict_paused || b->unlinked_remote_delete;
+  return b->foreign_account_paused || b->legacy_root_conflict_paused ||
+         IsUnlinkedRemoteDeleteActiveForAccount(cfg, *b);
 }
 
 // Strict monotonic `auth_generation`: rejects stale snapshots (`snap.auth_generation <
@@ -305,7 +338,8 @@ inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput
   if (!in.user_data_dir.empty()) kv("--data-dir", in.user_data_dir);
   if (!in.install_args.install_dir.empty()) kv("--install-dir", in.install_args.install_dir);
   kv("--profile", in.profile_slug);
-  if (in.subcommand == "sync" && !in.install_args.install_dir.empty() &&
+  if ((in.subcommand == "sync" || in.subcommand == "unlink-profile") &&
+      !in.install_args.install_dir.empty() &&
       IsValidSyncBucketArg(in.install_args.bucket_id)) kv("--bucket", in.install_args.bucket_id);
   if (in.no_browser && in.subcommand == "login") argv.emplace_back("--no-browser");
   if (!in.loopback_base.empty()) {
@@ -316,12 +350,146 @@ inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput
   }
   if (!in.scopes_csv.empty()) kv("--enabled-scopes", in.scopes_csv);
   if (in.confirm) argv.emplace_back("--confirm");
-  if (in.subcommand == "delete-remote" && !in.expected_email.empty()) {
+  if ((in.subcommand == "delete-remote" || in.subcommand == "unlink-profile") &&
+      !in.expected_email.empty()) {
     if (const std::string ve = ValidateExpectedSyncEmail(in.expected_email); !ve.empty()) {
       kv("--expected-email", ve);
     }
   }
   return argv;
+}
+
+namespace install_sync_detail {
+
+// Aligns with `sync/pion/core/src/profiles.pion:39-57` (`validate_index_space_id`).
+inline bool IsValidIndexSpaceId(std::string_view id) {
+  if (id.empty() || sync_policy_detail::TrimAsciiWhitespace(id).size() != id.size()) return false;
+  if (id == "." || id == ".." || id.find("..") != std::string_view::npos) return false;
+  std::string lower; lower.reserve(id.size());
+  for (char ch : id) {
+    const unsigned char b = static_cast<unsigned char>(ch);
+    if (b < 0x20u || b == 0x7Fu || ch == '/' || ch == '\\') return false;
+    lower.push_back(sync_policy_detail::ToLowerAscii(ch));
+  }
+  const size_t dot = lower.find('.');
+  const std::string_view base = dot == std::string_view::npos ? std::string_view(lower) : std::string_view(lower).substr(0, dot);
+  if (base == "con" || base == "prn" || base == "aux" || base == "nul") return false;
+  if (base.size() == 4 && (base.substr(0, 3) == "com" || base.substr(0, 3) == "lpt") && base[3] >= '1' && base[3] <= '9') return false;
+  return true;
+}
+
+inline bool ConsumeNull(sync_policy_detail::JsonScanner& sc) { sc.SkipWhitespace(); return sc.Peek('n') && sc.SkipValue(0); }
+
+inline bool HasCaseCollidingId(const std::vector<std::string>& seen, std::string_view id) {
+  for (const auto& prev : seen) if (BucketIdEqualsIgnoreCase(prev, id) && prev != id) return true;
+  return false;
+}
+
+inline bool ParseProfileIndexEntry(sync_policy_detail::JsonScanner& sc, bool is_space_owner,
+                                   InboxProfileEntry* out_prof, std::string* out_id) {
+  if (!sc.Consume('{')) return false;
+  bool has_id = false, has_upd = false, has_name = false, has_pid = false;
+  std::string id, name, pid;
+  int64_t upd_ms = 0, del_ms = 0;
+  std::optional<int64_t> order;
+  std::vector<std::string> seen;
+  if (!sc.Consume('}')) {
+    while (true) {
+      std::string k;
+      if (!sc.ParseString(&k) || !sc.Consume(':')) return false;
+      for (const auto& sk : seen) if (sk == k) return false;
+      seen.push_back(k);
+      if (k == "id") { if (!sc.ParseString(&id)) return false; has_id = true; }
+      else if (k == "updated_at_ms") { if (!sc.ParseInt64(&upd_ms) || upd_ms < 0 || upd_ms > kSyncMaxSafeJsonInt) return false; has_upd = true; }
+      else if (k == "deleted_at_ms") { if (!ConsumeNull(sc) && (!sc.ParseInt64(&del_ms) || del_ms <= 0 || del_ms > kSyncMaxSafeJsonInt)) return false; }
+      else if (k == "order") { int64_t ov = 0; if (!ConsumeNull(sc)) { if (!sc.ParseInt64(&ov)) return false; order = ov; } }
+      else if (!is_space_owner && k == "name") { if (!ConsumeNull(sc)) { if (!sc.ParseString(&name)) return false; has_name = true; } }
+      else if (is_space_owner && k == "profile_id") { if (!ConsumeNull(sc)) { if (!sc.ParseString(&pid)) return false; has_pid = true; } }
+      else if (!sc.SkipValue(1)) return false;
+      if (sc.Consume('}')) break;
+      if (!sc.Consume(',')) return false;
+    }
+  }
+  if (!has_id || !has_upd) return false;
+  if (is_space_owner) {
+    if (!IsValidIndexSpaceId(id) || (del_ms == 0 && (!has_pid || pid.empty() || ValidateSyncProfileId(pid).empty()))) return false;
+  } else {
+    if (id.empty() || ValidateSyncProfileId(id).empty() || (del_ms == 0 && !has_name)) return false;
+    if (out_prof) *out_prof = {id, std::move(name), upd_ms, del_ms, order};
+  }
+  if (out_id) *out_id = std::move(id);
+  return true;
+}
+
+}  // namespace install_sync_detail
+
+// Strict `profile_index` parser aligned with `sync/pion/core/src/schema.pion:375-415`
+// and `sync/pion/core/src/profiles.pion:39-57,150-158`.
+inline std::optional<InboxProfileIndexDoc> ParseInboxProfileIndexDoc(std::string_view raw_json) {
+  if (raw_json.empty() || !IsSafeSyncJsonPayload(raw_json)) return std::nullopt;
+  sync_policy_detail::JsonScanner sc(raw_json);
+  if (!sc.Consume('{')) return std::nullopt;
+  InboxProfileIndexDoc doc;
+  bool has_ver = false, has_upd = false, has_prim = false, has_profs = false, has_owners = false;
+  std::vector<std::string> seen_top, seen_prof_ids, seen_space_ids;
+  if (!sc.Consume('}')) {
+    while (true) {
+      std::string k;
+      if (!sc.ParseString(&k) || !sc.Consume(':')) return std::nullopt;
+      for (const auto& sk : seen_top) if (sk == k) return std::nullopt;
+      seen_top.push_back(k);
+      if (k == "schema_version") { int64_t v = 0; if (!sc.ParseInt64(&v) || v != 1) return std::nullopt; doc.schema_version = 1; has_ver = true; }
+      else if (k == "updated_at_ms") { if (!sc.ParseInt64(&doc.updated_at_ms) || doc.updated_at_ms < 0 || doc.updated_at_ms > kSyncMaxSafeJsonInt) return std::nullopt; has_upd = true; }
+      else if (k == "primary_profile_id") { std::string pid; if (!sc.ParseString(&pid) || pid.empty() || ValidateSyncProfileId(pid).empty()) return std::nullopt; doc.primary_profile_id = std::move(pid); has_prim = true; }
+      else if (k == "profiles" || k == "space_owners") {
+        const bool is_owner = (k == "space_owners");
+        if (!sc.Consume('[')) return std::nullopt;
+        if (!sc.Consume(']')) {
+          while (true) {
+            InboxProfileEntry pe; std::string eid;
+            if (!install_sync_detail::ParseProfileIndexEntry(sc, is_owner, is_owner ? nullptr : &pe, &eid)) return std::nullopt;
+            auto& id_list = is_owner ? seen_space_ids : seen_prof_ids;
+            if (install_sync_detail::HasCaseCollidingId(id_list, eid)) return std::nullopt;
+            id_list.push_back(std::move(eid));
+            if (!is_owner) doc.profiles.push_back(std::move(pe));
+            if (sc.Consume(']')) break;
+            if (!sc.Consume(',')) return std::nullopt;
+          }
+        }
+        if (is_owner) has_owners = true; else has_profs = true;
+      } else if (!sc.SkipValue(1)) return std::nullopt;
+      if (sc.Consume('}')) break;
+      if (!sc.Consume(',')) return std::nullopt;
+    }
+  }
+  if (!sc.AtEnd() || !has_ver || !has_upd || !has_prim || !has_profs || !has_owners) return std::nullopt;
+  return doc;
+}
+
+inline bool IsProfileIdTombstonedInIndex(const InboxProfileIndexDoc& index, std::string_view profile_id) {
+  if (profile_id.empty()) return false;
+  bool found = false, best_deleted = false;
+  int64_t best_ts = -1;
+  for (const auto& p : index.profiles) {
+    if (!install_sync_detail::BucketIdEqualsIgnoreCase(p.id, profile_id)) continue;
+    const int64_t eff_ts = SyncLwwEffectiveTs(p.updated_at_ms, p.deleted_at_ms);
+    const bool is_del = p.deleted_at_ms > 0;
+    if (!found || eff_ts > best_ts || (eff_ts == best_ts && is_del && !best_deleted)) {
+      found = true; best_ts = eff_ts; best_deleted = is_del;
+    }
+  }
+  return found && best_deleted;
+}
+
+// Primary-bucket alias hard isolation: cloud primary identity is exclusively `index.primary_profile_id`.
+// Primary binding is remote-deleted iff `index.primary_profile_id` itself is tombstoned (never by literal `"primary"`).
+inline bool IsBindingRemoteDeletedInIndex(const ProfileBucketBinding& binding, const InboxProfileIndexDoc& index) {
+  if (binding.is_primary ||
+      install_sync_detail::BucketIdEqualsIgnoreCase(binding.bucket_id, kPrimarySyncBucketId) ||
+      install_sync_detail::BucketIdEqualsIgnoreCase(binding.bucket_id, index.primary_profile_id)) {
+    return IsProfileIdTombstonedInIndex(index, index.primary_profile_id);
+  }
+  return IsProfileIdTombstonedInIndex(index, binding.bucket_id);
 }
 
 }  // namespace zan

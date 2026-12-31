@@ -1025,7 +1025,24 @@ inline std::string ResolveSyncVersionFilePath(std::string_view exe_dir_raw, bool
 
 inline bool IsAllowedSyncSubcommand(std::string_view subcommand) {
   return subcommand == "login" || subcommand == "sync" || subcommand == "logout" ||
-         subcommand == "delete-remote" || subcommand == "status";
+         subcommand == "delete-remote" || subcommand == "status" ||
+         subcommand == "unlink-profile";
+}
+
+// Dedicated exit code emitted by `zan-sync unlink-profile` on `bucket_mismatch`.
+inline constexpr int kUnlinkProfileBucketMismatchExitCode = 3;
+
+// Pure process-result mapper for `unlink-profile`: judges success strictly by
+// process exit code (`exit_code == 0`), never reading or writing `status.json`.
+inline SyncStatusInfo ResolveUnlinkProfileCommandResult(
+    int exit_code, bool timed_out, bool cancelled, std::string_view err_msg = {}) {
+  SyncStatusInfo st;
+  if (timed_out) { st.state = "error"; st.message = "unlink_profile_timeout"; }
+  else if (cancelled) { st.state = "error"; st.message = "unlink_profile_cancelled"; }
+  else if (exit_code == 0) { st.state = "ok"; st.message.clear(); }
+  else if (exit_code == kUnlinkProfileBucketMismatchExitCode) { st.state = "error"; st.message = "bucket_mismatch"; }
+  else { st.state = "error"; st.message = err_msg.empty() ? "unlink_profile_failed" : std::string(err_msg); }
+  return st;
 }
 
 // Skips spawning `zan-sync sync` when all 5 category toggles are off so an

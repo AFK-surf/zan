@@ -231,7 +231,7 @@ pub fn parse_cli_flags(w : World, args : Array[String], start_idx : Int) -> Resu
     let f = args[i]
     if f == "--data-dir" && i + 1 < n { cfg.data_dir = args[i + 1]; i = i + 2 }
     else if f == "--install-dir" && i + 1 < n { cfg.install_dir = args[i + 1]; i = i + 2 }
-    else if f == "--profile" && i + 1 < n { cfg.profile = args[i + 1]; i = i + 2 }
+    else if (f == "--profile" || f == "--profile-slug") && i + 1 < n { cfg.profile = args[i + 1]; i = i + 2 }
     else if f == "--bucket" && i + 1 < n { cfg.bucket = Some(validate_bucket_arg(args[i + 1])?); i = i + 2 }
     else if f == "--config" && i + 1 < n { cfg_path = args[i + 1]; i = i + 2 }
     else if f == "--auth-url" && i + 1 < n { cfg.auth_url = args[i + 1]; i = i + 2 }

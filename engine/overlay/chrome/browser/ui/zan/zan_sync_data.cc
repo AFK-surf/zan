@@ -876,6 +876,15 @@ SyncInboxData ParseSyncInboxData(const base::DictValue& root, bool strict) {
     return fail("inbox_invalid_bookmarks");
   if (!check_dict("extensions", &ValidateInboxExtensionsDoc, out.has_extensions, out.extensions))
     return fail("inbox_invalid_extensions");
+  if (const base::Value* pi = root.Find("profile_index"); pi && !pi->is_none()) {
+    const std::optional<std::string> raw_pi = base::WriteJsonWithOptions(
+        *pi, base::JSONWriter::OPTIONS_OMIT_DOUBLE_TYPE_PRESERVATION);
+    if (!raw_pi) return fail("inbox_invalid_profile_index");
+    std::optional<InboxProfileIndexDoc> parsed_pi = ParseInboxProfileIndexDoc(*raw_pi);
+    if (!parsed_pi) return fail("inbox_invalid_profile_index");
+    out.has_profile_index = true;
+    out.profile_index = std::move(*parsed_pi);
+  }
   return out;
 }
 

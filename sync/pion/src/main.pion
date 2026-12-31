@@ -33,18 +33,18 @@ fn run_status(w : World, cfg : SyncCliConfig) -> Result[String, String] {
 
 fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   if args.length() < 2 {
-    return Err("usage: zan-sync <status|login|logout|sync|delete-remote> --data-dir <dir> [options]")
+    return Err("usage: zan-sync <status|login|logout|sync|delete-remote|unlink-profile> --data-dir <dir> [options]")
   }
   let sub = args[1]
   let cfg = parse_cli_flags(w, args, 2)?
   if cfg.data_dir.length() == 0 {
     return Err("missing required --data-dir")
   }
-  if cfg.expected_email.is_some() && sub != "delete-remote" {
-    return Err("--expected-email is only valid with delete-remote")
+  if cfg.expected_email.is_some() && sub != "delete-remote" && sub != "unlink-profile" {
+    return Err("--expected-email is only valid with delete-remote or unlink-profile")
   }
-  if cfg.bucket.is_some() && sub != "sync" {
-    return Err("--bucket is only valid with sync")
+  if cfg.bucket.is_some() && sub != "sync" && sub != "unlink-profile" {
+    return Err("--bucket is only valid with sync or unlink-profile")
   }
   if cfg.open_tabs && sub != "sync" {
     return Err("--open-tabs is only valid with sync")
@@ -59,9 +59,15 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     run_sync(w, cfg)
   } else if sub == "delete-remote" {
     run_delete_remote(w, cfg)
+  } else if sub == "unlink-profile" {
+    run_unlink_profile(w, cfg)
   } else {
     Err("unknown subcommand: " + sub)
   }
+}
+
+pub fn exit_code_for_error(e : String) -> Int {
+  if e.contains("bucket_mismatch") { 3 } else { 1 }
 }
 
 pub fn main(w : World) -> Int {
@@ -72,7 +78,7 @@ pub fn main(w : World) -> Int {
     }
     Err(e) => {
       let _ = os::stderr_write_str(w, e + "\n")
-      1
+      exit_code_for_error(e)
     }
   }
 }

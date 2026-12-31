@@ -321,15 +321,26 @@ class InstallSyncControllerCore {
  public:
   using PersistDoneCallback = std::function<void(bool ok, std::string error)>;
   using PersistFn = std::function<void(const InstallSyncConfig&, PersistDoneCallback)>;
+  using UnlinkHelperFn = std::function<void(const std::string&, const std::string&, const std::string&, PersistDoneCallback)>;
   using MutateFn = std::function<bool(InstallSyncConfig&)>;
 
   InstallSyncControllerCore() = default;
   explicit InstallSyncControllerCore(PersistFn fn) : persist_fn_(std::move(fn)) {}
 
   void SetPersistFn(PersistFn fn) { persist_fn_ = std::move(fn); }
+  void SetUnlinkHelperFn(UnlinkHelperFn fn) { unlink_helper_fn_ = std::move(fn); }
   void SetQueueDrainedCallback(std::function<void()> cb) { on_queue_drained_ = std::move(cb); }
   void SetRefreshRetryCallback(std::function<void(int64_t)> cb) { on_refresh_retry_needed_ = std::move(cb); }
   void SetScanRetryCallback(std::function<void(int64_t)> cb) { on_scan_retry_needed_ = std::move(cb); }
+  bool shutting_down() const { return shutting_down_; }
+  void MarkShuttingDown() {
+    shutting_down_ = true;
+    if (pumping_) return;
+    while (!write_queue_.empty()) {
+      PendingIntent pi = std::move(write_queue_.front()); write_queue_.pop_front();
+      for (auto& cb : pi.dones) if (cb) cb(false, "shutting_down");
+    }
+  }
   const InstallSyncConfig& config() const { return cfg_; }
   const HelperInstallStateSnapshot& committed_helper_snapshot() const { return committed_helper_snapshot_; }
   size_t active_scan_observation_count() const { return active_scan_observations_.size(); }
@@ -385,6 +396,7 @@ class InstallSyncControllerCore {
     hydrated_ = true;
     high_water_generation_ = (std::max)(high_water_generation_, cfg_.auth_generation);
     RecomputeMemoryFlagsFromCommitted();
+    EnqueuePendingHelperUnlinksFromCommitted();
     d.reason = "hydrated";
     return d;
   }
@@ -471,7 +483,7 @@ class InstallSyncControllerCore {
         return Reject(InstallDecisionKind::kPauseForeignAccount, done, ex->bucket_id);
       if (ex->legacy_root_conflict_paused || IsLegacyConflictSlug(slug))
         return Reject(InstallDecisionKind::kPauseLegacyConflict, done, ex->bucket_id);
-      if (ex->unlinked_remote_delete)
+      if (IsUnlinkedRemoteDeleteActiveForAccount(cfg_, *ex) || IsBindingBlockedByObservedIndex(*ex))
         return Reject(InstallDecisionKind::kPauseForeignAccount, done, ex->bucket_id, "unlinked_remote_delete");
       InstallDecision d{InstallDecisionKind::kAccept, false, false,
                         !ShouldBlockUpload(local_profile_dir, observed_profile_email), ex->bucket_id, "ok"};
@@ -551,11 +563,104 @@ class InstallSyncControllerCore {
   }
   InstallDecision UnlinkRemoteDeletedBucket(std::string_view bucket_id, uint64_t expected_gen,
                                             PersistDoneCallback done = {}) {
+    if (shutting_down_) return Reject(InstallDecisionKind::kRejectStaleGeneration, done, {}, "shutting_down");
     if (expected_gen < EffectiveAuthGeneration()) return Reject(InstallDecisionKind::kRejectStaleGeneration, done);
     PendingIntent pi; pi.kind = IntentKind::kUnlinkRemote; pi.target_gen = expected_gen; pi.dir = std::string(bucket_id);
     if (done) pi.dones.push_back(std::move(done));
     EnqueuePending(std::move(pi));
     return {InstallDecisionKind::kAccept, true, true, false, std::string(bucket_id), "unlinked_remote_delete"};
+  }
+  InstallDecision ObserveProfileIndex(const InboxProfileIndexDoc& index, uint64_t observed_auth_gen,
+                                      std::string_view account_email = {}, PersistDoneCallback done = {}) {
+    if (shutting_down_) return Reject(InstallDecisionKind::kRejectStaleGeneration, done, {}, "shutting_down");
+    if (index.primary_profile_id.empty() || ValidateSyncProfileId(index.primary_profile_id).empty())
+      return Reject(InstallDecisionKind::kRejectInvalidProfile, done, {}, "invalid_profile_index");
+    if (observed_auth_gen < EffectiveAuthGeneration() || has_uncommitted_high_water_generation())
+      return Reject(InstallDecisionKind::kRejectStaleGeneration, done);
+    const std::string eff_email = ValidateExpectedSyncEmail(account_email);
+    if (eff_email.empty() || cfg_.account_email.empty())
+      return Reject(InstallDecisionKind::kRejectStaleGeneration, done, {}, "missing_account_email");
+    if (!SyncEmailsEqualIgnoreCase(eff_email, cfg_.account_email))
+      return Reject(InstallDecisionKind::kRejectStaleGeneration, done, {}, "account_mismatch");
+    const bool same_acct = observed_profile_index_.has_value() && !observed_profile_index_->account_email.empty() &&
+                           SyncEmailsEqualIgnoreCase(observed_profile_index_->account_email, eff_email);
+    if (same_acct && index.updated_at_ms < observed_profile_index_->doc.updated_at_ms)
+      return Reject(InstallDecisionKind::kRejectStaleGeneration, done, {}, "stale_profile_index");
+    InboxProfileIndexDoc merged = index;
+    if (same_acct) {
+      for (const auto& prev : observed_profile_index_->doc.profiles) {
+        if (prev.deleted_at_ms <= 0) continue;
+        const int64_t pts = SyncLwwEffectiveTs(prev.updated_at_ms, prev.deleted_at_ms);
+        bool found = false;
+        for (auto& cur : merged.profiles) {
+          if (!install_sync_detail::BucketIdEqualsIgnoreCase(cur.id, prev.id)) continue;
+          found = true;
+          const int64_t cts = SyncLwwEffectiveTs(cur.updated_at_ms, cur.deleted_at_ms);
+          if (pts > cts || (pts == cts && cur.deleted_at_ms <= 0)) cur = prev;
+          break;
+        }
+        if (!found) merged.profiles.push_back(prev);
+      }
+    }
+    observed_profile_index_ = ObservedProfileIndex{eff_email, observed_auth_gen, std::move(merged)};
+    std::vector<std::string> targets;
+    auto scan = [&](const std::vector<ProfileBucketBinding>& bs) {
+      for (const auto& b : bs) {
+        if (!IsBindingRemoteDeletedInIndex(b, observed_profile_index_->doc)) continue;
+        const bool is_prim = b.is_primary || install_sync_detail::BucketIdEqualsIgnoreCase(b.bucket_id, kPrimarySyncBucketId);
+        if (!IsUnlinkedRemoteDeleteActiveForAccount(cfg_, b) ||
+            (!is_prim && IsHelperUnlinkPending(cfg_, b.bucket_id, eff_email)))
+          AddUniqueSlug(targets, b.bucket_id);
+      }
+    };
+    scan(cfg_.bucket_bindings);
+    if (write_in_flight_) scan(in_flight_candidate_.bucket_bindings);
+    if (targets.empty()) { if (done) done(true, "ok"); return {InstallDecisionKind::kAccept, false, false, false, {}, "ok"}; }
+    std::vector<PendingIntent*> existing;
+    std::vector<std::string> fresh_targets;
+    for (const auto& bid : targets) {
+      if (PendingIntent* ex = FindPendingUnlinkIntent(bid, eff_email)) {
+        if (std::find(existing.begin(), existing.end(), ex) == existing.end()) existing.push_back(ex);
+      } else {
+        fresh_targets.push_back(bid);
+      }
+    }
+    const size_t slots = existing.size() + (fresh_targets.empty() ? 0u : 1u);
+    struct Barrier { size_t rem; bool all_ok = true; std::string first_err; PersistDoneCallback cb; };
+    auto bar = done ? std::make_shared<Barrier>(Barrier{slots, true, {}, std::move(done)}) : nullptr;
+    auto make_slot = [&]() -> PersistDoneCallback {
+      if (!bar) return {};
+      return [bar](bool ok, std::string err) {
+        if (!ok) { bar->all_ok = false; if (bar->first_err.empty()) bar->first_err = std::move(err); }
+        if (--bar->rem == 0 && bar->cb) bar->cb(bar->all_ok, std::move(bar->first_err));
+      };
+    };
+    for (PendingIntent* ex : existing) if (bar) ex->dones.push_back(make_slot());
+    if (!fresh_targets.empty()) {
+      PendingIntent pi; pi.kind = IntentKind::kUnlinkRemote; pi.target_gen = observed_auth_gen;
+      pi.dir = fresh_targets.front(); pi.obs_email = eff_email; pi.batch_buckets = std::move(fresh_targets);
+      if (bar) pi.dones.push_back(make_slot());
+      EnqueuePending(std::move(pi));
+    }
+    return {HasPendingWrite() ? InstallDecisionKind::kDeferWritePending : InstallDecisionKind::kAccept,
+            true, true, false, targets.front(), "unlinked_remote_delete"};
+  }
+  bool CanApplySyncInboxResult(std::string_view local_profile_dir, uint64_t op_auth_generation,
+                               const InboxProfileIndexDoc* observed_index = nullptr) const {
+    if (shutting_down_ || !cfg_.feature_enabled || !cfg_.enabled ||
+        has_uncommitted_high_water_generation() || op_auth_generation != EffectiveAuthGeneration()) return false;
+    const std::string slug = MapProfileDirToSyncSlug(local_profile_dir);
+    if (slug.empty() || IsForeignPausedSlug(slug, {}) || IsLegacyConflictSlug(slug)) return false;
+    if (const ProfileBucketBinding* b = FindProfileBucketBinding(cfg_, local_profile_dir)) {
+      if (IsUnlinkedRemoteDeleteActiveForAccount(cfg_, *b) || b->foreign_account_paused ||
+          b->legacy_root_conflict_paused ||
+          (observed_index && IsBindingRemoteDeletedInIndex(*b, *observed_index)) || IsBindingBlockedByObservedIndex(*b))
+        return false;
+    } else if (cfg_.primary_profile_slug.empty() ||
+               !install_sync_detail::BucketIdEqualsIgnoreCase(slug, cfg_.primary_profile_slug)) {
+      return false;
+    }
+    return true;
   }
   InstallDecision SetFeatureEnabled(bool enabled, PersistDoneCallback done = {}) {
     if (!hydrated_) return Reject(InstallDecisionKind::kDeferScanIncomplete, done, {}, "not_hydrated");
@@ -597,18 +702,23 @@ class InstallSyncControllerCore {
     EnqueuePending(std::move(pi));
   }
   bool ShouldBlockUpload(std::string_view local_profile_dir, std::string_view observed_profile_email = {}) const {
-    if (!cfg_.feature_enabled || !cfg_.enabled || HasPendingWrite() || has_uncommitted_high_water_generation() ||
-        needs_helper_verification() || scan_state_ != ScanCompleteness::kComplete || cfg_.primary_profile_slug.empty())
+    if (shutting_down_ || !cfg_.feature_enabled || !cfg_.enabled || HasPendingWrite() ||
+        has_uncommitted_high_water_generation() || needs_helper_verification() ||
+        scan_state_ != ScanCompleteness::kComplete || cfg_.primary_profile_slug.empty())
       return true;
     const std::string slug = MapProfileDirToSyncSlug(local_profile_dir);
-    return slug.empty() || IsForeignPausedSlug(slug, observed_profile_email) ||
-           IsLegacyConflictSlug(slug) || ShouldBlockUploadForProfile(cfg_, local_profile_dir);
+    if (slug.empty() || IsForeignPausedSlug(slug, observed_profile_email) ||
+        IsLegacyConflictSlug(slug) || ShouldBlockUploadForProfile(cfg_, local_profile_dir))
+      return true;
+    if (const ProfileBucketBinding* b = FindProfileBucketBinding(cfg_, local_profile_dir))
+      if (IsBindingBlockedByObservedIndex(*b)) return true;
+    return false;
   }
 
  private:
   enum class IntentKind {
     kCustom, kScanComplete, kApplyHelper, kBindBucket, kConfirmForeign,
-    kSignOut, kUnlinkRemote, kSetFeatureEnabled, kSetScope, kSetSyncEnabled,
+    kSignOut, kUnlinkRemote, kFlushHelperUnlink, kSetFeatureEnabled, kSetScope, kSetSyncEnabled,
   };
   enum class EvalOutcome { kPersist, kNoOpOk, kReject };
 
@@ -621,7 +731,7 @@ class InstallSyncControllerCore {
     std::string dir, arg, obs_email;
     HelperInstallStateSnapshot helper_snap;
     std::vector<ProfileScanObservation> scan_observations;
-    std::vector<std::string> computed_legacy_conflicts;
+    std::vector<std::string> computed_legacy_conflicts, batch_buckets;
   };
 
   static InstallDecision Reject(InstallDecisionKind kind, PersistDoneCallback& done,
@@ -647,6 +757,91 @@ class InstallSyncControllerCore {
     if (write_in_flight_ && in_flight_intent_.kind == IntentKind::kScanComplete) return true;
     for (const auto& e : write_queue_) if (e.kind == IntentKind::kScanComplete) return true;
     return false;
+  }
+  bool AttachCoalescedFlushCallback(std::string_view bucket_id, std::string_view email, PersistDoneCallback& done) {
+    auto match = [&](const PendingIntent& e) {
+      return e.kind == IntentKind::kFlushHelperUnlink &&
+             install_sync_detail::BucketIdEqualsIgnoreCase(e.dir, bucket_id) &&
+             SyncEmailsEqualIgnoreCase(e.obs_email, email);
+    };
+    if (write_in_flight_ && match(in_flight_intent_)) { if (done) in_flight_intent_.dones.push_back(std::move(done)); return true; }
+    for (auto& e : write_queue_) if (match(e)) { if (done) e.dones.push_back(std::move(done)); return true; }
+    return false;
+  }
+  PendingIntent* FindPendingUnlinkIntent(std::string_view bucket_id, std::string_view email) {
+    auto match = [&](const PendingIntent& e) {
+      if (!SyncEmailsEqualIgnoreCase(e.obs_email, email)) return false;
+      if (e.kind == IntentKind::kFlushHelperUnlink)
+        return install_sync_detail::BucketIdEqualsIgnoreCase(e.dir, bucket_id);
+      return e.kind == IntentKind::kUnlinkRemote && install_sync_detail::ContainsSlug(e.batch_buckets, bucket_id);
+    };
+    if (write_in_flight_ && match(in_flight_intent_)) return &in_flight_intent_;
+    for (auto& e : write_queue_) if (match(e)) return &e;
+    return nullptr;
+  }
+  static RemoteUnlinkRecord& UpsertRemoteUnlinkRecord(InstallSyncConfig& c, std::string_view bid, std::string_view email) {
+    for (auto& r : c.remote_unlinks)
+      if (install_sync_detail::BucketIdEqualsIgnoreCase(r.bucket_id, bid) && SyncEmailsEqualIgnoreCase(r.account_email, email))
+        return r;
+    c.remote_unlinks.push_back({std::string(bid), std::string(email), false});
+    return c.remote_unlinks.back();
+  }
+  void EnqueuePendingHelperUnlinksFromCommitted() {
+    if (!unlink_helper_fn_ || shutting_down_) return;
+    for (const auto& b : cfg_.bucket_bindings) {
+      if (b.is_primary || install_sync_detail::BucketIdEqualsIgnoreCase(b.bucket_id, kPrimarySyncBucketId)) continue;
+      const RemoteUnlinkRecord* ur = FindRemoteUnlinkRecord(cfg_, b.bucket_id);
+      if (!b.unlinked_remote_delete || !ur || !ur->helper_unlink_pending ||
+          !IsUnlinkedRemoteDeleteActiveForAccount(cfg_, b)) continue;
+      const std::string eff_email = !ur->account_email.empty() ? ur->account_email : cfg_.account_email;
+      PersistDoneCallback empty;
+      if (AttachCoalescedFlushCallback(b.bucket_id, eff_email, empty)) continue;
+      PendingIntent pi; pi.kind = IntentKind::kFlushHelperUnlink; pi.target_gen = cfg_.auth_generation;
+      pi.dir = b.bucket_id; pi.arg = MapProfileDirToSyncSlug(b.local_profile_dir); pi.obs_email = eff_email;
+      EnqueuePending(std::move(pi));
+    }
+  }
+  bool DispatchHelperFlushesForBatch(PendingIntent& finished) {
+    if (finished.kind != IntentKind::kUnlinkRemote || finished.obs_email.empty() || !unlink_helper_fn_) return false;
+    std::vector<std::pair<std::string, std::string>> htargets;
+    for (const auto& bid : finished.batch_buckets) {
+      for (const auto& b : cfg_.bucket_bindings) {
+        if (b.is_primary || install_sync_detail::BucketIdEqualsIgnoreCase(b.bucket_id, kPrimarySyncBucketId) ||
+            !install_sync_detail::BucketIdEqualsIgnoreCase(b.bucket_id, bid)) continue;
+        if (!IsHelperUnlinkPending(cfg_, b.bucket_id, finished.obs_email)) continue;
+        const std::string slug = MapProfileDirToSyncSlug(b.local_profile_dir);
+        if (!slug.empty()) htargets.emplace_back(b.bucket_id, slug);
+        break;
+      }
+    }
+    if (htargets.empty()) return false;
+    struct Barrier { size_t rem; bool all_ok = true; std::string first_err; std::vector<PersistDoneCallback> cbs; };
+    auto bar = !finished.dones.empty()
+                   ? std::make_shared<Barrier>(Barrier{htargets.size(), true, {}, std::move(finished.dones)})
+                   : nullptr;
+    for (const auto& [bid, slug] : htargets) {
+      PersistDoneCallback tcb;
+      if (bar) tcb = [bar](bool ok, std::string err) {
+        if (!ok) { bar->all_ok = false; if (bar->first_err.empty()) bar->first_err = std::move(err); }
+        if (--bar->rem == 0) for (auto& cb : bar->cbs) if (cb) cb(bar->all_ok, bar->first_err);
+      };
+      if (AttachCoalescedFlushCallback(bid, finished.obs_email, tcb)) continue;
+      PendingIntent fi; fi.kind = IntentKind::kFlushHelperUnlink; fi.target_gen = finished.target_gen;
+      fi.dir = bid; fi.arg = slug; fi.obs_email = finished.obs_email;
+      if (tcb) fi.dones.push_back(std::move(tcb));
+      write_queue_.push_back(std::move(fi));
+    }
+    return true;
+  }
+  bool IsObservedIndexForCurrentAccount(const InstallSyncConfig& c) const {
+    if (!observed_profile_index_.has_value()) return false;
+    const std::string& eff_email = !c.account_email.empty() ? c.account_email : c.last_synced_email;
+    return !observed_profile_index_->account_email.empty() && !eff_email.empty() &&
+           SyncEmailsEqualIgnoreCase(observed_profile_index_->account_email, eff_email);
+  }
+  bool IsBindingBlockedByObservedIndex(const ProfileBucketBinding& b) const {
+    return IsObservedIndexForCurrentAccount(cfg_) &&
+           IsBindingRemoteDeletedInIndex(b, observed_profile_index_->doc);
   }
   bool AttachCoalescedBindCallback(std::string_view dir, PersistDoneCallback& done) {
     if (write_in_flight_ && in_flight_intent_.kind == IntentKind::kBindBucket && in_flight_intent_.dir == dir) {
@@ -913,7 +1108,13 @@ class InstallSyncControllerCore {
         if (IsForeignPausedSlug(slug, pi.obs_email)) { *err = "paused_mismatch"; return EvalOutcome::kReject; }
         if (IsLegacyConflictSlug(slug)) { *err = "legacy_root_conflict"; return EvalOutcome::kReject; }
         const std::string hb = FindHelperBoundSecondaryBucket(slug, cand);
-        if (!ResolveOrAssignSyncBucket(cand, pi.dir, hb.empty() ? pi.arg : hb).has_value()) { *err = "invalid_profile"; return EvalOutcome::kReject; }
+        const std::string target_sec = hb.empty() ? pi.arg : hb;
+        if (!install_sync_detail::BucketIdEqualsIgnoreCase(slug, cand.primary_profile_slug) &&
+            IsObservedIndexForCurrentAccount(cand) &&
+            IsProfileIdTombstonedInIndex(observed_profile_index_->doc, target_sec)) {
+          *err = "unlinked_remote_delete"; return EvalOutcome::kReject;
+        }
+        if (!ResolveOrAssignSyncBucket(cand, pi.dir, target_sec).has_value()) { *err = "invalid_profile"; return EvalOutcome::kReject; }
         return EvalOutcome::kPersist;
       }
       case IntentKind::kConfirmForeign: {
@@ -942,9 +1143,35 @@ class InstallSyncControllerCore {
         if (cand.auth_generation < pi.target_gen) { cand.auth_generation = pi.target_gen; ch = true; }
         return ch ? EvalOutcome::kPersist : EvalOutcome::kNoOpOk;
       }
-      case IntentKind::kUnlinkRemote:
+      case IntentKind::kUnlinkRemote: {
         if (pi.target_gen < cand.auth_generation) { *err = "stale_generation"; return EvalOutcome::kReject; }
-        return UnlinkRemoteDeletedProfile(cand, pi.dir) ? EvalOutcome::kPersist : EvalOutcome::kNoOpOk;
+        if (pi.obs_email.empty()) return UnlinkRemoteDeletedProfile(cand, pi.dir) ? EvalOutcome::kPersist : EvalOutcome::kNoOpOk;
+        bool changed = false;
+        for (const auto& bid : pi.batch_buckets) {
+          for (auto& b : cand.bucket_bindings) {
+            if (!install_sync_detail::BucketIdEqualsIgnoreCase(b.bucket_id, bid)) continue;
+            const bool is_prim = b.is_primary || install_sync_detail::BucketIdEqualsIgnoreCase(b.bucket_id, kPrimarySyncBucketId);
+            const bool need_h = !is_prim && static_cast<bool>(unlink_helper_fn_) && !MapProfileDirToSyncSlug(b.local_profile_dir).empty();
+            const bool had_rec = FindRemoteUnlinkRecord(cand, b.bucket_id, pi.obs_email) != nullptr;
+            RemoteUnlinkRecord& ur = UpsertRemoteUnlinkRecord(cand, b.bucket_id, pi.obs_email);
+            if (!b.unlinked_remote_delete || !had_rec) { b.unlinked_remote_delete = true; changed = true; }
+            if (need_h && !ur.helper_unlink_pending) { ur.helper_unlink_pending = true; changed = true; }
+            break;
+          }
+        }
+        return changed ? EvalOutcome::kPersist : EvalOutcome::kNoOpOk;
+      }
+      case IntentKind::kFlushHelperUnlink: {
+        if (!unlink_helper_fn_ || pi.target_gen < cand.auth_generation) return EvalOutcome::kNoOpOk;
+        for (const auto& b : cand.bucket_bindings)
+          if (!b.is_primary && !install_sync_detail::BucketIdEqualsIgnoreCase(b.bucket_id, kPrimarySyncBucketId) &&
+              b.unlinked_remote_delete && IsHelperUnlinkPending(cand, b.bucket_id, pi.obs_email) &&
+              install_sync_detail::BucketIdEqualsIgnoreCase(b.bucket_id, pi.dir)) {
+            pi.arg = MapProfileDirToSyncSlug(b.local_profile_dir);
+            return pi.arg.empty() ? EvalOutcome::kNoOpOk : EvalOutcome::kPersist;
+          }
+        return EvalOutcome::kNoOpOk;
+      }
       case IntentKind::kSetFeatureEnabled: {
         if (!hydrated_) { *err = "not_hydrated"; return EvalOutcome::kReject; }
         if (!pi.bool_arg) {
@@ -1070,6 +1297,9 @@ class InstallSyncControllerCore {
     bool settled_any = false;
     while (!write_in_flight_ && !write_queue_.empty()) {
       PendingIntent entry = std::move(write_queue_.front()); write_queue_.pop_front();
+      if (shutting_down_) {
+        settled_any = true; for (auto& cb : entry.dones) if (cb) cb(false, "shutting_down"); continue;
+      }
       InstallSyncConfig candidate = cfg_; std::string err;
       const EvalOutcome out = EvaluateIntentOnCommitted(entry, candidate, &err);
       if (out == EvalOutcome::kReject) {
@@ -1081,12 +1311,25 @@ class InstallSyncControllerCore {
       }
       if (out == EvalOutcome::kNoOpOk) {
         FinalizeIntentEffect(entry, true); settled_any = true;
-        for (auto& cb : entry.dones) if (cb) cb(true, "unchanged"); continue;
+        if (!DispatchHelperFlushesForBatch(entry))
+          for (auto& cb : entry.dones) if (cb) cb(true, "unchanged");
+        continue;
+      }
+      if (entry.kind == IntentKind::kFlushHelperUnlink && unlink_helper_fn_ && !entry.arg.empty()) {
+        write_in_flight_ = true; in_flight_candidate_ = std::move(candidate); in_flight_intent_ = std::move(entry);
+        const std::string eff_email = !in_flight_intent_.obs_email.empty() ? in_flight_intent_.obs_email : cfg_.account_email;
+        unlink_helper_fn_(in_flight_intent_.arg, in_flight_intent_.dir, eff_email,
+                          [this](bool hok, std::string herr) { OnUnlinkHelperFinished(hok, std::move(herr)); });
+        if (write_in_flight_) break;
+        settled_any = true;
+        continue;
       }
       if (!persist_fn_) {
         cfg_ = std::move(candidate); high_water_generation_ = (std::max)(high_water_generation_, cfg_.auth_generation);
         ++persisted_write_count_; FinalizeIntentEffect(entry, true); settled_any = true;
-        for (auto& cb : entry.dones) if (cb) cb(true, {}); continue;
+        if (!DispatchHelperFlushesForBatch(entry))
+          for (auto& cb : entry.dones) if (cb) cb(true, {});
+        continue;
       }
       write_in_flight_ = true; in_flight_candidate_ = std::move(candidate); in_flight_intent_ = std::move(entry);
       persist_fn_(in_flight_candidate_, [this](bool ok, std::string e) { OnPersistFinished(ok, std::move(e)); });
@@ -1094,19 +1337,48 @@ class InstallSyncControllerCore {
       settled_any = true;
     }
     pumping_ = false;
-    if (settled_any && !HasPendingWrite()) {
+    if (settled_any && !HasPendingWrite() && !shutting_down_) {
       HandlePostDrainRetry();
       if (CanNotifyDrained()) { FireQueueDrained(); return true; }
     }
     return false;
   }
+  void OnUnlinkHelperFinished(bool helper_ok, std::string helper_err) {
+    if (!write_in_flight_) return;
+    if (shutting_down_) { OnPersistFinished(false, "shutting_down"); return; }
+    const bool is_mm = !helper_ok && helper_err.find("bucket_mismatch") != std::string::npos;
+    if (!helper_ok && !is_mm) { OnPersistFinished(false, helper_err.empty() ? "helper_unlink_failed" : std::move(helper_err)); return; }
+    InstallSyncConfig cleared = cfg_;
+    bool changed = false;
+    for (auto& ur : cleared.remote_unlinks)
+      if (install_sync_detail::BucketIdEqualsIgnoreCase(ur.bucket_id, in_flight_intent_.dir) &&
+          SyncEmailsEqualIgnoreCase(ur.account_email, in_flight_intent_.obs_email) && ur.helper_unlink_pending) {
+        ur.helper_unlink_pending = false; changed = true;
+      }
+    if (!changed || !persist_fn_) {
+      if (changed) { cfg_ = std::move(cleared); ++persisted_write_count_; }
+      OnPersistFinished(!is_mm, is_mm ? std::move(helper_err) : std::string());
+      return;
+    }
+    in_flight_candidate_ = std::move(cleared);
+    persist_fn_(in_flight_candidate_, [this, is_mm, err = std::move(helper_err)](bool ok, std::string e) mutable {
+      if (ok && is_mm) { cfg_ = in_flight_candidate_; ++persisted_write_count_; }
+      OnPersistFinished(ok && !is_mm, is_mm ? std::move(err) : std::move(e));
+    });
+  }
   void OnPersistFinished(bool ok, std::string error) {
     if (!write_in_flight_) return;
+    if (shutting_down_) {
+      write_in_flight_ = false; PendingIntent fin = std::move(in_flight_intent_);
+      for (auto& cb : fin.dones) if (cb) cb(false, "shutting_down");
+      return;
+    }
     write_in_flight_ = false;
     PendingIntent finished = std::move(in_flight_intent_);
     if (ok) { cfg_ = std::move(in_flight_candidate_); high_water_generation_ = (std::max)(high_water_generation_, cfg_.auth_generation); ++persisted_write_count_; }
     FinalizeIntentEffect(finished, ok);
-    for (auto& cb : finished.dones) if (cb) cb(ok, error);
+    if (!ok || !DispatchHelperFlushesForBatch(finished))
+      for (auto& cb : finished.dones) if (cb) cb(ok, error);
     const uint64_t retries_before = retry_emit_count_;
     const bool notified = !pumping_ && PumpWriteQueue();
     if (!pumping_ && !HasPendingWrite()) {
@@ -1122,17 +1394,22 @@ class InstallSyncControllerCore {
   bool CanNotifyDrained() const { return !HasPendingWrite() && !needs_helper_verification() && on_queue_drained_; }
   void FireQueueDrained() { ++drain_notify_seq_; on_queue_drained_(); }
 
+  struct ObservedProfileIndex { std::string account_email; uint64_t auth_generation = 0; InboxProfileIndexDoc doc; };
+
   InstallSyncConfig cfg_, in_flight_candidate_;
   bool hydrated_ = false, write_in_flight_ = false, pumping_ = false, helper_refresh_in_flight_ = false;
+  bool shutting_down_ = false;
   uint64_t persisted_write_count_ = 0, high_water_generation_ = 0, scan_generation_ = 0;
   uint64_t next_scan_id_ = 0, active_scan_id_ = 0, drain_notify_seq_ = 0, retry_emit_count_ = 0;
   uint64_t refresh_required_epoch_ = 0, refresh_verified_epoch_ = 0, helper_refresh_started_epoch_ = 0;
   uint32_t helper_refresh_retry_count_ = 0, scan_retry_count_ = 0;
   ScanCompleteness scan_state_ = ScanCompleteness::kNotStarted;
   HelperInstallStateSnapshot committed_helper_snapshot_;
+  std::optional<ObservedProfileIndex> observed_profile_index_;
   std::vector<std::string> expected_scan_slugs_, paused_foreign_slugs_, legacy_conflict_slugs_;
   std::vector<ProfileScanObservation> active_scan_observations_, committed_scan_observations_;
   PersistFn persist_fn_;
+  UnlinkHelperFn unlink_helper_fn_;
   std::function<void()> on_queue_drained_;
   std::function<void(int64_t)> on_refresh_retry_needed_;
   std::function<void(int64_t)> on_scan_retry_needed_;
