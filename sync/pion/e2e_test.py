@@ -3608,6 +3608,153 @@ def run_all_tests(bin_path):
 
             print("[PASS] 15. PDR-015 --open-tabs bidirectional sync, deferred meta.json, per-bucket last_open_tabs_sync_ms + idempotent retry, safe own-dup merge, bucket isolation, peer_cache, and fail-closed corrupt guard")
 
+            # 16) Cross-bucket `move-space` real Drive E2E: Case A (D1 move -> D1 sync work/primary -> D2),
+            #     Case B (D1 move -> D2 sync primary -> D1 sync work/primary -> D2 sync work, zero data loss),
+            #     last-live-space rejection, and Step 2 crash resume + idempotency.
+            mv_email = "mv-e2e@example.com"
+            with state.lock:
+                state.about_email = mv_email
+            d1_dir = os.path.join(tmp, "mv_d1")
+            d2_dir = os.path.join(tmp, "mv_d2")
+            d1_kr = os.path.join(tmp, "mv_d1.kr")
+            d2_kr = os.path.join(tmp, "mv_d2.kr")
+            assert do_inst_login(d1_dir, d1_kr, profile="default", confirm=False)[0] == 0
+            assert do_inst_login(d2_dir, d2_kr, profile="default", confirm=False)[0] == 0
+            d1_id = json.load(open(os.path.join(d1_dir, "sync", "install_state.json")))["device_id"]
+            d2_id = json.load(open(os.path.join(d2_dir, "sync", "install_state.json")))["device_id"]
+            os.makedirs(pdir(d1_dir, "work"), exist_ok=True)
+            os.makedirs(pdir(d2_dir, "work"), exist_ok=True)
+            mv_ts = int(time.time() * 1000) - 60000
+            mv_idx = {
+                "schema_version": 1, "primary_profile_id": "p_main", "updated_at_ms": mv_ts,
+                "profiles": [
+                    {"id": "p_main", "name": "Main", "order": 0, "updated_at_ms": mv_ts},
+                    {"id": "p_work", "name": "Work", "order": 1, "updated_at_ms": mv_ts},
+                ],
+                "space_owners": [],
+            }
+            state.add_file(f"v1/devices/{d1_id}/index.json", json.dumps(mv_idx).encode("utf-8"), email=mv_email)
+            def mv_run(dd, kr, sub, extra):
+                return run_cli(bin_path, [
+                    sub, "--data-dir", dd, "--install-dir", dd, "--keyring-file", kr,
+                    "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3",
+                    "--token-url", f"{base_url}/oauth2/token",
+                ] + extra, env=sync_env)
+            d1_prim_ob = {
+                "account_email": mv_email,
+                "meta": {"schema_version": 1, "device_name": "D1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": mv_ts},
+                "spaces": {
+                    "updated_at_ms": mv_ts,
+                    "spaces": [
+                        {"id": "sp_keep", "name": "Keep", "updated_at_ms": mv_ts},
+                        {"id": "sp_a", "name": "MoveA", "updated_at_ms": mv_ts},
+                        {"id": "sp_b", "name": "MoveB", "updated_at_ms": mv_ts},
+                    ],
+                    "favorites": [{"id": "fav_a", "space_id": "sp_a", "title": "FA", "url": "https://a.example", "updated_at_ms": mv_ts}],
+                    "folders": [{"id": "fld_b", "space_id": "sp_b", "title": "FB", "url": "https://b.example", "updated_at_ms": mv_ts}],
+                    "pinnedTabs": [{"id": "pt_a", "space_id": "sp_a", "title": "PA", "url": "https://pa.example", "updated_at_ms": mv_ts}],
+                    "archivedTabs": [], "boosts": [],
+                },
+            }
+            d1_work_ob = {
+                "account_email": mv_email,
+                "meta": {"schema_version": 1, "device_name": "D1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": mv_ts},
+                "spaces": {
+                    "updated_at_ms": mv_ts,
+                    "spaces": [{"id": "sp_w0", "name": "Work0", "updated_at_ms": mv_ts}],
+                    "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": [],
+                },
+            }
+            json.dump(d1_prim_ob, open(os.path.join(pdir(d1_dir, "default"), "outbox.json"), "w"))
+            json.dump(d1_work_ob, open(os.path.join(pdir(d1_dir, "work"), "outbox.json"), "w"))
+            assert mv_run(d1_dir, d1_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(d1_dir, d1_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+
+            # Case A: D1 move-space(sp_a, primary -> p_work), then D1 sync work (old outbox w/o sp_a) & D1 sync primary (old outbox w/ live sp_a)
+            r_mva = mv_run(d1_dir, d1_kr, "move-space", ["--space-id", "sp_a", "--from-bucket", "primary", "--to-bucket", "p_work", "--expected-email", mv_email])
+            assert r_mva.returncode == 0, r_mva.stderr
+            mva_out = json.loads(r_mva.stdout)
+            assert mva_out["moved"] is True and mva_out["steps_written"] == 3, mva_out
+            assert mv_run(d1_dir, d1_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+            # Second consecutive stale-outbox sync on work: keeps sp_a AND does 0 extra Drive writes!
+            with state.lock:
+                state.drive_requests.clear()
+            assert mv_run(d1_dir, d1_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+            with state.lock:
+                muts_2nd = [r for r in state.drive_requests if r[0] in ("POST", "PATCH", "DELETE")]
+            assert len(muts_2nd) == 0, f"second stale-outbox sync must do 0 Drive writes: {muts_2nd}"
+            assert mv_run(d1_dir, d1_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            d1_w_in = json.load(open(os.path.join(pdir(d1_dir, "work"), "inbox.json")))["spaces"]
+            d1_p_in = json.load(open(os.path.join(pdir(d1_dir, "default"), "inbox.json")))["spaces"]
+            assert any(s["id"] == "sp_a" and not s.get("deleted_at_ms") for s in d1_w_in["spaces"]), d1_w_in
+            assert any(c["id"] == "fav_a" and not c.get("deleted_at_ms") for c in d1_w_in["favorites"]), d1_w_in
+            assert any(c["id"] == "pt_a" and not c.get("deleted_at_ms") for c in d1_w_in["pinnedTabs"]), d1_w_in
+            assert any(s["id"] == "sp_a" and s.get("deleted_at_ms") for s in d1_p_in["spaces"]), d1_p_in
+            # Source tombstone must NEVER turn space_owners[sp_a] into a deletion!
+            with state.lock:
+                idx_after_p = json.loads(next(f for f in state.account_files(mv_email).values() if f["name"] == f"v1/devices/{d1_id}/index.json")["content"].decode("utf-8"))
+            assert any(o["id"] == "sp_a" and o.get("profile_id") == "p_work" and not o.get("deleted_at_ms") for o in idx_after_p["space_owners"]), idx_after_p
+            # Cold profile (D2 has NO local outbox.json at all) receives moved sp_a on first sync!
+            assert not os.path.exists(os.path.join(pdir(d2_dir, "work"), "outbox.json"))
+            assert mv_run(d2_dir, d2_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(d2_dir, d2_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+            d2_w_in = json.load(open(os.path.join(pdir(d2_dir, "work"), "inbox.json")))["spaces"]
+            assert any(s["id"] == "sp_a" and not s.get("deleted_at_ms") for s in d2_w_in["spaces"]), d2_w_in
+
+            # Case B: D1 move-space(sp_b) -> D2 sync primary -> D1 sync work (stale outbox) -> D1 sync primary (stale outbox) -> D2 sync work -> ZERO data loss!
+            r_mvb = mv_run(d1_dir, d1_kr, "move-space", ["--space-id", "sp_b", "--from-bucket", "primary", "--to-bucket", "p_work"])
+            assert r_mvb.returncode == 0, r_mvb.stderr
+            assert mv_run(d2_dir, d2_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(d1_dir, d1_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(d1_dir, d1_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(d2_dir, d2_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+            for who, dd in (("d1", d1_dir), ("d2", d2_dir)):
+                wi = json.load(open(os.path.join(pdir(dd, "work"), "inbox.json")))["spaces"]
+                pi = json.load(open(os.path.join(pdir(dd, "default"), "inbox.json")))["spaces"]
+                assert any(s["id"] == "sp_b" and not s.get("deleted_at_ms") for s in wi["spaces"]), (who, wi)
+                assert any(c["id"] == "fld_b" and not c.get("deleted_at_ms") for c in wi["folders"]), (who, wi)
+                assert any(s["id"] == "sp_b" and s.get("deleted_at_ms") for s in pi["spaces"]), (who, pi)
+
+            # Last live space in primary (sp_keep) must be rejected!
+            r_last = mv_run(d1_dir, d1_kr, "move-space", ["--space-id", "sp_keep", "--from-bucket", "primary", "--to-bucket", "p_work"])
+            assert r_last.returncode != 0 and "last live space" in r_last.stderr.lower(), r_last.stderr
+
+            # Reverse move back (sp_a: p_work -> primary) converges cleanly!
+            r_rev = mv_run(d1_dir, d1_kr, "move-space", ["--space-id", "sp_a", "--from-bucket", "p_work", "--to-bucket", "primary"])
+            assert r_rev.returncode == 0, r_rev.stderr
+            assert mv_run(d1_dir, d1_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(d1_dir, d1_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+            d1_p_rev = json.load(open(os.path.join(pdir(d1_dir, "default"), "inbox.json")))["spaces"]
+            d1_w_rev = json.load(open(os.path.join(pdir(d1_dir, "work"), "inbox.json")))["spaces"]
+            assert any(s["id"] == "sp_a" and not s.get("deleted_at_ms") for s in d1_p_rev["spaces"]), d1_p_rev
+            assert any(s["id"] == "sp_a" and s.get("deleted_at_ms") for s in d1_w_rev["spaces"]), d1_w_rev
+
+            # Step 2 crash resume (target + owner landed, source still live) -> resumes ONLY Step 3 (1 write), repeat -> 0 writes!
+            res_ts = mv_ts + 50000
+            with state.lock:
+                mv_files = state.account_files(mv_email)
+                p_rec = next(f for f in mv_files.values() if f["name"] == f"v1/devices/{d1_id}/spaces.json")
+                w_rec = next(f for f in mv_files.values() if f["name"] == f"v1/devices/{d1_id}/profiles/p_work/spaces.json")
+                i_rec = next(f for f in mv_files.values() if f["name"] == f"v1/devices/{d1_id}/index.json")
+                pd = json.loads(p_rec["content"].decode("utf-8"))
+                pd["spaces"].append({"id": "sp_res", "name": "ResumeMe", "updated_at_ms": res_ts - 10})
+                p_rec["content"] = json.dumps(pd).encode("utf-8"); p_rec["version"] = str(int(p_rec["version"]) + 1)
+                wd = json.loads(w_rec["content"].decode("utf-8"))
+                wd["spaces"].append({"id": "sp_res", "name": "ResumeMe", "updated_at_ms": res_ts})
+                w_rec["content"] = json.dumps(wd).encode("utf-8"); w_rec["version"] = str(int(w_rec["version"]) + 1)
+                id_doc = json.loads(i_rec["content"].decode("utf-8"))
+                id_doc["space_owners"].append({"id": "sp_res", "profile_id": "p_work", "updated_at_ms": res_ts})
+                i_rec["content"] = json.dumps(id_doc).encode("utf-8"); i_rec["version"] = str(int(i_rec["version"]) + 1)
+            r_res1 = mv_run(d1_dir, d1_kr, "move-space", ["--space-id", "sp_res", "--from-bucket", "primary", "--to-bucket", "p_work"])
+            assert r_res1.returncode == 0, r_res1.stderr
+            res1_j = json.loads(r_res1.stdout)
+            assert res1_j["resumed_step3"] is True and res1_j["steps_written"] == 1, res1_j
+            r_res2 = mv_run(d1_dir, d1_kr, "move-space", ["--space-id", "sp_res", "--from-bucket", "primary", "--to-bucket", "p_work"])
+            assert r_res2.returncode == 0, r_res2.stderr
+            res2_j = json.loads(r_res2.stdout)
+            assert res2_j["already_converged"] is True and res2_j["steps_written"] == 0, res2_j
+            print("[PASS] 16. Cross-bucket move-space real Drive E2E (Case A, Case B zero-loss, last-space guard, Step 2 crash resume & idempotency)")
+
     finally:
         server.shutdown()
         server.server_close()

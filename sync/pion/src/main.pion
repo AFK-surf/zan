@@ -33,18 +33,21 @@ fn run_status(w : World, cfg : SyncCliConfig) -> Result[String, String] {
 
 fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   if args.length() < 2 {
-    return Err("usage: zan-sync <status|login|logout|sync|delete-remote|unlink-profile> --data-dir <dir> [options]")
+    return Err("usage: zan-sync <status|login|logout|sync|delete-remote|unlink-profile|move-space> --data-dir <dir> [options]")
   }
   let sub = args[1]
   let cfg = parse_cli_flags(w, args, 2)?
   if cfg.data_dir.length() == 0 {
     return Err("missing required --data-dir")
   }
-  if cfg.expected_email.is_some() && sub != "delete-remote" && sub != "unlink-profile" {
-    return Err("--expected-email is only valid with delete-remote or unlink-profile")
+  if cfg.expected_email.is_some() && sub != "delete-remote" && sub != "unlink-profile" && sub != "move-space" {
+    return Err("--expected-email is only valid with delete-remote, unlink-profile, or move-space")
   }
   if cfg.bucket.is_some() && sub != "sync" && sub != "unlink-profile" {
     return Err("--bucket is only valid with sync or unlink-profile")
+  }
+  if (cfg.space_id.is_some() || cfg.from_bucket.is_some() || cfg.to_bucket.is_some()) && sub != "move-space" {
+    return Err("--space-id, --from-bucket, and --to-bucket are only valid with move-space")
   }
   if cfg.open_tabs && sub != "sync" {
     return Err("--open-tabs is only valid with sync")
@@ -61,6 +64,8 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     run_delete_remote(w, cfg)
   } else if sub == "unlink-profile" {
     run_unlink_profile(w, cfg)
+  } else if sub == "move-space" {
+    run_move_space(w, cfg)
   } else {
     Err("unknown subcommand: " + sub)
   }

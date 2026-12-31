@@ -2047,9 +2047,11 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
         }
         base::DictValue patch = std::move(*result.inbox_spaces_patch);
         result.inbox_spaces_patch.reset();
+        std::map<std::string, int64_t> owned_space_min_ts;
         if (IsMultiProfileSyncEnabled()) {
           auto* ic = ZanSyncInstallController::GetInstance();
           const InboxProfileIndexDoc* idx = result.inbox_data.has_profile_index ? &result.inbox_data.profile_index : nullptr;
+          owned_space_min_ts = ic->CollectAuthoritativelyOwnedSpaces(profile_id_, idx);
           auto filter_list = [&](const char* key, bool is_spaces) {
             base::ListValue* list = patch.FindList(key);
             if (!list) return;
@@ -2057,8 +2059,7 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
               const base::DictValue* d = item.GetIfDict();
               if (!d) return false;
               const auto del_ms = d->FindDouble("deleted_at_ms");
-              const auto del_at = d->FindDouble("deletedAt");
-              const bool is_tombstone = (del_ms && *del_ms > 0.0) || (del_at && *del_at > 0.0);
+              const bool is_tombstone = del_ms && *del_ms > 0.0;
               const std::string* sid = is_spaces ? d->FindString("id")
                                                  : (d->FindString("spaceId") ? d->FindString("spaceId") : d->FindString("space_id"));
               return sid && ic->ShouldFilterRemoteSpacePatchEntry(profile_id_, *sid, is_tombstone, idx);
@@ -2075,7 +2076,8 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
             active_op_cancel_, active_op_export_sync_rev_,
             base::BindOnce(&ZanSyncCoordinator::OnInboxMerged,
                            weak_factory_.GetWeakPtr(), std::move(op),
-                           sync_epoch, std::move(result)));
+                           sync_epoch, std::move(result)),
+            std::move(owned_space_min_ts));
         return;
       }
       (void)scheduler_.OnSyncSuccess(sync_epoch, now_ms);

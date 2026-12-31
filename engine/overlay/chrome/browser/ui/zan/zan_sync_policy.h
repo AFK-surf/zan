@@ -1026,7 +1026,7 @@ inline std::string ResolveSyncVersionFilePath(std::string_view exe_dir_raw, bool
 inline bool IsAllowedSyncSubcommand(std::string_view subcommand) {
   return subcommand == "login" || subcommand == "sync" || subcommand == "logout" ||
          subcommand == "delete-remote" || subcommand == "status" ||
-         subcommand == "unlink-profile";
+         subcommand == "unlink-profile" || subcommand == "move-space";
 }
 
 // Dedicated exit code emitted by `zan-sync unlink-profile` on `bucket_mismatch`.
@@ -1045,6 +1045,29 @@ inline SyncStatusInfo ResolveUnlinkProfileCommandResult(
   return st;
 }
 
+// Pure exit-code mapper for `move-space` (never reads/writes `status.json`).
+inline SyncStatusInfo ResolveMoveSpaceCommandResult(
+    int exit_code, bool timed_out, bool cancelled, std::string_view err_msg = {}) {
+  SyncStatusInfo st;
+  if (timed_out) { st.state = "error"; st.message = "move_space_timeout"; }
+  else if (cancelled) { st.state = "error"; st.message = "move_space_cancelled"; }
+  else if (exit_code == 0) { st.state = "ok"; st.message.clear(); }
+  else { st.state = "error"; st.message = err_msg.empty() ? "move_space_failed" : std::string(err_msg); }
+  return st;
+}
+
+// Ownership-aware cross-profile Space acceptance: blocks if live elsewhere; when only tombstoned
+// elsewhere, accepts live incoming iff `space_owners` confirms this profile & ts >= max(owner_ts, tomb_ts).
+inline bool ShouldAcceptIncomingSpaceAcrossProfiles(
+    bool in_other_prof_live, std::optional<int64_t> other_prof_tomb_ts,
+    bool already_live_in_this_profile, bool incoming_is_tombstone,
+    int64_t incoming_updated_at_ms, std::optional<int64_t> authoritative_owner_ts) {
+  if (in_other_prof_live) return false;
+  if (!other_prof_tomb_ts.has_value() || already_live_in_this_profile) return true;
+  if (incoming_is_tombstone || !authoritative_owner_ts.has_value() || *authoritative_owner_ts <= 0) return false;
+  return incoming_updated_at_ms >= *authoritative_owner_ts && incoming_updated_at_ms >= *other_prof_tomb_ts;
+}
+
 // Skips spawning `zan-sync sync` when all 5 category toggles are off so an
 // omitted `--enabled-scopes` never falls back to uploading all scopes.
 inline bool ShouldSkipSyncCommand(std::string_view subcommand,
@@ -1056,6 +1079,7 @@ inline bool ShouldSkipSyncCommand(std::string_view subcommand,
 inline int TimeoutSecondsForSyncCommand(std::string_view subcommand) {
   if (subcommand == "login") return 180;
   if (subcommand == "sync") return 120;
+  if (subcommand == "move-space") return 60;
   return 30;
 }
 

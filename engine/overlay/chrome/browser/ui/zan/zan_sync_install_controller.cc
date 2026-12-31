@@ -605,6 +605,12 @@ bool ZanSyncInstallController::ShouldFilterRemoteSpacePatchEntry(
   return core_.ShouldFilterRemoteSpacePatchEntry(local_profile_dir, space_id, false, observed_index);
 }
 
+std::map<std::string, int64_t> ZanSyncInstallController::CollectAuthoritativelyOwnedSpaces(
+    std::string_view local_profile_dir, const InboxProfileIndexDoc* observed_index) const {
+  if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown()) return {};
+  return core_.CollectAuthoritativelyOwnedSpaces(local_profile_dir, observed_index);
+}
+
 void ZanSyncInstallController::CreateLocalProfileForSync(
     const MissingLocalProfilePlanItem& item, const std::string& /*account_email*/, uint64_t /*auth_generation*/,
     std::function<void(bool ok, std::string local_profile_dir, std::string error)> done) {

@@ -512,10 +512,12 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                       std::shared_ptr<std::atomic<bool>> cancel_flag,
                                       OAuthLaunchCallback on_auth_url,
                                       bool allow_avatar_read,
-                                      const SyncInstallArgs& install_args) {
+                                      const SyncInstallArgs& install_args,
+                                      const SyncMoveSpaceArgs& move_args) {
   const bool can_read_avatar =
       allow_avatar_read && subcommand != "logout" &&
-      subcommand != "delete-remote" && subcommand != "unlink-profile";
+      subcommand != "delete-remote" && subcommand != "unlink-profile" &&
+      subcommand != "move-space";
   const SyncOAuthConfig oauth = ReadSyncOAuthConfigBlocking(exe_dir);
   if (!IsAllowedSyncSubcommand(subcommand)) {
     SyncStatusInfo err;
@@ -546,10 +548,13 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
       err.message = "Please confirm deleting cloud data again.";
       return err;
     }
-  } else if (subcommand == "unlink-profile" && !expected_email.empty()) {
+  } else if ((subcommand == "unlink-profile" || subcommand == "move-space") &&
+             !expected_email.empty()) {
     valid_expected_email = ValidateExpectedSyncEmail(expected_email);
     if (valid_expected_email.empty()) {
-      return ResolveUnlinkProfileCommandResult(1, false, false, "invalid_account_email");
+      return subcommand == "move-space"
+                 ? ResolveMoveSpaceCommandResult(1, false, false, "invalid_account_email")
+                 : ResolveUnlinkProfileCommandResult(1, false, false, "invalid_account_email");
     }
   }
 
@@ -639,6 +644,9 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     cmd_in.loopback_keyring_file = loopback_keyring_utf8;
   }
   cmd_in.install_args = install_args;
+  cmd_in.move_space_id = move_args.space_id;
+  cmd_in.move_from_bucket = move_args.from_bucket;
+  cmd_in.move_to_bucket = move_args.to_bucket;
 
   base::CommandLine cmd(bin_path);
   const std::vector<std::string> argv = BuildSyncHelperArgv(cmd_in);
@@ -870,6 +878,10 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   if (subcommand == "unlink-profile") {
     return ResolveUnlinkProfileCommandResult(exit_code, timed_out,
                                              user_cancelled || aborted);
+  }
+  if (subcommand == "move-space") {
+    return ResolveMoveSpaceCommandResult(exit_code, timed_out,
+                                         user_cancelled || aborted);
   }
   if (timed_out) {
     SyncStatusInfo disk = ReadSyncStatusBlocking(
