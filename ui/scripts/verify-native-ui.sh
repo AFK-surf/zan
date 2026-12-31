@@ -264,7 +264,7 @@ gate_dir = os.environ["GATE_DIR"]
 pr_budget_base = os.environ.get("PR_BUDGET_BASE", "")
 
 sys.path.insert(0, os.path.join(root, "ui", "scripts"))
-from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, PCH_DIR_ENV, cas_build, cas_prune_unused, cas_stats, cas_summary, linker_flags
+from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, PCH_DIR_ENV, cas_build, cas_miss_summary, cas_prune_unused, cas_stats, cas_summary, linker_flags
 
 # Each compile here and in the *_test.py harnesses counts its outcome in ZAN_CPP_CAS_DIR's CAS (when set) here.
 cas_stats_dir = os.path.join(gate_dir, "cas_stats")
@@ -505,6 +505,9 @@ print("RAIL_SEQUENCE_FIXTURE_OK")
 if os.environ.get(CAS_DIR_ENV) and os.environ.get(CAS_PRUNE_ENV) == "1":
     removed_m, removed_b, kept = cas_prune_unused(os.environ[CAS_DIR_ENV], cas_stats_dir)
     cas += f" pruned={removed_m}/{removed_b} kept={kept / 1048576:.1f}MB"
+miss_reasons = cas_miss_summary(cas_stats_dir)
+if miss_reasons:
+    cas += f"; {miss_reasons}"
 print(f"CPP20_OFFLINE_TESTS_OK: {unit_count}/{unit_count} passed (auto-discovered, {workers}-way parallel; {cas}; slowest: {slowest}; slowest_cpp_run: {slowest_cpp_run})")
 PY
 fi

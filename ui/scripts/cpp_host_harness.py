@@ -816,11 +816,51 @@ def cas_stats(stats_dir: str | Path) -> dict[str, int]:
     return counts
 
 
+_CAS_MISS_REASONS = ("no_manifest", "bad_manifest", "dep_mismatch", "probe_mismatch", "blob_mismatch", "out_mismatch")
+
+
+def _cas_miss_reason(reason: str, detail: str | None = None) -> None:
+    stats = _stats_dir()
+    if not stats:
+        return
+    try:
+        path = os.path.join(stats, f"reason.{reason}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}")
+        Path(path).write_bytes((detail or "").encode("utf-8", "replace"))
+    except OSError:
+        pass
+
+
 def cas_summary(stats_dir: str | Path | None) -> str:
     if not os.environ.get(CAS_DIR_ENV) or not stats_dir:
         return "cpp_cas off"
     c = cas_stats(stats_dir)
     return " ".join(["cpp_cas", *(f"{k}={c[k]}" for k in CAS_KINDS)])
+
+
+def cas_miss_summary(stats_dir: str | Path | None) -> str:
+    if not os.environ.get(CAS_DIR_ENV) or not stats_dir:
+        return ""
+    counts: dict[str, int] = {}
+    first_dep: str | None = None
+    try:
+        names = sorted(os.listdir(stats_dir))
+    except OSError:
+        return ""
+    for name in names:
+        parts = name.split(".", 2)
+        if len(parts) < 3 or parts[0] != "reason":
+            continue
+        reason = parts[1]
+        counts[reason] = counts.get(reason, 0) + 1
+        if reason == "dep_mismatch" and first_dep is None:
+            with contextlib.suppress(OSError):
+                first_dep = Path(stats_dir, name).read_text(encoding="utf-8", errors="replace").strip() or None
+    if not counts:
+        return ""
+    order = [*_CAS_MISS_REASONS, *(r for r in sorted(counts) if r not in _CAS_MISS_REASONS)]
+    items = [f"{r}={counts[r]} (first={first_dep})" if r == "dep_mismatch" and first_dep else f"{r}={counts[r]}"
+             for r in order if r in counts]
+    return "miss_reasons: " + ", ".join(items)
 
 
 def _atomic_write(path: str, data: bytes | None = None, src: str | None = None) -> None:
@@ -860,36 +900,67 @@ def _valid_manifest(manifest: object, key: str) -> bool:
     )
 
 
-def _lookup(cas: str, build: _Build, key: str) -> bool:
-    """Copy the cached binary to `build.out` when the entry for `key` still holds; False on any doubt."""
+def _sha256_file_or_none(path: str | Path) -> str | None:
+    try:
+        return _sha256_file(path)
+    except OSError:
+        return None
+
+
+def _lookup_verified(
+    cas: str, build: _Build, key: str, *, expected_blob: str | None = None, miss_reason: list[str | None] | None = None
+) -> tuple[str, str] | None:
+    def reject(reason: str, detail: str | None = None) -> None:
+        if miss_reason is not None:
+            miss_reason[:] = [reason, detail]
+
     mpath = _manifest_path(cas, key)
     if not os.path.isfile(mpath):
-        return False
-    with open(mpath, encoding="utf-8") as f:
-        manifest = json.load(f)
-    if not _valid_manifest(manifest, key):
-        return False
+        return reject("no_manifest")
+    try:
+        with open(mpath, encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return reject("bad_manifest")
+    if not _valid_manifest(manifest, key) or (expected_blob is not None and manifest["blob"] != expected_blob):
+        return reject("bad_manifest")
     real_deps = []
     for name, digest in manifest["deps"]:
         path = build.denorm(name)
-        if _sha256_file(path) != digest:
-            return False
+        if _sha256_file_or_none(path) != digest:
+            return reject("dep_mismatch", name)
         real_deps.append(path)
     if build.shadow_probes(real_deps) != manifest["probes"]:
+        return reject("probe_mismatch")
+    blob_digest = manifest["blob"]
+    blob = _blob_path(cas, blob_digest)
+    if not os.path.isfile(blob) or _sha256_file_or_none(blob) != blob_digest:
+        return reject("blob_mismatch")
+    return blob_digest, blob
+
+
+def _lookup(cas: str, build: _Build, key: str, miss_reason: list[str | None] | None = None) -> bool:
+    """Copy the cached binary to `build.out` when the entry for `key` still holds; False on any doubt."""
+    verified = _lookup_verified(cas, build, key, miss_reason=miss_reason)
+    if verified is None:
         return False
-    blob = _blob_path(cas, manifest["blob"])
-    if _sha256_file(blob) != manifest["blob"]:
+    blob_digest, blob = verified
+    try:
+        out_dir = os.path.dirname(build.out)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        # Never run a binary in the cache itself: a running .exe is locked on Windows. Run a copy.
+        shutil.copy2(blob, build.out)
+        if os.name != "nt":
+            os.chmod(build.out, os.stat(build.out).st_mode | 0o111)
+        out_ok = _sha256_file(build.out) == blob_digest
+    except OSError:
+        out_ok = False
+    if not out_ok:
+        if miss_reason is not None:
+            miss_reason[:] = ["out_mismatch", None]
         return False
-    out_dir = os.path.dirname(build.out)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    # Never run a binary in the cache itself: a running .exe is locked on Windows. Run a copy.
-    shutil.copy2(blob, build.out)
-    if os.name != "nt":
-        os.chmod(build.out, os.stat(build.out).st_mode | 0o111)
-    if _sha256_file(build.out) != manifest["blob"]:
-        return False
-    _cas_used(key, manifest["blob"])
+    _cas_used(key, blob_digest)
     return True
 
 
@@ -1266,25 +1337,9 @@ def _filter_pch_dep(deps: list[str] | None, pch: tuple[str, str] | None) -> list
     return [d for d in deps if os.path.normcase(os.path.abspath(d)) not in drop]
 
 
-def _lookup_check(cas: str, build: _Build, key: str) -> bool:
+def _lookup_check(cas: str, build: _Build, key: str, miss_reason: list[str | None] | None = None) -> bool:
     """Return True when a prior zero-output syntax check for `key` still holds; False on any doubt."""
-    mpath = _manifest_path(cas, key)
-    if not os.path.isfile(mpath):
-        return False
-    with open(mpath, encoding="utf-8") as f:
-        manifest = json.load(f)
-    if not _valid_manifest(manifest, key) or manifest["blob"] != _EMPTY_SHA256:
-        return False
-    real_deps = []
-    for name, digest in manifest["deps"]:
-        path = build.denorm(name)
-        if _sha256_file(path) != digest:
-            return False
-        real_deps.append(path)
-    if build.shadow_probes(real_deps) != manifest["probes"]:
-        return False
-    blob = _blob_path(cas, _EMPTY_SHA256)
-    if not os.path.isfile(blob) or _sha256_file(blob) != _EMPTY_SHA256:
+    if _lookup_verified(cas, build, key, expected_blob=_EMPTY_SHA256, miss_reason=miss_reason) is None:
         return False
     _cas_used(key, _EMPTY_SHA256)
     return True
@@ -1344,9 +1399,10 @@ def cas_syntax_check(
         _cas_record("fail" if rc != 0 else "bypass")
         return rc, output, "fail" if rc != 0 else "bypass"
     key = None
+    miss_reason: list[str | None] = []
     try:
         key = build.key()
-        if _lookup_check(cas, build, key):
+        if _lookup_check(cas, build, key, miss_reason):
             _cas_record("hit")
             return 0, "", "hit"
     except subprocess.TimeoutExpired as exc:
@@ -1378,6 +1434,8 @@ def cas_syntax_check(
             except _CAS_ERRORS:
                 kind = "bypass"
         _cas_record(kind)
+        if kind == "miss" and miss_reason and miss_reason[0]:
+            _cas_miss_reason(miss_reason[0], miss_reason[1])
         return rc, output, kind
     finally:
         try:
@@ -1422,9 +1480,10 @@ def cas_build(
         _cas_record("fail" if rc != 0 else "bypass")
         return rc, output, "fail" if rc != 0 else "bypass"
     key = None
+    miss_reason: list[str | None] = []
     try:
         key = build.key()
-        if _lookup(cas, build, key):
+        if _lookup(cas, build, key, miss_reason):
             _cas_record("hit")
             return 0, "", "hit"
     except subprocess.TimeoutExpired as exc:
@@ -1455,6 +1514,8 @@ def cas_build(
         except _CAS_ERRORS:
             kind = "bypass"
         _cas_record(kind)
+        if kind == "miss" and miss_reason and miss_reason[0]:
+            _cas_miss_reason(miss_reason[0], miss_reason[1])
         return rc, output, kind
     finally:
         try:
