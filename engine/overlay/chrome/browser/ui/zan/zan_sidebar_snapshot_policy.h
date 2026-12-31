@@ -144,6 +144,9 @@ struct SidebarTabStripSnapshotEvent {
 struct SidebarSnapshotCoalescePolicy {
   bool has_pushed = false;
   int64_t last_push_ms = 0;
+  bool has_selection_push = false;
+  int64_t last_selection_push_ms = 0;
+  bool pending_from_selection_only = false;
   SidebarSnapshotCoalesceTier pending_tier = SidebarSnapshotCoalesceTier::kNone;
   int64_t pending_deadline_ms = 0;
 
@@ -162,7 +165,11 @@ struct SidebarSnapshotCoalescePolicy {
   // - Invalid kNone request fails open to kFast.
   SidebarSnapshotScheduleAction RequestSchedule(
       SidebarSnapshotCoalesceTier requested_tier,
-      int64_t now_ms) noexcept {
+      int64_t now_ms,
+      bool from_selection_only = false) noexcept {
+    if (from_selection_only) {
+      pending_from_selection_only = true;
+    }
     const SidebarSnapshotCoalesceTier tier =
         requested_tier == SidebarSnapshotCoalesceTier::kBackground
             ? SidebarSnapshotCoalesceTier::kBackground
@@ -195,6 +202,7 @@ struct SidebarSnapshotCoalescePolicy {
   void ClearPending() noexcept {
     pending_tier = SidebarSnapshotCoalesceTier::kNone;
     pending_deadline_ms = 0;
+    pending_from_selection_only = false;
   }
 
   bool HasPending() const noexcept {
@@ -215,8 +223,20 @@ struct SidebarSnapshotCoalescePolicy {
          ev.remaining_tab_count <= 1)) {
       return SidebarSnapshotPushAction::kPushNow;
     }
-    // Interactive tab switches, moves, replacements, and selection-only
-    // updates stay immediate (0 ms).
+    // Rapid kSelectionOnly bursts (e.g. 200 continuous tab switches) push the
+    // leading edge at 0 ms and coalesce subsequent switches within the 16 ms
+    // frame window onto the trailing timer. A fresh switch after >= 16 ms idle,
+    // after a non-selection push (kInserted/kRemoved), or on clock rollback stays
+    // immediate (0 ms).
+    if (ev.change_kind == SidebarTabStripChangeKind::kSelectionOnly) {
+      if (!has_selection_push || ev.now_ms < last_selection_push_ms ||
+          ElapsedMsUnsigned(last_selection_push_ms, ev.now_ms) >=
+              static_cast<uint64_t>(kSidebarSnapshotCoalesceWindowMs)) {
+        return SidebarSnapshotPushAction::kPushNow;
+      }
+      return SidebarSnapshotPushAction::kScheduleCoalesced;
+    }
+    // Drag reorders (kMoved) and replacements (kReplaced) stay immediate (0 ms).
     if (ev.change_kind != SidebarTabStripChangeKind::kInserted &&
         ev.change_kind != SidebarTabStripChangeKind::kRemoved) {
       return SidebarSnapshotPushAction::kPushNow;
@@ -233,14 +253,23 @@ struct SidebarSnapshotCoalescePolicy {
     return SidebarSnapshotPushAction::kScheduleCoalesced;
   }
 
-  void RecordPush(int64_t now_ms) noexcept {
+  void RecordPush(int64_t now_ms, bool from_selection_only = false) noexcept {
     has_pushed = true;
     last_push_ms = now_ms;
+    if (from_selection_only) {
+      has_selection_push = true;
+      last_selection_push_ms = now_ms;
+    } else {
+      has_selection_push = false;
+    }
   }
 
   void Reset() noexcept {
     has_pushed = false;
     last_push_ms = 0;
+    has_selection_push = false;
+    last_selection_push_ms = 0;
+    pending_from_selection_only = false;
     pending_tier = SidebarSnapshotCoalesceTier::kNone;
     pending_deadline_ms = 0;
   }
@@ -254,6 +283,21 @@ struct SidebarSnapshotCoalescePolicy {
 inline constexpr bool ShouldSyncFaviconAndMediaOnTabChange(
     SidebarTabChangeKind kind) noexcept {
   return kind != SidebarTabChangeKind::kLoadingOnly;
+}
+
+// Active tabs and visible split peers sync their favicon immediately (0 ms).
+inline constexpr bool ShouldSyncFaviconImmediatelyOnTabChange(
+    SidebarTabChangeKind kind,
+    bool fast_visible) noexcept {
+  return kind != SidebarTabChangeKind::kLoadingOnly && fast_visible;
+}
+
+// Background tabs defer favicon sync onto the 200 ms snapshot flush queue so
+// background favicon storms cannot bypass background coalescing.
+inline constexpr bool ShouldDeferFaviconOnTabChange(
+    SidebarTabChangeKind kind,
+    bool fast_visible) noexcept {
+  return kind != SidebarTabChangeKind::kLoadingOnly && !fast_visible;
 }
 
 }  // namespace zan

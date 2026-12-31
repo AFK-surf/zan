@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -97,6 +98,28 @@ FaviconPushCache& GetFaviconPushCache() {
   }
 #endif
   return *cache;
+}
+
+std::string ResolveFaviconHostKeyForWebContents(content::WebContents* wc,
+                                                bool* out_syncable = nullptr) {
+  if (out_syncable) *out_syncable = false;
+  if (!wc) return {};
+  auto* driver = favicon::ContentFaviconDriver::FromWebContents(wc);
+  GURL url = wc->GetLastCommittedURL();
+  if (!url.is_valid() || url.is_empty()) {
+    if (const GURL& vis = wc->GetVisibleURL();
+        vis.is_valid() && ((driver && driver->FaviconIsValid()) || vis.SchemeIs("chrome-extension")))
+      url = vis;
+  }
+  if (!url.is_valid() || (!url.SchemeIsHTTPOrHTTPS() && !url.SchemeIs("chrome-extension") && !url.SchemeIs("chrome")))
+    return {};
+  const std::string hk = NormalizeFaviconHostKey(url.spec());
+  if (!hk.empty() && out_syncable) {
+    *out_syncable =
+        (driver && driver->FaviconIsValid() && !driver->GetFavicon().IsEmpty()) ||
+        url.SchemeIs("chrome-extension");
+  }
+  return hk;
 }
 
 }  // namespace
@@ -444,6 +467,32 @@ bool SyncFaviconForWebContents(content::WebContents* wc, const std::string& scop
   if (url.SchemeIs("chrome-extension"))
     RequestExtensionFaviconAsync(wc->GetBrowserContext(), scope, hk, std::move(on_async_pushed));
   return false;
+}
+
+size_t SyncDeferredFaviconsForWebContents(
+    std::span<content::WebContents* const> tabs,
+    content::WebContents* active_wc,
+    const std::string& scope,
+    base::RepeatingClosure on_async_pushed) {
+  if (tabs.empty()) return 0;
+  std::unordered_set<std::string> seen_hosts;
+  seen_hosts.reserve(tabs.size() + 1);
+  if (active_wc) {
+    if (const std::string active_hk =
+            ResolveFaviconHostKeyForWebContents(active_wc);
+        !active_hk.empty() && IsFaviconHostCached(scope, active_hk)) {
+      seen_hosts.insert(active_hk);
+    }
+  }
+  size_t synced = 0;
+  for (content::WebContents* wc : tabs) {
+    bool syncable = false;
+    const std::string hk = ResolveFaviconHostKeyForWebContents(wc, &syncable);
+    if (hk.empty() || !syncable || !seen_hosts.insert(hk).second) continue;
+    SyncFaviconForWebContents(wc, scope, base::OnceClosure(on_async_pushed));
+    ++synced;
+  }
+  return synced;
 }
 
 void ForgetFaviconSource(const content::WebContents* wc) {

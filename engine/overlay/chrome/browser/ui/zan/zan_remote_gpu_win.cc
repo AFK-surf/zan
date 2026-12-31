@@ -1309,6 +1309,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     if (!surface) return;
     auto& s = *surface;
     bool reschedule_now = false;
+    bool presented_frame = false;
     if (action == Action::kUnbind) {
       s.unbinding = false;
       s.binding = {};
@@ -1384,6 +1385,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
             res, base::BindOnce(&RemoteHostWin::Release, base::Unretained(this),
                                 buffer_id, key, buffer->image, watched),
             s.frame_target.size());
+        presented_frame = true;
         policy_.OnPresentSuccess(NowMsInt());
         s.encode_retry.Reset();
         if (!watched) api_->retire(key, 0);
@@ -1416,7 +1418,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       }
       if (zan::IsWinRemoteSurfaceReadyToTick(sit->second,
                                              sit->second.CanProduceFrame())) {
-        const bool suppress_immediate = settling || deferred_wake;
+        const bool suppress_immediate =
+            zan::ShouldSuppressImmediateWinRemoteUnpauseWake(
+                settling, deferred_wake, presented_frame);
         const bool prev = suppress_immediate
                               ? std::exchange(self->pacing_settling_, true)
                               : self->pacing_settling_;
