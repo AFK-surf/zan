@@ -807,6 +807,44 @@ class FaviconFifoMapT {
 
 using FaviconFifoMap = FaviconFifoMapT<>;
 
+struct DeferredFaviconSyncCandidate {
+  std::string_view host_key;
+  bool ready = false;
+  bool is_active_host_cached = false;
+};
+
+// Selects at most one ready candidate index per normalized host key while
+// skipping hosts whose active tab already has a cached icon, preventing
+// background same-host bursts from clobbering the active tab's favicon or
+// redundantly overwriting disk cache entries.
+inline std::vector<size_t> SelectDeferredFaviconSyncIndices(
+    std::span<const DeferredFaviconSyncCandidate> candidates) {
+  std::vector<size_t> selected;
+  if (candidates.empty()) {
+    return selected;
+  }
+  std::unordered_set<std::string_view> seen_hosts;
+  seen_hosts.reserve(candidates.size());
+  selected.reserve(candidates.size());
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const auto& c = candidates[i];
+    if (c.host_key.empty()) {
+      continue;
+    }
+    if (c.is_active_host_cached) {
+      seen_hosts.insert(c.host_key);
+      continue;
+    }
+    if (!c.ready) {
+      continue;
+    }
+    if (seen_hosts.insert(c.host_key).second) {
+      selected.push_back(i);
+    }
+  }
+  return selected;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_FAVICON_POLICY_H_

@@ -634,6 +634,69 @@ void TestFaviconFifoMapResolutionPolicy() {
   assert(map.PixelArea(ext_key) == 1024u);
 }
 
+void TestSelectDeferredFaviconSyncIndices() {
+  using zan::DeferredFaviconSyncCandidate;
+  using zan::SelectDeferredFaviconSyncIndices;
+
+  // Empty input -> empty output.
+  assert(SelectDeferredFaviconSyncIndices({}).empty());
+
+  // 1. Distinct ready background hosts -> both selected in order.
+  {
+    const std::array<DeferredFaviconSyncCandidate, 2> cands{{
+        {.host_key = "a.com", .ready = true, .is_active_host_cached = false},
+        {.host_key = "b.com", .ready = true, .is_active_host_cached = false},
+    }};
+    const std::vector<size_t> got = SelectDeferredFaviconSyncIndices(cands);
+    assert((got == std::vector<size_t>{0, 1}));
+  }
+
+  // 2. Same-host burst (20 ready background tabs on 127.0.0.1:8080) -> only 1 selected.
+  {
+    std::vector<DeferredFaviconSyncCandidate> burst(
+        20, DeferredFaviconSyncCandidate{
+                .host_key = "127.0.0.1:8080",
+                .ready = true,
+                .is_active_host_cached = false,
+            });
+    const std::vector<size_t> got = SelectDeferredFaviconSyncIndices(burst);
+    assert((got == std::vector<size_t>{0}));
+  }
+
+  // 3. Unready tab does not consume the per-host slot; next ready same-host tab is selected.
+  {
+    const std::array<DeferredFaviconSyncCandidate, 3> cands{{
+        {.host_key = "same.example", .ready = false, .is_active_host_cached = false},
+        {.host_key = "same.example", .ready = true, .is_active_host_cached = false},
+        {.host_key = "same.example", .ready = true, .is_active_host_cached = false},
+    }};
+    const std::vector<size_t> got = SelectDeferredFaviconSyncIndices(cands);
+    assert((got == std::vector<size_t>{1}));
+  }
+
+  // 4. Cached active host protection: background tabs on the cached active host are skipped.
+  {
+    const std::array<DeferredFaviconSyncCandidate, 2> cands{{
+        {.host_key = "active.example", .ready = true, .is_active_host_cached = true},
+        {.host_key = "active.example", .ready = true, .is_active_host_cached = true},
+    }};
+    assert(SelectDeferredFaviconSyncIndices(cands).empty());
+  }
+
+  // 5. Non-active host unaffected by active host cache; empty host keys skipped.
+  {
+    const std::array<DeferredFaviconSyncCandidate, 5> cands{{
+        {.host_key = "", .ready = true, .is_active_host_cached = false},
+        {.host_key = "a.com", .ready = true, .is_active_host_cached = true},
+        {.host_key = "b.com", .ready = false, .is_active_host_cached = false},
+        {.host_key = "b.com", .ready = true, .is_active_host_cached = false},
+        {.host_key = "c.com", .ready = true, .is_active_host_cached = false},
+    }};
+    const std::vector<size_t> got = SelectDeferredFaviconSyncIndices(cands);
+    assert((got == std::vector<size_t>{3, 4}));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -650,6 +713,7 @@ int main() {
   TestLiveFolderFaviconPrefetchLocalOnly();
   TestIsBetterFaviconRep();
   TestFaviconFifoMapResolutionPolicy();
+  TestSelectDeferredFaviconSyncIndices();
   std::cout << "FAVICON_POLICY_TESTS_OK\n";
   return 0;
 }
