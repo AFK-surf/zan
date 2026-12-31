@@ -254,7 +254,7 @@ mkdir -p "$GATE_TMP"
 # preserving deterministic output order (shell gates first, then auto-discovered tests).
 ROOT="$ROOT" CXX="$CXX_BIN" GATE_DIR="$GATE_DIR" TMPDIR="$GATE_TMP" \
 PR_BUDGET_BASE="$PR_BUDGET_BASE" SANITIZE_FLAGS_STR="${SANITIZE_FLAGS[*]:-}" python3 - <<'PY'
-import glob, json, os, re, subprocess, sys, time
+import glob, json, math, os, re, signal, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.environ["ROOT"]
@@ -264,7 +264,7 @@ gate_dir = os.environ["GATE_DIR"]
 pr_budget_base = os.environ.get("PR_BUDGET_BASE", "")
 
 sys.path.insert(0, os.path.join(root, "ui", "scripts"))
-from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, PCH_DIR_ENV, cas_build, cas_prune_unused, cas_summary, linker_flags
+from cpp_host_harness import CAS_DIR_ENV, CAS_PRUNE_ENV, CAS_STATS_ENV, PCH_DIR_ENV, cas_build, cas_prune_unused, cas_stats, cas_summary, linker_flags
 
 # Each compile here and in the *_test.py harnesses counts its outcome in ZAN_CPP_CAS_DIR's CAS (when set) here.
 cas_stats_dir = os.path.join(gate_dir, "cas_stats")
@@ -275,6 +275,25 @@ class CasBuild(list):
     def __init__(self, cmd, out):
         super().__init__(cmd)
         self.out = out
+
+class CppTestRun(list):
+    pass
+
+_raw_slow_warn = os.environ.get("ZAN_CPP_TEST_SLOW_WARN_SECS", "").strip()
+if _raw_slow_warn:
+    try:
+        cpp_test_slow_warn_secs = float(_raw_slow_warn)
+    except ValueError:
+        sys.exit(f"ERROR: invalid ZAN_CPP_TEST_SLOW_WARN_SECS={_raw_slow_warn!r} (expected a positive finite number)")
+    if not math.isfinite(cpp_test_slow_warn_secs) or cpp_test_slow_warn_secs <= 0:
+        sys.exit(f"ERROR: invalid ZAN_CPP_TEST_SLOW_WARN_SECS={_raw_slow_warn!r} (expected a positive finite number)")
+else:
+    cpp_test_slow_warn_secs = 30.0
+
+def fmt_secs(seconds):
+    if seconds < 0.1:
+        return f"{seconds * 1000:.0f}ms"
+    return f"{seconds:.2f}s" if seconds < 10.0 else f"{seconds:.1f}s"
 
 base_cxx = [cxx, *linker_flags(cxx), "-std=c++20", "-Wall", "-Wextra", "-Werror", *san, f"-I{root}/engine/overlay"]
 extra_cc_srcs = {
@@ -339,7 +358,7 @@ for src in cc_tests:
     srcs = [*extra_cc_srcs.get(base, []), src]
     flags = extra_cc_flags.get(base, [])
     libs = darwin_cc_libs(src)
-    tasks.append((name, src, [CasBuild([*base_cxx, *flags, *srcs, *libs, "-o", out_bin], out_bin), [out_bin]], True))
+    tasks.append((name, src, [CasBuild([*base_cxx, *flags, *srcs, *libs, "-o", out_bin], out_bin), CppTestRun([out_bin])], True))
 for script in py_tests:
     tasks.append((os.path.basename(script)[:-3], script, [[sys.executable, script]], True))
 crash_upload_script = f"{root}/ui/scripts/real_browser/test_crash_upload.py"
@@ -372,13 +391,45 @@ def run_task(item):
     name, cmds, is_unit_test = item
     started = time.monotonic()
     out_chunks = []
-    def capture(cmd):
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
-        return proc.returncode, proc.stdout or ""
+    cpp_run_secs = None
+    def capture(cmd, timeout=180):
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=(os.name != "nt"))
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+            return proc.returncode, out or ""
+        except subprocess.TimeoutExpired:
+            pgid = proc.pid
+            if os.name != "nt" and pgid > 0:
+                for sig, wait_s in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 0.0)):
+                    try:
+                        os.killpg(pgid, sig)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        proc.terminate() if sig == signal.SIGTERM else proc.kill()
+                    if wait_s:
+                        try:
+                            proc.wait(timeout=wait_s)
+                        except subprocess.TimeoutExpired:
+                            pass
+            else:
+                proc.kill()
+            try:
+                out, _ = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                if proc.stdout:
+                    proc.stdout.close()
+                proc.wait()
+                out = ""
+            raise subprocess.TimeoutExpired(cmd, timeout, output=out)
     for cmd in cmds:
+        is_cpp_run = isinstance(cmd, CppTestRun)
+        cmd_started = time.monotonic()
         try:
             if isinstance(cmd, CasBuild):
                 rc, out, _ = cas_build(list(cmd), cmd.out, run=capture)
+            elif is_cpp_run:
+                rc, out = capture(list(cmd))
             else:
                 rc, out = capture(cmd)
         except subprocess.TimeoutExpired as exc:
@@ -386,12 +437,14 @@ def run_task(item):
                 out_chunks.append(exc.stdout if isinstance(exc.stdout, str) else exc.stdout.decode("utf-8", "replace"))
             label = f"C++20 unit test '{name}'" if is_unit_test else f"offline gate '{name}'"
             out_chunks.append(f"ERROR: {label} timed out after 180s\n")
-            return (name, 124, "".join(out_chunks), is_unit_test, time.monotonic() - started)
+            return (name, 124, "".join(out_chunks), is_unit_test, time.monotonic() - started, cpp_run_secs)
         if out:
             out_chunks.append(out)
+        if is_cpp_run:
+            cpp_run_secs = time.monotonic() - cmd_started
         if rc != 0:
-            return (name, rc, "".join(out_chunks), is_unit_test, time.monotonic() - started)
-    return (name, 0, "".join(out_chunks), is_unit_test, time.monotonic() - started)
+            return (name, rc, "".join(out_chunks), is_unit_test, time.monotonic() - started, cpp_run_secs)
+    return (name, 0, "".join(out_chunks), is_unit_test, time.monotonic() - started, cpp_run_secs)
 
 workers = max(1, min(os.cpu_count() or 2, 4))
 indexed = list(enumerate(tasks))
@@ -404,24 +457,37 @@ with ThreadPoolExecutor(max_workers=workers) as pool:
 
 failed = False
 unit_count = 0
-for name, rc, output, is_unit_test, seconds in results:
+for name, rc, output, is_unit_test, seconds, cpp_run_secs in results:
     if is_unit_test:
         unit_count += 1
-    print(f"=== {name} (rc={rc}, {seconds:.1f}s) ===", flush=True)
+    run_tag = f", run={fmt_secs(cpp_run_secs)}" if cpp_run_secs is not None else ""
+    print(f"=== {name} (rc={rc}, {fmt_secs(seconds)}{run_tag}) ===", flush=True)
     if output:
         sys.stdout.write(output)
         sys.stdout.flush()
+    if cpp_run_secs is not None and cpp_run_secs > cpp_test_slow_warn_secs:
+        warn_msg = f"C++20 unit test '{name}' run phase took {fmt_secs(cpp_run_secs)} (> {fmt_secs(cpp_test_slow_warn_secs)} warn threshold; observational only)"
+        prefix = "::warning title=Slow C++20 unit test::" if os.environ.get("GITHUB_ACTIONS") == "true" else "WARNING: "
+        print(f"{prefix}{warn_msg}", flush=True)
     if rc != 0:
         label = f"C++20 unit test '{name}'" if is_unit_test else f"offline gate '{name}'"
         sys.stderr.write(f"ERROR: {label} failed with exit code {rc}\n")
         failed = True
 slowest = ", ".join(
-    f"{name} {seconds:.1f}s"
-    for name, _, _, _, seconds in sorted(results, key=lambda r: -r[4])[:5]
+    f"{name} {fmt_secs(seconds)}"
+    for name, _, _, _, seconds, _ in sorted(results, key=lambda r: -r[4])[:5]
+)
+slowest_cpp_run = ", ".join(
+    f"{name} {fmt_secs(run_s)}"
+    for name, _, _, _, _, run_s in sorted((r for r in results if r[5] is not None), key=lambda r: -r[5])[:5]
 )
 cas = cas_summary(cas_stats_dir)
+gh_out = os.environ.get("GITHUB_OUTPUT")
+if gh_out and os.environ.get(CAS_DIR_ENV) and cas_stats(cas_stats_dir)["miss"] > 0:
+    with open(gh_out, "a", encoding="utf-8") as fh:
+        fh.write("cas_new_entries=true\n")
 if failed:
-    print(f"CPP20_OFFLINE_TESTS_FAILED ({cas}; slowest: {slowest})")
+    print(f"CPP20_OFFLINE_TESTS_FAILED ({cas}; slowest: {slowest}; slowest_cpp_run: {slowest_cpp_run})")
     sys.exit(1)
 # This drift check runs in the POSIX offline gate only. Normalize CRLF for
 # manual Windows runs. Never update the golden in CI.
@@ -439,7 +505,7 @@ print("RAIL_SEQUENCE_FIXTURE_OK")
 if os.environ.get(CAS_DIR_ENV) and os.environ.get(CAS_PRUNE_ENV) == "1":
     removed_m, removed_b, kept = cas_prune_unused(os.environ[CAS_DIR_ENV], cas_stats_dir)
     cas += f" pruned={removed_m}/{removed_b} kept={kept / 1048576:.1f}MB"
-print(f"CPP20_OFFLINE_TESTS_OK: {unit_count}/{unit_count} passed (auto-discovered, {workers}-way parallel; {cas}; slowest: {slowest})")
+print(f"CPP20_OFFLINE_TESTS_OK: {unit_count}/{unit_count} passed (auto-discovered, {workers}-way parallel; {cas}; slowest: {slowest}; slowest_cpp_run: {slowest_cpp_run})")
 PY
 fi
 if [ "$STEPS" = offline ]; then

@@ -2005,6 +2005,7 @@ jobs:
           path: ${{ runner.temp }}/zan-cpp-cas
           key: zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}
           restore-keys: |
+            zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-${{ hashFiles('ui/scripts/**', 'engine/**', 'ui/packages/**', 'ui/deps.env') }}-fail-
             zan-linux-cpp-cas-v1-${{ runner.arch }}-${{ env.CLANG_ID }}-
 
       - name: Join background clang sanitizer runtime check
@@ -2069,6 +2070,7 @@ jobs:
           echo "Join clang sanitizer runtime ok in $((t1 - t0))ms"
 
       - name: Run the offline native UI gates (verify-native-ui.sh --offline-only)
+        id: offline-gates
         env:
           ZAN_CPP_CAS_DIR: ${{ runner.temp }}/zan-cpp-cas
           ZAN_CPP_CAS_PRUNE_UNUSED: ${{ github.ref == 'refs/heads/main' && '1' || '' }}
@@ -2084,6 +2086,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/zan-cpp-cas
           key: ${{ steps.cpp-cas.outputs.cache-primary-key }}
+
+      - name: Save Linux C++ test CAS on failure (main only, rotating key)
+        id: cpp-cas-save-fail
+        if: failure() && github.ref == 'refs/heads/main' && steps.cpp-cas.outputs.cache-hit != 'true' && steps.offline-gates.outcome == 'failure' && steps.offline-gates.outputs.cas_new_entries == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zan-cpp-cas
+          key: ${{ steps.cpp-cas.outputs.cache-primary-key }}-fail-${{ github.run_id }}-${{ github.run_attempt }}
 
       # main keeps the newest 2 snapshots of each; it runs only after main saved a fresh one.
       - name: Prune superseded Linux native-deps, C++ test and red-line caches (main keeps 2)
