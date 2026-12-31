@@ -355,30 +355,41 @@ def _make_mock_google_handler(state: _LoopbackMockGoogleState):
 
 class _LoopbackMockModule:
     @staticmethod
-    def do_login(bin_path, base_url, data_dir, keyring_file, profile="default", state=None):
+    def do_login(
+        bin_path,
+        base_url,
+        data_dir,
+        keyring_file,
+        profile="default",
+        state=None,
+        extra_args=None,
+    ):
         env = os.environ.copy()
         env["ZAN_SYNC_GOOGLE_CLIENT_ID"] = "loopback-test-client-id"
         env["ZAN_SYNC_GOOGLE_CLIENT_SECRET"] = "loopback-test-client-secret"
+        cmd = [
+            str(bin_path),
+            "login",
+            "--data-dir",
+            str(data_dir),
+            "--profile",
+            str(profile),
+            "--auth-url",
+            f"{base_url}/oauth2/auth",
+            "--token-url",
+            f"{base_url}/oauth2/token",
+            "--api-base",
+            f"{base_url}/drive/v3",
+            "--upload-base",
+            f"{base_url}/upload/drive/v3",
+            "--no-browser",
+            "--keyring-file",
+            str(keyring_file),
+        ]
+        if extra_args:
+            cmd.extend(str(a) for a in extra_args)
         proc = subprocess.Popen(
-            [
-                str(bin_path),
-                "login",
-                "--data-dir",
-                str(data_dir),
-                "--profile",
-                str(profile),
-                "--auth-url",
-                f"{base_url}/oauth2/auth",
-                "--token-url",
-                f"{base_url}/oauth2/token",
-                "--api-base",
-                f"{base_url}/drive/v3",
-                "--upload-base",
-                f"{base_url}/upload/drive/v3",
-                "--no-browser",
-                "--keyring-file",
-                str(keyring_file),
-            ],
+            cmd,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -648,13 +659,19 @@ def _find_device_spaces_doc(account_files: dict, device_id: str):
     return doc if isinstance(doc, dict) else None
 
 
-def _has_live_pin_in_spaces_doc(doc, pin_id: str, url: str) -> bool:
+def _has_live_pin_in_spaces_doc(
+    doc, pin_id: str, url: str, *, space_id: str | None = None
+) -> bool:
     if not isinstance(doc, dict) or not isinstance(doc.get("pinnedTabs"), list):
         return False
     by_id = [
         p for p in doc["pinnedTabs"] if isinstance(p, dict) and p.get("id") == pin_id
     ]
-    return len(by_id) == 1 and by_id[0].get("url") == url and not by_id[0].get("deleted_at_ms")
+    if len(by_id) != 1 or by_id[0].get("url") != url or by_id[0].get("deleted_at_ms"):
+        return False
+    if space_id is not None and by_id[0].get("space_id") != space_id:
+        return False
+    return True
 
 
 def _has_unique_positive_tombstone_in_spaces_doc(doc, pin_id: str) -> bool:
