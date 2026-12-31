@@ -2025,6 +2025,60 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
             "sync_inbox_invalid", std::move(result.status));
         return;
       }
+      if (IsMultiProfileSyncEnabled() &&
+          result.inbox_data.profile_index.valid) {
+        auto* install_ctrl = ZanSyncInstallController::GetInstance();
+        install_ctrl->OnRemoteProfileIndexObserved(
+            result.inbox_data.profile_index, now_ms);
+        const bool pending_unlink =
+            install_ctrl->IsLocalProfilePendingUnlink(profile_id_);
+        if (ShouldAbortPostSyncInboxApply(install_ctrl->config(), profile_id_,
+                                          pending_unlink)) {
+          RefreshInstallPaused();
+          (void)scheduler_.CancelInFlightSync(sync_epoch);
+          timer_.Stop();
+          status_ = std::move(result.status);
+          NormalizeSettledStatus(status_, EffectivePrefs().enabled);
+          status_.enabled = EffectivePrefs().enabled;
+          status_.consecutive_failures = 0;
+          FinishOperation(op, true);
+          return;
+        }
+        if (result.inbox_spaces_patch.has_value()) {
+          if (base::ListValue* spaces_list =
+                  result.inbox_spaces_patch->FindList("spaces")) {
+            const PreparedProfileIndex prepared_index =
+                PrepareProfileIndex(result.inbox_data.profile_index);
+            base::ListValue allowed_spaces;
+            for (base::Value& item : *spaces_list) {
+              const base::DictValue* d = item.GetIfDict();
+              const std::string* sid = d ? d->FindString("id") : nullptr;
+              bool is_deleted = false;
+              if (d) {
+                if (const auto dm = d->FindDouble("deleted_at_ms");
+                    dm && *dm > 0.0) {
+                  is_deleted = true;
+                } else if (d->FindBool("deleted").value_or(false)) {
+                  is_deleted = true;
+                }
+              }
+              if (sid &&
+                  ClassifySpaceForProfileMerge(
+                      *sid, profile_id_, install_ctrl->config(), prepared_index,
+                      is_deleted, pending_unlink) ==
+                      SpaceMergeDisposition::kAllowMerge) {
+                allowed_spaces.Append(std::move(item));
+              }
+            }
+            if (allowed_spaces.empty()) {
+              result.inbox_spaces_patch->Remove("spaces");
+            } else {
+              result.inbox_spaces_patch->Set("spaces",
+                                             std::move(allowed_spaces));
+            }
+          }
+        }
+      }
       if (result.inbox_spaces_patch.has_value()) {
         auto* store = ZanSharedStore::GetInstance();
         if (!store) {

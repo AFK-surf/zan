@@ -5,6 +5,7 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -820,6 +821,110 @@ bool ValidateInboxExtensionsDoc(const base::DictValue& doc) {
   return true;
 }
 
+bool ParseInboxProfileIndexDoc(const base::DictValue& doc,
+                               RemoteProfileIndexSnapshot* out) {
+  if (!out) return false;
+  const std::optional<int> sv = doc.FindInt("schema_version");
+  if (!sv || *sv != 1) return false;
+  if (!IsExactInt64Min(doc.Find("updated_at_ms"), 0)) return false;
+  const std::string* raw_primary = doc.FindString("primary_profile_id");
+  if (!raw_primary || raw_primary->empty() || !base::IsStringUTF8(*raw_primary)) {
+    return false;
+  }
+  const std::string primary_id =
+      profile_shell_detail::ValidateStrictRemoteProfileId(*raw_primary);
+  if (primary_id.empty()) return false;
+  const base::ListValue* profiles_list = doc.FindList("profiles");
+  const base::ListValue* owners_list = doc.FindList("space_owners");
+  if (!profiles_list || !owners_list) return false;
+
+  RemoteProfileIndexSnapshot parsed;
+  parsed.valid = true;
+  parsed.primary_profile_id = primary_id;
+
+  auto read_ts_or_zero = [](const base::DictValue& d,
+                            std::string_view key) -> int64_t {
+    if (const base::Value* v = d.Find(key); v && (v->is_int() || v->is_double())) {
+      if (const auto n = SafeExactInt64(v->GetDouble()); n && *n >= 0) return *n;
+    }
+    return 0;
+  };
+
+  std::unordered_map<std::string, std::string> seen_profile_ci;
+  for (const base::Value& item : *profiles_list) {
+    const base::DictValue* d = item.GetIfDict();
+    if (!d || !HasTrimmedNonEmptyString(*d, "id") || !IsReqUtf8(*d, "id") ||
+        !IsOptInt64(*d, "updated_at_ms", false, 0) ||
+        !IsOptInt64(*d, "deleted_at_ms", true, 1)) {
+      return false;
+    }
+    const std::string pid =
+        profile_shell_detail::ValidateStrictRemoteProfileId(*d->FindString("id"));
+    if (pid.empty()) return false;
+    const std::string lk = profile_shell_detail::AsciiLower(pid);
+    if (auto it = seen_profile_ci.find(lk);
+        it != seen_profile_ci.end() && it->second != pid) {
+      return false;
+    }
+    seen_profile_ci.emplace(lk, pid);
+    const int64_t del_ms = read_ts_or_zero(*d, "deleted_at_ms");
+    std::string name;
+    if (del_ms == 0) {
+      if (!IsReqUtf8(*d, "name")) return false;
+      name = *d->FindString("name");
+    } else if (!IsOptUtf8(*d, "name", true)) {
+      return false;
+    }
+    parsed.profiles.push_back(RemoteProfileCatalogEntry{
+        .sync_profile_id = pid,
+        .display_name = std::move(name),
+        .updated_at_ms = read_ts_or_zero(*d, "updated_at_ms"),
+        .deleted_at_ms = del_ms,
+    });
+  }
+
+  std::unordered_map<std::string, std::string> seen_space_ci;
+  for (const base::Value& item : *owners_list) {
+    const base::DictValue* d = item.GetIfDict();
+    if (!d || !HasTrimmedNonEmptyString(*d, "id") || !IsReqUtf8(*d, "id") ||
+        !IsOptInt64(*d, "updated_at_ms", false, 0) ||
+        !IsOptInt64(*d, "deleted_at_ms", true, 1)) {
+      return false;
+    }
+    const std::string sid =
+        profile_shell_detail::ValidateIndexSpaceId(*d->FindString("id"));
+    if (sid.empty()) return false;
+    const std::string lk = profile_shell_detail::AsciiLower(sid);
+    if (auto it = seen_space_ci.find(lk);
+        it != seen_space_ci.end() && it->second != sid) {
+      return false;
+    }
+    seen_space_ci.emplace(lk, sid);
+    const int64_t del_ms = read_ts_or_zero(*d, "deleted_at_ms");
+    std::string owner_pid;
+    if (del_ms == 0) {
+      if (!HasTrimmedNonEmptyString(*d, "profile_id") ||
+          !IsReqUtf8(*d, "profile_id")) {
+        return false;
+      }
+      owner_pid = profile_shell_detail::ValidateStrictRemoteProfileId(
+          *d->FindString("profile_id"));
+      if (owner_pid.empty()) return false;
+    } else if (!IsOptUtf8(*d, "profile_id", true)) {
+      return false;
+    }
+    parsed.space_owners.push_back(RemoteSpaceOwnerEntry{
+        .space_id = sid,
+        .owner_profile_id = std::move(owner_pid),
+        .updated_at_ms = read_ts_or_zero(*d, "updated_at_ms"),
+        .deleted_at_ms = del_ms,
+    });
+  }
+
+  *out = std::move(parsed);
+  return true;
+}
+
 }  // namespace
 
 SyncInboxData ParseSyncInboxData(const base::DictValue& root, bool strict) {
@@ -876,6 +981,13 @@ SyncInboxData ParseSyncInboxData(const base::DictValue& root, bool strict) {
     return fail("inbox_invalid_bookmarks");
   if (!check_dict("extensions", &ValidateInboxExtensionsDoc, out.has_extensions, out.extensions))
     return fail("inbox_invalid_extensions");
+  if (const base::Value* pi_val = root.Find("profile_index");
+      pi_val && !pi_val->is_none()) {
+    const base::DictValue* pi_dict = pi_val->GetIfDict();
+    if (!pi_dict || !ParseInboxProfileIndexDoc(*pi_dict, &out.profile_index)) {
+      return fail("inbox_invalid_profile_index");
+    }
+  }
   return out;
 }
 

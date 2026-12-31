@@ -445,6 +445,7 @@ source_set("zan") {
     "zan_sync_install_policy.h",
     "zan_sync_policy.h",
     "zan_sync_process_io.h",
+    "zan_sync_profile_shell_policy.h",
     "zan_sync_scheduler.h",
     "zan_updater_bridge.cc",
     "zan_updater_bridge.h",

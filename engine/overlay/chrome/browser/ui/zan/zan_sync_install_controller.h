@@ -11,15 +11,21 @@
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
+#include "base/scoped_observation.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/zan/zan_sync_install_controller_policy.h"
+#include "chrome/browser/ui/zan/zan_sync_profile_shell_policy.h"
+
+class Profile;
 
 namespace zan {
 
 // Process-wide single-writer coordinator for PDR-014/016 browser-wide single
 // sync account and per-profile bucket bindings (persisted in `global.json`).
-class ZanSyncInstallController {
+class ZanSyncInstallController : public ProfileManagerObserver {
  public:
   using PersistCallback = base::OnceCallback<void(bool ok, std::string error)>;
 
@@ -52,6 +58,11 @@ class ZanSyncInstallController {
   InstallDecision CancelForeignAccount(std::string_view local_profile_dir);
   void SignOutBrowserWide(PersistCallback callback = {},
                           std::optional<uint64_t> min_target_gen = std::nullopt);
+  void OnRemoteProfileIndexObserved(const RemoteProfileIndexSnapshot& index,
+                                    int64_t now_ms);
+  bool IsLocalProfilePendingUnlink(std::string_view local_profile_dir) const;
+  // ProfileManagerObserver:
+  void OnProfileManagerDestroying() override;
   static InstallSyncConfig InstallSyncConfigFromDict(const base::DictValue* install_dict);
   static base::DictValue InstallSyncConfigToDict(const InstallSyncConfig& cfg);
   static HelperInstallStateSnapshot ParseHelperInstallStateJson(std::string_view raw_json);
@@ -64,7 +75,7 @@ class ZanSyncInstallController {
     HelperInstallStateSnapshot helper_snapshot;
     std::vector<ProfileScanObservation> observations;
   };
-  ZanSyncInstallController(); ~ZanSyncInstallController();
+  ZanSyncInstallController(); ~ZanSyncInstallController() override;
   static DiskScanBundle ScanInstallDiskBlocking(base::FilePath user_data_dir,
                                                 std::string requesting_profile_dir,
                                                 bool read_legacy_sync_prefs);
@@ -80,14 +91,38 @@ class ZanSyncInstallController {
   void ScheduleHelperRefreshRetry(const base::FilePath& user_data_dir, int64_t delay_ms);
   void OnHelperRefreshRetryTimer(base::FilePath user_data_dir);
   void PersistInstallConfig(const InstallSyncConfig& candidate, InstallSyncControllerCore::PersistDoneCallback done);
+  void EnsureProfileManagerObserved();
+  void ApplyProfileShellActions(const ProfileShellActions& actions);
+  void LaunchCreateProfileShell(const CreateShellRequest& req);
+  void OnCreateProfileShellDone(std::string sync_profile_id,
+                                uint64_t auth_generation,
+                                uint64_t attempt_token,
+                                Profile* created);
+  void PersistProfileShellBinding(const PersistBindingRequest& req);
+  void RollbackStaleProfileShellBinding(const RollbackBindingRequest& req);
+  void UnlinkRemoteDeletedProfileBinding(const UnlinkBindingRequest& req);
+  void OnPersistProfileShellBindingDone(std::string sync_profile_id,
+                                        uint64_t auth_generation,
+                                        uint64_t attempt_token,
+                                        bool ok);
+  void OnUnlinkProfileBindingDone(std::string bucket_id,
+                                  uint64_t auth_generation,
+                                  uint64_t attempt_token,
+                                  bool ok);
+  void ScheduleShellRetryTimer(int64_t delay_ms);
+  void OnShellRetryTimerFired();
   void NotifyChanged();
 
   InstallSyncControllerCore core_;
+  ProfileShellPolicyState shell_policy_;
   bool init_in_flight_ = false, scan_in_flight_ = false;
   base::FilePath last_user_data_dir_;
   std::string last_requesting_profile_dir_;
   base::OneShotTimer scan_retry_timer_;
   base::OneShotTimer helper_refresh_retry_timer_;
+  base::OneShotTimer shell_retry_timer_;
+  base::ScopedObservation<ProfileManager, ProfileManagerObserver>
+      profile_manager_observation_{this};
   base::RepeatingClosureList change_callbacks_;
   base::WeakPtrFactory<ZanSyncInstallController> weak_factory_{this};
 };

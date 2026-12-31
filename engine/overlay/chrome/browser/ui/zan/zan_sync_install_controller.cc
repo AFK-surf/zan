@@ -14,7 +14,13 @@
 #include "base/rand_util.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/task/thread_pool.h"
+#include "base/time/time.h"
+#include "chrome/browser/browser_process.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_avatar_icon_util.h"
+#include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_sync_bridge.h"
 
@@ -439,6 +445,10 @@ InstallDecision ZanSyncInstallController::ResolveInstallArgsForCommand(
   }
   if (!core_.hydrated())
     return {InstallDecisionKind::kDeferScanIncomplete, false, false, false, {}, "not_hydrated"};
+  if (shell_policy_.IsLocalProfilePendingUnlink(local_profile_dir)) {
+    return {InstallDecisionKind::kPauseForeignAccount, false, false, false, {},
+            "unlinked_remote_delete"};
+  }
   d = core_.ResolveOrAssignBucketForProfile(
       local_profile_dir, GenerateSecondaryBucketId(), observed_profile_email);
   if ((d.reason == "generation_pending" || d.reason == "refresh_pending") &&
@@ -458,7 +468,15 @@ InstallDecision ZanSyncInstallController::ResolveInstallArgsForCommand(
 
 bool ZanSyncInstallController::ShouldBlockUpload(
     std::string_view local_profile_dir, std::string_view observed_profile_email) const {
-  return IsMultiProfileSyncEnabled() && core_.ShouldBlockUpload(local_profile_dir, observed_profile_email);
+  return IsMultiProfileSyncEnabled() &&
+         (shell_policy_.IsLocalProfilePendingUnlink(local_profile_dir) ||
+          core_.ShouldBlockUpload(local_profile_dir, observed_profile_email));
+}
+
+bool ZanSyncInstallController::IsLocalProfilePendingUnlink(
+    std::string_view local_profile_dir) const {
+  return IsMultiProfileSyncEnabled() &&
+         shell_policy_.IsLocalProfilePendingUnlink(local_profile_dir);
 }
 
 void ZanSyncInstallController::ConfirmForeignAccount(std::string_view local_profile_dir,
@@ -512,16 +530,245 @@ void ZanSyncInstallController::SetSyncEnabled(bool enabled, uint64_t expected_au
 void ZanSyncInstallController::SignOutBrowserWide(
     PersistCallback callback, std::optional<uint64_t> min_target_gen) {
   auto shared_cb = std::make_shared<PersistCallback>(std::move(callback));
-  (void)core_.SignOutBrowserWide(
+  const BrowserWideSignOutPlan plan = core_.SignOutBrowserWide(
       [shared_cb](bool ok, std::string err) {
         if (shared_cb && *shared_cb) std::move(*shared_cb).Run(ok, std::move(err));
       },
       min_target_gen);
+  const ProfileShellActions signout_actions =
+      shell_policy_.OnSyncSignedOut(plan.new_auth_generation);
+  shell_retry_timer_.Stop();
+  ApplyProfileShellActions(signout_actions);
   NotifyChanged();
+}
+
+void ZanSyncInstallController::OnProfileManagerDestroying() {
+  shell_policy_.OnBrowserShutdown();
+  shell_retry_timer_.Stop();
+  profile_manager_observation_.Reset();
+}
+
+void ZanSyncInstallController::EnsureProfileManagerObserved() {
+  if (profile_manager_observation_.IsObserving() || !g_browser_process ||
+      g_browser_process->IsShuttingDown()) {
+    return;
+  }
+  if (ProfileManager* pm = g_browser_process->profile_manager()) {
+    profile_manager_observation_.Observe(pm);
+  }
+}
+
+void ZanSyncInstallController::OnRemoteProfileIndexObserved(
+    const RemoteProfileIndexSnapshot& index,
+    int64_t now_ms) {
+  if (!IsMultiProfileSyncEnabled() || !core_.hydrated() ||
+      shell_policy_.shutting_down()) {
+    return;
+  }
+  if (!g_browser_process || g_browser_process->IsShuttingDown()) {
+    OnProfileManagerDestroying();
+    return;
+  }
+  if (core_.has_uncommitted_high_water_generation()) {
+    return;
+  }
+  EnsureProfileManagerObserved();
+  const InstallSyncConfig& cfg = core_.config();
+  const bool sync_active =
+      cfg.feature_enabled && cfg.enabled && !cfg.explicitly_disabled;
+  ApplyProfileShellActions(
+      shell_policy_.OnCatalogObserved(index, cfg, sync_active, now_ms));
+}
+
+void ZanSyncInstallController::ApplyProfileShellActions(
+    const ProfileShellActions& actions) {
+  // PDR-016 hard redline: remote deletion is strictly unlink-only; never invoke
+  // Chrome local profile deletion APIs.
+  bool unlinked_any = false;
+  for (const RollbackBindingRequest& r : actions.rollback_bindings) {
+    RollbackStaleProfileShellBinding(r);
+  }
+  for (const UnlinkBindingRequest& u : actions.unlink_bindings) {
+    UnlinkRemoteDeletedProfileBinding(u);
+    unlinked_any = true;
+  }
+  for (const CreateShellRequest& c : actions.create_shells) {
+    LaunchCreateProfileShell(c);
+  }
+  for (const PersistBindingRequest& b : actions.persist_bindings) {
+    PersistProfileShellBinding(b);
+  }
+  if (actions.next_retry_delay_ms.has_value()) {
+    ScheduleShellRetryTimer(*actions.next_retry_delay_ms);
+  } else if (shell_policy_.tasks().empty() &&
+             shell_policy_.pending_unlinks().empty()) {
+    shell_retry_timer_.Stop();
+  }
+  if (unlinked_any || !actions.released_space_ids.empty()) {
+    NotifyChanged();
+  }
+}
+
+void ZanSyncInstallController::LaunchCreateProfileShell(
+    const CreateShellRequest& req) {
+  if (shell_policy_.shutting_down() || !g_browser_process ||
+      g_browser_process->IsShuttingDown()) {
+    OnProfileManagerDestroying();
+    return;
+  }
+  ProfileManager* pm = g_browser_process->profile_manager();
+  if (!pm || !profiles::IsProfileCreationAllowed()) {
+    OnCreateProfileShellDone(req.sync_profile_id, req.auth_generation,
+                             req.attempt_token, nullptr);
+    return;
+  }
+  EnsureProfileManagerObserved();
+  std::u16string name16 = base::UTF8ToUTF16(req.display_name);
+  base::TrimWhitespace(name16, base::TRIM_ALL, &name16);
+  if (name16.empty()) name16 = u"Profile";
+  ProfileManager::CreateMultiProfileAsync(
+      name16, profiles::GetPlaceholderAvatarIndex(), /*is_hidden=*/false,
+      base::BindOnce(&ZanSyncInstallController::OnCreateProfileShellDone,
+                     weak_factory_.GetWeakPtr(), req.sync_profile_id,
+                     req.auth_generation, req.attempt_token));
+}
+
+void ZanSyncInstallController::OnCreateProfileShellDone(
+    std::string sync_profile_id,
+    uint64_t auth_generation,
+    uint64_t attempt_token,
+    Profile* created) {
+  if (shell_policy_.shutting_down() || !g_browser_process ||
+      g_browser_process->IsShuttingDown()) {
+    OnProfileManagerDestroying();
+    return;
+  }
+  const bool ok = created != nullptr && !created->ShutdownStarted();
+  const std::string local_dir =
+      ok ? created->GetPath().BaseName().AsUTF8Unsafe() : std::string();
+  const int64_t now_ms = base::Time::Now().InMillisecondsSinceUnixEpoch();
+  ApplyProfileShellActions(shell_policy_.OnShellCreateFinished(
+      sync_profile_id, auth_generation, attempt_token, ok, local_dir, now_ms));
+}
+
+void ZanSyncInstallController::PersistProfileShellBinding(
+    const PersistBindingRequest& req) {
+  if (shell_policy_.shutting_down() || !g_browser_process ||
+      g_browser_process->IsShuttingDown()) {
+    OnProfileManagerDestroying();
+    return;
+  }
+  auto committed = std::make_shared<bool>(false);
+  core_.EnqueueConfigCommit(
+      [this, req, committed](InstallSyncConfig& cand) -> bool {
+        if (!g_browser_process || g_browser_process->IsShuttingDown()) {
+          *committed = false;
+          return false;
+        }
+        return ApplyPersistBindingMutation(
+            cand, req, shell_policy_, core_.has_uncommitted_high_water_generation(),
+            committed.get());
+      },
+      [weak = weak_factory_.GetWeakPtr(), pid = req.sync_profile_id,
+       gen = req.auth_generation, tok = req.attempt_token,
+       committed](bool ok, std::string /*err*/) {
+        if (!weak) return;
+        weak->OnPersistProfileShellBindingDone(pid, gen, tok,
+                                               ok && *committed);
+      });
+}
+
+void ZanSyncInstallController::RollbackStaleProfileShellBinding(
+    const RollbackBindingRequest& req) {
+  if (shell_policy_.shutting_down() || !g_browser_process ||
+      g_browser_process->IsShuttingDown()) {
+    return;
+  }
+  core_.EnqueueConfigCommit(
+      [req](InstallSyncConfig& cand) -> bool {
+        return ApplyRollbackStaleBindingMutation(cand, req);
+      });
+}
+
+void ZanSyncInstallController::UnlinkRemoteDeletedProfileBinding(
+    const UnlinkBindingRequest& req) {
+  if (shell_policy_.shutting_down() || !g_browser_process ||
+      g_browser_process->IsShuttingDown()) {
+    OnProfileManagerDestroying();
+    return;
+  }
+  (void)core_.UnlinkRemoteDeletedBucket(
+      req.bucket_id, req.auth_generation,
+      [weak = weak_factory_.GetWeakPtr(), bid = req.bucket_id,
+       gen = req.auth_generation, tok = req.attempt_token](
+          bool ok, std::string /*err*/) {
+        if (!weak) return;
+        weak->OnUnlinkProfileBindingDone(bid, gen, tok, ok);
+      });
+}
+
+void ZanSyncInstallController::OnPersistProfileShellBindingDone(
+    std::string sync_profile_id,
+    uint64_t auth_generation,
+    uint64_t attempt_token,
+    bool ok) {
+  if (shell_policy_.shutting_down() || !g_browser_process ||
+      g_browser_process->IsShuttingDown()) {
+    OnProfileManagerDestroying();
+    return;
+  }
+  const int64_t now_ms = base::Time::Now().InMillisecondsSinceUnixEpoch();
+  ApplyProfileShellActions(shell_policy_.OnBindingPersisted(
+      sync_profile_id, auth_generation, attempt_token, ok, now_ms));
+  if (ok) NotifyChanged();
+}
+
+void ZanSyncInstallController::OnUnlinkProfileBindingDone(
+    std::string bucket_id,
+    uint64_t auth_generation,
+    uint64_t attempt_token,
+    bool ok) {
+  if (shell_policy_.shutting_down() || !g_browser_process ||
+      g_browser_process->IsShuttingDown()) {
+    OnProfileManagerDestroying();
+    return;
+  }
+  const int64_t now_ms = base::Time::Now().InMillisecondsSinceUnixEpoch();
+  ApplyProfileShellActions(shell_policy_.OnUnlinkPersisted(
+      bucket_id, auth_generation, attempt_token, ok, now_ms));
+}
+
+void ZanSyncInstallController::ScheduleShellRetryTimer(int64_t delay_ms) {
+  if (shell_policy_.shutting_down() || !IsMultiProfileSyncEnabled()) return;
+  const int64_t safe_delay = delay_ms > 0 ? delay_ms : 0;
+  shell_retry_timer_.Start(
+      FROM_HERE, base::Milliseconds(safe_delay),
+      base::BindOnce(&ZanSyncInstallController::OnShellRetryTimerFired,
+                     weak_factory_.GetWeakPtr()));
+}
+
+void ZanSyncInstallController::OnShellRetryTimerFired() {
+  if (shell_policy_.shutting_down() || !IsMultiProfileSyncEnabled()) return;
+  if (!g_browser_process || g_browser_process->IsShuttingDown()) {
+    OnProfileManagerDestroying();
+    return;
+  }
+  if (core_.has_uncommitted_high_water_generation()) return;
+  const InstallSyncConfig& cfg = core_.config();
+  const bool sync_active =
+      cfg.feature_enabled && cfg.enabled && !cfg.explicitly_disabled;
+  const int64_t now_ms = base::Time::Now().InMillisecondsSinceUnixEpoch();
+  ApplyProfileShellActions(
+      shell_policy_.OnRetryTimerFired(cfg, sync_active, now_ms));
 }
 
 void ZanSyncInstallController::PersistInstallConfig(
     const InstallSyncConfig& candidate, InstallSyncControllerCore::PersistDoneCallback done) {
+  if (shell_policy_.shutting_down() || !g_browser_process ||
+      g_browser_process->IsShuttingDown()) {
+    if (done) done(false, "shutting_down");
+    return;
+  }
   if (!core_.hydrated()) { if (done) done(false, "not_hydrated"); return; }
   auto* store = ZanSharedStore::GetInstance();
   if (!store) { if (done) done(false, "sync_store_unavailable"); return; }
@@ -531,13 +778,31 @@ void ZanSyncInstallController::PersistInstallConfig(
   store->WriteGlobal(
       std::move(patch), kSyncStoreOriginId,
       base::BindOnce(
-          [](std::shared_ptr<InstallSyncControllerCore::PersistDoneCallback> cb,
+          [](base::WeakPtr<ZanSyncInstallController> self,
+             std::shared_ptr<InstallSyncControllerCore::PersistDoneCallback> cb,
              bool ok, uint64_t, std::string error, base::DictValue) {
-            if (cb && *cb) (*cb)(ok, std::move(error));
+            if (!cb || !*cb) return;
+            if (!self || self->shell_policy_.shutting_down() ||
+                !g_browser_process || g_browser_process->IsShuttingDown()) {
+              (*cb)(false, "shutting_down");
+              return;
+            }
+            (*cb)(ok, std::move(error));
           },
-          std::move(shared_done)));
+          weak_factory_.GetWeakPtr(), std::move(shared_done)));
 }
 
-void ZanSyncInstallController::NotifyChanged() { change_callbacks_.Notify(); }
+void ZanSyncInstallController::NotifyChanged() {
+  const InstallSyncConfig& cfg = core_.config();
+  if (!cfg.feature_enabled || !cfg.enabled || cfg.explicitly_disabled) {
+    const ProfileShellActions signout_actions =
+        shell_policy_.OnSyncSignedOut(core_.effective_auth_generation());
+    shell_retry_timer_.Stop();
+    for (const RollbackBindingRequest& r : signout_actions.rollback_bindings) {
+      RollbackStaleProfileShellBinding(r);
+    }
+  }
+  change_callbacks_.Notify();
+}
 
 }  // namespace zan
