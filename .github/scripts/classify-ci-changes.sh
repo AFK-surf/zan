@@ -166,7 +166,7 @@ while :; do
     docs/*|site/*|scripts/site/*|*.md|LICENSE|.gitignore|.github/workflows/pages.yml)
       continue
       ;;
-    mobile/*)
+    mobile/*|.github/workflows/ios-testflight.yml)
       mobile=true
       ;;
     ui/deps.env)

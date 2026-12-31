@@ -15,6 +15,11 @@
       "file": "ui/scripts/win_window_padding_pixels.py",
       "text": "return next((h for h in windows(top) if G.GetClassName(h).lower() == 'mbui'",
       "why": "Invar's Windows window class of a program with no app id is still `mbui` (Invar keeps it so a newly started run finds the running one across versions)"
+    },
+    {
+      "file": "mobile/scripts/build-mobile-hosts.sh",
+      "text": "\"DTPlatformBuild\": plat_build,",
+      "why": "Apple Info.plist key `DTPlatformBuild` (required by App Store Connect) accidentally contains the substring `mBui`."
     }
   ]
 }

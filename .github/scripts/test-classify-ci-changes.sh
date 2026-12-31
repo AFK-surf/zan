@@ -197,6 +197,7 @@ mobile-and-ui-mixed        | pr,push,mg| ui browser mobile                      
 mobile-and-updater-mixed   | pr,push,mg| updater installer updater_mac mobile             | mobile/packages/mobile_core/src/omnibox.pion updater/pion/src/manifest.pion
 mobile-and-unknown-mixed   | pr,push,mg| all -leak_long                                   | mobile/packages/mobile_core/src/tabs.pion unknown-root-config.toml
 mobile-docs-md-only        | pr,push   | -                                                | mobile/AGENTS.md
+ios-testflight-workflow    | pr,push,mg| mobile                                           | .github/workflows/ios-testflight.yml
 pr-redlines-yml            | pr,push   | linux                                            | .github/workflows/pr-redlines.yml
 classifier-self            | pr        | linux                                            | .github/scripts/classify-ci-changes.sh .github/scripts/test-classify-ci-changes.sh
 updater-no-ui              | pr,push   | updater installer updater_mac                    | updater/pion/src/manifest.pion
