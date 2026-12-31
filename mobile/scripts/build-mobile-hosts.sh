@@ -1676,7 +1676,9 @@ run_check_only() {
   test_ios_device_shell_paths
   test_ios_device_cli_validation
   test_android_self_install_and_ios_oauth_preflight
+  test_xcode_developer_dir_and_info_plist_contract
   validate_android_app_id "${ZAN_ANDROID_APP_ID:-surf.afk.zan}"
+  validate_ios_info_plist_file "$PKG_DIR/ios/Info.plist"
 
   python3 - "$MOBILE_DIR" "$PION_REV" "$INVAR_REV" "$INVAR_UI_REV" <<'PY'
 import pathlib
@@ -1795,43 +1797,7 @@ for repo_url, expected_rev, label in (
     if revs != {expected_rev}:
         raise SystemExit(f"ERROR: mobile/pion.lock {repo_url} revs {sorted(revs)} != {label} {expected_rev}")
 
-# 2. iOS Info.plist validation (invar@c13bb377 / docs/upgrade/ios-privacy.md)
-info_path = pkg_dir / "ios" / "Info.plist"
-with info_path.open("rb") as f:
-    info = plistlib.load(f)
-
-if info.get("InvarEdge") is not True:
-    raise SystemExit("ERROR: Info.plist must set InvarEdge = true")
-if info.get("CADisableMinimumFrameDurationOnPhone") is not True:
-    raise SystemExit("ERROR: Info.plist must set CADisableMinimumFrameDurationOnPhone = true")
-if info.get("UIDeviceFamily") != [1, 2]:
-    raise SystemExit(f"ERROR: Info.plist UIDeviceFamily must be [1, 2], got {info.get('UIDeviceFamily')!r}")
-if info.get("UIRequiresFullScreen") is not False:
-    raise SystemExit("ERROR: Info.plist must set UIRequiresFullScreen = false for iPad / iPhone Duo postures")
-if info.get("LSRequiresIPhoneOS") is not True:
-    raise SystemExit("ERROR: Info.plist must set LSRequiresIPhoneOS = true")
-if info.get("ITSAppUsesNonExemptEncryption") is not False:
-    raise SystemExit("ERROR: Info.plist must set ITSAppUsesNonExemptEncryption = false")
-if not info.get("CFBundleIdentifier"):
-    raise SystemExit("ERROR: Info.plist missing CFBundleIdentifier")
-
-for forbidden_key in (
-    "NSMicrophoneUsageDescription",
-    "NSCameraUsageDescription",
-    "NSPhotoLibraryUsageDescription",
-    "NSPhotoLibraryAddUsageDescription",
-):
-    if forbidden_key in info:
-        raise SystemExit(f"ERROR: Info.plist must not declare unused privacy key {forbidden_key}")
-
-url_schemes = []
-for entry in info.get("CFBundleURLTypes", []):
-    url_schemes.extend(entry.get("CFBundleURLSchemes", []))
-if url_schemes != ["zan"]:
-    raise SystemExit(f"ERROR: template Info.plist CFBundleURLSchemes must default to ['zan'] only, got {url_schemes!r}")
-for s in url_schemes:
-    if not rfc3986_scheme.match(s):
-        raise SystemExit(f"ERROR: Info.plist contains non-RFC-3986 URL scheme: {s!r}")
+# 2. iOS Info.plist validation is enforced via validate_ios_info_plist_file above.
 
 # 3. iOS ExportOptions.plist validation
 export_path = pkg_dir / "ios" / "ExportOptions.plist"
@@ -2043,20 +2009,551 @@ resolve_pion_toolchain() {
   fi
 }
 
+validate_ios_info_plist_file() {
+  local info_path="$1"
+  python3 - "$info_path" <<'PY'
+import pathlib, plistlib, re, sys
+
+info_path = pathlib.Path(sys.argv[1])
+rfc3986_scheme = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+
+with info_path.open("rb") as f:
+    info = plistlib.load(f)
+
+if info.get("InvarEdge") is not True:
+    raise SystemExit("ERROR: Info.plist must set InvarEdge = true")
+if info.get("CADisableMinimumFrameDurationOnPhone") is not True:
+    raise SystemExit("ERROR: Info.plist must set CADisableMinimumFrameDurationOnPhone = true")
+if info.get("UIDeviceFamily") != [1, 2]:
+    raise SystemExit(f"ERROR: Info.plist UIDeviceFamily must be [1, 2], got {info.get('UIDeviceFamily')!r}")
+if info.get("UIRequiresFullScreen") is not False:
+    raise SystemExit("ERROR: Info.plist must set UIRequiresFullScreen = false for iPad / iPhone Duo postures")
+if info.get("LSRequiresIPhoneOS") is not True:
+    raise SystemExit("ERROR: Info.plist must set LSRequiresIPhoneOS = true")
+if info.get("ITSAppUsesNonExemptEncryption") is not False:
+    raise SystemExit("ERROR: Info.plist must set ITSAppUsesNonExemptEncryption = false")
+if not info.get("CFBundleIdentifier"):
+    raise SystemExit("ERROR: Info.plist missing CFBundleIdentifier")
+
+scene_manifest = info.get("UIApplicationSceneManifest")
+if not isinstance(scene_manifest, dict):
+    raise SystemExit("ERROR: Info.plist missing UIApplicationSceneManifest dict (required for iPhone Duo)")
+if scene_manifest.get("UIApplicationSupportsMultipleScenes") is not False:
+    raise SystemExit("ERROR: Info.plist UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes must be false")
+scene_cfgs = scene_manifest.get("UISceneConfigurations")
+if not isinstance(scene_cfgs, dict):
+    raise SystemExit("ERROR: Info.plist UIApplicationSceneManifest missing UISceneConfigurations dict")
+app_scenes = scene_cfgs.get("UIWindowSceneSessionRoleApplication")
+if (
+    not isinstance(app_scenes, list)
+    or len(app_scenes) != 1
+    or not isinstance(app_scenes[0], dict)
+    or app_scenes[0].get("UISceneConfigurationName") != "Default"
+    or app_scenes[0].get("UISceneDelegateClassName") != "MBSceneDelegate"
+):
+    raise SystemExit(
+        "ERROR: Info.plist UIWindowSceneSessionRoleApplication must contain exactly one entry "
+        "with UISceneConfigurationName='Default' and UISceneDelegateClassName='MBSceneDelegate'"
+    )
+
+if info.get("UIApplicationSupportsIndirectInputEvents") is not True:
+    raise SystemExit("ERROR: Info.plist must set UIApplicationSupportsIndirectInputEvents = true")
+caps = info.get("UIRequiredDeviceCapabilities")
+if caps != ["arm64"]:
+    raise SystemExit(f"ERROR: Info.plist UIRequiredDeviceCapabilities must be ['arm64'], got {caps!r}")
+
+for forbidden_key in (
+    "NSMicrophoneUsageDescription",
+    "NSCameraUsageDescription",
+    "NSPhotoLibraryUsageDescription",
+    "NSPhotoLibraryAddUsageDescription",
+):
+    if forbidden_key in info:
+        raise SystemExit(f"ERROR: Info.plist must not declare unused privacy key {forbidden_key}")
+
+url_schemes = []
+for entry in info.get("CFBundleURLTypes", []):
+    url_schemes.extend(entry.get("CFBundleURLSchemes", []))
+if url_schemes != ["zan"]:
+    raise SystemExit(f"ERROR: template Info.plist CFBundleURLSchemes must default to ['zan'] only, got {url_schemes!r}")
+for s in url_schemes:
+    if not rfc3986_scheme.match(s):
+        raise SystemExit(f"ERROR: Info.plist contains non-RFC-3986 URL scheme: {s!r}")
+PY
+}
+
+ios_sdk_version_ge() {
+  local actual="$1"
+  local min_ver="$2"
+  python3 - "$actual" "$min_ver" <<'PY'
+import re, sys
+
+def parse_ver(raw: str):
+    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.\d+)*$", raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0))
+
+a = parse_ver(sys.argv[1])
+b = parse_ver(sys.argv[2])
+if a is None or b is None or a < b:
+    sys.exit(1)
+PY
+}
+
+list_xcode_developer_dir_candidates() {
+  local apps_dir="${1:-/Applications}"
+  python3 - "$apps_dir" <<'PY'
+import pathlib, re, sys
+
+apps = pathlib.Path(sys.argv[1])
+if not apps.is_dir():
+    sys.exit(0)
+
+cands = []
+for p in apps.glob("Xcode_[0-9]*.app"):
+    dev = p / "Contents" / "Developer"
+    if not dev.is_dir():
+        continue
+    m = re.match(r"^Xcode_(\d+(?:\.\d+)*)(.*)\.app$", p.name)
+    if not m:
+        continue
+    ver_parts = tuple(int(x) for x in m.group(1).split("."))
+    padded = ver_parts + (0,) * max(0, 3 - len(ver_parts))
+    is_stable = 1 if m.group(2) == "" else 0
+    is_exact_27_3 = 1 if p.name == "Xcode_27.3.app" else 0
+    cands.append(((padded, is_stable, is_exact_27_3, p.name), str(dev)))
+
+cands.sort(key=lambda item: item[0], reverse=True)
+for _, dev in cands:
+    print(dev)
+
+fallback = apps / "Xcode.app" / "Contents" / "Developer"
+if fallback.is_dir():
+    print(str(fallback))
+PY
+}
+
+restore_developer_dir() {
+  local was_set="$1"
+  local orig_val="$2"
+  if [ "$was_set" -eq 1 ]; then
+    export DEVELOPER_DIR="$orig_val"
+  else
+    unset DEVELOPER_DIR
+  fi
+}
+
 resolve_xcode_developer_dir() {
   local sdk="${1:-iphonesimulator}"
-  if xcrun --sdk "$sdk" --show-sdk-path >/dev/null 2>&1; then
+  local min_sdk_ver="${2:-}"
+  local apps_dir="${XCODE_APPS_DIR:-/Applications}"
+  local sdk_path="" cand_ver=""
+
+  if [ -n "${DEVELOPER_DIR:-}" ]; then
+    if [ ! -d "$DEVELOPER_DIR" ] \
+      || ! sdk_path="$(xcrun --sdk "$sdk" --show-sdk-path 2>/dev/null)" \
+      || [ -z "$sdk_path" ] \
+      || [ ! -d "$sdk_path" ]; then
+      echo "ERROR: explicit DEVELOPER_DIR='$DEVELOPER_DIR' is invalid or lacks usable ${sdk} SDK" >&2
+      exit 1
+    fi
+    if [ -n "$min_sdk_ver" ]; then
+      if ! cand_ver="$(xcrun --sdk "$sdk" --show-sdk-version 2>/dev/null)" \
+        || [ -z "$cand_ver" ] \
+        || ! ios_sdk_version_ge "$cand_ver" "$min_sdk_ver"; then
+        echo "ERROR: explicit DEVELOPER_DIR='$DEVELOPER_DIR' provides ${sdk} SDK '${cand_ver:-<unknown>}' < ${min_sdk_ver} or xcrun failed" >&2
+        exit 1
+      fi
+    fi
     return 0
   fi
+
   local cand
-  for cand in /Applications/Xcode_27.app/Contents/Developer /Applications/Xcode.app/Contents/Developer; do
-    if [ -d "$cand" ] && DEVELOPER_DIR="$cand" xcrun --sdk "$sdk" --show-sdk-path >/dev/null 2>&1; then
-      export DEVELOPER_DIR="$cand"
+  while IFS= read -r cand; do
+    [ -n "$cand" ] || continue
+    [ -d "$cand" ] || continue
+    if ! sdk_path="$(DEVELOPER_DIR="$cand" xcrun --sdk "$sdk" --show-sdk-path 2>/dev/null)" \
+      || [ -z "$sdk_path" ] \
+      || [ ! -d "$sdk_path" ]; then
+      continue
+    fi
+    if [ -n "$min_sdk_ver" ]; then
+      if ! cand_ver="$(DEVELOPER_DIR="$cand" xcrun --sdk "$sdk" --show-sdk-version 2>/dev/null)" \
+        || [ -z "$cand_ver" ] \
+        || ! ios_sdk_version_ge "$cand_ver" "$min_sdk_ver"; then
+        continue
+      fi
+    fi
+    export DEVELOPER_DIR="$cand"
+    return 0
+  done < <(list_xcode_developer_dir_candidates "$apps_dir")
+
+  if sdk_path="$(xcrun --sdk "$sdk" --show-sdk-path 2>/dev/null)" \
+    && [ -n "$sdk_path" ] \
+    && [ -d "$sdk_path" ]; then
+    if [ -n "$min_sdk_ver" ]; then
+      if cand_ver="$(xcrun --sdk "$sdk" --show-sdk-version 2>/dev/null)" \
+        && [ -n "$cand_ver" ] \
+        && ios_sdk_version_ge "$cand_ver" "$min_sdk_ver"; then
+        return 0
+      fi
+    else
       return 0
     fi
-  done
-  echo "ERROR: Xcode with ${sdk} SDK not found (set DEVELOPER_DIR)" >&2
+  fi
+
+  if [ -n "$min_sdk_ver" ]; then
+    echo "ERROR: Xcode with ${sdk} SDK >= ${min_sdk_ver} not found (set DEVELOPER_DIR)" >&2
+  else
+    echo "ERROR: Xcode with ${sdk} SDK not found (set DEVELOPER_DIR)" >&2
+  fi
   exit 1
+}
+
+test_xcode_developer_dir_and_info_plist_contract() {
+  ensure_tmp_root
+  local td="${TMP_ROOT%/}/xcode-and-plist-contract-test"
+  td="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]))' "$td")"
+  rm -rf "$td"
+  local fake_sdk="$td/fake-sdk"
+  mkdir -p \
+    "$fake_sdk" \
+    "$td/apps/Xcode_27.0.0.app/Contents/Developer" \
+    "$td/apps/Xcode_27.2.app/Contents/Developer" \
+    "$td/apps/Xcode_27.3.app/Contents/Developer" \
+    "$td/apps/Xcode.app/Contents/Developer"
+
+  # 1. Xcode_27.0.0 + Xcode_27.3 -> must pick Xcode_27.3
+  local picked
+  picked="$(
+    unset DEVELOPER_DIR
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() { [ -d "${DEVELOPER_DIR:-}" ] && echo "$fake_sdk"; }
+    resolve_xcode_developer_dir iphoneos
+    printf '%s' "$DEVELOPER_DIR"
+  )"
+  if [ "$picked" != "$td/apps/Xcode_27.3.app/Contents/Developer" ]; then
+    echo "ERROR: expected Xcode_27.3.app over Xcode_27.0.0.app, got '$picked'" >&2
+    exit 1
+  fi
+
+  # 2. Numeric version sort: Xcode_27.10.app must rank above Xcode_27.3.app
+  mkdir -p "$td/apps/Xcode_27.10.app/Contents/Developer"
+  picked="$(
+    unset DEVELOPER_DIR
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() { [ -d "${DEVELOPER_DIR:-}" ] && echo "$fake_sdk"; }
+    resolve_xcode_developer_dir iphoneos
+    printf '%s' "$DEVELOPER_DIR"
+  )"
+  if [ "$picked" != "$td/apps/Xcode_27.10.app/Contents/Developer" ]; then
+    echo "ERROR: expected Xcode_27.10.app above Xcode_27.3.app, got '$picked'" >&2
+    exit 1
+  fi
+
+  # 3. Higher major version: Xcode_28.0.app must rank above Xcode_27.10.app & Xcode_27.3.app
+  mkdir -p "$td/apps/Xcode_28.0.app/Contents/Developer"
+  picked="$(
+    unset DEVELOPER_DIR
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() { [ -d "${DEVELOPER_DIR:-}" ] && echo "$fake_sdk"; }
+    resolve_xcode_developer_dir iphoneos
+    printf '%s' "$DEVELOPER_DIR"
+  )"
+  if [ "$picked" != "$td/apps/Xcode_28.0.app/Contents/Developer" ]; then
+    echo "ERROR: expected Xcode_28.0.app above Xcode_27.10.app, got '$picked'" >&2
+    exit 1
+  fi
+
+  # 4. Skip invalid top candidates and fall through to Xcode_27.3.app
+  picked="$(
+    unset DEVELOPER_DIR
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() {
+      [ "${DEVELOPER_DIR:-}" != "$td/apps/Xcode_28.0.app/Contents/Developer" ] \
+        && [ "${DEVELOPER_DIR:-}" != "$td/apps/Xcode_27.10.app/Contents/Developer" ] \
+        && [ -d "${DEVELOPER_DIR:-}" ] && echo "$fake_sdk"
+    }
+    resolve_xcode_developer_dir iphoneos
+    printf '%s' "$DEVELOPER_DIR"
+  )"
+  if [ "$picked" != "$td/apps/Xcode_27.3.app/Contents/Developer" ]; then
+    echo "ERROR: expected fallback to Xcode_27.3.app when higher candidates lack SDK, got '$picked'" >&2
+    exit 1
+  fi
+
+  # 5. Min SDK version filter: Xcode_27.0.0 (27.0) + Xcode.app (27.3) with >= 27.3 must skip 27.0.0 and pick Xcode.app
+  mkdir -p \
+    "$td/apps_min/Xcode_27.0.0.app/Contents/Developer" \
+    "$td/apps_min/Xcode.app/Contents/Developer"
+  picked="$(
+    unset DEVELOPER_DIR
+    XCODE_APPS_DIR="$td/apps_min"
+    xcrun() {
+      if [ "${3:-}" = "--show-sdk-path" ]; then
+        [ -d "${DEVELOPER_DIR:-}" ] && echo "$fake_sdk"
+      elif [ "${3:-}" = "--show-sdk-version" ]; then
+        if [[ "${DEVELOPER_DIR:-}" == */Xcode_27.0.0.app/* ]]; then
+          echo "27.0"
+        elif [[ "${DEVELOPER_DIR:-}" == */Xcode.app/* ]]; then
+          echo "27.3"
+        else
+          return 1
+        fi
+      else
+        return 1
+      fi
+    }
+    resolve_xcode_developer_dir iphoneos 27.3
+    printf '%s' "$DEVELOPER_DIR"
+  )"
+  if [ "$picked" != "$td/apps_min/Xcode.app/Contents/Developer" ]; then
+    echo "ERROR: expected Xcode.app (27.3) over Xcode_27.0.0.app (27.0) for min SDK 27.3, got '$picked'" >&2
+    exit 1
+  fi
+
+  # 6. Explicit DEVELOPER_DIR is preserved when valid
+  picked="$(
+    export DEVELOPER_DIR="$td/apps/Xcode.app/Contents/Developer"
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() { [ -d "${DEVELOPER_DIR:-}" ] && echo "$fake_sdk"; }
+    resolve_xcode_developer_dir iphoneos
+    printf '%s' "$DEVELOPER_DIR"
+  )"
+  if [ "$picked" != "$td/apps/Xcode.app/Contents/Developer" ]; then
+    echo "ERROR: expected explicit DEVELOPER_DIR to be preserved, got '$picked'" >&2
+    exit 1
+  fi
+
+  # 7. Explicit DEVELOPER_DIR failing --show-sdk-path must fail closed (never silently fall back to Xcode_27.2.app)
+  if (
+    export DEVELOPER_DIR="$td/apps/Xcode_27.3.app/Contents/Developer"
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() {
+      [ "${DEVELOPER_DIR:-}" = "$td/apps/Xcode_27.2.app/Contents/Developer" ] && echo "$fake_sdk"
+    }
+    resolve_xcode_developer_dir iphoneos
+  ) >/dev/null 2>&1; then
+    echo "ERROR: explicit DEVELOPER_DIR with failing --show-sdk-path unexpectedly fell back" >&2
+    exit 1
+  fi
+
+  # 8. Non-zero xcrun exit code (return 7) even with valid stdout path/version must be rejected
+  picked="$(
+    unset DEVELOPER_DIR
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() {
+      if [[ "${DEVELOPER_DIR:-}" == */Xcode_28.0.app/* ]] || [[ "${DEVELOPER_DIR:-}" == */Xcode_27.10.app/* ]]; then
+        if [ "${3:-}" = "--show-sdk-path" ]; then
+          echo "$fake_sdk"
+        else
+          echo "28.0"
+        fi
+        return 7
+      fi
+      if [[ "${DEVELOPER_DIR:-}" == */Xcode_27.3.app/* ]]; then
+        if [ "${3:-}" = "--show-sdk-path" ]; then
+          echo "$fake_sdk"
+        else
+          echo "27.3"
+        fi
+        return 0
+      fi
+      return 1
+    }
+    resolve_xcode_developer_dir iphoneos 27.3
+    printf '%s' "$DEVELOPER_DIR"
+  )"
+  if [ "$picked" != "$td/apps/Xcode_27.3.app/Contents/Developer" ]; then
+    echo "ERROR: expected non-zero xcrun (rc=7) candidates to be skipped in favor of Xcode_27.3.app, got '$picked'" >&2
+    exit 1
+  fi
+  if (
+    export DEVELOPER_DIR="$td/apps/Xcode_28.0.app/Contents/Developer"
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() {
+      if [ "${3:-}" = "--show-sdk-path" ]; then
+        echo "$fake_sdk"
+      else
+        echo "28.0"
+      fi
+      return 7
+    }
+    resolve_xcode_developer_dir iphoneos 27.3
+  ) >/dev/null 2>&1; then
+    echo "ERROR: explicit DEVELOPER_DIR with non-zero xcrun (rc=7) unexpectedly passed" >&2
+    exit 1
+  fi
+
+  # 9. Exit 0 with empty or non-existent SDK path must be skipped (auto) and fail closed (explicit)
+  picked="$(
+    unset DEVELOPER_DIR
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() {
+      if [[ "${DEVELOPER_DIR:-}" == */Xcode_28.0.app/* ]]; then
+        [ "${3:-}" = "--show-sdk-path" ] && printf '\n' || echo "28.0"
+        return 0
+      fi
+      if [[ "${DEVELOPER_DIR:-}" == */Xcode_27.10.app/* ]]; then
+        [ "${3:-}" = "--show-sdk-path" ] && echo "$td/nonexistent-sdk" || echo "27.10"
+        return 0
+      fi
+      if [[ "${DEVELOPER_DIR:-}" == */Xcode_27.3.app/* ]]; then
+        [ "${3:-}" = "--show-sdk-path" ] && echo "$fake_sdk" || echo "27.3"
+        return 0
+      fi
+      return 1
+    }
+    resolve_xcode_developer_dir iphoneos 27.3
+    printf '%s' "$DEVELOPER_DIR"
+  )"
+  if [ "$picked" != "$td/apps/Xcode_27.3.app/Contents/Developer" ]; then
+    echo "ERROR: expected empty/nonexistent SDK paths to be skipped in favor of Xcode_27.3.app, got '$picked'" >&2
+    exit 1
+  fi
+  local bad_sdk_out
+  for bad_sdk_out in "" "$td/nonexistent-sdk"; do
+    if (
+      export DEVELOPER_DIR="$td/apps/Xcode_27.3.app/Contents/Developer"
+      XCODE_APPS_DIR="$td/apps"
+      xcrun() { [ "${3:-}" = "--show-sdk-path" ] && printf '%s\n' "$bad_sdk_out" || echo "27.3"; return 0; }
+      resolve_xcode_developer_dir iphoneos 27.3
+    ) >/dev/null 2>&1; then
+      echo "ERROR: explicit DEVELOPER_DIR with invalid SDK path '$bad_sdk_out' unexpectedly passed" >&2
+      exit 1
+    fi
+  done
+
+  # 10. Combined sim -> device flow must not pollute DEVELOPER_DIR across targets
+  picked="$(
+    unset DEVELOPER_DIR
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() {
+      local req_sdk="${2:-}"
+      local req_flag="${3:-}"
+      if [[ "${DEVELOPER_DIR:-}" == */Xcode_28.0.app/* ]]; then
+        return 1
+      fi
+      if [[ "${DEVELOPER_DIR:-}" == */Xcode_27.10.app/* ]]; then
+        [ "$req_sdk" = "iphonesimulator" ] || return 1
+        [ "$req_flag" = "--show-sdk-path" ] && echo "$fake_sdk" || echo "27.10"
+        return 0
+      fi
+      if [[ "${DEVELOPER_DIR:-}" == */Xcode_27.3.app/* ]]; then
+        [ "$req_flag" = "--show-sdk-path" ] && echo "$fake_sdk" || echo "27.3"
+        return 0
+      fi
+      return 1
+    }
+    local sim_orig_set=0 sim_orig_val=""
+    [ -n "${DEVELOPER_DIR+x}" ] && { sim_orig_set=1; sim_orig_val="$DEVELOPER_DIR"; }
+    resolve_xcode_developer_dir iphonesimulator
+    sim_picked="$DEVELOPER_DIR"
+    restore_developer_dir "$sim_orig_set" "$sim_orig_val"
+    [ -z "${DEVELOPER_DIR+x}" ] || { echo "ERROR: DEVELOPER_DIR leaked after simulator restore" >&2; exit 1; }
+    resolve_xcode_developer_dir iphoneos 27.3
+    dev_picked="$DEVELOPER_DIR"
+    printf '%s|%s' "$sim_picked" "$dev_picked"
+  )"
+  if [ "$picked" != "$td/apps/Xcode_27.10.app/Contents/Developer|$td/apps/Xcode_27.3.app/Contents/Developer" ]; then
+    echo "ERROR: combined sim->device resolution failed: got '$picked'" >&2
+    exit 1
+  fi
+
+  # 11. Distribution SDK version gate: 27.2 / 27.0 / invalid fail closed; 27.3 / 28.0 pass
+  local bad_ver good_ver
+  for bad_ver in "27.2" "27.2.9" "27.0" "26.4" "" "not-a-version"; do
+    if ios_sdk_version_ge "$bad_ver" "27.3"; then
+      echo "ERROR: ios_sdk_version_ge unexpectedly accepted '$bad_ver' >= 27.3" >&2
+      exit 1
+    fi
+  done
+  for good_ver in "27.3" "27.3.1" "27.10" "28.0"; do
+    if ! ios_sdk_version_ge "$good_ver" "27.3"; then
+      echo "ERROR: ios_sdk_version_ge unexpectedly rejected '$good_ver' >= 27.3" >&2
+      exit 1
+    fi
+  done
+  if (
+    export DEVELOPER_DIR="$td/apps/Xcode_27.2.app/Contents/Developer"
+    XCODE_APPS_DIR="$td/apps"
+    xcrun() {
+      if [ "${3:-}" = "--show-sdk-path" ]; then
+        echo "$fake_sdk"
+      elif [ "${3:-}" = "--show-sdk-version" ]; then
+        echo "27.2"
+      fi
+    }
+    resolve_xcode_developer_dir iphoneos 27.3
+  ) >/dev/null 2>&1; then
+    echo "ERROR: explicit DEVELOPER_DIR with SDK 27.2 unexpectedly passed min SDK 27.3" >&2
+    exit 1
+  fi
+
+  # 9. Info.plist contract: template passes; missing/invalid/shadowed scene or extra capability fails closed
+  validate_ios_info_plist_file "$PKG_DIR/ios/Info.plist"
+
+  local bad_missing_scene="$td/Info-missing-scene.plist"
+  local bad_wrong_delegate="$td/Info-wrong-delegate.plist"
+  local bad_shadowed_scene="$td/Info-shadowed-scene.plist"
+  local bad_missing_indirect="$td/Info-missing-indirect.plist"
+  local bad_missing_arm64="$td/Info-missing-arm64.plist"
+  local bad_extra_cap="$td/Info-extra-cap.plist"
+  python3 - "$PKG_DIR/ios/Info.plist" \
+    "$bad_missing_scene" "$bad_wrong_delegate" "$bad_shadowed_scene" \
+    "$bad_missing_indirect" "$bad_missing_arm64" "$bad_extra_cap" <<'PY'
+import copy, pathlib, plistlib, sys
+
+with pathlib.Path(sys.argv[1]).open("rb") as f:
+    base = plistlib.load(f)
+
+p1 = copy.deepcopy(base)
+p1.pop("UIApplicationSceneManifest", None)
+with pathlib.Path(sys.argv[2]).open("wb") as f:
+    plistlib.dump(p1, f, fmt=plistlib.FMT_XML)
+
+p2 = copy.deepcopy(base)
+p2["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"] = "WrongSceneDelegate"
+with pathlib.Path(sys.argv[3]).open("wb") as f:
+    plistlib.dump(p2, f, fmt=plistlib.FMT_XML)
+
+p3 = copy.deepcopy(base)
+p3["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"].insert(
+    0,
+    {"UISceneConfigurationName": "Default", "UISceneDelegateClassName": "Other"},
+)
+with pathlib.Path(sys.argv[4]).open("wb") as f:
+    plistlib.dump(p3, f, fmt=plistlib.FMT_XML)
+
+p4 = copy.deepcopy(base)
+p4.pop("UIApplicationSupportsIndirectInputEvents", None)
+with pathlib.Path(sys.argv[5]).open("wb") as f:
+    plistlib.dump(p4, f, fmt=plistlib.FMT_XML)
+
+p5 = copy.deepcopy(base)
+p5["UIRequiredDeviceCapabilities"] = []
+with pathlib.Path(sys.argv[6]).open("wb") as f:
+    plistlib.dump(p5, f, fmt=plistlib.FMT_XML)
+
+p6 = copy.deepcopy(base)
+p6["UIRequiredDeviceCapabilities"] = ["arm64", 42]
+with pathlib.Path(sys.argv[7]).open("wb") as f:
+    plistlib.dump(p6, f, fmt=plistlib.FMT_XML)
+PY
+
+  local bad_plist
+  for bad_plist in \
+    "$bad_missing_scene" "$bad_wrong_delegate" "$bad_shadowed_scene" \
+    "$bad_missing_indirect" "$bad_missing_arm64" "$bad_extra_cap"; do
+    if validate_ios_info_plist_file "$bad_plist" >/dev/null 2>&1; then
+      echo "ERROR: validate_ios_info_plist_file unexpectedly accepted $bad_plist" >&2
+      exit 1
+    fi
+  done
+
+  rm -rf "$td"
+  echo "OK: Xcode 27.3+ developer dir resolution and iOS Info.plist scene contract self-tests passed"
 }
 
 resolve_gradle_bin() {
@@ -2287,6 +2784,11 @@ verify_ios_device_build_version_output() {
 }
 
 build_ios_sim() {
+  local orig_developer_dir_set=0 orig_developer_dir=""
+  if [ -n "${DEVELOPER_DIR+x}" ]; then
+    orig_developer_dir_set=1
+    orig_developer_dir="$DEVELOPER_DIR"
+  fi
   resolve_pion_toolchain
   resolve_xcode_developer_dir iphonesimulator
 
@@ -2323,19 +2825,28 @@ build_ios_sim() {
   echo "  arch:       $(lipo -info "$bin_path" 2>&1)"
   echo "  size_bytes: $size_bytes"
   echo "  sha256:     $sha256"
+  restore_developer_dir "$orig_developer_dir_set" "$orig_developer_dir"
 }
 
 build_ios_device() {
+  local orig_developer_dir_set=0 orig_developer_dir=""
+  if [ -n "${DEVELOPER_DIR+x}" ]; then
+    orig_developer_dir_set=1
+    orig_developer_dir="$DEVELOPER_DIR"
+  fi
   resolve_pion_toolchain
-  resolve_xcode_developer_dir iphoneos
+  if [ "$IOS_SIGNING_MODE" = "distribution" ]; then
+    resolve_xcode_developer_dir iphoneos 27.3
+  else
+    resolve_xcode_developer_dir iphoneos
+  fi
   ensure_tmp_root
 
-  local sdk_ver sdk_major
+  local sdk_ver
   sdk_ver="$(xcrun --sdk iphoneos --show-sdk-version)"
   if [ "$IOS_SIGNING_MODE" = "distribution" ]; then
-    sdk_major="${sdk_ver%%.*}"
-    if [[ ! "$sdk_major" =~ ^[0-9]+$ ]] || [ "$sdk_major" -lt 26 ]; then
-      echo "ERROR: iOS distribution builds require iphoneos SDK >= 26 (found '$sdk_ver')" >&2
+    if ! ios_sdk_version_ge "$sdk_ver" "27.3"; then
+      echo "ERROR: iOS distribution builds require iphoneos SDK >= 27.3 for iPhone Duo (found '$sdk_ver')" >&2
       exit 1
     fi
   fi
@@ -2416,6 +2927,7 @@ build_ios_device() {
     xcrun devicectl device install app --device "$target_udid" "$app_dir"
     echo "[ios-device] INSTALLED on ${target_name} (${target_udid})"
   fi
+  restore_developer_dir "$orig_developer_dir_set" "$orig_developer_dir"
 }
 
 extract_sha1_fingerprint() {

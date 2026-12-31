@@ -108,22 +108,100 @@ jobs:
       IOS_SIGNING_SHA1: ${{ vars.IOS_SIGNING_SHA1 || secrets.IOS_SIGNING_SHA1 }}
       IOS_APP_PROFILE_B64: ${{ secrets.IOS_APP_PROFILE_B64 }}
     steps:
-      - name: Select Xcode 27 and require iOS 26+ SDK
+      - name: Select Xcode 27.3+ and require iOS 27.3+ SDK
         run: |
           set -euo pipefail
-          for cand in /Applications/Xcode_27*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer; do
-            if [ -d "$cand" ] && DEVELOPER_DIR="$cand" xcrun --sdk iphoneos --show-sdk-version >/dev/null 2>&1; then
-              export DEVELOPER_DIR="$cand"
-              echo "DEVELOPER_DIR=$cand" >> "$GITHUB_ENV"
-              break
+          is_sdk_ge_27_3() {
+            python3 - "$1" <<'PY'
+          import re, sys
+
+          m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.\d+)*$", sys.argv[1].strip())
+          if not m:
+              sys.exit(1)
+          if (int(m.group(1)), int(m.group(2) or 0)) < (27, 3):
+              sys.exit(1)
+          PY
+          }
+
+          selected=""
+          selected_ver=""
+          checked_summary=""
+          while IFS= read -r cand; do
+            [ -n "$cand" ] || continue
+            if [ ! -d "$cand" ]; then
+              checked_summary="${checked_summary}  - ${cand}: missing directory"$'\n'
+              continue
             fi
-          done
-          v="$(xcrun --sdk iphoneos --show-sdk-version)"
-          echo "iOS SDK $v"
+            sdk_path=""
+            if ! sdk_path="$(DEVELOPER_DIR="$cand" xcrun --sdk iphoneos --show-sdk-path 2>/dev/null)" || [ -z "$sdk_path" ] || [ ! -d "$sdk_path" ]; then
+              checked_summary="${checked_summary}  - ${cand}: iphoneos SDK path unavailable"$'\n'
+              continue
+            fi
+            cand_ver=""
+            if ! cand_ver="$(DEVELOPER_DIR="$cand" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null)" || [ -z "$cand_ver" ] || ! is_sdk_ge_27_3 "$cand_ver"; then
+              checked_summary="${checked_summary}  - ${cand}: iphoneos SDK '${cand_ver:-<unknown>}' < 27.3 or xcrun failed (skipped)"$'\n'
+              continue
+            fi
+            checked_summary="${checked_summary}  - ${cand}: iphoneos SDK ${cand_ver} (${sdk_path}) [selected]"$'\n'
+            selected="$cand"
+            selected_ver="$cand_ver"
+            break
+          done < <(python3 - <<'PY'
+          import pathlib, re
+
+          apps = pathlib.Path("/Applications")
+          cands = []
+          for p in apps.glob("Xcode_[0-9]*.app"):
+              dev = p / "Contents" / "Developer"
+              if not dev.is_dir():
+                  continue
+              m = re.match(r"^Xcode_(\d+(?:\.\d+)*)(.*)\.app$", p.name)
+              if not m:
+                  continue
+              ver_parts = tuple(int(x) for x in m.group(1).split("."))
+              padded = ver_parts + (0,) * max(0, 3 - len(ver_parts))
+              is_stable = 1 if m.group(2) == "" else 0
+              is_exact_27_3 = 1 if p.name == "Xcode_27.3.app" else 0
+              cands.append(((padded, is_stable, is_exact_27_3, p.name), str(dev)))
+          cands.sort(key=lambda item: item[0], reverse=True)
+          for _, dev in cands:
+              print(dev)
+          fallback = apps / "Xcode.app" / "Contents" / "Developer"
+          if fallback.is_dir():
+              print(str(fallback))
+          PY
+          )
+
+          echo "Xcode candidate probe summary:"
+          printf '%s' "${checked_summary:-  (no Xcode candidates found under /Applications)$'\n'}"
+
+          if [ -z "$selected" ] || [ ! -d "$selected" ]; then
+            echo "::error::No Xcode installation with iphoneos SDK >= 27.3 found under /Applications: iPhone Duo requires Xcode 27.3 / iOS SDK >= 27.3 to avoid letterbox compatibility mode"
+            exit 1
+          fi
+
+          export DEVELOPER_DIR="$selected"
+          echo "DEVELOPER_DIR=$selected" >> "$GITHUB_ENV"
+
+          IOS_SDK_PATH=""
+          if ! IOS_SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)" || [ -z "$IOS_SDK_PATH" ] || [ ! -d "$IOS_SDK_PATH" ]; then
+            echo "::error::Selected DEVELOPER_DIR=${DEVELOPER_DIR} failed iphoneos SDK path verification"
+            exit 1
+          fi
+          IOS_SDK_VER=""
+          if ! IOS_SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)" || [ -z "$IOS_SDK_VER" ]; then
+            echo "::error::Selected DEVELOPER_DIR=${DEVELOPER_DIR} failed iphoneos SDK version verification"
+            exit 1
+          fi
+          echo "Selected DEVELOPER_DIR=$DEVELOPER_DIR"
+          echo "IOS_SDK_PATH=$IOS_SDK_PATH"
+          echo "IOS_SDK_VER=$IOS_SDK_VER (probed=$selected_ver)"
           xcodebuild -version
-          major="${v%%.*}"
-          [[ "$major" =~ ^[0-9]+$ ]] && [ "$major" -ge 26 ] \
-            || { echo "::error::iOS SDK $v: App Store Connect requires iOS 26 SDK or later"; exit 1; }
+
+          if ! is_sdk_ge_27_3 "$IOS_SDK_VER"; then
+            echo "::error::iOS SDK ${IOS_SDK_VER} is below 27.3: iPhone Duo requires Xcode 27.3 / iOS SDK >= 27.3 to avoid letterbox compatibility mode"
+            exit 1
+          fi
 
       - uses: actions/checkout@v4
         with:
