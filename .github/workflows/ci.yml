@@ -1996,7 +1996,7 @@ jobs:
       # The host tests' compiled binaries (cpp_host_harness.py; every binary still runs), per clang: pull requests and
       # merge groups restore only, main saves what its run used when these inputs changed.
       - name: Identify clang for the C++ test CAS
-        run: echo "CLANG_ID=$(clang++ --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')" >> "$GITHUB_ENV"
+        run: echo "CLANG_ID=$(python3 -B ui/scripts/cpp_host_harness.py --toolchain-id clang++)" >> "$GITHUB_ENV"
 
       - name: Restore Linux C++ test CAS
         id: cpp-cas

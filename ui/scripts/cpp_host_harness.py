@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -511,6 +512,42 @@ def _linker_identity(compiler: str, fuse_ld: str | None, path_env: str) -> dict[
             if cand and os.path.isfile(cand):
                 return _file_identity(cand)
     return {"missing": names}
+
+
+def toolchain_id(compiler: str = "clang++") -> str:
+    """Cache-key-safe toolchain slot derived from the same compiler/linker identities as `_Build.key()`."""
+    path_env = os.environ.get("PATH", "")
+    try:
+        comp: dict[str, object] = _compiler_identity(compiler, path_env)
+    except OSError:
+        try:
+            proc = _compiler_version(compiler, path_env)
+            comp = {"unreadable": True, "version": proc.stdout + proc.stderr, "rc": proc.returncode}
+        except (OSError, subprocess.SubprocessError, ProbeCancelledError):
+            comp = {"unreadable": True, "compiler": compiler}
+    lflags = linker_flags(compiler)
+    fuse_ld = next((a.split("=", 1)[1] for a in reversed(lflags) if a.startswith("-fuse-ld=")), None)
+
+    def _safe_linker(name: str | None) -> object:
+        try:
+            return _linker_identity(compiler, name, path_env)
+        except OSError:
+            return {"unreadable": name or "default"}
+
+    digest = hashlib.sha256(
+        json.dumps(
+            {
+                "compiler": comp,
+                "linker_flags": lflags,
+                "link_preferred": _safe_linker(fuse_ld),
+                "link_default": _safe_linker(None),
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()[:12]
+    first_line = str(comp.get("version", "")).splitlines()[:1]
+    label = re.sub(r"[^A-Za-z0-9._-]+", "-", first_line[0] if first_line else compiler).strip("-")[:64].strip("-") or "toolchain"
+    return f"{label}-{digest}"
 
 
 def parse_depfile(text: str) -> list[str]:
@@ -1685,4 +1722,7 @@ def _cas_compile_cli(argv: Sequence[str]) -> int:
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--cas-compile":
         raise SystemExit(_cas_compile_cli(sys.argv[2:]))
-    raise SystemExit("usage: cpp_host_harness.py --cas-compile -o OUT [--work DIR] -- CMD...")
+    if len(sys.argv) in (2, 3) and sys.argv[1] == "--toolchain-id":
+        print(toolchain_id(sys.argv[2] if len(sys.argv) == 3 else cxx_compiler()))
+        raise SystemExit(0)
+    raise SystemExit("usage: cpp_host_harness.py --cas-compile -o OUT [--work DIR] -- CMD... | --toolchain-id [COMPILER]")
