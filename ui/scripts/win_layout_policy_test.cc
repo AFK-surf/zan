@@ -1601,6 +1601,37 @@ void TestWinHostFocusReclaimPolicy() {
   assert(!ShouldFallbackToActiveWebContentsAfterReclaim(true, false));
 }
 
+void TestShellInvarHostPostLayoutBoundsSyncPolicy() {
+  using zan::ShellHostLocalRect;
+  using zan::ShouldSyncShellInvarHostBounds;
+
+  // Visible resize where Layout() already updated invar_host_ to contents
+  // bounds: subsequent OnBoundsChanged() skips redundant SetBoundsRect().
+  const ShellHostLocalRect docked{0, 0, 240, 514};
+  assert(!docked.IsEmpty());
+  assert(!ShouldSyncShellInvarHostBounds(docked, docked));
+
+  // Collapse under top_toolbar_visible=false (0 DIP): SetVisible(false) runs
+  // before SetBoundsRect(0x0), so View::BoundsChanged skips Layout();
+  // OnBoundsChanged() must shrink invar_host_ from 240x514 -> 0x0 immediately.
+  const ShellHostLocalRect collapsed{0, 0, 0, 0};
+  assert(collapsed.IsEmpty());
+  assert(ShouldSyncShellInvarHostBounds(docked, collapsed));
+
+  // Hover-expand from 0 DIP after accessibility/UIA flushed Layout() at 0x0:
+  // SetBoundsRect(flyout_x, y, 401, 514) runs while !GetVisible() and later
+  // slide frames only move x (size_changed == false); OnBoundsChanged() /
+  // VisibilityChanged() must widen invar_host_ from 0x0 -> 401x514 before
+  // OnHostBoundsChanged() so ShadowFrameView never reveals an empty box.
+  const ShellHostLocalRect flyout{0, 0, 401, 514};
+  assert(ShouldSyncShellInvarHostBounds(collapsed, flyout));
+  assert(!ShouldSyncShellInvarHostBounds(flyout, flyout));
+
+  // Local contents-origin / inset change also triggers synchronization.
+  const ShellHostLocalRect inset_flyout{2, 4, 399, 510};
+  assert(ShouldSyncShellInvarHostBounds(flyout, inset_flyout));
+}
+
 }  // namespace
 
 int main() {
@@ -1623,6 +1654,7 @@ int main() {
   TestWinZeroVblankPopupAndFlyoutPolicy();
   TestFlyoutFocusKeepOpenPolicy();
   TestWinHostFocusReclaimPolicy();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url & background-tab toast policy, flyout present_now policy, win 0-vblank popup/flyout policy, win host focus reclaim policy)\n");
+  TestShellInvarHostPostLayoutBoundsSyncPolicy();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url & background-tab toast policy, flyout present_now policy, win 0-vblank popup/flyout policy, win host focus reclaim policy, shell invar host post-layout bounds sync)\n");
   return 0;
 }

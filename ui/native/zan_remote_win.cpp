@@ -646,7 +646,12 @@ __declspec(dllexport) const ZanRemoteWinApi* zan_remote_v1(void) {
       iv_remote_input_key, iv_remote_input_text_utf16, iv_remote_hit_test,
       win_set_input_callbacks, iv_remote_input_capture_lost, win_report,
       zan_invar_capabilities, iv_remote_input_ax_action, win_webview_api,
+      iv_remote_set_paused,
   };
+  static_assert(offsetof(ZanRemoteWinApi, set_paused) +
+                        sizeof(api.set_paused) ==
+                    sizeof(ZanRemoteWinApi),
+                "zan_remote_v1 must initialize every ZanRemoteWinApi slot");
   return &api;
 }
 

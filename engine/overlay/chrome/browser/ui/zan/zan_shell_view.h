@@ -219,6 +219,7 @@ class ZanShellView : public views::View,
   // Menu's Full Screen row says which way it goes), however the change came.
   void NoteFullscreenChange();
 
+  void SyncInvarHostBounds();
   void SyncInsets();
 #if BUILDFLAG(IS_MAC)
   struct MacWindowButtons;

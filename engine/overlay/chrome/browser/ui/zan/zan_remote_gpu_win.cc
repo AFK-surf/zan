@@ -442,6 +442,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       s.flow.DiscardPending([this](Lease key) { api_->retire(key, 1); });
       s.dirty = true;
     }
+    zan::SyncWinRemoteSurfacePause(api_, id, true);
   }
   void Prepare(int id, views::NativeViewHost* host, int radius) {
     if (policy_.is_fallen_back() || !api_ || id <= 0) return;
@@ -815,6 +816,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       }
     }
     policy_.NotePreResetConsecutiveFailures(max_consecutive_failures);
+    for (const auto& [id, _] : surfaces_)
+      zan::SyncWinRemoteSurfacePause(api_, id, true);
     ResetGpu();
     if (api_ && !api_->restart(epoch)) {
       LOG(ERROR) << "[zan-remote-win] restart failed at epoch=" << epoch
@@ -916,6 +919,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       if (s.scale != s.layer.device_scale_factor() || !mounted) s.dirty = true;
       const int retry_rem = show ? s.encode_retry.DelayRemainingMs(now_ms) : 0;
       if (retry_rem > 0) {
+        zan::SyncWinRemoteSurfacePause(api_, id, true);
         if (min_retry_delay_ms == 0 || retry_rem < min_retry_delay_ms)
           min_retry_delay_ms = retry_rem;
         ++it;
@@ -932,7 +936,9 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       if (!s.NeedsBind() && !s.parked) FlushDeferredAxTree(id);
       if (!s.NeedsBind() && show && channel_) SubmitNext(s);
       if (policy_.is_fallen_back() || retry_pending_) return;
-      can_tick |= show && !s.NeedsBind() && !s.flow.busy();
+      const bool ready = zan::IsWinRemoteSurfaceReadyToTick(s, show);
+      if (!ready) zan::SyncWinRemoteSurfacePause(api_, id, true);
+      can_tick |= ready;
       ++it;
     }
     if (!can_tick) {
@@ -940,6 +946,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       return;
     }
     if (!channel_) {
+      for (const auto& entry : surfaces_)
+        zan::SyncWinRemoteSurfacePause(api_, entry.first, true);
       if (!connecting_) {
         connecting_ = true;
         content::GetGpuChannelEstablishFactory()->EstablishGpuChannel(
@@ -947,8 +955,12 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
       }
       return;
     }
-    wake_pending_ = wake_immediate_ = false;
     in_tick_ = true;
+    for (auto& [id, s] : surfaces_) {
+      if (zan::IsWinRemoteSurfaceReadyToTick(s, s.CanProduceFrame()))
+        zan::SyncWinRemoteSurfacePause(api_, id, false);
+    }
+    wake_pending_ = wake_immediate_ = false;
     api_->tick(NowMs());
     in_tick_ = false;
     if (policy_.is_fallen_back()) {
@@ -969,6 +981,8 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
                                                   s.NeedsBind(), s.flow.busy(),
                                                   s.unbinding))
         s.ReleasePreShowCloak();
+      if (!zan::IsWinRemoteSurfaceReadyToTick(s, s.CanProduceFrame()))
+        zan::SyncWinRemoteSurfacePause(api_, id, true);
       any_busy |= s.flow.busy();
     }
     if (!any_busy) SchedulePendingWake();
@@ -1344,6 +1358,7 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
               WinRemoteFallbackReason::kPermanentHostFailure));
           return;
         }
+        zan::SyncWinRemoteSurfacePause(api_, key.surface, true);
         Schedule(retry_delay_ms);
         return;
       } else if (s.dirty || !s.visible || !s.CanProduceFrame() || !token.verified_flush()) {
@@ -1391,6 +1406,26 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
     if (policy_.is_fallen_back()) return;
     auto sit = surfaces_.find(key.surface);
     if (sit == surfaces_.end()) return;
+    [&](auto* self) {
+      bool deferred_wake = false;
+      if constexpr (requires {
+                      self->wake_pending_;
+                      self->wake_immediate_;
+                    }) {
+        deferred_wake = self->wake_pending_ && !self->wake_immediate_;
+      }
+      if (zan::IsWinRemoteSurfaceReadyToTick(sit->second,
+                                             sit->second.CanProduceFrame())) {
+        const bool suppress_immediate = settling || deferred_wake;
+        const bool prev = suppress_immediate
+                              ? std::exchange(self->pacing_settling_, true)
+                              : self->pacing_settling_;
+        zan::SyncWinRemoteSurfacePause(self->api_, key.surface, false);
+        if (suppress_immediate) self->pacing_settling_ = prev;
+      } else {
+        zan::SyncWinRemoteSurfacePause(self->api_, key.surface, true);
+      }
+    }(this);
     if (sit->second.NeedsBind() || reschedule_now) Schedule(0);
     else SchedulePendingWake(&sit->second);
   }
