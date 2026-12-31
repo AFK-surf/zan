@@ -41,6 +41,30 @@ namespace {
 
 const void* const kZanSyncCoordinatorKey = &kZanSyncCoordinatorKey;
 
+void ResolveHostProfileDisplayMeta(std::string_view profile_id,
+                                   std::string* out_name,
+                                   std::optional<int64_t>* out_order) {
+  if (out_name) out_name->clear();
+  if (out_order) out_order->reset();
+  ProfileManager* pm =
+      g_browser_process ? g_browser_process->profile_manager() : nullptr;
+  if (!pm) return;
+  int64_t idx = 0;
+  for (ProfileAttributesEntry* entry :
+       pm->GetProfileAttributesStorage()
+           .GetAllProfilesAttributesSortedForDisplay()) {
+    if (!entry || entry->IsOmitted() || entry->IsEphemeral()) continue;
+    const std::string local_dir = entry->GetPath().BaseName().AsUTF8Unsafe();
+    if (MapProfileDirToSyncSlug(local_dir).empty()) continue;
+    if (local_dir == profile_id) {
+      if (out_name) *out_name = base::UTF16ToUTF8(entry->GetName());
+      if (out_order) *out_order = idx;
+      return;
+    }
+    ++idx;
+  }
+}
+
 int64_t NowEpochMs() {
   return base::Time::Now().InMillisecondsSinceUnixEpoch();
 }
@@ -1475,6 +1499,19 @@ void ZanSyncCoordinator::BuildAndLaunchOutbox(
     }
   }
   PopulateAdapterOutboxInputs(eff, now_ms, input);
+  if (IsMultiProfileSyncEnabled()) {
+    auto* ic = ZanSyncInstallController::GetInstance();
+    const ProfileBucketBinding* binding =
+        FindProfileBucketBinding(ic->config(), profile_id_);
+    if (binding && !binding->bucket_id.empty() &&
+        !ic->ShouldBlockUpload(profile_id_, status_.account_email)) {
+      std::string display_name;
+      std::optional<int64_t> display_order;
+      ResolveHostProfileDisplayMeta(profile_id_, &display_name, &display_order);
+      input.local_profile_meta = BuildLocalProfileMetaHint(
+          binding->bucket_id, display_name, display_order);
+    }
+  }
   std::string outbox = BuildSyncOutboxJson(input);
   if (outbox.empty()) {
     FailSyncOperation(op, sync_epoch, "Couldn't prepare local sync data.",

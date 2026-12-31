@@ -4645,6 +4645,117 @@ def run_all_tests(bin_path):
             assert {o["id"]: o["profile_id"] for o in b19_idx_back["space_owners"]}.get("sp_rt") == "primary", b19_idx_back
             print("[PASS] 19. Issue #1872 baseline index.json synthesis (no outbox.profile_index) + steady-state 0 PUTs + Default <-> Profile 1 move-space round-trip")
 
+            # 20) Issue #1872 Part 2: outbox `local_profile_meta` convergence (multi-device no ping-pong,
+            #     explicit local rename propagation, #1873 placeholder upgrade, cold-start remote tombstone
+            #     fail-closed, and CJK/Emoji display names).
+            b20_email = "b20-lpm@example.com"
+            with state.lock:
+                state.about_email = b20_email
+            b20_a_dir = os.path.join(tmp, "b20_dev_a")
+            b20_a_kr = os.path.join(tmp, "b20_dev_a.kr")
+            b20_b_dir = os.path.join(tmp, "b20_dev_b")
+            b20_b_kr = os.path.join(tmp, "b20_dev_b.kr")
+            assert do_inst_login(b20_a_dir, b20_a_kr, profile="default", confirm=False)[0] == 0
+            assert do_inst_login(b20_b_dir, b20_b_kr, profile="default", confirm=False)[0] == 0
+            b20_a_dev = json.load(open(os.path.join(b20_a_dir, "sync", "install_state.json")))["device_id"]
+            b20_b_dev = json.load(open(os.path.join(b20_b_dir, "sync", "install_state.json")))["device_id"]
+            os.makedirs(pdir(b20_a_dir, "default"), exist_ok=True)
+            os.makedirs(pdir(b20_b_dir, "default"), exist_ok=True)
+            b20_ts = int(time.time() * 1000) - 20000
+
+            def write_b20_outbox(ddir, prof, dev_name, lpm_name, lpm_order):
+                os.makedirs(pdir(ddir, prof), exist_ok=True)
+                json.dump({
+                    "account_email": b20_email,
+                    "meta": {"schema_version": 1, "device_name": dev_name, "platform": "macos", "app_version": "0.7.0", "updated_at_ms": b20_ts},
+                    "local_profile_meta": {"name": lpm_name, "order": lpm_order},
+                    "spaces": {"updated_at_ms": b20_ts, "spaces": [], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+                }, open(os.path.join(pdir(ddir, prof), "outbox.json"), "w"))
+
+            # (A) Device A ("Peng") creates primary; Device B ("Person 1") syncs -> preserves "Peng" with 0 ping-pong across 4 alternating rounds.
+            write_b20_outbox(b20_a_dir, "default", "DevA", "Peng", 0)
+            write_b20_outbox(b20_b_dir, "default", "DevB", "Person 1", 0)
+            assert mv_run(b20_a_dir, b20_a_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(b20_b_dir, b20_b_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            with state.lock:
+                b20_a_idx_rec = next(f for f in state.account_files(b20_email).values() if f["name"] == f"v1/devices/{b20_a_dev}/index.json")
+                b20_b_idx_rec = next(f for f in state.account_files(b20_email).values() if f["name"] == f"v1/devices/{b20_b_dev}/index.json")
+                b20_a_ver, b20_b_ver = b20_a_idx_rec["version"], b20_b_idx_rec["version"]
+            b20_a_p = json.loads(b20_a_idx_rec["content"].decode("utf-8"))["profiles"][0]
+            b20_b_p = json.loads(b20_b_idx_rec["content"].decode("utf-8"))["profiles"][0]
+            assert b20_a_p["name"] == "Peng" and b20_b_p["name"] == "Peng" and b20_a_p["updated_at_ms"] == b20_b_p["updated_at_ms"], (b20_a_p, b20_b_p)
+
+            for _ in range(3):
+                assert mv_run(b20_a_dir, b20_a_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+                assert mv_run(b20_b_dir, b20_b_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            with state.lock:
+                b20_a_ver2 = next(f for f in state.account_files(b20_email).values() if f["name"] == f"v1/devices/{b20_a_dev}/index.json")["version"]
+                b20_b_ver2 = next(f for f in state.account_files(b20_email).values() if f["name"] == f"v1/devices/{b20_b_dev}/index.json")["version"]
+            assert b20_a_ver2 == b20_a_ver and b20_b_ver2 == b20_b_ver, f"multi-device ping-pong detected: A {b20_a_ver}->{b20_a_ver2}, B {b20_b_ver}->{b20_b_ver2}"
+
+            # (B) Device A renames "Peng" -> "Personal" -> single monotonic bump; Device B syncs -> inbox converges on "Personal" with 0 overwrite.
+            write_b20_outbox(b20_a_dir, "default", "DevA", "Personal", 0)
+            assert mv_run(b20_a_dir, b20_a_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(b20_b_dir, b20_b_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            b20_b_inbox = json.load(open(os.path.join(pdir(b20_b_dir, "default"), "inbox.json")))
+            b20_merged_prim = next(p for p in b20_b_inbox["profile_index"]["profiles"] if p["id"] == "primary")
+            assert b20_merged_prim["name"] == "Personal" and b20_merged_prim["updated_at_ms"] > b20_a_p["updated_at_ms"], b20_merged_prim
+            with state.lock:
+                b20_b_ver3 = next(f for f in state.account_files(b20_email).values() if f["name"] == f"v1/devices/{b20_b_dev}/index.json")["version"]
+            assert b20_b_ver3 == b20_b_ver, "Device B must not rewrite its index.json when its own local name did not change"
+
+            # (C) Real #1873 placeholder (name == profile_dir e.g. "profile_1", no order) upgrades once to Unicode/Emoji name, then steady-state 0 writes.
+            state.add_file(
+                "v1/devices/peer_ph/index.json",
+                json.dumps({
+                    "schema_version": 1, "updated_at_ms": b20_ts, "primary_profile_id": "primary",
+                    "profiles": [{"id": "p_uni", "name": "profile_1", "updated_at_ms": b20_ts}],
+                    "space_owners": [],
+                }).encode("utf-8"),
+                email=b20_email,
+            )
+            write_b20_outbox(b20_a_dir, "profile_1", "DevA", "工作空间 🚀", 1)
+            assert mv_run(b20_a_dir, b20_a_kr, "sync", ["--profile", "profile_1", "--bucket", "p_uni", "--enabled-scopes", "spaces"]).returncode == 0
+            b20_p1_inbox = json.load(open(os.path.join(pdir(b20_a_dir, "profile_1"), "inbox.json")))
+            b20_uni_p = next(p for p in b20_p1_inbox["profile_index"]["profiles"] if p["id"] == "p_uni")
+            assert b20_uni_p["name"] == "工作空间 🚀" and b20_uni_p["order"] == 1 and b20_uni_p["updated_at_ms"] > b20_ts, b20_uni_p
+            with state.lock:
+                b20_a_uni_ver = next(f for f in state.account_files(b20_email).values() if f["name"] == f"v1/devices/{b20_a_dev}/index.json")["version"]
+            assert mv_run(b20_a_dir, b20_a_kr, "sync", ["--profile", "profile_1", "--bucket", "p_uni", "--enabled-scopes", "spaces"]).returncode == 0
+            with state.lock:
+                b20_a_uni_ver2 = next(f for f in state.account_files(b20_email).values() if f["name"] == f"v1/devices/{b20_a_dev}/index.json")["version"]
+            assert b20_a_uni_ver2 == b20_a_uni_ver, "steady-state after placeholder upgrade must not rewrite index.json"
+
+            # (D) Cold-start AND warm-device (settled primary_profile_id) with local_profile_meta fail closed on remotely tombstoned profile (0 resurrections).
+            state.add_file(
+                "v1/devices/peer_tomb/index.json",
+                json.dumps({
+                    "schema_version": 1, "updated_at_ms": b20_ts + 500000, "primary_profile_id": "primary",
+                    "profiles": [
+                        {"id": "p_dead", "updated_at_ms": b20_ts + 400, "deleted_at_ms": b20_ts + 500},
+                        {"id": "p_uni", "updated_at_ms": b20_ts + 499000, "deleted_at_ms": b20_ts + 500000},
+                    ],
+                    "space_owners": [],
+                }).encode("utf-8"),
+                email=b20_email,
+            )
+            # Cold-start Device C
+            b20_c_dir = os.path.join(tmp, "b20_dev_c")
+            b20_c_kr = os.path.join(tmp, "b20_dev_c.kr")
+            assert do_inst_login(b20_c_dir, b20_c_kr, profile="profile_2", confirm=False)[0] == 0
+            write_b20_outbox(b20_c_dir, "profile_2", "DevC", "Zombie", 2)
+            assert mv_run(b20_c_dir, b20_c_kr, "sync", ["--profile", "profile_2", "--bucket", "p_dead", "--enabled-scopes", "spaces"]).returncode == 0
+            b20_c_inbox = json.load(open(os.path.join(pdir(b20_c_dir, "profile_2"), "inbox.json")))
+            b20_dead_p = next(p for p in b20_c_inbox["profile_index"]["profiles"] if p["id"] == "p_dead")
+            assert b20_dead_p.get("deleted_at_ms", 0) > 0, f"cold-start device must not resurrect tombstoned profile: {b20_dead_p}"
+            # Warm Device A (ist.primary_profile_id already settled) attempting rename/reorder on tombstoned p_uni
+            write_b20_outbox(b20_a_dir, "profile_1", "DevA", "Resurrected", 9)
+            assert mv_run(b20_a_dir, b20_a_kr, "sync", ["--profile", "profile_1", "--bucket", "p_uni", "--enabled-scopes", "spaces"]).returncode == 0
+            b20_a_warm_inbox = json.load(open(os.path.join(pdir(b20_a_dir, "profile_1"), "inbox.json")))
+            b20_a_uni_after = next(p for p in b20_a_warm_inbox["profile_index"]["profiles"] if p["id"] == "p_uni")
+            assert b20_a_uni_after.get("deleted_at_ms", 0) > 0, f"warm device must not resurrect tombstoned profile: {b20_a_uni_after}"
+            print("[PASS] 20. Issue #1872 Part 2 local_profile_meta multi-device convergence, rename propagation, placeholder upgrade, unicode round-trip, and cold/warm tombstone fail-closed")
+
     finally:
         server.shutdown()
         server.server_close()

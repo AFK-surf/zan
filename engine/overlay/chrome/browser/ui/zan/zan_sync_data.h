@@ -7,14 +7,52 @@
 #include <string_view>
 #include <vector>
 
+#if !defined(ZAN_SYNC_DATA_PURE_POLICY_ONLY)
 #include "base/files/file_path.h"
 #include "base/values.h"
+#endif
 #include "chrome/browser/ui/zan/zan_sync_install_policy.h"
 #include "chrome/browser/ui/zan/zan_sync_policy.h"
 
+#if !defined(ZAN_SYNC_DATA_PURE_POLICY_ONLY)
 class Profile;
+#endif
 
 namespace zan {
+
+struct LocalProfileMetaHint {
+  std::optional<std::string> name;
+  std::optional<int64_t> order;
+};
+
+// Pure C++20 resolver for `outbox.json`'s `"local_profile_meta"` hint.
+// Returns `std::nullopt` when multi-profile mode is inactive, `bucket_id`
+// is empty/invalid, or neither a valid UTF-8 display name nor a valid order
+// is available (preserving 100% byte-identical single-profile outbox and
+// never overwriting remote names with raw `bucket_id`).
+inline std::optional<LocalProfileMetaHint> BuildLocalProfileMetaHint(
+    std::string_view bucket_id,
+    std::string_view display_name,
+    std::optional<int64_t> order) {
+  if (bucket_id.empty() || !IsValidSyncBucketArg(bucket_id)) {
+    return std::nullopt;
+  }
+  LocalProfileMetaHint hint;
+  if (sync_policy_detail::IsValidUtf8(display_name)) {
+    const std::string_view trimmed =
+        sync_policy_detail::TrimAsciiWhitespace(display_name);
+    if (!trimmed.empty()) hint.name = std::string(trimmed);
+  }
+  if (order.has_value() && *order >= 0 && *order <= kSyncMaxSafeJsonInt) {
+    hint.order = *order;
+  }
+  if (!hint.name.has_value() && !hint.order.has_value()) {
+    return std::nullopt;
+  }
+  return hint;
+}
+
+#if !defined(ZAN_SYNC_DATA_PURE_POLICY_ONLY)
 
 struct SyncOpenTabInput {
   std::string title;
@@ -53,6 +91,9 @@ struct SyncStoreSnapshotInput {
   std::optional<base::ListValue> history_deletes;
   std::optional<base::DictValue> bookmarks;
   std::optional<base::DictValue> extensions;
+  // Populated ONLY in multi-profile sync mode when a valid `bucket_id` exists;
+  // `std::nullopt` in single-profile / disabled mode (omits `"local_profile_meta"`).
+  std::optional<LocalProfileMetaHint> local_profile_meta;
 };
 
 struct SyncInboxData {
@@ -111,6 +152,8 @@ std::string BuildSyncOutboxJson(const SyncStoreSnapshotInput& input);
 // or live `pinnedTabs` missing trimmed non-empty `url` / `space_id`.
 std::optional<base::DictValue> PrepareSyncInboxSpacesPatch(
     const base::DictValue& inbox_spaces);
+
+#endif  // !defined(ZAN_SYNC_DATA_PURE_POLICY_ONLY)
 
 }  // namespace zan
 
