@@ -12,6 +12,8 @@ MIN_ANDROID_WEBVIEW_MAJOR=133
 PAGE_A_TITLE="Zan Smoke Page A"
 PAGE_B_TITLE="Zan Smoke Page B"
 INCOG_TITLE="Zan Secret Incognito"
+TACTILE_SETTINGS_HEADER_RE='^(?:[‹«<]\s*)?settings$'
+TACTILE_STYLE_OPTION_RE='^(?:[✓✔•○◯]\s*)?tactile(?:\s*[✓✔])?$'
 
 ROUNDS=1
 MODE=""
@@ -7703,7 +7705,7 @@ run_android_tactile_smoke() {
 
   local style_xy settings_hdr_xy style_x style_y back_y back_x=$(( screen_w * 10 / 100 ))
   style_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-00-settings-initial.png" "$screen_w" "$screen_h" '^style\b' --require-row '\bsettings\b')"
-  settings_hdr_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-00-settings-initial.png" "$screen_w" "$screen_h" '^settings$')"
+  settings_hdr_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-00-settings-initial.png" "$screen_w" "$screen_h" "$TACTILE_SETTINGS_HEADER_RE")"
   read -r style_x style_y <<< "$style_xy"
   read -r _ back_y <<< "$settings_hdr_xy"
 
@@ -7711,7 +7713,7 @@ run_android_tactile_smoke() {
   sleep 1.2
   run_with_timeout 20 adb -s "$serial" exec-out screencap -p > "$OUT_DIR/android-00b-style-page.png"
   local tac_xy tac_x tac_y
-  tac_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-00b-style-page.png" "$screen_w" "$screen_h" '^tactile$')"
+  tac_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/android-00b-style-page.png" "$screen_w" "$screen_h" "$TACTILE_STYLE_OPTION_RE")"
   read -r tac_x tac_y <<< "$tac_xy"
   run_with_timeout 15 adb -s "$serial" shell input tap "$tac_x" "$tac_y"
   sleep 1.2
@@ -7971,7 +7973,7 @@ run_ios_tactile_smoke() {
 
   local style_xy settings_hdr_xy style_x style_y back_y back_x=$(( ios_w * 10 / 100 ))
   style_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-00-settings-initial.png" "$ios_w" "$ios_h" '^style\b' --require-row '\bsettings\b')"
-  settings_hdr_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-00-settings-initial.png" "$ios_w" "$ios_h" '^settings$')"
+  settings_hdr_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-00-settings-initial.png" "$ios_w" "$ios_h" "$TACTILE_SETTINGS_HEADER_RE")"
   read -r style_x style_y <<< "$style_xy"
   read -r _ back_y <<< "$settings_hdr_xy"
 
@@ -7979,7 +7981,7 @@ run_ios_tactile_smoke() {
   sleep 1.2
   run_with_timeout 20 xcrun simctl io "$udid" screenshot "$OUT_DIR/ios-00b-style-page.png" >/dev/null
   local tac_xy tac_x tac_y
-  tac_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-00b-style-page.png" "$ios_w" "$ios_h" '^tactile$')"
+  tac_xy="$(run_py_engine find-ocr-tap "$OUT_DIR/ios-00b-style-page.png" "$ios_w" "$ios_h" "$TACTILE_STYLE_OPTION_RE")"
   read -r tac_x tac_y <<< "$tac_xy"
   run_with_timeout 15 "$axe_bin" tap --udid "$udid" -x "$tac_x" -y "$tac_y" >/dev/null
   sleep 1.2
@@ -8742,7 +8744,7 @@ JSON
 
   # 8. Extended smoke gate assertions: Sync=Off (state/log/OCR), iOS privacy snapshot (mtime/PNG/KTX1 RGBA+BGRA),
   #    bottom-line same-coordinate yellow->green tap, and strict unified artifact manifest + relaunch.txt format.
-  python3 - "$0" <<'PYEXT'
+  python3 - "$0" "$TACTILE_SETTINGS_HEADER_RE" "$TACTILE_STYLE_OPTION_RE" <<'PYEXT'
 import json, os, struct, subprocess, sys, tempfile, textwrap, time, zlib
 from pathlib import Path
 
@@ -9216,6 +9218,12 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
             try draw(d + "/spaces_restored.png", [(60, 1340, "Work"), (340, 1340, "Design"), (620, 1340, "Personal"), (120, 1020, "Zan Smoke Page B")])
             try draw(d + "/open_to_valid.png", [(360, 1340, "Open To"), (80, 1140, "Last Page"), (80, 980, "Spaces")])
             try draw(d + "/open_to_bad_subtext.png", [(360, 1340, "Open To"), (80, 1140, "Last Page"), (80, 980, "Manage Spaces")])
+            try draw(d + "/settings_lt_chevron.png", [(60, 1340, "< Settings"), (80, 1140, "Style Standard")])
+            try draw(d + "/settings_guillemet_chevron.png", [(60, 1340, "‹ Settings"), (80, 1140, "Style Standard")])
+            try draw(d + "/settings_plain.png", [(60, 1340, "Settings"), (80, 1140, "Style Standard")])
+            try draw(d + "/settings_subtext.png", [(60, 1340, "About Settings"), (80, 1140, "Style Standard")])
+            try draw(d + "/style_tactile_option.png", [(60, 1340, "< Style"), (80, 1140, "Standard"), (80, 980, "Tactile")])
+            try draw(d + "/style_tactile_subtext.png", [(60, 1340, "< Settings"), (80, 1140, "Style Tactile")])
         """), encoding="utf-8")
         subprocess.run(["swift", str(swift_dod3), str(root)], check=True, timeout=90)
         run_eng(0, "open-to-spaces-pass", "verify-open-to-spaces", "ios", spaces_state, root / "clean.log", srv_clean, 1, root / "spaces_restored.png", "", *dod3_tabs)
@@ -9224,6 +9232,13 @@ with tempfile.TemporaryDirectory(prefix="zan-sim-smoke-ext-") as td:
         run_eng(1, "open-to-spaces-wrong-state-fail", "verify-open-to-spaces", "ios", root / "good.json", root / "clean.log", srv_clean, 1, root / "spaces_restored.png", "", *dod3_tabs)
         run_eng(0, "open-to-subpage-valid-tap", "find-open-to-spaces-tap", root / "open_to_valid.png", 402, 874)
         run_eng(20, "open-to-subpage-reject-subtext", "find-open-to-spaces-tap", root / "open_to_bad_subtext.png", 402, 874)
+        tactile_settings_hdr_re, tactile_style_opt_re = sys.argv[2], sys.argv[3]
+        run_eng(0, "tactile-settings-hdr-lt-chevron", "find-ocr-tap", root / "settings_lt_chevron.png", 402, 874, tactile_settings_hdr_re)
+        run_eng(0, "tactile-settings-hdr-guillemet-chevron", "find-ocr-tap", root / "settings_guillemet_chevron.png", 402, 874, tactile_settings_hdr_re)
+        run_eng(0, "tactile-settings-hdr-plain", "find-ocr-tap", root / "settings_plain.png", 402, 874, tactile_settings_hdr_re)
+        run_eng(20, "tactile-settings-hdr-reject-subtext", "find-ocr-tap", root / "settings_subtext.png", 402, 874, tactile_settings_hdr_re)
+        run_eng(0, "tactile-style-option-match", "find-ocr-tap", root / "style_tactile_option.png", 402, 874, tactile_style_opt_re)
+        run_eng(20, "tactile-style-option-reject-summary-row", "find-ocr-tap", root / "style_tactile_subtext.png", 402, 874, tactile_style_opt_re)
         # Group 9: --tactile mode engine helpers (check-ui-style, ocr-assert rc=0/1/2/3, diff-region RGBA alpha, check-space-emoji, check-tactile-log, write-tactile-summary)
         v1_tactile = json.loads(json.dumps(v1_good))
         v1_tactile["tab_snapshot"]["settings"]["ui_style"] = "tactile"
