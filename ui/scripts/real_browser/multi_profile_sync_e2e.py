@@ -79,6 +79,9 @@ PROFILE_2_NAME = "SyncForeign"
 MOVE_SPACE_NAME = "SyncMoveSpace"
 ALICE_EMAIL = "alice@example.com"
 BOB_EMAIL = "bob@example.com"
+ALICE_INV5_EMAIL = "alice-inv5@example.com"
+ALICE_PART2C_EMAIL = "alice-part2c@example.com"
+BOB_PART2C_EMAIL = "bob-part2c@example.com"
 SECONDARY_BUCKET_RE = re.compile(r"^p_[0-9a-f]{16}$")
 
 MULTI_PROFILE_FEATURE_FLAG = "--enable-features=ZanMultiProfileSync"
@@ -442,6 +445,17 @@ def _space_owner_entry(index_doc: dict[str, Any] | None, space_id: str) -> dict[
     return matches[0] if len(matches) == 1 else None
 
 
+def _profile_index_entry(
+    index_doc: dict[str, Any] | None, bucket_id: str
+) -> dict[str, Any] | None:
+    if not isinstance(index_doc, dict) or not isinstance(index_doc.get("profiles"), list):
+        return None
+    matches = [
+        p for p in index_doc["profiles"] if isinstance(p, dict) and p.get("id") == bucket_id
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _read_stored_spaces(user_data_dir: Path) -> dict[str, dict[str, Any]]:
     g = _read_json_if_exists(user_data_dir / "Zan" / "global.json")
     if not isinstance(g, dict):
@@ -659,7 +673,7 @@ def run_inv7_inv8_part2c(
     report: dict[str, Any] = {}
 
     with profiles_gate.scratch("mp-sync-part2c-") as data_dir:
-        # Bootstrap synced Default + Profile 1 under alice@example.com.
+        # Bootstrap synced Default + Profile 1 under ALICE_PART2C_EMAIL (isolated from INV2-INV6).
         alice_dev_id = p2p.sign_in_profile_to_mock_google(
             str(helper_bin),
             mock_base_url,
@@ -667,7 +681,7 @@ def run_inv7_inv8_part2c(
             mock_mod,
             data_dir,
             DEFAULT_SLUG,
-            ALICE_EMAIL,
+            ALICE_PART2C_EMAIL,
         )
         p2p.enable_profile_sync_spaces(data_dir, DEFAULT_PROFILE_ID)
 
@@ -707,7 +721,7 @@ def run_inv7_inv8_part2c(
                 ist = _read_install_state(data_dir)
                 if not ist.get("migrated") or ist.get("signed_out"):
                     return False
-                doc = _find_bucket_spaces_doc(mock_state.account_files(ALICE_EMAIL), alice_dev_id)
+                doc = _find_bucket_spaces_doc(mock_state.account_files(ALICE_PART2C_EMAIL), alice_dev_id)
                 return _has_live_space_in_spaces_doc(
                     doc, move_space_id
                 ) and p2p._has_live_pin_in_spaces_doc(
@@ -727,7 +741,7 @@ def run_inv7_inv8_part2c(
         profile_1_id = _find_profile_id_by_name(names, PROFILE_1_NAME)
         slug_p1 = _profile_slug(profile_1_id)
 
-        # Launch Profile 1 so it auto-inherits alice@example.com and establishes its p_* bucket.
+        # Launch Profile 1 so it auto-inherits ALICE_PART2C_EMAIL and establishes its p_* bucket.
         with profiles_gate.launch(
             sync_browser_exe,
             data_dir,
@@ -753,17 +767,30 @@ def run_inv7_inv8_part2c(
                 bid = str(bindings.get(slug_p1) or "")
                 if not SECONDARY_BUCKET_RE.match(bid):
                     return None
-                doc = _find_bucket_spaces_doc(
-                    mock_state.account_files(ALICE_EMAIL), alice_dev_id, bid
-                )
-                return bid if p2p._has_live_pin_in_spaces_doc(doc, p1_pin_id, url_p1) else None
+                af = mock_state.account_files(ALICE_PART2C_EMAIL)
+                doc = _find_bucket_spaces_doc(af, alice_dev_id, bid)
+                if not p2p._has_live_pin_in_spaces_doc(doc, p1_pin_id, url_p1):
+                    return None
+                idx_doc = _find_device_index_doc(af, alice_dev_id)
+                if _profile_index_entry(idx_doc, bid) is None:
+                    return None
+                return bid
 
             p1_alice_bucket = profiles_gate.until(
-                "INV7 Profile 1 inherited alice@example.com and synced secondary bucket",
+                f"INV7 Profile 1 inherited {ALICE_PART2C_EMAIL} and synced secondary bucket",
                 _p1_inherited_and_synced,
                 br_p1_boot.proc,
                 seconds=45,
             )
+            p1_idx_entry = _profile_index_entry(
+                _find_device_index_doc(mock_state.account_files(ALICE_PART2C_EMAIL), alice_dev_id),
+                p1_alice_bucket,
+            )
+            if not p1_idx_entry or p1_idx_entry.get("name") != PROFILE_1_NAME:
+                raise AssertionError(
+                    f"INV7 failed: expected cloud index.json profile {p1_alice_bucket!r} "
+                    f"name={PROFILE_1_NAME!r} (not placeholder slug {slug_p1!r}), got {p1_idx_entry!r}"
+                )
             br_p1_boot.check("INV7 Profile 1 bootstrap complete")
 
         # ---- INV7 Action 1: Move MOVE_SPACE_NAME from Default -> Profile 1 ----
@@ -780,7 +807,7 @@ def run_inv7_inv8_part2c(
             )
 
             def _moved_to_p1_on_drive() -> int | None:
-                af = mock_state.account_files(ALICE_EMAIL)
+                af = mock_state.account_files(ALICE_PART2C_EMAIL)
                 dst_doc = _find_bucket_spaces_doc(af, alice_dev_id, p1_alice_bucket)
                 src_doc = _find_bucket_spaces_doc(af, alice_dev_id, "primary")
                 idx_doc = _find_device_index_doc(af, alice_dev_id)
@@ -822,7 +849,7 @@ def run_inv7_inv8_part2c(
             )
 
             def _moved_back_to_default_on_drive() -> int | None:
-                af = mock_state.account_files(ALICE_EMAIL)
+                af = mock_state.account_files(ALICE_PART2C_EMAIL)
                 dst_doc = _find_bucket_spaces_doc(af, alice_dev_id, "primary")
                 src_doc = _find_bucket_spaces_doc(af, alice_dev_id, p1_alice_bucket)
                 idx_doc = _find_device_index_doc(af, alice_dev_id)
@@ -859,6 +886,7 @@ def run_inv7_inv8_part2c(
             "space_id": move_space_id,
             "move_pin_id": move_pin_id,
             "p1_bucket_id": p1_alice_bucket,
+            "p1_index_name": p1_idx_entry["name"],
             "owner_ts_to_p1": owner_ts_p1,
             "owner_ts_back_to_default": owner_ts_back,
         }
@@ -869,7 +897,7 @@ def run_inv7_inv8_part2c(
         )
 
         # ---- INV8: Sign Out -> Post-Signout Tombstone -> Staged Switch Cancel (0 upload) -> Confirm + Auto-Enable -> Profile Combine ----
-        # Step 0: Sign out from alice@example.com in real Settings -> Sync UI, then create a fresh
+        # Step 0: Sign out from ALICE_PART2C_EMAIL in real Settings -> Sync UI, then create a fresh
         # Default pin tombstone AFTER sign-out so INV8 Action 4 proves ClearSyncTombstones (not logout)
         # cleared it.
         with profiles_gate.launch(
@@ -907,14 +935,16 @@ def run_inv7_inv8_part2c(
             )
             br_signout.check("INV8 sign-out and post-signout tombstone complete")
 
-        if _account_history_entries(mock_state, BOB_EMAIL) or mock_state.account_files(BOB_EMAIL):
-            raise AssertionError("INV8 Action 3 precondition failed: bob@example.com already has Drive data")
+        if _account_history_entries(mock_state, BOB_PART2C_EMAIL) or mock_state.account_files(BOB_PART2C_EMAIL):
+            raise AssertionError(
+                f"INV8 Action 3 precondition failed: {BOB_PART2C_EMAIL} already has Drive data"
+            )
 
-        # Action 3: Staged switch to bob@example.com (helper --stage-switch) -> local pin + calibrated hold
+        # Action 3: Staged switch to BOB_PART2C_EMAIL (helper --stage-switch) -> local pin + calibrated hold
         #           before Cancel (0 uploads while staged) -> open real UI -> pendingSwitch probe settles ->
         #           Cancel -> close Settings -> local pin + calibrated hold with 0 zan-sync procs -> 0 uploads.
         _stage_account_switch_via_cli(
-            helper_bin, mock_base_url, mock_state, mock_mod, data_dir, BOB_EMAIL
+            helper_bin, mock_base_url, mock_state, mock_mod, data_dir, BOB_PART2C_EMAIL
         )
         with profiles_gate.launch(
             sync_browser_exe,
@@ -928,10 +958,10 @@ def run_inv7_inv8_part2c(
                 br_a3, profiles_gate, tabs_mod, data_dir, DEFAULT_PROFILE_ID, url_a3_pre, title_a3_pre
             )
             _hold_and_assert_alive(br_a3, inv8_hold_s, "INV8 Action 3 pre-cancel staged hold")
-            if _account_history_entries(mock_state, BOB_EMAIL) or mock_state.account_files(BOB_EMAIL):
+            if _account_history_entries(mock_state, BOB_PART2C_EMAIL) or mock_state.account_files(BOB_PART2C_EMAIL):
                 raise AssertionError(
-                    f"INV8 Action 3 pre-cancel failed: staged switch uploaded to {BOB_EMAIL} before authorization: "
-                    f"{[(n, v) for _, n, v, _ in _account_history_entries(mock_state, BOB_EMAIL)]}"
+                    f"INV8 Action 3 pre-cancel failed: staged switch uploaded to {BOB_PART2C_EMAIL} before authorization: "
+                    f"{[(n, v) for _, n, v, _ in _account_history_entries(mock_state, BOB_PART2C_EMAIL)]}"
                 )
             br_a3.open_settings()
             _wait_switch_dialog_probe_ready(br_a3, profiles_gate, tabs_mod, "INV8 Action 3")
@@ -954,11 +984,11 @@ def run_inv7_inv8_part2c(
                 "INV8 Action 3 post-cancel hold",
                 forbid_sync_procs_dir=data_dir,
             )
-            cancel_bob_uploads = len(_account_history_entries(mock_state, BOB_EMAIL))
-            if cancel_bob_uploads != 0 or mock_state.account_files(BOB_EMAIL):
+            cancel_bob_uploads = len(_account_history_entries(mock_state, BOB_PART2C_EMAIL))
+            if cancel_bob_uploads != 0 or mock_state.account_files(BOB_PART2C_EMAIL):
                 raise AssertionError(
-                    f"INV8 Action 3 failed: Cancel leaked upload(s) to {BOB_EMAIL}: "
-                    f"{[(n, v) for _, n, v, _ in _account_history_entries(mock_state, BOB_EMAIL)]}"
+                    f"INV8 Action 3 failed: Cancel leaked upload(s) to {BOB_PART2C_EMAIL}: "
+                    f"{[(n, v) for _, n, v, _ in _account_history_entries(mock_state, BOB_PART2C_EMAIL)]}"
                 )
             br_a3.check("INV8 Action 3 complete")
         print(
@@ -966,13 +996,13 @@ def run_inv7_inv8_part2c(
             flush=True,
         )
 
-        # Action 4 & 5: Staged switch to bob@example.com -> Combine and Sync -> ClearSyncTombstones + enabled=true
+        # Action 4 & 5: Staged switch to BOB_PART2C_EMAIL -> Combine and Sync -> ClearSyncTombstones + enabled=true
         #               + Default uploads to bob primary -> actually open paused Profile 1 window, pin a tab,
         #               return to Default, pin a positive anchor tab and wait for Default anchor upload to Bob
         #               (proving a full sync cycle ran with 0 paused Profile 1 cross-writes, zero sleep)
         #               -> Settings -> Sync -> Start Syncing SyncWork -> Combine and Sync -> Profile 1 unpaused!
         _stage_account_switch_via_cli(
-            helper_bin, mock_base_url, mock_state, mock_mod, data_dir, BOB_EMAIL
+            helper_bin, mock_base_url, mock_state, mock_mod, data_dir, BOB_PART2C_EMAIL
         )
         a5_hist_watermark = {"count": 0}
         with profiles_gate.launch(
@@ -993,10 +1023,10 @@ def run_inv7_inv8_part2c(
             _wait_switch_dialog_probe_ready(br_inv8, profiles_gate, tabs_mod, "INV8 Action 4")
 
             def _inv8_a4_before_dispatch() -> None:
-                bob_hist = _account_history_entries(mock_state, BOB_EMAIL)
-                if bob_hist or mock_state.account_files(BOB_EMAIL):
+                bob_hist = _account_history_entries(mock_state, BOB_PART2C_EMAIL)
+                if bob_hist or mock_state.account_files(BOB_PART2C_EMAIL):
                     raise AssertionError(
-                        f"INV8 Action 4 pre-click failed: premature upload(s) to {BOB_EMAIL} before Combine and Sync: "
+                        f"INV8 Action 4 pre-click failed: premature upload(s) to {BOB_PART2C_EMAIL} before Combine and Sync: "
                         f"{[(n, v) for _, n, v, _ in bob_hist]}"
                     )
                 tombs_pre = p2p.tombstone_ids(_read_valid_profile_store(data_dir, DEFAULT_PROFILE_ID))
@@ -1017,10 +1047,10 @@ def run_inv7_inv8_part2c(
                 ist = _read_install_state(data_dir)
                 if ist.get("signed_out") or "staged_switch" in ist:
                     return None
-                if str(ist.get("account_email", "")).lower() != BOB_EMAIL:
+                if str(ist.get("account_email", "")).lower() != BOB_PART2C_EMAIL:
                     return None
                 gsync = _read_global_install_sync(data_dir)
-                if not gsync.get("enabled") or str(gsync.get("accountEmail", "")).lower() != BOB_EMAIL:
+                if not gsync.get("enabled") or str(gsync.get("accountEmail", "")).lower() != BOB_PART2C_EMAIL:
                     return None
                 store = _read_valid_profile_store_or_none(data_dir, DEFAULT_PROFILE_ID)
                 if store is None:
@@ -1030,7 +1060,7 @@ def run_inv7_inv8_part2c(
                 bob_dev = str(ist.get("device_id") or "")
                 if not bob_dev:
                     return None
-                doc = _find_bucket_spaces_doc(mock_state.account_files(BOB_EMAIL), bob_dev, "primary")
+                doc = _find_bucket_spaces_doc(mock_state.account_files(BOB_PART2C_EMAIL), bob_dev, "primary")
                 if not _has_live_space_in_spaces_doc(doc, move_space_id):
                     return None
                 if not p2p._has_live_pin_in_spaces_doc(
@@ -1103,7 +1133,7 @@ def run_inv7_inv8_part2c(
             profiles_gate.until(
                 "INV8 Action 4 positive anchor: Default anchor pin uploaded to Bob primary bucket",
                 lambda: p2p._has_live_pin_in_spaces_doc(
-                    _find_bucket_spaces_doc(mock_state.account_files(BOB_EMAIL), bob_dev_id, "primary"),
+                    _find_bucket_spaces_doc(mock_state.account_files(BOB_PART2C_EMAIL), bob_dev_id, "primary"),
                     def_anchor_pin_id,
                     url_def_anchor,
                 ),
@@ -1111,10 +1141,10 @@ def run_inv7_inv8_part2c(
                 seconds=45,
             )
 
-            # Verify full bob@example.com upload history has 0 leaked tombstones and 0 paused Profile 1 writes.
-            bob_hist_a4 = _account_history_entries(mock_state, BOB_EMAIL)
+            # Verify full BOB_PART2C_EMAIL upload history has 0 leaked tombstones and 0 paused Profile 1 writes.
+            bob_hist_a4 = _account_history_entries(mock_state, BOB_PART2C_EMAIL)
             if not bob_hist_a4:
-                raise AssertionError(f"INV8 Action 4 failed: expected upload history for {BOB_EMAIL}")
+                raise AssertionError(f"INV8 Action 4 failed: expected upload history for {BOB_PART2C_EMAIL}")
             for hist_email, hist_name, hist_ver, hist_raw in bob_hist_a4:
                 p2p._assert_payload_no_leak(
                     f"{hist_email} v{hist_ver}", hist_name, hist_raw, (tomb_pin_id, url_tomb)
@@ -1127,10 +1157,10 @@ def run_inv7_inv8_part2c(
                 )
                 if "/profiles/" in hist_name:
                     raise AssertionError(
-                        f"INV8 Action 4 failed: paused Profile 1 wrote secondary bucket to {BOB_EMAIL}: {hist_name}"
+                        f"INV8 Action 4 failed: paused Profile 1 wrote secondary bucket to {BOB_PART2C_EMAIL}: {hist_name}"
                     )
             print(
-                f"[INV8-A4] PASS Combine and Sync cleared tombstone {tomb_pin_id}, enabled {BOB_EMAIL} "
+                f"[INV8-A4] PASS Combine and Sync cleared tombstone {tomb_pin_id}, enabled {BOB_PART2C_EMAIL} "
                 f"(dev={bob_dev_id}), Default uploaded anchor {def_anchor_pin_id}, opened Profile 1 "
                 f"(mutated {p1_paused_pin_id}) stayed paused with 0 cross-writes",
                 flush=True,
@@ -1149,7 +1179,7 @@ def run_inv7_inv8_part2c(
             _wait_switch_dialog_probe_ready(br_inv8, profiles_gate, tabs_mod, "INV8 Action 5")
 
             def _inv8_a5_before_dispatch() -> None:
-                bob_hist = _account_history_entries(mock_state, BOB_EMAIL)
+                bob_hist = _account_history_entries(mock_state, BOB_PART2C_EMAIL)
                 a5_hist_watermark["count"] = len(bob_hist)
                 for hist_email, hist_name, hist_ver, hist_raw in bob_hist:
                     if "/profiles/" in hist_name:
@@ -1179,7 +1209,7 @@ def run_inv7_inv8_part2c(
 
             def _p1_unpaused_after_combine() -> bool:
                 ist = _read_install_state(data_dir)
-                if str(ist.get("account_email", "")).lower() != BOB_EMAIL:
+                if str(ist.get("account_email", "")).lower() != BOB_PART2C_EMAIL:
                     return False
                 if str(ist.get("device_id") or "") != bob_dev_id:
                     return False
@@ -1198,7 +1228,7 @@ def run_inv7_inv8_part2c(
             )
             br_inv8.check("INV8 Actions 3-5 UI complete")
 
-        # Launch Profile 1 window so it binds its secondary bucket on bob@example.com
+        # Launch Profile 1 window so it binds its secondary bucket on BOB_PART2C_EMAIL
         # and uploads its Spaces/pins to that independent secondary bucket.
         with profiles_gate.launch(
             sync_browser_exe,
@@ -1210,7 +1240,7 @@ def run_inv7_inv8_part2c(
         ) as br_p1_bob:
             def _p1_bound_and_uploaded_to_bob() -> str | None:
                 ist = _read_install_state(data_dir)
-                if str(ist.get("account_email", "")).lower() != BOB_EMAIL:
+                if str(ist.get("account_email", "")).lower() != BOB_PART2C_EMAIL:
                     return None
                 if str(ist.get("device_id") or "") != bob_dev_id:
                     return None
@@ -1221,7 +1251,7 @@ def run_inv7_inv8_part2c(
                 if not SECONDARY_BUCKET_RE.match(bid):
                     return None
                 p1_doc = _find_bucket_spaces_doc(
-                    mock_state.account_files(BOB_EMAIL), bob_dev_id, bid
+                    mock_state.account_files(BOB_PART2C_EMAIL), bob_dev_id, bid
                 )
                 if not p2p._has_live_pin_in_spaces_doc(p1_doc, p1_pin_id, url_p1):
                     return None
@@ -1230,7 +1260,7 @@ def run_inv7_inv8_part2c(
                 return bid
 
             bob_p1_bucket = profiles_gate.until(
-                "INV8 Action 5: Profile 1 bound to secondary bucket and uploaded to bob@example.com",
+                f"INV8 Action 5: Profile 1 bound to secondary bucket and uploaded to {BOB_PART2C_EMAIL}",
                 _p1_bound_and_uploaded_to_bob,
                 br_p1_bob.proc,
                 seconds=45,
@@ -1239,8 +1269,8 @@ def run_inv7_inv8_part2c(
 
         # Assert a NEW post-confirm secondary-bucket write landed after Action 5 click,
         # Bob's primary bucket still holds Default's original pin without Profile 1 mixing,
-        # and full bob@example.com upload history never carried the pre-switch tombstone.
-        bob_hist_post = _account_history_entries(mock_state, BOB_EMAIL)
+        # and full BOB_PART2C_EMAIL upload history never carried the pre-switch tombstone.
+        bob_hist_post = _account_history_entries(mock_state, BOB_PART2C_EMAIL)
         expected_p1_spaces_name = f"v1/devices/{bob_dev_id}/profiles/{bob_p1_bucket}/spaces.json"
         new_p1_writes = [
             raw
@@ -1262,7 +1292,7 @@ def run_inv7_inv8_part2c(
         bob_primary_name = f"v1/devices/{bob_dev_id}/spaces.json"
         bob_primary_matches = [
             meta
-            for meta in mock_state.account_files(BOB_EMAIL).values()
+            for meta in mock_state.account_files(BOB_PART2C_EMAIL).values()
             if meta.get("name") == bob_primary_name
         ]
         if len(bob_primary_matches) != 1:
@@ -1278,7 +1308,7 @@ def run_inv7_inv8_part2c(
                 f"INV8 Action 5 failed: Bob primary bucket lost Default pin {move_pin_id} ({url_move})"
             )
         p2p._assert_payload_no_leak(
-            f"{BOB_EMAIL} primary",
+            f"{BOB_PART2C_EMAIL} primary",
             bob_primary_name,
             bob_primary_raw,
             (p1_pin_id, url_p1, p1_paused_pin_id, url_p1_paused),
@@ -1300,7 +1330,7 @@ def run_inv7_inv8_part2c(
         }
         print(
             f"[INV8] PASS cancel(0 uploads, hold_s={inv8_hold_s:.2f}) -> "
-            f"confirm({BOB_EMAIL}, dev={bob_dev_id}, cleared_tomb={tomb_pin_id}) -> "
+            f"confirm({BOB_PART2C_EMAIL}, dev={bob_dev_id}, cleared_tomb={tomb_pin_id}) -> "
             f"profile combine(bucket={bob_p1_bucket})",
             flush=True,
         )
@@ -1796,7 +1826,7 @@ def run_inv5_scan_eacces_self_heal(
             mock_mod,
             data_dir,
             DEFAULT_SLUG,
-            ALICE_EMAIL,
+            ALICE_INV5_EMAIL,
         )
         p2p.enable_profile_sync_spaces(data_dir, DEFAULT_PROFILE_ID)
 
@@ -1880,7 +1910,7 @@ def run_inv5_scan_eacces_self_heal(
                         raise AssertionError(
                             f"INV5 failed: healed device_id ({dev_id!r}) != expected device_id ({dev_inv5_id!r}): {ist}"
                         )
-                    doc = _find_bucket_spaces_doc(mock_state.account_files(ALICE_EMAIL), dev_id)
+                    doc = _find_bucket_spaces_doc(mock_state.account_files(ALICE_INV5_EMAIL), dev_id)
                     return p2p._has_live_pin_in_spaces_doc(doc, pin_inv5_id, url_inv5)
 
                 profiles_gate.until(
