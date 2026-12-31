@@ -1958,6 +1958,31 @@ PY
     echo "[check-only] javac/java not available; skipped PlayAuthStateTest (install JDK 17+ to run Android Java unit tests)"
   fi
 
+  local big_pad
+  big_pad="$(python3 -c 'print("x" * 200000)')"
+  verify_ios_device_build_version_output "$(printf 'cmd LC_BUILD_VERSION\nplatform 2\n%s\n' "$big_pad")"
+  verify_ios_device_build_version_output "$(printf 'cmd LC_BUILD_VERSION\nplatform IOS')"
+  local bad_platform
+  for bad_platform in "platform 7" "platform 20" "platform IOSSIMULATOR"; do
+    if verify_ios_device_build_version_output "$(printf 'cmd LC_BUILD_VERSION\n%s\n%s\n' "$bad_platform" "$big_pad")" >/dev/null 2>&1; then
+      echo "ERROR: verify_ios_device_build_version_output unexpectedly accepted '$bad_platform'" >&2
+      exit 1
+    fi
+  done
+  verify_ios_privacy_hygiene_outputs "test-bin" "$(printf '/usr/lib/libSystem.B.dylib\n%s\n' "$big_pad")" "$(printf '_objc_msgSend\n%s\n' "$big_pad")"
+  local bad_otool bad_nm
+  bad_otool="$(printf '/System/Library/Frameworks/Photos.framework/Photos\n%s\n' "$big_pad")"
+  bad_nm="$(printf '_OBJC_CLASS_$_PHPhotoLibrary\n%s\n' "$big_pad")"
+  if (ulimit -n 4 2>/dev/null || true; verify_ios_privacy_hygiene_outputs "test-bin" "$bad_otool" "") >/dev/null 2>&1; then
+    echo "ERROR: verify_ios_privacy_hygiene_outputs missed restricted framework under large output / low fd limit" >&2
+    exit 1
+  fi
+  if (ulimit -n 4 2>/dev/null || true; verify_ios_privacy_hygiene_outputs "test-bin" "" "$bad_nm") >/dev/null 2>&1; then
+    echo "ERROR: verify_ios_privacy_hygiene_outputs missed restricted symbol under large output / low fd limit" >&2
+    exit 1
+  fi
+  echo "OK: iOS LC_BUILD_VERSION and privacy hygiene SIGPIPE/fd-limit regression checks passed"
+
   local pionc_bin
   pionc_bin="$(resolve_pionc_bin)"
   if [ -n "$pionc_bin" ]; then
@@ -2229,16 +2254,35 @@ stage_ios_info_plist_and_verify() {
   # Verify invar ios-privacy.md hygiene without swallowing otool/nm exit codes.
   local otool_out nm_out
   otool_out="$(otool -L "$bin_path")"
-  if printf '%s\n' "$otool_out" | grep -Eq 'Photos\.framework|Contacts\.framework'; then
-    echo "ERROR: unexpected restricted framework linkage in $bin_path:" >&2
-    printf '%s\n' "$otool_out" | grep -E 'Photos\.framework|Contacts\.framework' >&2
-    exit 1
-  fi
   nm_out="$(nm -u "$bin_path")"
-  if printf '%s\n' "$nm_out" | grep -Eq '[rR]ecordPermission|CategoryRecord|PlayAndRecord|inputNode|AVAudioRecorder|AVCapture|AVMediaType|UIImagePicker|PHPhotoLibrary|PHAsset|PHImageManager|CNContactStore'; then
+  verify_ios_privacy_hygiene_outputs "$bin_path" "$otool_out" "$nm_out"
+}
+
+verify_ios_privacy_hygiene_outputs() {
+  local bin_path="$1"
+  local otool_out="$2"
+  local nm_out="$3"
+  local framework_re='Photos\.framework|Contacts\.framework'
+  local symbol_re='[rR]ecordPermission|CategoryRecord|PlayAndRecord|inputNode|AVAudioRecorder|AVCapture|AVMediaType|UIImagePicker|PHPhotoLibrary|PHAsset|PHImageManager|CNContactStore'
+  if [[ "$otool_out" =~ $framework_re ]]; then
+    echo "ERROR: unexpected restricted framework linkage in $bin_path:" >&2
+    grep -E "$framework_re" <<< "$otool_out" >&2 || true
+    return 1
+  fi
+  if [[ "$nm_out" =~ $symbol_re ]]; then
     echo "ERROR: unexpected unrequested privacy API symbols in $bin_path:" >&2
-    printf '%s\n' "$nm_out" | grep -E '[rR]ecordPermission|CategoryRecord|PlayAndRecord|inputNode|AVAudioRecorder|AVCapture|AVMediaType|UIImagePicker|PHPhotoLibrary|PHAsset|PHImageManager|CNContactStore' >&2
-    exit 1
+    grep -E "$symbol_re" <<< "$nm_out" >&2 || true
+    return 1
+  fi
+}
+
+verify_ios_device_build_version_output() {
+  local build_ver="$1"
+  local platform_re='(^|[[:space:]])platform (2|IOS)($|[[:space:]])'
+  if ! [[ "$build_ver" =~ $platform_re ]]; then
+    echo "ERROR: built executable is not targeted for iOS device (LC_BUILD_VERSION platform != IOS/2):" >&2
+    printf '%s\n' "$build_ver" >&2
+    return 1
   fi
 }
 
@@ -2338,11 +2382,7 @@ build_ios_device() {
 
   local build_ver
   build_ver="$(otool -l "$bin_path" | grep -A 6 'LC_BUILD_VERSION')"
-  if ! printf '%s\n' "$build_ver" | grep -Eq 'platform (2|IOS)($|[[:space:]])'; then
-    echo "ERROR: built executable is not targeted for iOS device (LC_BUILD_VERSION platform != IOS/2):" >&2
-    printf '%s\n' "$build_ver" >&2
-    exit 1
-  fi
+  verify_ios_device_build_version_output "$build_ver"
 
   stage_ios_info_plist_and_verify "$app_dir" "$bin_path" "$bundle_id" "$effective_ios_scheme" "$IOS_SIGNING_MODE" "$IOS_VERSION" "$IOS_BUILD"
 
