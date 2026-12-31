@@ -2004,16 +2004,20 @@ void TestAvatarStatusMetadataAndByteValidation() {
 void TestStagedSwitchSubcommands() {
   for (const char* sub : {"probe-account", "cancel-account-switch",
                           "confirm-account-switch", "probe-profile",
-                          "confirm-profile-combine"}) {
+                          "confirm-profile-combine", "reconcile"}) {
     Check(zan::IsAllowedSyncSubcommand(sub),
-          "staged switch / profile combine subcommand allowed");
+          "staged switch / profile combine / reconcile subcommand allowed");
   }
   for (const char* rpc : {"syncCancelAccountSwitch", "syncConfirmAccountSwitch",
                           "syncRetryAccountProbe", "syncProbeProfileCombine",
                           "syncCancelProfileCombine", "syncConfirmProfileCombine"}) {
     Check(!zan::ResolveSyncRpcSubcommand(rpc).has_value(),
-          "unwired staged switch UI RPC is not mapped to direct subcommand");
+          "staged switch UI RPC is not mapped to direct subcommand");
+    Check(zan::IsStagedSwitchSyncRpcMethod(rpc),
+          "staged switch UI RPC recognized by IsStagedSwitchSyncRpcMethod");
   }
+  Check(!zan::IsStagedSwitchSyncRpcMethod("syncSignIn"),
+        "non-staged RPC not matched");
 }
 
 }  // namespace

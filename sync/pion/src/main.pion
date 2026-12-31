@@ -1,5 +1,6 @@
 ///| Standalone `zan-sync` CLI for Google Drive `appDataFolder` sync.
 
+import "json"
 import "os"
 import "zan_sync_core"
 
@@ -33,7 +34,7 @@ fn run_status(w : World, cfg : SyncCliConfig) -> Result[String, String] {
 
 fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   if args.length() < 2 {
-    return Err("usage: zan-sync <status|login|logout|sync|delete-remote|unlink-profile|move-space|probe-account|cancel-account-switch|confirm-account-switch|probe-profile|confirm-profile-combine> --data-dir <dir> [options]")
+    return Err("usage: zan-sync <status|login|logout|sync|delete-remote|unlink-profile|move-space|probe-account|cancel-account-switch|confirm-account-switch|probe-profile|confirm-profile-combine|reconcile> --data-dir <dir> [options]")
   }
   let sub = args[1]
   let cfg = parse_cli_flags(w, args, 2)?
@@ -88,9 +89,43 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
     run_probe_profile(w, cfg)
   } else if sub == "confirm-profile-combine" {
     run_confirm_profile_combine(w, cfg)
+  } else if sub == "reconcile" {
+    run_reconcile(w, cfg)
   } else {
     Err("unknown subcommand: " + sub)
   }
+}
+
+///| Local-only pending_auth reconciliation under sync + install locks (zero network/upload).
+fn run_reconcile(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  if !is_install_mode(cfg) {
+    return Err("reconcile requires --install-dir")
+  }
+  with_sync_lock(w, cfg, fn() {
+    with_install_lock(w, cfg, fn() {
+      let pre_ist = load_install_state(w, cfg)?
+      if pre_ist is Some(ist) {
+        let _ = check_install_data_dir_match(w, ist, cfg)?
+      }
+      reconcile_install_pending_auth_locked(w, cfg)?
+      let post_ist = load_install_state(w, cfg)?
+      if pre_ist is Some(pre) && post_ist is Some(post) &&
+      pre.pending_auth is Some(pa) &&
+      post.auth_generation > pre.auth_generation &&
+      post.pending_auth.is_none() {
+        let cp = pa.confirm_profile.unwrap_or("")
+        let em = post.account_email.unwrap_or(pa.target_email)
+        let out = json::JsonValue::JObj([
+          json::JsonField::{ key: "reconciled", value: json::JsonValue::JBool(true) },
+          json::JsonField::{ key: "committed", value: json::JsonValue::JBool(true) },
+          json::JsonField::{ key: "confirmProfile", value: json::JsonValue::JStr(cp) },
+          json::JsonField::{ key: "accountEmail", value: json::JsonValue::JStr(em) },
+        ])
+        return Ok(json::stringify(out) + "\n")
+      }
+      Ok("{\"reconciled\":true,\"committed\":false}\n")
+    })
+  })
 }
 
 pub fn exit_code_for_error(e : String) -> Int {

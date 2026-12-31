@@ -1786,21 +1786,44 @@ void TestReadFailBeforeWriteSuccessAndSyncPersistRetryDedup() {
     gen6_unpaused.auth_generation = 6;
     gen6_unpaused.account_email = "alice@example.com";
 
-    // Put gen6 unpause write in flight.
+    // Put gen6 unpause write in flight (for mode < 2) or verify will_rerun
+    // discards stale snapshot before writing (for mode >= 2).
     CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
     if (mode >= 2) {
-      // Coalesced force_rerun arrives while initial read is in flight.
+      // Coalesced force_rerun arrives while initial read is in flight:
+      // will_rerun must return kDispatchNow BEFORE applying the stale snapshot.
       CHECK(!ctrl.BeginHelperRefresh(/*force_rerun=*/true));
       CHECK(ctrl.FinishHelperRefresh(gen6_unpaused).action ==
             zan::HelperRefreshAction::kDispatchNow);
-      CHECK(ctrl.write_in_flight());
-    } else {
+      CHECK(!ctrl.write_in_flight());
+      zan::HelperInstallStateSnapshot bad_snap;
+      if (mode % 2 == 1) {
+        bad_snap.valid = true;
+        bad_snap.auth_generation = 4;
+        bad_snap.account_email = "alice@example.com";
+      }
+      const auto bad_step = ctrl.FinishHelperRefresh(bad_snap);
+      CHECK(bad_step.action == zan::HelperRefreshAction::kScheduleRetry &&
+            bad_step.retry_delay_ms == 500);
+      CHECK(!ctrl.helper_refresh_in_flight());
+      CHECK(notify_count == 0 && ctrl.needs_helper_verification());
+      CHECK(!ctrl.ResolveOrAssignBucketForProfile("Profile 1", "").allow_upload);
+      // Retry timer fires -> valid gen6 read -> writes & recovers & notifies ONCE!
+      CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/false));
       CHECK(ctrl.FinishHelperRefresh(gen6_unpaused).action ==
             zan::HelperRefreshAction::kNone);
       CHECK(ctrl.write_in_flight());
-      // Direct force_rerun starts follow-up read while gen6 write is in flight.
-      CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+      writer.CompleteNext(true);
+      CHECK(!ctrl.needs_helper_verification());
+      CHECK(notify_count == 1);
+      CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+      continue;
     }
+    CHECK(ctrl.FinishHelperRefresh(gen6_unpaused).action ==
+          zan::HelperRefreshAction::kNone);
+    CHECK(ctrl.write_in_flight());
+    // Direct force_rerun starts follow-up read while gen6 write is in flight.
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
 
     // Follow-up read FAILS BEFORE gen6 write completes!
     zan::HelperInstallStateSnapshot bad_snap;

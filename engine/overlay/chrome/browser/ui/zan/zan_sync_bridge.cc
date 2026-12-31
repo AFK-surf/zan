@@ -517,7 +517,8 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                       const SyncStagedSwitchArgs& staged_args) {
   const bool is_json_stdout_cmd =
       subcommand == "move-space" || subcommand == "probe-account" ||
-      subcommand == "cancel-account-switch" || subcommand == "probe-profile";
+      subcommand == "cancel-account-switch" || subcommand == "probe-profile" ||
+      subcommand == "reconcile";
   const bool is_staged_cmd =
       is_json_stdout_cmd || subcommand == "confirm-account-switch" ||
       subcommand == "confirm-profile-combine";
@@ -561,6 +562,12 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     SyncStatusInfo err;
     err.state = "error";
     err.message = "staged_switch_invalid_args";
+    err.staged_switch_error = "staged_switch_invalid_args";
+    return err;
+  } else if (subcommand == "reconcile" && install_args.install_dir.empty()) {
+    SyncStatusInfo err;
+    err.state = "error";
+    err.message = "reconcile_invalid_args";
     return err;
   } else if (subcommand == "probe-profile" && !staged_args.profile_name.empty() &&
              ValidateSyncProfileNameArg(staged_args.profile_name).empty()) {
@@ -608,6 +615,11 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     // `signed_out` on disk.
     SyncStatusInfo rejected = ReadSyncStatusBlocking(
         user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
+    if (staged_args.stage_switch) {
+      rejected.staged_switch_error =
+          loopback_err.empty() ? "loopback_override_rejected" : loopback_err;
+      return rejected;
+    }
     rejected.state = "error";
     rejected.message = loopback_err;
     return rejected;
@@ -625,6 +637,9 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     unconfigured.enabled = false;
     unconfigured.state = "signed_out";
     unconfigured.message = "Google sign-in is not configured in this build";
+    if (staged_args.stage_switch) {
+      unconfigured.staged_switch_error = "oauth_not_configured";
+    }
     return unconfigured;
   }
 
@@ -634,6 +649,10 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   if (bin_str.empty() || !base::PathExists(bin_path)) {
     SyncStatusInfo missing = ReadSyncStatusBlocking(
         user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
+    if (staged_args.stage_switch) {
+      missing.staged_switch_error = "sync_binary_unavailable";
+      return missing;
+    }
     missing.state = "error";
     missing.message = "Sync is unavailable in this build.";
     return missing;
@@ -690,6 +709,20 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
 
   base::CommandLine cmd(bin_path);
   const std::vector<std::string> argv = BuildSyncHelperArgv(cmd_in);
+  if (argv.empty()) {
+    SyncStatusInfo err = staged_args.stage_switch
+                             ? ReadSyncStatusBlocking(user_data_dir, exe_dir,
+                                                      valid_profile, enabled,
+                                                      can_read_avatar)
+                             : SyncStatusInfo{};
+    if (staged_args.stage_switch) {
+      err.staged_switch_error = "staged_switch_invalid_args";
+    } else {
+      err.state = "error";
+      err.message = "sync_invalid_args";
+    }
+    return err;
+  }
   for (size_t i = 0; i < argv.size(); ++i) {
     if (i > 0 && argv[i - 1] == "--data-dir") {
       cmd.AppendArgPath(user_data_dir);
@@ -721,6 +754,10 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
       }
       SyncStatusInfo failed = ReadSyncStatusBlocking(
           user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
+      if (capture_login_staged) {
+        failed.staged_switch_error = "sync_pipe_failed";
+        return failed;
+      }
       failed.state = "error";
       failed.message = "Unable to start sync.";
       return failed;
@@ -760,6 +797,10 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     }
     SyncStatusInfo cancelled = ReadSyncStatusBlocking(
         user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
+    if (capture_login_staged) {
+      cancelled.staged_switch_error = "sync_command_cancelled";
+      return cancelled;
+    }
     cancelled.state = "error";
     cancelled.message = "Sync was cancelled.";
     return cancelled;
@@ -773,6 +814,10 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
     LOG(WARNING) << "[zan-sync] failed to launch zan-sync helper";
     SyncStatusInfo failed = ReadSyncStatusBlocking(
         user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
+    if (capture_login_staged) {
+      failed.staged_switch_error = "sync_launch_failed";
+      return failed;
+    }
     failed.state = "error";
     failed.message = "Unable to start sync.";
     return failed;
@@ -987,7 +1032,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                          captured_stdout, captured_stdout_truncated);
   }
   if (subcommand == "probe-account" || subcommand == "probe-profile" ||
-      subcommand == "cancel-account-switch") {
+      subcommand == "cancel-account-switch" || subcommand == "reconcile") {
     SyncStatusInfo st;
     if (timed_out || user_cancelled || aborted || exit_code != 0 ||
         captured_stdout_truncated) {
@@ -999,6 +1044,18 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                               : (captured_stdout_truncated
                                      ? "sync_output_truncated"
                                      : "sync_command_failed"));
+      return st;
+    }
+    if (subcommand == "reconcile") {
+      if (auto r = ParseReconcileOutputJson(captured_stdout)) {
+        st.state = "ok";
+        st.staged_switch_active = r->committed;
+        st.device_id = std::move(r->confirm_profile);
+        st.account_email = std::move(r->account_email);
+      } else {
+        st.state = "error";
+        st.message = "reconcile_invalid_output";
+      }
       return st;
     }
     if (subcommand == "probe-account") {

@@ -527,6 +527,34 @@ void TestStagedSwitchArgvParsersAndProfileProjection() {
         0, false, false, false, healthy_a, R"({"state":"synced"})", false);
     CHECK(r_same.state == "synced" && !r_same.staged_switch_active &&
           r_same.staged_switch_error.empty());
+    const auto r_bad_json = zan::ResolveStagedLoginCommandResult(
+        0, false, false, false, healthy_a, "not-json", false);
+    CHECK(r_bad_json.state == "synced" && !r_bad_json.staged_switch_active &&
+          r_bad_json.staged_switch_error == "staged_switch_invalid_output");
+    const auto r_bad_sw = zan::ResolveStagedLoginCommandResult(
+        0, false, false, false, healthy_a,
+        R"({"stagedSwitch":{"fromEmail":"alice@example.com","toEmail":"alice@example.com","expectedGeneration":4}})",
+        false);
+    CHECK(r_bad_sw.state == "synced" && !r_bad_sw.staged_switch_active &&
+          r_bad_sw.staged_switch_error == "staged_switch_invalid_output");
+    // `reconcile` argv & strict JSON parser
+    auto rec_in = MakeCmdInput("reconcile", "/data/udd", "default", "/data/udd", "");
+    CHECK(!zan::BuildSyncHelperArgv(rec_in).empty());
+    rec_in.install_args.install_dir.clear();
+    CHECK(zan::BuildSyncHelperArgv(rec_in).empty());
+    CHECK(zan::ParseReconcileJson(R"({"reconciled":true})"));
+    CHECK(!zan::ParseReconcileJson(R"({"reconciled":false})"));
+    CHECK(!zan::ParseReconcileJson(R"({})"));
+    {
+      const auto r1 = zan::ParseReconcileOutputJson(
+          R"({"reconciled":true,"committed":true,"confirmProfile":"default","accountEmail":"bob@example.com"})");
+      CHECK(r1.has_value() && r1->committed && r1->confirm_profile == "default" &&
+            r1->account_email == "bob@example.com");
+      const auto r2 = zan::ParseReconcileOutputJson(R"({"reconciled":true,"committed":false})");
+      CHECK(r2.has_value() && !r2->committed && r2->confirm_profile.empty() && r2->account_email.empty());
+      CHECK(!zan::ParseReconcileOutputJson(R"({"reconciled":true,"committed":true,"confirmProfile":"default"})").has_value());
+      CHECK(!zan::ParseReconcileOutputJson(R"({"reconciled":true,"committed":true,"confirmProfile":"../bad","accountEmail":"bob@example.com"})").has_value());
+    }
   }
 
   // 2c. ResolveConfirmSwitchCommandResult strict exit/status adjudication.
@@ -602,6 +630,33 @@ void TestStagedSwitchArgvParsersAndProfileProjection() {
     CHECK(zan::ProjectSyncProfileItemState(non_default_primary, "Default", true, false, false).state == "local_only");
     CHECK(zan::ProjectSyncProfileItemState(non_default_primary, "Default", false, false, false).state == "local_only");
     CHECK(zan::ProjectSyncProfileItemState(non_default_primary, "Default", true, true, false).state == "local_only");
+  }
+  // 4. ResolvePendingSwitchViewAction preserves same-gen staged account switch even when signed_out=true.
+  {
+    zan::HelperInstallStateSnapshot snap;
+    snap.valid = true;
+    snap.signed_out = true;
+    snap.auth_generation = 4;
+    snap.has_staged_switch = true;
+    snap.staged_from_email = "alice@example.com";
+    snap.staged_to_email = "bob@example.com";
+    snap.staged_expected_generation = 4;
+    CHECK(zan::ResolvePendingSwitchViewAction(true, false, 4, "", snap, "", "", "", 0) ==
+          zan::PendingSwitchViewAction::kShowAccount);
+    CHECK(zan::ResolvePendingSwitchViewAction(
+              true, false, 4, "", snap, "account", "alice@example.com", "bob@example.com", 4) ==
+          zan::PendingSwitchViewAction::kKeep);
+    // Stale staged generation under signed_out=true must clear.
+    snap.staged_expected_generation = 3;
+    CHECK(zan::ResolvePendingSwitchViewAction(
+              true, false, 4, "", snap, "account", "alice@example.com", "bob@example.com", 3) ==
+          zan::PendingSwitchViewAction::kClear);
+    // pending_auth always clears view until reconcile completes.
+    snap.staged_expected_generation = 4;
+    snap.has_pending_auth = true;
+    CHECK(zan::ResolvePendingSwitchViewAction(
+              true, false, 4, "", snap, "account", "alice@example.com", "bob@example.com", 4) ==
+          zan::PendingSwitchViewAction::kClear);
   }
 }
 

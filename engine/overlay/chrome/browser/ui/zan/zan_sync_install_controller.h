@@ -17,6 +17,18 @@
 
 namespace zan {
 
+struct PendingSwitchView {
+  std::string kind;  // "account" | "profile"
+  std::string from_email;
+  std::string to_email;
+  std::string profile_id;
+  std::string profile_name;
+  std::string probe = "checking";  // "checking" | "has_data" | "empty" | "failed"
+  int device_count = 0;
+  bool has_matching_profile = false;
+  uint64_t expected_generation = 0;
+};
+
 // Process-wide single-writer coordinator for PDR-014/016 browser-wide single
 // sync account and per-profile bucket bindings (persisted in `global.json`).
 class ZanSyncInstallController {
@@ -74,6 +86,29 @@ class ZanSyncInstallController {
                                   std::string_view from_local_profile_dir,
                                   std::string_view to_local_profile_dir);
   void PumpDueSpaceMovesIfAny();
+  const std::optional<PendingSwitchView>& pending_switch_view() const { return pending_switch_view_; }
+  void OnStagedAccountSwitchDetected(const base::FilePath& user_data_dir,
+                                     std::string_view from_email,
+                                     std::string_view to_email,
+                                     uint64_t expected_generation);
+  void RetryAccountProbe(const base::FilePath& user_data_dir, PersistCallback callback = {});
+  void CancelAccountSwitch(const base::FilePath& user_data_dir, PersistCallback callback = {});
+  void ConfirmAccountSwitch(const base::FilePath& user_data_dir,
+                            std::string_view requesting_profile_dir,
+                            bool confirm,
+                            std::string_view from_email,
+                            std::string_view to_email,
+                            PersistCallback callback = {});
+  void ProbeProfileCombine(const base::FilePath& user_data_dir,
+                           std::string_view profile_dir,
+                           std::string_view profile_name,
+                           PersistCallback callback = {});
+  void CancelProfileCombine(std::string_view profile_dir, PersistCallback callback = {});
+  void ConfirmProfileCombine(const base::FilePath& user_data_dir,
+                             std::string_view profile_dir,
+                             bool confirm,
+                             std::string_view expected_email,
+                             PersistCallback callback = {});
   static InstallSyncConfig InstallSyncConfigFromDict(const base::DictValue* install_dict);
   static base::DictValue InstallSyncConfigToDict(const InstallSyncConfig& cfg);
   static HelperInstallStateSnapshot ParseHelperInstallStateJson(std::string_view raw_json);
@@ -114,6 +149,23 @@ class ZanSyncInstallController {
   void OnSpaceMoveRetryTimer();
   void OnSpaceMoveCompleted(const std::string& from_local_profile_dir,
                             const std::string& to_local_profile_dir);
+  void SyncPendingSwitchViewFromCommitted();
+  void PumpPendingAuthReconcile();
+  void ScheduleReconcileRetry(int64_t delay_ms);
+  void OnReconcileRetryTimer();
+  void RunSwitchHelperOp(InFlightSwitchOp op,
+                         std::string subcommand,
+                         bool confirm,
+                         std::string expected_email,
+                         SyncStagedSwitchArgs staged_args,
+                         PersistCallback rpc_cb);
+  void OnSwitchHelperOpFinished(InFlightSwitchOp op, PersistCallback rpc_cb, SyncStatusInfo st);
+  void OnConfirmTombstonesCleared(InFlightSwitchOp op,
+                                  PersistCallback rpc_cb,
+                                  bool ok,
+                                  uint64_t version,
+                                  std::string error,
+                                  base::DictValue applied_patch);
   void CreateLocalProfileForSync(const MissingLocalProfilePlanItem& item,
                                  const std::string& account_email,
                                  uint64_t auth_generation,
@@ -132,6 +184,9 @@ class ZanSyncInstallController {
   base::OneShotTimer helper_refresh_retry_timer_;
   base::OneShotTimer profile_provision_retry_timer_;
   base::OneShotTimer space_move_retry_timer_;
+  base::OneShotTimer reconcile_retry_timer_;
+  std::optional<PendingSwitchView> pending_switch_view_;
+  base::OnceClosure deferred_switch_action_;
   base::RepeatingClosureList change_callbacks_;
   base::WeakPtrFactory<ZanSyncInstallController> weak_factory_{this};
 };

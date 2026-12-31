@@ -83,6 +83,9 @@ class ZanSyncCoordinator
               bool confirm,
               std::string expected_email,
               RpcCallback callback);
+  void HandleSyncRpc(std::string_view method,
+                     const base::DictValue& params,
+                     RpcCallback callback);
   void CancelSignIn(RpcCallback callback);
 
   // ProfileObserver:
@@ -246,6 +249,7 @@ class ZanSyncCoordinator
   scoped_refptr<base::SequencedTaskRunner> EnsureAdapterIoRunner();
   bool HasAdapterStateError() const;
   void ResetSessionRuntime(bool reset_scheduler = true);
+  void ClearCachedAccountFieldsForNewEmail(std::string_view new_email);
   void SignOutSession();
   void BeginOwnerVerification(
       std::string account_email,

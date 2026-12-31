@@ -4470,6 +4470,43 @@ def run_all_tests(bin_path):
             assert len(s_kr_entry_files(s_kr)) == 1, f"crash recovery must purge orphaned staged slot: {s_kr_entry_files(s_kr)}"
             assert "staged_switch" not in s_read_json(ist_path) and "pending_auth" not in s_read_json(ist_path)
 
+            # Scenario 4d: local-only `reconcile` converges residual pending_auth with zero Drive/network traffic,
+            #              then subsequent regular `sync` succeeds cleanly
+            ist_rec = s_read_json(ist_path)
+            rec_gen_before = ist_rec["auth_generation"]
+            ist_rec["pending_auth"] = {
+                "target_email": s_email_b,
+                "target_device_id": ist_rec["device_id"],
+                "expected_generation": rec_gen_before,
+                "confirm_profile": "default",
+            }
+            s_write_json(ist_path, ist_rec)
+            with state.lock:
+                drive_before_rec = len(state.drive_requests)
+                token_before_rec = len(state.token_requests)
+            r_rec = s_run("reconcile", ["--profile", "default"])
+            assert r_rec.returncode == 0, r_rec.stderr
+            rec_doc = json.loads(r_rec.stdout)
+            assert rec_doc.get("reconciled") is True and rec_doc.get("committed") is True, rec_doc
+            assert rec_doc.get("confirmProfile") == "default" and rec_doc.get("accountEmail") == s_email_b, rec_doc
+            with state.lock:
+                assert len(state.drive_requests) == drive_before_rec, "reconcile must make 0 Drive requests"
+                assert len(state.token_requests) == token_before_rec, "reconcile must make 0 OAuth token requests"
+            ist_after_rec = s_read_json(ist_path)
+            assert "pending_auth" not in ist_after_rec, ist_after_rec
+            assert ist_after_rec["auth_generation"] == rec_gen_before + 1, ist_after_rec
+            assert ist_after_rec["account_email"] == s_email_b, ist_after_rec
+            assert s_run("sync", ["--profile", "default", "--enabled-scopes", "spaces"]).returncode == 0
+            # Mismatched --data-dir must be rejected by reconcile (check_install_data_dir_match)
+            wrong_data_dir = os.path.join(s_dir, "wrong-data-dir")
+            os.makedirs(wrong_data_dir, exist_ok=True)
+            r_rec_bad = subprocess.run(
+                [bin_path, "reconcile", "--data-dir", wrong_data_dir, "--install-dir", s_dir,
+                 "--profile", "default", "--keyring-file", s_kr],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert r_rec_bad.returncode != 0, f"reconcile with mismatched --data-dir must fail: {r_rec_bad.stdout}"
+
             # Fail-closed on confirm-profile-combine
             assert s_run("confirm-profile-combine", ["--profile", "side", "--expected-email", s_email_b]).returncode != 0
             assert s_run("confirm-profile-combine", ["--profile", "side", "--confirm", "--expected-email", s_email_a]).returncode != 0

@@ -11,9 +11,14 @@
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/power_monitor/power_monitor.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
+#include "chrome/browser/browser_process.h"
+#include "chrome/browser/profiles/profile_attributes_entry.h"
+#include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
@@ -778,6 +783,42 @@ base::DictValue ZanSyncCoordinator::StatusToDict() const {
     if (!icfg.last_synced_email.empty()) {
       dict.Set("lastSyncedEmail", icfg.last_synced_email);
     }
+    auto* controller = ZanSyncInstallController::GetInstance();
+    if (const auto& sw = controller->pending_switch_view(); sw.has_value()) {
+      base::DictValue sw_dict;
+      sw_dict.Set("kind", sw->kind);
+      sw_dict.Set("fromEmail", sw->from_email);
+      sw_dict.Set("toEmail", sw->to_email);
+      sw_dict.Set("profileId", sw->profile_id);
+      sw_dict.Set("profileName", sw->profile_name);
+      sw_dict.Set("probe", sw->probe);
+      sw_dict.Set("deviceCount", sw->device_count);
+      sw_dict.Set("hasMatchingProfile", sw->has_matching_profile);
+      dict.Set("pendingSwitch", std::move(sw_dict));
+    }
+    if (ProfileManager* pm =
+            g_browser_process ? g_browser_process->profile_manager() : nullptr) {
+      base::ListValue profiles_list;
+      for (ProfileAttributesEntry* entry :
+           pm->GetProfileAttributesStorage().GetAllProfilesAttributes()) {
+        if (!entry || entry->IsOmitted() || entry->IsEphemeral()) continue;
+        const std::string local_dir = entry->GetPath().BaseName().AsUTF8Unsafe();
+        if (MapProfileDirToSyncSlug(local_dir).empty()) continue;
+        Profile* loaded = pm->GetProfileByPath(entry->GetPath());
+        ZanSyncCoordinator* coord = loaded ? ForProfile(loaded) : nullptr;
+        const bool is_syncing = coord && coord->login_session_.is_busy();
+        const bool is_reauth = coord && coord->status_.state == "paused_reauth";
+        const SyncProfileProjection proj = ProjectSyncProfileItemState(
+            icfg, local_dir, loaded != nullptr, is_syncing, is_reauth);
+        base::DictValue item;
+        item.Set("profileId", local_dir);
+        item.Set("name", base::UTF16ToUTF8(entry->GetName()));
+        item.Set("state", proj.state);
+        item.Set("pausedEmail", proj.paused_email);
+        profiles_list.Append(std::move(item));
+      }
+      dict.Set("profiles", std::move(profiles_list));
+    }
   }
   return dict;
 }
@@ -1013,6 +1054,84 @@ void ZanSyncCoordinator::CancelSignIn(RpcCallback callback) {
   local_state_loaded_ = false;
   NotifyChanged();
   if (callback) std::move(callback).Run(true, base::Value(StatusToDict()));
+}
+
+void ZanSyncCoordinator::HandleSyncRpc(std::string_view method,
+                                       const base::DictValue& params,
+                                       RpcCallback callback) {
+  if (auto sub = ResolveSyncRpcSubcommand(method)) {
+    const bool is_del = (*sub == "delete-remote");
+    const bool confirm = is_del && params.FindBool("confirm").value_or(false);
+    const std::string* email =
+        is_del ? params.FindString("expectedEmail") : nullptr;
+    RunRpc(std::move(*sub), confirm, email ? *email : std::string(),
+           std::move(callback));
+    return;
+  }
+  if (!IsMultiProfileSyncEnabled()) {
+    std::move(callback).Run(false, base::Value("multi_profile_sync_disabled"));
+    return;
+  }
+  auto* ctrl = ZanSyncInstallController::GetInstance();
+  const std::string confirm_to =
+      (method == "syncConfirmAccountSwitch" && params.FindString("toEmail"))
+          ? ValidateExpectedSyncEmail(*params.FindString("toEmail"))
+          : std::string();
+  auto wrap = base::BindOnce(
+      [](base::WeakPtr<ZanSyncCoordinator> self, RpcCallback cb,
+         std::string new_email, bool ok, std::string err) {
+        if (!cb) return;
+        if (ok) {
+          if (self && !new_email.empty()) {
+            self->ClearCachedAccountFieldsForNewEmail(new_email);
+          }
+          std::move(cb).Run(
+              true, self ? base::Value(self->StatusToDict()) : base::Value(true));
+        } else {
+          std::move(cb).Run(
+              false, base::Value(err.empty() ? "sync_switch_failed" : err));
+        }
+      },
+      weak_factory_.GetWeakPtr(), std::move(callback), confirm_to);
+  const base::FilePath udd = GetZanUserDataDir();
+  if (method == "syncRetryAccountProbe") {
+    ctrl->RetryAccountProbe(udd, std::move(wrap));
+  } else if (method == "syncCancelAccountSwitch") {
+    ctrl->CancelAccountSwitch(udd, std::move(wrap));
+  } else if (method == "syncConfirmAccountSwitch") {
+    const bool confirm = params.FindBool("confirm").value_or(false);
+    const std::string* from = params.FindString("fromEmail");
+    const std::string* to = params.FindString("toEmail");
+    ctrl->ConfirmAccountSwitch(udd, profile_id_, confirm,
+                               from ? *from : std::string(),
+                               to ? *to : std::string(), std::move(wrap));
+  } else if (method == "syncProbeProfileCombine") {
+    const std::string* pid = params.FindString("profileId");
+    const std::string pdir = pid ? *pid : std::string();
+    std::string pname;
+    if (ProfileManager* pm =
+            g_browser_process ? g_browser_process->profile_manager() : nullptr) {
+      for (ProfileAttributesEntry* e :
+           pm->GetProfileAttributesStorage().GetAllProfilesAttributes()) {
+        if (e && e->GetPath().BaseName().AsUTF8Unsafe() == pdir) {
+          pname = base::UTF16ToUTF8(e->GetName());
+          break;
+        }
+      }
+    }
+    ctrl->ProbeProfileCombine(udd, pdir, pname, std::move(wrap));
+  } else if (method == "syncCancelProfileCombine") {
+    const std::string* pid = params.FindString("profileId");
+    ctrl->CancelProfileCombine(pid ? *pid : std::string(), std::move(wrap));
+  } else if (method == "syncConfirmProfileCombine") {
+    const bool confirm = params.FindBool("confirm").value_or(false);
+    const std::string* pid = params.FindString("profileId");
+    const std::string* email = params.FindString("expectedEmail");
+    ctrl->ConfirmProfileCombine(udd, pid ? *pid : std::string(), confirm,
+                                email ? *email : std::string(), std::move(wrap));
+  } else {
+    std::move(wrap).Run(false, "unsupported_sync_rpc");
+  }
 }
 
 void ZanSyncCoordinator::RunRpc(std::string subcommand,
@@ -1622,10 +1741,14 @@ void ZanSyncCoordinator::LaunchOperationTask(LoginSessionOperation op,
               res.cancelled = true;
               return res;
             }
+            SyncStagedSwitchArgs staged_args;
+            if (sub == "login" && !inst_args.install_dir.empty()) {
+              staged_args.stage_switch = true;
+            }
             res.status = RunSyncCommandBlocking(
                 sub, udd, ed, pid, scopes, conf, base::TimeDelta(), en,
                 exp_email, cancel_flag, std::move(auth_cb), can_read_avatar,
-                inst_args);
+                inst_args, {}, staged_args);
             if (sub == "delete-remote") {
               res.delete_remote_marker_probe = ProbeSyncFileBlocking(
                   SyncProfileDirFile(udd, pid, kSyncDirCleanupPendingFile));
@@ -1908,6 +2031,20 @@ void ZanSyncCoordinator::OnOperationFinished(LoginSessionOperation op,
   local_state_loaded_ = true;
   bool sync_account_switched = false;
   if (subcommand == "login") {
+    if (!result.status.staged_switch_error.empty()) {
+      FinishOperation(op, false, base::Value(result.status.staged_switch_error));
+      return;
+    }
+    if (result.status.staged_switch_active) {
+      if (IsMultiProfileSyncEnabled()) {
+        ZanSyncInstallController::GetInstance()->OnStagedAccountSwitchDetected(
+            GetZanUserDataDir(), result.status.staged_from_email,
+            result.status.staged_to_email,
+            result.status.staged_expected_generation);
+      }
+      FinishOperation(op, true);
+      return;
+    }
     if (result.status.state != "signed_out" && result.status.state != "error" &&
         result.status.state != "paused_reauth") {
       // Login succeeded and entered the pref-commit phase: transition to
@@ -2714,12 +2851,27 @@ void ZanSyncCoordinator::ResetInstallDeferralState() {
   consecutive_install_deferrals_ = 0;
 }
 
+void ZanSyncCoordinator::ClearCachedAccountFieldsForNewEmail(
+    std::string_view new_email) {
+  if (new_email.empty() ||
+      SyncEmailsEqualIgnoreCase(status_.account_email, new_email)) {
+    return;
+  }
+  status_.device_id.clear();
+  status_.avatar_file.clear();
+  status_.avatar_sha256.clear();
+  status_.avatar_data_base64.clear();
+  status_.last_sync_ms = 0;
+  status_.message.clear();
+}
+
 void ZanSyncCoordinator::OnInstallControllerChanged() {
   if (shutting_down_ || !IsMultiProfileSyncEnabled() || HaltIfProfileDeleted()) {
     return;
   }
   auto* install_ctrl = ZanSyncInstallController::GetInstance();
   const InstallSyncConfig& icfg = install_ctrl->config();
+  ClearCachedAccountFieldsForNewEmail(icfg.account_email);
   if (!install_auth_gen_initialized_ && install_ctrl->hydrated()) {
     last_observed_install_auth_gen_ = icfg.auth_generation;
     install_auth_gen_initialized_ = true;
