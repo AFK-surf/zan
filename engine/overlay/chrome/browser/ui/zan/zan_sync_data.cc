@@ -680,6 +680,19 @@ std::string BuildSyncOutboxJson(const SyncStoreSnapshotInput& input) {
   if (input.prefs.bookmarks && input.bookmarks) root.Set("bookmarks", input.bookmarks->Clone());
   if (input.prefs.extensions && input.extensions) root.Set("extensions", input.extensions->Clone());
 
+  if (input.local_profile_meta.has_value()) {
+    base::DictValue lpm;
+    if (input.local_profile_meta->name.has_value()) {
+      lpm.Set("name", SafeUtf8(*input.local_profile_meta->name));
+    }
+    if (input.local_profile_meta->order.has_value()) {
+      lpm.Set("order", static_cast<double>(*input.local_profile_meta->order));
+    }
+    if (!lpm.empty()) {
+      root.Set("local_profile_meta", std::move(lpm));
+    }
+  }
+
   std::optional<std::string> out = base::WriteJsonWithOptions(
       root, base::OPTIONS_OMIT_DOUBLE_TYPE_PRESERVATION);
   return out.value_or(std::string());

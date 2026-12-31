@@ -1525,3 +1525,117 @@ test "synthesize_baseline_profile_index_monotonic_zero_jitter_and_guards" {
     None => assert(false, "blank name fallback should succeed")
   }
 }
+
+test "local_profile_meta_convergence_rename_placeholder_tombstone_and_unicode" {
+  let must_entry = fn(r : Result[zan_sync_core::LwwEntry, String]) -> zan_sync_core::LwwEntry {
+    match r {
+      Ok(e) => e
+      Err(msg) => { assert(false, "unexpected entry error: " + msg); zan_sync_core::LwwEntry::{ id: "", updated_at_ms: 0L, deleted_at_ms: None, raw_fields: [] } }
+    }
+  }
+
+  // Parse outbox local_profile_meta (including CJK + Emoji, trimmed, absent, and invalid).
+  let parsed_uni = match parse_outbox_local_profile_meta("{\"local_profile_meta\":{\"name\":\"  工作空间 🚀  \",\"order\":2}}") {
+    Ok(Some(m)) => m
+    _ => { assert(false, "expected unicode local_profile_meta"); LocalProfileMeta::{ name: None, order: None } }
+  }
+  assert(parsed_uni.name == Some("工作空间 🚀") && parsed_uni.order == Some(2L), "unicode name and order parsed")
+  assert(parse_outbox_local_profile_meta("{}").is_ok(), "missing local_profile_meta ok")
+  assert(parse_outbox_local_profile_meta("{\"local_profile_meta\":123}").is_err(), "non-object local_profile_meta rejected")
+
+  // 1. Two devices on same bucket with different local names ("Peng" vs "Person 1") converge with 0 ping-pong.
+  let meta_a = Some(LocalProfileMeta::{ name: Some("Peng"), order: Some(0L) })
+  let meta_b = Some(LocalProfileMeta::{ name: Some("Person 1"), order: Some(0L) })
+  let (d_a1_opt, ll_a1) = synthesize_baseline_profile_index_with_meta(
+    "primary", "", Some("primary"), "default", false, None, None, None, 1000L, meta_a, None,
+  )
+  let d_a1 = match d_a1_opt { Some(d) => d, None => { assert(false, "devA round 1"); zan_sync_core::ProfileIndexDoc::{ schema_version: 1, updated_at_ms: 0L, primary_profile_id: "primary", profiles: [], space_owners: [], extra: [] } } }
+  assert(zan_sync_core::j_get_str(d_a1.profiles[0].raw_fields, "name") == Some("Peng"), "devA creates Peng")
+  assert(zan_sync_core::j_get_i64(d_a1.profiles[0].raw_fields, "order") == Some(0L), "devA sets order 0")
+  assert(d_a1.profiles[0].updated_at_ms == 1000L, "devA initial ts")
+
+  // Device B first sync sees Device A's "Peng" in pre_step2_index -> preserves "Peng" without bumping ts, seeds last_local="Person 1".
+  let (d_b1_opt, ll_b1) = synthesize_baseline_profile_index_with_meta(
+    "primary", "", Some("primary"), "default", false, None, None, Some(d_a1), 2000L, meta_b, None,
+  )
+  let d_b1 = match d_b1_opt { Some(d) => d, None => { assert(false, "devB round 1"); d_a1 } }
+  assert(zan_sync_core::j_get_str(d_b1.profiles[0].raw_fields, "name") == Some("Peng"), "devB must not overwrite remote Peng")
+  assert(d_b1.profiles[0].updated_at_ms == 1000L, "devB must not advance updated_at_ms")
+  assert(match ll_b1 { Some(ll) => ll.name == Some("Person 1") && ll.order == Some(0L), None => false }, "devB seeds last_local")
+
+  // Alternating rounds stay byte-identical at ts=1000.
+  let (d_a2_opt, _) = synthesize_baseline_profile_index_with_meta(
+    "primary", "", Some("primary"), "default", false, None, Some(d_a1), Some(d_b1), 3000L, meta_a, ll_a1,
+  )
+  let d_a2 = match d_a2_opt { Some(d) => d, None => { assert(false, "devA round 2"); d_a1 } }
+  assert(d_a2.profiles[0].updated_at_ms == 1000L && zan_sync_core::j_get_str(d_a2.profiles[0].raw_fields, "name") == Some("Peng"), "devA steady-state")
+
+  // 2. Device A renames "Peng" -> "Personal": single monotonic bump; Device B does NOT overwrite back.
+  let meta_a_ren = Some(LocalProfileMeta::{ name: Some("Personal"), order: Some(0L) })
+  let (d_a3_opt, ll_a3) = synthesize_baseline_profile_index_with_meta(
+    "primary", "", Some("primary"), "default", false, None, Some(d_a2), Some(d_b1), 4000L, meta_a_ren, ll_a1,
+  )
+  let d_a3 = match d_a3_opt { Some(d) => d, None => { assert(false, "devA rename"); d_a1 } }
+  assert(zan_sync_core::j_get_str(d_a3.profiles[0].raw_fields, "name") == Some("Personal"), "devA propagates Personal")
+  assert(d_a3.profiles[0].updated_at_ms == 4000L, "devA monotonic bump")
+  assert(match ll_a3 { Some(ll) => ll.name == Some("Personal"), None => false }, "devA updates last_local")
+
+  let (d_b2_opt, _) = synthesize_baseline_profile_index_with_meta(
+    "primary", "", Some("primary"), "default", false, None, Some(d_b1), Some(d_a3), 5000L, meta_b, ll_b1,
+  )
+  let d_b2 = match d_b2_opt { Some(d) => d, None => { assert(false, "devB post-rename"); d_b1 } }
+  assert(d_b2.profiles[0].updated_at_ms == 1000L, "devB own index stays unchanged (idx_cached) and does not overwrite Personal")
+
+  // 3. Real #1873 placeholder (name == trim_ws(profile_dir) e.g. "default" / "profile-1", order == None) upgrades once, then steady-state 0 bump.
+  let ph_doc = zan_sync_core::ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 1500L, primary_profile_id: "p_root",
+    profiles: [
+      must_entry(zan_sync_core::make_profile_live_entry("p_root", "default", None, 1500L)),
+      must_entry(zan_sync_core::make_profile_live_entry("p_work", "profile-1", None, 1500L)),
+    ],
+    space_owners: [], extra: [],
+  }
+  let meta_prim = Some(LocalProfileMeta::{ name: Some("Peng"), order: Some(0L) })
+  let (d_prim_upg_opt, _) = synthesize_baseline_profile_index_with_meta(
+    "primary", "", Some("p_root"), "default", false, None, Some(ph_doc), Some(ph_doc), 1200L, meta_prim, None,
+  )
+  let d_prim_upg = match d_prim_upg_opt { Some(d) => d, None => { assert(false, "primary profile_dir placeholder upgrade"); ph_doc } }
+  assert(zan_sync_core::j_get_str(d_prim_upg.profiles[0].raw_fields, "name") == Some("Peng"), "default placeholder upgraded to Peng")
+  assert(d_prim_upg.profiles[0].updated_at_ms == 1501L, "monotonic max(now, prev+1) for default placeholder")
+
+  let meta_work = Some(LocalProfileMeta::{ name: Some("工作空间 🚀"), order: Some(1L) })
+  let (d_upg_opt, ll_upg) = synthesize_baseline_profile_index_with_meta(
+    "p_work", "profiles/p_work/", Some("p_root"), "profile-1", false, None, Some(ph_doc), Some(ph_doc), 1200L, meta_work, None,
+  )
+  let d_upg = match d_upg_opt { Some(d) => d, None => { assert(false, "placeholder upgrade"); ph_doc } }
+  assert(d_upg.primary_profile_id == "p_root", "custom primary_profile_id preserved")
+  assert(zan_sync_core::j_get_str(d_upg.profiles[0].raw_fields, "name") == Some("工作空间 🚀"), "profile-1 placeholder upgraded to unicode host name")
+  assert(zan_sync_core::j_get_i64(d_upg.profiles[0].raw_fields, "order") == Some(1L), "missing order backfilled")
+  assert(d_upg.profiles[0].updated_at_ms == 1501L, "monotonic max(now, prev+1)")
+
+  let (d_upg2_opt, _) = synthesize_baseline_profile_index_with_meta(
+    "p_work", "profiles/p_work/", Some("p_root"), "profile-1", false, None, Some(d_upg), Some(d_upg), 9000L, meta_work, ll_upg,
+  )
+  let d_upg2 = match d_upg2_opt { Some(d) => d, None => { assert(false, "placeholder steady-state"); d_upg } }
+  assert(d_upg2.profiles[0].updated_at_ms == 1501L, "second sync after upgrade is steady-state")
+
+  // 3b. local_profile_meta with name=None ("no opinion on name") preserves existing remote name without bumping ts.
+  let (d_noname_opt, _) = synthesize_baseline_profile_index_with_meta(
+    "p_work", "profiles/p_work/", Some("p_root"), "profile-1", false, None, Some(d_upg), Some(d_upg), 9500L,
+    Some(LocalProfileMeta::{ name: None, order: Some(1L) }), ll_upg,
+  )
+  let d_noname = match d_noname_opt { Some(d) => d, None => { assert(false, "no-name hint"); d_upg } }
+  assert(zan_sync_core::j_get_str(d_noname.profiles[0].raw_fields, "name") == Some("工作空间 🚀") && d_noname.profiles[0].updated_at_ms == 1501L, "name=None must not overwrite remote name or bump ts")
+
+  // 4. Cold-start device with local_profile_meta fails closed when fresh remote index tombstoned the profile.
+  let tomb_doc = zan_sync_core::ProfileIndexDoc::{
+    schema_version: 1, updated_at_ms: 8000L, primary_profile_id: "primary",
+    profiles: [must_entry(zan_sync_core::make_profile_tombstone_entry("p_dead", 7000L, 8000L))],
+    space_owners: [], extra: [],
+  }
+  let (d_dead, ll_dead) = synthesize_baseline_profile_index_with_meta(
+    "p_dead", "profiles/p_dead/", Some("primary"), "profile_2", false, None, None, Some(tomb_doc), 99999L,
+    Some(LocalProfileMeta::{ name: Some("Zombie"), order: Some(2L) }), None,
+  )
+  assert(d_dead.is_none() && ll_dead.is_none(), "cold-start local_profile_meta must fail closed on remote tombstone")
+}

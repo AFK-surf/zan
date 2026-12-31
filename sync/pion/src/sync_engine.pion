@@ -930,13 +930,95 @@ pub fn filter_index_for_uploaded_spaces(
   zan_sync_core::ProfileIndexDoc::{ ..doc, space_owners: kept }
 }
 
+pub struct LocalProfileMeta {
+  pub name : Option[String]
+  pub order : Option[Int64]
+}
+
+pub fn parse_outbox_local_profile_meta(raw : String) -> Result[Option[LocalProfileMeta], String] {
+  let fs = match json::parse(raw) {
+    Ok(json::JsonValue::JObj(a)) => a
+    Ok(_) => return Err("outbox.json must be a JSON object")
+    Err(e) => return Err(e)
+  }
+  match zan_sync_core::j_get_unique(fs, "local_profile_meta", "outbox.json")? {
+    None | Some(json::JsonValue::JNull) => Ok(None)
+    Some(json::JsonValue::JObj(mf)) => {
+      let name = match zan_sync_core::j_get_unique(mf, "name", "outbox.json.local_profile_meta")? {
+        None | Some(json::JsonValue::JNull) => None
+        Some(json::JsonValue::JStr(s)) => {
+          let t = zan_sync_core::trim_ws(s)
+          if t.length() > 0 { Some(t) } else { None }
+        }
+        Some(_) => return Err("outbox.json.local_profile_meta field 'name' must be a string")
+      }
+      let order = match zan_sync_core::j_get_unique(mf, "order", "outbox.json.local_profile_meta")? {
+        None | Some(json::JsonValue::JNull) => None
+        Some(json::JsonValue::JInt(v)) if v >= -9007199254740991L && v <= 9007199254740991L => Some(v)
+        Some(_) => return Err("outbox.json.local_profile_meta field 'order' must be a safe integer")
+      }
+      Ok(Some(LocalProfileMeta::{ name, order }))
+    }
+    Some(_) => Err("outbox.json field 'local_profile_meta' must be an object")
+  }
+}
+
+fn load_last_local_profile_meta(
+  w : World,
+  cfg : SyncCliConfig,
+  email : String,
+  bucket : String,
+) -> Option[LocalProfileMeta] {
+  if email.length() == 0 || bucket.length() == 0 { return None }
+  let raw = match read_optional_text(w, sync_path(cfg, "local_profile_meta.json")) {
+    Ok(Some(s)) => s
+    _ => return None
+  }
+  let fs = match json::parse(raw) {
+    Ok(json::JsonValue::JObj(a)) => a
+    _ => return None
+  }
+  let saved_email = zan_sync_core::j_get_str(fs, "account_email").unwrap_or("")
+  let saved_bucket = zan_sync_core::j_get_str(fs, "bucket_id").unwrap_or("")
+  if zan_sync_core::ascii_lower(saved_email) != zan_sync_core::ascii_lower(email) || saved_bucket != bucket {
+    return None
+  }
+  let name = match zan_sync_core::j_get_str(fs, "last_local_profile_name") {
+    Some(s) if s.length() > 0 => Some(s)
+    _ => None
+  }
+  let order = zan_sync_core::j_get_i64(fs, "last_local_profile_order")
+  Some(LocalProfileMeta::{ name, order })
+}
+
+fn save_last_local_profile_meta(
+  w : World,
+  cfg : SyncCliConfig,
+  email : String,
+  bucket : String,
+  meta : LocalProfileMeta,
+) -> Result[Unit, String] {
+  if email.length() == 0 || bucket.length() == 0 { return Ok(()) }
+  let fs : Array[json::JsonField] = []
+  fs.push(json::JsonField::{ key: "account_email", value: json::JsonValue::JStr(email) })
+  fs.push(json::JsonField::{ key: "bucket_id", value: json::JsonValue::JStr(bucket) })
+  if meta.name is Some(n) && n.length() > 0 {
+    fs.push(json::JsonField::{ key: "last_local_profile_name", value: json::JsonValue::JStr(n) })
+  }
+  if meta.order is Some(o) {
+    fs.push(json::JsonField::{ key: "last_local_profile_order", value: json::JsonValue::JInt(o) })
+  }
+  atomic_write_text(w, sync_path(cfg, "local_profile_meta.json"), json::stringify(json::JsonValue::JObj(fs)) + "\n")
+}
+
 ///| Synthesizes a monotonic baseline `ProfileIndexDoc` in multi-profile bucket mode when
 ///| the host's `outbox.json` omits `profile_index` (e.g., Chromium `BuildSyncOutboxJson`).
-///| Preserves existing live profile metadata (zero-jitter steady-state `idx_cached`),
-///| fails closed (`None`) if the current profile is tombstoned in `existing_own_index` or
-///| `pre_step2_index`, leaves already-owned `space_owners` timestamps untouched on edits,
-///| and only claims unowned or strictly-newer cross-bucket spaces.
-pub fn synthesize_baseline_profile_index(
+///| Uses optional `local_meta` hints + persisted `last_local` to converge multi-device names
+///| and display order without cross-device ping-pong, fails closed (`None`) if the current
+///| profile is tombstoned in `existing_own_index` or `pre_step2_index`, leaves already-owned
+///| `space_owners` timestamps untouched on edits, and only claims unowned or strictly-newer
+///| cross-bucket spaces.
+pub fn synthesize_baseline_profile_index_with_meta(
   logical_bucket : String,
   bucket_prefix : String,
   settled_primary : Option[String],
@@ -946,7 +1028,9 @@ pub fn synthesize_baseline_profile_index(
   existing_own_index : Option[zan_sync_core::ProfileIndexDoc],
   pre_step2_index : Option[zan_sync_core::ProfileIndexDoc],
   now_ms : Int64,
-) -> Option[zan_sync_core::ProfileIndexDoc] {
+  local_meta : Option[LocalProfileMeta],
+  last_local : Option[LocalProfileMeta],
+) -> (Option[zan_sync_core::ProfileIndexDoc], Option[LocalProfileMeta]) {
   let eff_cur_bucket = if bucket_prefix.length() == 0 {
     settled_primary.unwrap_or(logical_bucket)
   } else {
@@ -958,7 +1042,7 @@ pub fn synthesize_baseline_profile_index(
   }
   if zan_sync_core::validate_profile_id(eff_cur_bucket).is_err() ||
   zan_sync_core::validate_profile_id(primary_profile_id).is_err() {
-    return None
+    return (None, None)
   }
   let safe_now_ms = if now_ms > 0L { now_ms } else { 1L }
 
@@ -966,23 +1050,133 @@ pub fn synthesize_baseline_profile_index(
     Some(ex) => lww_latest_by_id(ex.profiles)
     None => Map::new()
   }
-  if pre_step2_index is Some(pre) {
-    if lww_latest_by_id(pre.profiles).get(eff_cur_bucket) is Some(pre_p) && pre_p.deleted_at_ms.is_some() {
-      return None
-    }
+  let all_known_profiles : Array[zan_sync_core::LwwEntry] = []
+  if existing_own_index is Some(ex) { for p in ex.profiles { all_known_profiles.push(p) } }
+  if pre_step2_index is Some(pre) { for p in pre.profiles { all_known_profiles.push(p) } }
+  let known_profiles = lww_latest_by_id(all_known_profiles)
+
+  // Fail-closed: never resurrect a profile tombstoned in own or fresh remote index.json.
+  if existing_own_profiles.get(eff_cur_bucket) is Some(ex_p) && ex_p.deleted_at_ms.is_some() {
+    return (None, None)
   }
-  let profiles : Array[zan_sync_core::LwwEntry] = []
-  match existing_own_profiles.get(eff_cur_bucket) {
-    Some(ex_p) => {
-      if ex_p.deleted_at_ms.is_some() { return None }
-      profiles.push(ex_p)
+  if known_profiles.get(eff_cur_bucket) is Some(kp) && kp.deleted_at_ms.is_some() {
+    return (None, None)
+  }
+
+  let has_local_meta = local_meta.is_some()
+  let trimmed_dir = zan_sync_core::trim_ws(profile_dir)
+  let fallback_name = if trimmed_dir.length() > 0 { trimmed_dir } else { eff_cur_bucket }
+  let local_name_opt : Option[String] = match local_meta {
+    Some(lm) => match lm.name {
+      Some(n) if n.length() > 0 => Some(n)
+      _ => None
     }
+    None => None
+  }
+  let eff_local_order : Option[Int64] = match local_meta {
+    Some(lm) => lm.order
+    None => None
+  }
+
+  let profiles : Array[zan_sync_core::LwwEntry] = []
+  let mut next_last_local : Option[LocalProfileMeta] = None
+  match known_profiles.get(eff_cur_bucket) {
     None => {
-      let trimmed = zan_sync_core::trim_ws(profile_dir)
-      let chosen_name = if trimmed.length() > 0 { trimmed } else { eff_cur_bucket }
-      match zan_sync_core::make_profile_live_entry(eff_cur_bucket, chosen_name, None, safe_now_ms) {
+      // Case A: no remote live entry yet -> create from local_profile_meta (or profile_dir/bucket fallback).
+      let create_name = local_name_opt.unwrap_or(fallback_name)
+      match zan_sync_core::make_profile_live_entry(eff_cur_bucket, create_name, eff_local_order, safe_now_ms) {
         Ok(pe) => profiles.push(pe)
-        Err(_) => return None
+        Err(_) => return (None, None)
+      }
+      if has_local_meta && (local_name_opt.is_some() || eff_local_order.is_some()) {
+        next_last_local = Some(LocalProfileMeta::{ name: local_name_opt, order: eff_local_order })
+      }
+    }
+    Some(rem_p) => {
+      if !has_local_meta {
+        match existing_own_profiles.get(eff_cur_bucket) {
+          Some(ex_p) => profiles.push(ex_p)
+          None => profiles.push(rem_p)
+        }
+      } else {
+        let rem_name = zan_sync_core::j_get_str(rem_p.raw_fields, "name").unwrap_or("")
+        let rem_order = zan_sync_core::j_get_i64(rem_p.raw_fields, "order")
+        let prev_local_name : Option[String] = match last_local { Some(ll) => ll.name, None => None }
+        let prev_local_order : Option[Int64] = match last_local { Some(ll) => ll.order, None => None }
+
+        let mut want_name_update = false
+        let mut next_name = rem_name
+        let mut seeded_name = prev_local_name
+        if local_name_opt is Some(ln) {
+          seeded_name = Some(ln)
+          match prev_local_name {
+            None => {
+              // Case B (first seed on this device): upgrade #1873 placeholder (name == id or
+              // name == trim_ws(profile_dir)) once; preserve any real remote name without
+              // overwriting or bumping updated_at_ms.
+              let is_placeholder = rem_name.length() == 0 || rem_name == rem_p.id ||
+              (trimmed_dir.length() > 0 && rem_name == trimmed_dir)
+              if is_placeholder && ln != rem_name {
+                want_name_update = true
+                next_name = ln
+              }
+            }
+            Some(pln) => {
+              // Case C: only push when this device's own local name actually changed.
+              if ln != pln {
+                next_name = ln
+                if ln != rem_name {
+                  want_name_update = true
+                }
+              }
+            }
+          }
+        }
+
+        let mut want_order_update = false
+        let mut next_order = rem_order
+        let mut seeded_order = prev_local_order
+        if eff_local_order is Some(lo) {
+          seeded_order = Some(lo)
+          match prev_local_order {
+            None => {
+              // Case B: backfill missing remote order once; preserve existing remote order.
+              if rem_order.is_none() {
+                want_order_update = true
+                next_order = Some(lo)
+              }
+            }
+            Some(plo) => {
+              // Case C: only push when this device's own local order actually changed.
+              if lo != plo {
+                next_order = Some(lo)
+                if rem_order != Some(lo) {
+                  want_order_update = true
+                }
+              }
+            }
+          }
+        }
+
+        if want_name_update || want_order_update {
+          let next_ts = match zan_sync_core::stamp_profile_index_ts(safe_now_ms, rem_p.updated_at_ms) {
+            Ok(t) => t
+            Err(_) => safe_now_ms
+          }
+          let final_name = if next_name.length() > 0 { next_name } else { eff_cur_bucket }
+          match zan_sync_core::make_profile_live_entry(eff_cur_bucket, final_name, next_order, next_ts, extra=rem_p.raw_fields) {
+            Ok(pe) => profiles.push(pe)
+            Err(_) => return (None, None)
+          }
+        } else {
+          match existing_own_profiles.get(eff_cur_bucket) {
+            Some(ex_p) => profiles.push(ex_p)
+            None => profiles.push(rem_p)
+          }
+        }
+        if seeded_name.is_some() || seeded_order.is_some() {
+          next_last_local = Some(LocalProfileMeta::{ name: seeded_name, order: seeded_order })
+        }
       }
     }
   }
@@ -1026,14 +1220,33 @@ pub fn synthesize_baseline_profile_index(
     }
   }
 
-  Some(zan_sync_core::ProfileIndexDoc::{
+  (Some(zan_sync_core::ProfileIndexDoc::{
     schema_version: zan_sync_core::PROFILE_INDEX_SCHEMA_VERSION,
     updated_at_ms: 0L,
     primary_profile_id,
     profiles,
     space_owners,
     extra: [],
-  })
+  }), next_last_local)
+}
+
+pub fn synthesize_baseline_profile_index(
+  logical_bucket : String,
+  bucket_prefix : String,
+  settled_primary : Option[String],
+  profile_dir : String,
+  sc_spaces : Bool,
+  uploaded_spaces : Option[zan_sync_core::SpacesDoc],
+  existing_own_index : Option[zan_sync_core::ProfileIndexDoc],
+  pre_step2_index : Option[zan_sync_core::ProfileIndexDoc],
+  now_ms : Int64,
+) -> Option[zan_sync_core::ProfileIndexDoc] {
+  let (doc, _) = synthesize_baseline_profile_index_with_meta(
+    logical_bucket, bucket_prefix, settled_primary, profile_dir,
+    sc_spaces, uploaded_spaces, existing_own_index, pre_step2_index,
+    now_ms, None, None,
+  )
+  doc
 }
 
 let PENDING_MOVE_PRUNE_TTL_MS : Int64 = 86_400_000L
@@ -2226,11 +2439,18 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   }
 
   // 0) Read, strictly validate, and parse local outbox.json BEFORE any Drive mutations (including dup cleanup).
+  let mut outbox_local_profile_meta : Option[LocalProfileMeta] = None
   let parsed_outbox : Option[zan_sync_core::OutboxDoc] = match read_optional_text(w, sync_path(cfg, "outbox.json")) {
     Ok(Some(oraw)) => {
       if sc.history {
         if zan_sync_core::validate_outbox_history_raw(oraw) is Err(e) {
           return Err(fail_local(w, cfg, st, sess_email(sess), "invalid outbox.json: " + e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
+        }
+      }
+      if eff_bucket.is_some() {
+        match parse_outbox_local_profile_meta(oraw) {
+          Ok(lpm) => outbox_local_profile_meta = lpm
+          Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid outbox.json: " + e, cmd="sync", stage="outbox", start_mono_ms=start_mono))
         }
       }
       match zan_sync_core::parse_outbox_doc(oraw, parse_open_tabs=open_tabs_enabled) {
@@ -2346,10 +2566,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     bucket_prefix = resolved.bucket_prefix
     logical_bucket = resolved.logical_bucket
     settled_primary = resolved.primary_profile_id
-    let mut has_bucket_pending_moves = false
-    let pm_pfx = bucket_prefix + "|"
-    for k in pending_moves.keys() { if k.starts_with(pm_pfx) { has_bucket_pending_moves = true; break } }
-    if has_bucket_pending_moves && ist.primary_profile_id.is_some() {
+    if ist.primary_profile_id.is_some() {
       for p in remote_paths {
         if split_device_path(p) is Some((dev, rest)) && dev != st.device_id && rest == zan_sync_core::PROFILE_INDEX_FILE_NAME && remote_canonical.get(p) is Some(entry) {
           if read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) && zan_sync_core::parse_profile_index_doc(craw) is Ok(doc) {
@@ -2434,13 +2651,20 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     let own_idx_src : Array[(String, zan_sync_core::ProfileIndexDoc)] = []
     if existing_own_opt is Some(ex) { own_idx_src.push((st.device_id, ex)) }
     let mut has_local_idx_update = false
+    let last_local_meta = load_last_local_profile_meta(w, cfg, sess_email(sess).unwrap_or(""), eff_cur)
+    let mut next_last_local_meta : Option[LocalProfileMeta] = None
     let local_idx_opt : Option[zan_sync_core::ProfileIndexDoc] = match parsed_outbox {
       Some(ob) => match ob.profile_index {
         Some(local_idx) => Some(local_idx)
-        None => synthesize_baseline_profile_index(
-          logical_bucket, bucket_prefix, settled_primary, cfg.profile,
-          sc.spaces, uploaded_sp_opt, existing_own_opt, pre_step2_index, clock_now_ms(w),
-        )
+        None => {
+          let (synth_doc, next_ll) = synthesize_baseline_profile_index_with_meta(
+            logical_bucket, bucket_prefix, settled_primary, cfg.profile,
+            sc.spaces, uploaded_sp_opt, existing_own_opt, pre_step2_index, clock_now_ms(w),
+            outbox_local_profile_meta, last_local_meta,
+          )
+          next_last_local_meta = next_ll
+          synth_doc
+        }
       }
       None => None
     }
@@ -2490,6 +2714,10 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       // Delete obsolete duplicate index.json copies ONLY AFTER merged result is written to Drive!
       for oid in own_index_obs_fids {
         try_drive(sess, cfg, st, delete_remote_file(sess, oid), stage="index")?
+      }
+      // Persist last_local_profile_{name,order} ONLY AFTER remote index.json is confirmed published or idx_cached.
+      if next_last_local_meta is Some(nll) {
+        let _ = save_last_local_profile_meta(w, cfg, sess_email(sess).unwrap_or(""), eff_cur, nll)
       }
     }
   }
