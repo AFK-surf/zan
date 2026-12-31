@@ -100,26 +100,76 @@ FaviconPushCache& GetFaviconPushCache() {
   return *cache;
 }
 
-std::string ResolveFaviconHostKeyForWebContents(content::WebContents* wc,
-                                                bool* out_syncable = nullptr) {
-  if (out_syncable) *out_syncable = false;
-  if (!wc) return {};
+struct ResolvedWebContentsFaviconTarget {
+  std::string host_key;
+  gfx::Image favicon;
+  bool is_extension = false;
+  bool ready = false;
+};
+
+ResolvedWebContentsFaviconTarget ResolveWebContentsFaviconTarget(
+    content::WebContents* wc,
+    bool fetch_favicon = true) {
+  ResolvedWebContentsFaviconTarget out;
+  if (!wc) return out;
   auto* driver = favicon::ContentFaviconDriver::FromWebContents(wc);
   GURL url = wc->GetLastCommittedURL();
   if (!url.is_valid() || url.is_empty()) {
     if (const GURL& vis = wc->GetVisibleURL();
-        vis.is_valid() && ((driver && driver->FaviconIsValid()) || vis.SchemeIs("chrome-extension")))
+        vis.is_valid() &&
+        ((driver && driver->FaviconIsValid()) ||
+         vis.SchemeIs("chrome-extension"))) {
       url = vis;
+    }
   }
-  if (!url.is_valid() || (!url.SchemeIsHTTPOrHTTPS() && !url.SchemeIs("chrome-extension") && !url.SchemeIs("chrome")))
-    return {};
-  const std::string hk = NormalizeFaviconHostKey(url.spec());
-  if (!hk.empty() && out_syncable) {
-    *out_syncable =
-        (driver && driver->FaviconIsValid() && !driver->GetFavicon().IsEmpty()) ||
-        url.SchemeIs("chrome-extension");
+  if (!url.is_valid() ||
+      (!url.SchemeIsHTTPOrHTTPS() && !url.SchemeIs("chrome-extension") &&
+       !url.SchemeIs("chrome"))) {
+    return out;
   }
-  return hk;
+  out.host_key = NormalizeFaviconHostKey(url.spec());
+  if (out.host_key.empty()) return out;
+  out.is_extension = url.SchemeIs("chrome-extension");
+  if (fetch_favicon && driver && driver->FaviconIsValid()) {
+    out.favicon = driver->GetFavicon();
+  }
+  out.ready = !out.favicon.IsEmpty() || out.is_extension;
+  return out;
+}
+
+bool SyncResolvedFaviconTarget(content::WebContents* wc,
+                               const ResolvedWebContentsFaviconTarget& target,
+                               const std::string& scope,
+                               base::OnceClosure on_async_pushed) {
+  if (!wc || target.host_key.empty()) return false;
+  if (!target.favicon.IsEmpty()) {
+    const uintptr_t source_key = reinterpret_cast<uintptr_t>(wc);
+    const std::string cache_key = MakeScopedFaviconKey(scope, target.host_key);
+    if (!cache_key.empty()) {
+      auto& cache = GetFaviconPushCache();
+      if (auto it = cache.last_gen_by_source.find(source_key);
+          it != cache.last_gen_by_source.end() &&
+          it->second.cache_key == cache_key && it->second.gen_id != 0 &&
+          cache.pushed.Matches(cache_key, it->second.hash_hex)) {
+        const uint32_t gen_id = PeekMaterializedFaviconGenId(target.favicon);
+        if (gen_id != 0 && gen_id == it->second.gen_id &&
+            !ZanFaviconDiskCache::GetInstance()->NeedsWrite(
+                scope, target.host_key, it->second.hash_hex,
+                it->second.target_px,
+                /*overwrite_existing=*/true)) {
+          return false;
+        }
+      }
+    }
+    return PushFaviconBitmapIfChanged(
+        scope, target.host_key, ExtractBestFaviconBitmap(target.favicon),
+        source_key, true);
+  }
+  if (target.is_extension) {
+    RequestExtensionFaviconAsync(wc->GetBrowserContext(), scope,
+                                 target.host_key, std::move(on_async_pushed));
+  }
+  return false;
 }
 
 }  // namespace
@@ -429,44 +479,11 @@ void EraseSiteIcon(const std::string& scope, const std::string& raw_key) {
   }
 }
 
-bool SyncFaviconForWebContents(content::WebContents* wc, const std::string& scope, base::OnceClosure on_async_pushed) {
-  if (!wc) return false;
-  auto* driver = favicon::ContentFaviconDriver::FromWebContents(wc);
-  GURL url = wc->GetLastCommittedURL();
-  if (!url.is_valid() || url.is_empty()) {
-    if (const GURL& vis = wc->GetVisibleURL();
-        vis.is_valid() && ((driver && driver->FaviconIsValid()) || vis.SchemeIs("chrome-extension")))
-      url = vis;
-  }
-  if (!url.is_valid() || (!url.SchemeIsHTTPOrHTTPS() && !url.SchemeIs("chrome-extension") && !url.SchemeIs("chrome")))
-    return false;
-  const std::string hk = NormalizeFaviconHostKey(url.spec());
-  if (hk.empty()) return false;
-  if (driver && driver->FaviconIsValid()) {
-    if (const gfx::Image img = driver->GetFavicon(); !img.IsEmpty()) {
-      const uintptr_t source_key = reinterpret_cast<uintptr_t>(wc);
-      const std::string cache_key = MakeScopedFaviconKey(scope, hk);
-      if (!cache_key.empty()) {
-        auto& cache = GetFaviconPushCache();
-        if (auto it = cache.last_gen_by_source.find(source_key);
-            it != cache.last_gen_by_source.end() &&
-            it->second.cache_key == cache_key && it->second.gen_id != 0 &&
-            cache.pushed.Matches(cache_key, it->second.hash_hex)) {
-          const uint32_t gen_id = PeekMaterializedFaviconGenId(img);
-          if (gen_id != 0 && gen_id == it->second.gen_id &&
-              !ZanFaviconDiskCache::GetInstance()->NeedsWrite(
-                  scope, hk, it->second.hash_hex, it->second.target_px,
-                  /*overwrite_existing=*/true)) {
-            return false;
-          }
-        }
-      }
-      return PushFaviconBitmapIfChanged(scope, hk, ExtractBestFaviconBitmap(img), source_key, true);
-    }
-  }
-  if (url.SchemeIs("chrome-extension"))
-    RequestExtensionFaviconAsync(wc->GetBrowserContext(), scope, hk, std::move(on_async_pushed));
-  return false;
+bool SyncFaviconForWebContents(content::WebContents* wc,
+                               const std::string& scope,
+                               base::OnceClosure on_async_pushed) {
+  return SyncResolvedFaviconTarget(wc, ResolveWebContentsFaviconTarget(wc),
+                                   scope, std::move(on_async_pushed));
 }
 
 size_t SyncDeferredFaviconsForWebContents(
@@ -475,24 +492,38 @@ size_t SyncDeferredFaviconsForWebContents(
     const std::string& scope,
     base::RepeatingClosure on_async_pushed) {
   if (tabs.empty()) return 0;
-  std::unordered_set<std::string> seen_hosts;
-  seen_hosts.reserve(tabs.size() + 1);
+  std::string active_cached_host;
   if (active_wc) {
-    if (const std::string active_hk =
-            ResolveFaviconHostKeyForWebContents(active_wc);
-        !active_hk.empty() && IsFaviconHostCached(scope, active_hk)) {
-      seen_hosts.insert(active_hk);
+    const auto active_target =
+        ResolveWebContentsFaviconTarget(active_wc, /*fetch_favicon=*/false);
+    if (!active_target.host_key.empty() &&
+        IsFaviconHostCached(scope, active_target.host_key)) {
+      active_cached_host = active_target.host_key;
     }
   }
-  size_t synced = 0;
+  std::vector<ResolvedWebContentsFaviconTarget> targets;
+  targets.reserve(tabs.size());
   for (content::WebContents* wc : tabs) {
-    bool syncable = false;
-    const std::string hk = ResolveFaviconHostKeyForWebContents(wc, &syncable);
-    if (hk.empty() || !syncable || !seen_hosts.insert(hk).second) continue;
-    SyncFaviconForWebContents(wc, scope, base::OnceClosure(on_async_pushed));
-    ++synced;
+    targets.push_back(ResolveWebContentsFaviconTarget(wc));
   }
-  return synced;
+  std::vector<DeferredFaviconSyncCandidate> candidates;
+  candidates.reserve(targets.size());
+  for (const auto& target : targets) {
+    candidates.push_back(DeferredFaviconSyncCandidate{
+        .host_key = target.host_key,
+        .ready = target.ready,
+        .is_active_host_cached =
+            !active_cached_host.empty() &&
+            target.host_key == active_cached_host,
+    });
+  }
+  const std::vector<size_t> selected =
+      SelectDeferredFaviconSyncIndices(candidates);
+  for (size_t idx : selected) {
+    SyncResolvedFaviconTarget(tabs[idx], targets[idx], scope,
+                              base::OnceClosure(on_async_pushed));
+  }
+  return selected.size();
 }
 
 void ForgetFaviconSource(const content::WebContents* wc) {

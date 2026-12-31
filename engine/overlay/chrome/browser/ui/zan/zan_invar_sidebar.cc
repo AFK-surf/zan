@@ -3934,11 +3934,10 @@ void ZanInvarSidebar::StopOmniboxSession() {
 }
 
 base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
-    const base::DictValue& overlay_request,
-    bool open,
-    int seq) {
+    const base::DictValue& overlay_request, bool open, int seq) {
   StopOmniboxSession();
   ClearPendingSnapshot();
+  if (surface_id_ > 0 && SurfaceLoader()->is_loaded()) FlushPendingFaviconSyncs();
   std::vector<std::pair<uintptr_t, uint8_t>> live_audio_bits;
   base::DictValue snap = BuildSnapshot(&live_audio_bits);
   SyncTopToolbar(snap);
@@ -3946,11 +3945,9 @@ base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
     std::optional<std::string> encoded = base::WriteJson(snap);
     if (encoded) { ++snapshot_counters_.encodes; CommitTabAudioBaseline(live_audio_bits); }
     if (encoded && snapshot_gate_.ShouldPush(*encoded)) {
-      snapshot_coalesce_policy_.RecordPush(
-          base::TimeTicks::Now().since_origin().InMilliseconds());
+      snapshot_coalesce_policy_.RecordPush(base::TimeTicks::Now().since_origin().InMilliseconds());
       ++snapshot_counters_.direct_pushes;
-      SurfaceLoader()->push_snapshot()(
-          surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
+      SurfaceLoader()->push_snapshot()(surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
     }
   }
   return AttachOverlayToSnapshot(std::move(snap), overlay_request, open, seq);
