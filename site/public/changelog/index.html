@@ -31,6 +31,20 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.6.11">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.11</span>
+        <time class="cl-date" datetime="2026-12-31">December 31, 2026</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Smoother sidebar under heavy tab bursts, optional multi-profile Sync foundations with safe remote-delete unlink, release pipeline hardening, and dual-OS engine host refresh</h2>
+      <ul class="cl-items">
+        <li><strong>Smoother sidebar under heavy tab bursts</strong>: Coalesces burst tab-strip updates and skips loading-only metadata churn, and throttles background tab snapshots to 200ms with fast preemption so active-tab switches stay responsive.</li>
+        <li><strong>Optional multi-profile Sync foundations &amp; safe remote-delete unlink (off by default)</strong>: Shares one set of Sync settings across profiles with one-time migration, a unified <code>16 MiB</code> sync-message cap, and startup deferral recovery. Removing a profile on another device stops Sync for that profile and keeps its local data. Sync remains off by default.</li>
+        <li><strong>Release checks, testing &amp; dual-OS engine host refresh</strong>: Improved release checks and expanded Sync testing on macOS and Windows, paired with rebuilt macOS and Windows Chromium 159 Stable release hosts (<code>0.6.11-m159.0.8154.113</code>).</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.6.10">
       <div class="cl-meta">
         <span class="cl-ver">v0.6.10</span>
