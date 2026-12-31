@@ -1370,3 +1370,158 @@ test "staged_switch_codec_flags_keyring_isolation_probe_parsers_and_fail_closed"
   assert(read_staged_switch_keyring_tokens(w, cfg) is Ok(Some(_)), "purge_staged=false leaves staged keyring for logout's deferred cleanup")
   assert(load_install_state(w, cfg) is Ok(Some(cl_ist)) && cl_ist.staged_switch.is_none(), "stale staged_switch doc cleared")
 }
+
+test "synthesize_baseline_profile_index_monotonic_zero_jitter_and_guards" {
+  let must_entry = fn(r : Result[zan_sync_core::LwwEntry, String]) -> zan_sync_core::LwwEntry {
+    match r {
+      Ok(e) => e
+      Err(err) => { assert(false, "entry failed: " + err); zan_sync_core::LwwEntry::{ id: "", updated_at_ms: 0L, deleted_at_ms: None, raw_fields: [] } }
+    }
+  }
+  let mk_sp = fn(id : String, name : String, ts : Int64, del : Option[Int64]) -> zan_sync_core::LwwEntry {
+    let fs : Array[json::JsonField] = [
+      json::JsonField::{ key: "id", value: json::JsonValue::JStr(id) },
+      json::JsonField::{ key: "name", value: json::JsonValue::JStr(name) },
+      json::JsonField::{ key: "updated_at_ms", value: json::JsonValue::JInt(ts) },
+    ]
+    if del is Some(d) { fs.push(json::JsonField::{ key: "deleted_at_ms", value: json::JsonValue::JInt(d) }) }
+    zan_sync_core::LwwEntry::{ id, updated_at_ms: ts, deleted_at_ms: del, raw_fields: fs }
+  }
+
+  // 1. Fresh multi-profile primary sync without outbox.profile_index synthesizes valid baseline index.json
+  let sp_doc = zan_sync_core::SpacesDoc::{
+    updated_at_ms: 1100L,
+    spaces: [
+      mk_sp("sp_live", "Main", 1000L, None),
+      mk_sp("sp_live", "MainOld", 500L, None),
+      mk_sp("sp_del", "Deleted", 1100L, Some(1100L)),
+    ],
+    favorites: [], folders: [], pinned_tabs: [], archived_tabs: [], boosts: [], extra: [],
+  }
+  let synth1 = match synthesize_baseline_profile_index(
+    "primary", "", None, "Default", true, Some(sp_doc), None, None, 5000L,
+  ) {
+    Some(d) => d
+    None => { assert(false, "expected baseline index"); zan_sync_core::ProfileIndexDoc::{ schema_version: 1, updated_at_ms: 0L, primary_profile_id: "primary", profiles: [], space_owners: [], extra: [] } }
+  }
+  assert(synth1.primary_profile_id == "primary", "primary_profile_id defaults to primary")
+  assert(synth1.profiles.length() == 1 && synth1.profiles[0].id == "primary", "synthesized primary profile")
+  assert(zan_sync_core::j_get_str(synth1.profiles[0].raw_fields, "name") == Some("Default"), "profile name uses profile_dir")
+  assert(synth1.profiles[0].updated_at_ms == 5000L, "profile timestamp uses now_ms")
+  assert(synth1.space_owners.length() == 1 && synth1.space_owners[0].id == "sp_live", "only live space gets owner")
+  assert(zan_sync_core::j_get_str(synth1.space_owners[0].raw_fields, "profile_id") == Some("primary") && synth1.space_owners[0].updated_at_ms == 1000L, "owner points to primary at live space ts")
+  let filt1 = filter_index_for_uploaded_spaces(synth1, true, Some(sp_doc), "primary", "", None, None)
+  let merged1 = match zan_sync_core::merge_profile_index_docs([("dev1", filt1)], persisted_primary_profile_id=None) {
+    Ok(m) => m
+    Err(e) => { assert(false, "merge failed: " + e); synth1 }
+  }
+  let raw1 = zan_sync_core::stringify_profile_index_doc(merged1)
+  assert(zan_sync_core::parse_profile_index_doc(raw1).is_ok(), "synthesized index.json passes strict schema parse")
+
+  // Secondary bucket before primary settles must NOT claim itself as primary_profile_id
+  match synthesize_baseline_profile_index(
+    "profile_1", "profiles/profile_1/", None, "Profile 1", false, None, None, None, 6000L,
+  ) {
+    Some(sec_first) => {
+      assert(sec_first.primary_profile_id == "primary", "unsettled secondary uses primary as primary_profile_id")
+      assert(sec_first.profiles.length() == 1 && sec_first.profiles[0].id == "profile_1", "secondary profile id")
+      assert(zan_sync_core::j_get_str(sec_first.profiles[0].raw_fields, "name") == Some("Profile 1"), "secondary profile name")
+    }
+    None => assert(false, "unsettled secondary should still synthesize")
+  }
+
+  // 2. Steady-state sync & editing an already-owned space preserves profile metadata AND does NOT advance owner.updated_at_ms (0 index.json PUTs)
+  let custom_ex = zan_sync_core::ProfileIndexDoc::{
+    schema_version: 1,
+    updated_at_ms: 2000L,
+    primary_profile_id: "p_main",
+    profiles: [must_entry(zan_sync_core::make_profile_live_entry("p_main", "Personal Custom", Some(0L), 2000L))],
+    space_owners: [must_entry(zan_sync_core::make_space_owner_live_entry("sp_live", "p_main", 1000L))],
+    extra: [],
+  }
+  let raw_ex = zan_sync_core::stringify_profile_index_doc(custom_ex)
+  let edited_sp_doc = zan_sync_core::SpacesDoc::{
+    updated_at_ms: 9999L,
+    spaces: [mk_sp("sp_live", "MainEdited", 9999L, None)],
+    favorites: [], folders: [], pinned_tabs: [], archived_tabs: [], boosts: [], extra: [],
+  }
+  let synth2 = match synthesize_baseline_profile_index(
+    "p_main", "", Some("p_main"), "Default", true, Some(edited_sp_doc), Some(custom_ex), Some(custom_ex), 99999L,
+  ) {
+    Some(d) => d
+    None => { assert(false, "expected steady-state synthesis"); custom_ex }
+  }
+  assert(synth2.space_owners.is_empty(), "editing already-owned live space must not emit new space_owners entry")
+  let filt2 = filter_index_for_uploaded_spaces(synth2, true, Some(edited_sp_doc), "p_main", "", Some("p_main"), Some(custom_ex))
+  let merged2 = match zan_sync_core::merge_profile_index_docs([("dev1", custom_ex), ("dev1", filt2)], persisted_primary_profile_id=Some("p_main")) {
+    Ok(m) => m
+    Err(e) => { assert(false, "steady-state merge failed: " + e); custom_ex }
+  }
+  assert(zan_sync_core::stringify_profile_index_doc(merged2) == raw_ex, "editing already-owned space must produce byte-identical index.json for idx_cached")
+
+  // 3. Tombstoned profile in existing_own_index OR pre_step2_index fails closed (None) and never resurrects
+  let tomb_ex = zan_sync_core::ProfileIndexDoc::{
+    schema_version: 1,
+    updated_at_ms: 3000L,
+    primary_profile_id: "p_main",
+    profiles: [
+      must_entry(zan_sync_core::make_profile_live_entry("p_main", "Main", Some(0L), 1000L)),
+      must_entry(zan_sync_core::make_profile_tombstone_entry("work", 1000L, 3000L)),
+    ],
+    space_owners: [],
+    extra: [],
+  }
+  assert(synthesize_baseline_profile_index(
+    "work", "profiles/work/", Some("p_main"), "work", true, Some(sp_doc), Some(tomb_ex), Some(tomb_ex), 9000L,
+  ).is_none(), "tombstoned profile in existing_own_index must return None")
+  assert(synthesize_baseline_profile_index(
+    "work", "profiles/work/", Some("p_main"), "work", true, Some(sp_doc), None, Some(tomb_ex), 9000L,
+  ).is_none(), "tombstoned profile in pre_step2_index must return None even when existing_own_index is None")
+
+  // 4. Anti-hijack guard (stale/equal ts never hijacks) + strictly-newer cross-bucket self-healing claim
+  let pre_moved = zan_sync_core::ProfileIndexDoc::{
+    schema_version: 1,
+    updated_at_ms: 5000L,
+    primary_profile_id: "p_main",
+    profiles: [
+      must_entry(zan_sync_core::make_profile_live_entry("p_main", "Main", Some(0L), 1000L)),
+      must_entry(zan_sync_core::make_profile_live_entry("p_work", "Work", Some(1L), 1000L)),
+    ],
+    space_owners: [
+      must_entry(zan_sync_core::make_space_owner_live_entry("sp_moved_hi", "p_work", 5000L)),
+      must_entry(zan_sync_core::make_space_owner_live_entry("sp_moved_eq", "p_work", 1000L)),
+      must_entry(zan_sync_core::make_space_owner_live_entry("sp_reclaim", "p_work", 5000L)),
+    ],
+    extra: [],
+  }
+  let stale_sp = zan_sync_core::SpacesDoc::{
+    updated_at_ms: 6000L,
+    spaces: [
+      mk_sp("sp_moved_hi", "MovedHi", 1000L, None),
+      mk_sp("sp_moved_eq", "MovedEq", 1000L, None),
+      mk_sp("sp_reclaim", "Reclaimed", 6000L, None),
+      mk_sp("sp_stay", "Stay", 1000L, None),
+    ],
+    favorites: [], folders: [], pinned_tabs: [], archived_tabs: [], boosts: [], extra: [],
+  }
+  match synthesize_baseline_profile_index(
+    "p_main", "", Some("p_main"), "Default", true, Some(stale_sp), None, Some(pre_moved), 6000L,
+  ) {
+    Some(s4) => {
+      assert(s4.space_owners.length() == 2, "unowned sp_stay + strictly-newer sp_reclaim only")
+      assert(s4.space_owners[0].id == "sp_reclaim" && s4.space_owners[0].updated_at_ms == 6000L, "strictly-newer cross-bucket space self-heals")
+      assert(s4.space_owners[1].id == "sp_stay" && s4.space_owners[1].updated_at_ms == 1000L, "unowned space claimed")
+    }
+    None => assert(false, "expected non-hijacking synthesis")
+  }
+
+  // 5. Blank profile_dir falls back to eff_cur_bucket
+  match synthesize_baseline_profile_index(
+    "profile_3", "profiles/profile_3/", Some("p_main"), "   ", false, None, None, None, 7000L,
+  ) {
+    Some(s_blank) => {
+      assert(zan_sync_core::j_get_str(s_blank.profiles[0].raw_fields, "name") == Some("profile_3"), "blank name falls back to eff_cur_bucket")
+    }
+    None => assert(false, "blank name fallback should succeed")
+  }
+}
