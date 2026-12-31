@@ -43,6 +43,10 @@ IOS_PROFILE=""
 IOS_BUNDLE_ID="${ZAN_IOS_BUNDLE_ID:-}"
 IOS_BUNDLE_ID_EXPLICIT=0
 IOS_TEAM_ID=""
+IOS_VERSION=""
+IOS_BUILD=""
+IOS_SIGNING_MODE="development"
+IOS_SIGNING_MODE_EXPLICIT=0
 ANDROID_SERIAL_ARG=""
 ANDROID_SERIAL_EXPLICIT=0
 TMP_ROOT=""
@@ -370,13 +374,16 @@ Options:
   --sign-identity <id>     With --ios-device --profile: codesign identity name or SHA-1 (auto-matched by Team ID if omitted).
   --bundle-id <id>         Override iOS CFBundleIdentifier (validated against --profile if provided).
   --team-id <id>           Expected 10-character Apple Developer Team ID (validated against --profile).
+  --ios-version <x.y.z>    With --ios-device: override staged Info.plist CFBundleShortVersionString.
+  --ios-build <int>        With --ios-device: override staged Info.plist CFBundleVersion (positive integer).
+  --ios-signing-mode <m>   With --ios-device: development (default) or distribution (AppIcon/PkgInfo/DT* metadata).
   --install                With --ios-device --profile (devicectl) or --android-apk/--android-release (adb install -r).
   --device <udid>          With --ios-device --profile --install: target physical iOS device UDID, CoreDevice ID, or name.
   --android-apk            Build Android arm64-v8a debug APK via Gradle (assembleDebug).
   --android-release        Build signed Android arm64-v8a release APK via Gradle (assembleRelease); requires ZAN_ANDROID_KEYSTORE_* env vars.
   --serial <adb-serial>    With --android-apk/--android-release --install: target adb device serial (adb -s <serial>).
   --print-android-sha1     Print Android signing certificate SHA-1 fingerprint (standalone or at end of Android APK build).
-  --out-dir <dir>          Output directory (default: out/mobile-hosts; cannot be empty or /).
+  --out-dir, --out <dir>   Output directory (default: out/mobile-hosts; cannot be empty or /).
 EOF
 }
 
@@ -440,6 +447,33 @@ validate_ios_team_id() {
   fi
 }
 
+validate_ios_version() {
+  local ver="$1"
+  if [[ ! "$ver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "ERROR: invalid --ios-version '$ver' (expected strict semver major.minor.patch without leading zeros)" >&2
+    return 1
+  fi
+}
+
+validate_ios_build() {
+  local bld="$1"
+  if [[ ! "$bld" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: invalid --ios-build '$bld' (expected positive integer)" >&2
+    return 1
+  fi
+}
+
+validate_ios_signing_mode() {
+  local mode="$1"
+  case "$mode" in
+    development|distribution) return 0 ;;
+    *)
+      echo "ERROR: invalid --ios-signing-mode '$mode' (expected development or distribution)" >&2
+      return 1
+      ;;
+  esac
+}
+
 validate_ios_device_flags() {
   if [ "$DO_CHECK" -eq 1 ] && { [ "$DO_IOS_SIM" -eq 1 ] || [ "$DO_IOS_DEVICE" -eq 1 ] || [ "$DO_ANDROID_APK" -eq 1 ] || [ "$DO_ANDROID_RELEASE" -eq 1 ] || [ "$DO_PRINT_ANDROID_SHA1" -eq 1 ]; }; then
     echo "ERROR: --check-only/--self-test cannot be combined with build or print flags" >&2
@@ -484,12 +518,23 @@ validate_ios_device_flags() {
   if [ -n "$IOS_TEAM_ID" ]; then
     validate_ios_team_id "$IOS_TEAM_ID" || exit 2
   fi
+  if [ -n "$IOS_VERSION" ]; then
+    validate_ios_version "$IOS_VERSION" || exit 2
+  fi
+  if [ -n "$IOS_BUILD" ]; then
+    validate_ios_build "$IOS_BUILD" || exit 2
+  fi
+  validate_ios_signing_mode "$IOS_SIGNING_MODE" || exit 2
   if [ "$DO_IOS_DEVICE" -eq 0 ]; then
-    if [ "$IOS_UNSIGNED" -eq 1 ] || [ "$IOS_DEVICE_EXPLICIT" -eq 1 ] || [ -n "$IOS_SIGN_IDENTITY" ] || [ -n "$IOS_PROFILE" ] || [ -n "$IOS_TEAM_ID" ]; then
-      echo "ERROR: --unsigned, --profile, --sign-identity, --team-id, and --device require --ios-device" >&2
+    if [ "$IOS_UNSIGNED" -eq 1 ] || [ "$IOS_DEVICE_EXPLICIT" -eq 1 ] || [ -n "$IOS_SIGN_IDENTITY" ] || [ -n "$IOS_PROFILE" ] || [ -n "$IOS_TEAM_ID" ] || [ -n "$IOS_VERSION" ] || [ -n "$IOS_BUILD" ] || [ "$IOS_SIGNING_MODE_EXPLICIT" -eq 1 ]; then
+      echo "ERROR: --unsigned, --profile, --sign-identity, --team-id, --ios-version, --ios-build, --ios-signing-mode, and --device require --ios-device" >&2
       exit 2
     fi
     return 0
+  fi
+  if [ "$IOS_SIGNING_MODE" = "distribution" ] && [ "$IOS_UNSIGNED" -eq 0 ]; then
+    echo "ERROR: --ios-signing-mode distribution requires --unsigned (sign the staged Zan.app with mobile/scripts/ios-testflight-sign.sh)" >&2
+    exit 2
   fi
   if [ "$IOS_DEVICE_EXPLICIT" -eq 1 ]; then
     if [ "$DO_INSTALL" -eq 0 ]; then
@@ -876,7 +921,15 @@ test_ios_device_cli_validation() {
     "--ios-device --unsigned --profile /nonexistent.mobileprovision" \
     "--install" \
     "--ios-device --unsigned --team-id bad" \
-    "--ios-device --unsigned --bundle-id invalid_bundle"; do
+    "--ios-device --unsigned --bundle-id invalid_bundle" \
+    "--ios-device --unsigned --ios-version 1.0" \
+    "--ios-device --unsigned --ios-version 01.0.0" \
+    "--ios-device --unsigned --ios-build 0" \
+    "--ios-device --unsigned --ios-signing-mode enterprise" \
+    "--ios-device --profile /nonexistent.mobileprovision --ios-signing-mode distribution" \
+    "--ios-sim --ios-version 0.1.0" \
+    "--ios-sim --ios-build 42" \
+    "--ios-sim --ios-signing-mode distribution"; do
     rc=0
     # shellcheck disable=SC2086
     ZAN_IOS_BUNDLE_ID="" bash "$0" $bad_args >/dev/null 2>&1 || rc=$?
@@ -896,9 +949,33 @@ test_ios_device_cli_validation() {
     DO_CHECK=0 DO_IOS_SIM=0 DO_IOS_DEVICE=0 DO_ANDROID_APK=1 DO_ANDROID_RELEASE=0 DO_PRINT_ANDROID_SHA1=0
     IOS_BUNDLE_ID="invalid_ios_bundle" IOS_BUNDLE_ID_EXPLICIT=0
     IOS_UNSIGNED=0 DO_INSTALL=0 IOS_DEVICE_EXPLICIT=0 IOS_DEVICE_ID="" IOS_SIGN_IDENTITY="" IOS_PROFILE="" IOS_TEAM_ID=""
+    IOS_VERSION="" IOS_BUILD="" IOS_SIGNING_MODE="development" IOS_SIGNING_MODE_EXPLICIT=0
     ANDROID_SERIAL_EXPLICIT=0 ANDROID_SERIAL_ARG=""
     validate_ios_device_flags
   ) || { echo "ERROR: invalid ZAN_IOS_BUNDLE_ID unexpectedly broke --android-apk validation" >&2; exit 1; }
+  # Ensure simulator Info.plist staging ignores device distribution globals when --ios-sim & --ios-device are combined.
+  ensure_tmp_root
+  local sim_iso_dir="$TMP_ROOT/sim-iso-test"
+  rm -rf "$sim_iso_dir"
+  mkdir -p "$sim_iso_dir/Zan.app"
+  (
+    IOS_SIGNING_MODE="distribution" IOS_VERSION="9.9.9" IOS_BUILD="99999"
+    otool() { printf '/usr/lib/libSystem.B.dylib\n'; }
+    nm() { printf '_main\n'; }
+    stage_ios_info_plist_and_verify "$sim_iso_dir/Zan.app" "$sim_iso_dir/Zan.app/Zan" "surf.afk.zan" ""
+  )
+  python3 - "$sim_iso_dir/Zan.app/Info.plist" "$sim_iso_dir/Zan.app" <<'PY'
+import pathlib, plistlib, sys
+info = plistlib.load(pathlib.Path(sys.argv[1]).open("rb"))
+app_dir = pathlib.Path(sys.argv[2])
+for forbidden in ("DTPlatformName", "DTSDKName", "CFBundleIconName"):
+    assert forbidden not in info, f"simulator Info.plist unexpectedly received {forbidden}: {info[forbidden]!r}"
+assert info.get("CFBundleShortVersionString") != "9.9.9", "simulator Info.plist leaked --ios-version"
+assert info.get("CFBundleVersion") != "99999", "simulator Info.plist leaked --ios-build"
+assert not (app_dir / "PkgInfo").exists(), "simulator bundle unexpectedly received PkgInfo"
+assert not (app_dir / "Assets.car").exists(), "simulator bundle unexpectedly received Assets.car"
+PY
+  rm -rf "$sim_iso_dir"
   echo "OK: iOS device CLI flag validation negative checks passed"
 }
 
@@ -1512,6 +1589,22 @@ while [ "$#" -gt 0 ]; do
       require_opt_value "--team-id" "$#" "${1:-}"
       IOS_TEAM_ID="$1"
       ;;
+    --ios-version)
+      shift
+      require_opt_value "--ios-version" "$#" "${1:-}"
+      IOS_VERSION="$1"
+      ;;
+    --ios-build)
+      shift
+      require_opt_value "--ios-build" "$#" "${1:-}"
+      IOS_BUILD="$1"
+      ;;
+    --ios-signing-mode)
+      shift
+      require_opt_value "--ios-signing-mode" "$#" "${1:-}"
+      IOS_SIGNING_MODE="$1"
+      IOS_SIGNING_MODE_EXPLICIT=1
+      ;;
     --android-apk) DO_ANDROID_APK=1 ;;
     --android-release) DO_ANDROID_RELEASE=1 ;;
     --print-android-sha1) DO_PRINT_ANDROID_SHA1=1 ;;
@@ -1521,9 +1614,10 @@ while [ "$#" -gt 0 ]; do
       ANDROID_SERIAL_ARG="$1"
       ANDROID_SERIAL_EXPLICIT=1
       ;;
-    --out-dir)
+    --out-dir|--out)
+      OPT_NAME="$1"
       shift
-      require_opt_value "--out-dir" "$#" "${1:-}"
+      require_opt_value "$OPT_NAME" "$#" "${1:-}"
       OUT_DIR="$1"
       ;;
     -h|--help) usage; exit 0 ;;
@@ -2015,15 +2109,120 @@ if expected_scheme and expected_scheme not in all_schemes:
 PY
 }
 
+stage_ios_distribution_assets_and_metadata() {
+  local app_dir="$1"
+  local icon_bundle="$REPO_ROOT/scripts/release/Zan.icon"
+  [ -d "$icon_bundle" ] || { echo "ERROR: missing official icon bundle: $icon_bundle" >&2; exit 1; }
+
+  ensure_tmp_root
+  printf 'APPL????' > "$app_dir/PkgInfo"
+
+  local partial_plist="$TMP_ROOT/actool-partial.plist"
+  rm -f "$partial_plist"
+  echo "[ios-device] compiling AppIcon from $icon_bundle via xcrun actool..."
+  xcrun actool "$icon_bundle" \
+    --compile "$app_dir" \
+    --output-format human-readable-text \
+    --notices --warnings --errors \
+    --output-partial-info-plist "$partial_plist" \
+    --app-icon Zan \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --platform iphoneos \
+    --minimum-deployment-target 16.0 \
+    --target-device iphone \
+    --target-device ipad
+
+  [ -s "$app_dir/Assets.car" ] || { echo "ERROR: actool did not produce non-empty $app_dir/Assets.car" >&2; exit 1; }
+  [ -f "$partial_plist" ] || { echo "ERROR: actool did not produce $partial_plist" >&2; exit 1; }
+
+  local sdk_version sdk_build platform_version platform_build xcode_ver_out build_os
+  sdk_version="$(xcrun --sdk iphoneos --show-sdk-version)"
+  sdk_build="$(xcrun --sdk iphoneos --show-sdk-build-version)"
+  platform_version="$(xcrun --sdk iphoneos --show-sdk-platform-version 2>/dev/null || printf '%s' "$sdk_version")"
+  platform_build="$(xcrun --sdk iphoneos --show-sdk-platform-build-version 2>/dev/null || printf '%s' "$sdk_build")"
+  xcode_ver_out="$(xcodebuild -version)"
+  build_os="$(sw_vers -buildVersion)"
+
+  python3 - "$app_dir/Info.plist" "$partial_plist" "$sdk_version" "$sdk_build" "$platform_version" "$platform_build" "$xcode_ver_out" "$build_os" <<'PY'
+import pathlib, plistlib, re, sys
+
+info_p = pathlib.Path(sys.argv[1])
+partial_p = pathlib.Path(sys.argv[2])
+sdk_ver, sdk_build, plat_ver, plat_build, xcode_out, build_os = sys.argv[3:9]
+
+with info_p.open("rb") as f:
+    info = plistlib.load(f)
+with partial_p.open("rb") as f:
+    partial = plistlib.load(f)
+
+if not isinstance(partial, dict) or not partial:
+    raise SystemExit("ERROR: actool partial Info.plist is empty")
+
+for k, v in partial.items():
+    info[k] = v
+
+icon_name = (
+    ((partial.get("CFBundleIcons") or {}).get("CFBundlePrimaryIcon") or {}).get("CFBundleIconName")
+    or partial.get("CFBundleIconName")
+    or ""
+)
+if not isinstance(icon_name, str) or not icon_name.strip():
+    raise SystemExit(f"ERROR: actool partial Info.plist missing CFBundleIconName: {partial!r}")
+
+m_ver = re.search(r"Xcode\s+(\d+)\.(\d+)(?:\.(\d+))?", xcode_out)
+m_bld = re.search(r"Build version\s+(\S+)", xcode_out)
+if not m_ver or not m_bld:
+    raise SystemExit(f"ERROR: failed to parse xcodebuild -version output: {xcode_out!r}")
+dt_xcode = f"{int(m_ver.group(1)):02d}{int(m_ver.group(2))}{int(m_ver.group(3) or 0)}"
+dt_xcode_build = m_bld.group(1)
+
+meta = {
+    "CFBundleIconName": icon_name,
+    "CFBundleSupportedPlatforms": ["iPhoneOS"],
+    "UIRequiredDeviceCapabilities": ["arm64"],
+    "DTPlatformName": "iphoneos",
+    "DTPlatformVersion": plat_ver,
+    "DTPlatformBuild": plat_build,
+    "DTSDKName": f"iphoneos{sdk_ver}",
+    "DTSDKBuild": sdk_build,
+    "DTXcode": dt_xcode,
+    "DTXcodeBuild": dt_xcode_build,
+    "DTCompiler": "com.apple.compilers.llvm.clang.1_0",
+    "BuildMachineOSBuild": build_os,
+}
+for k, v in meta.items():
+    if isinstance(v, str) and not v.strip():
+        raise SystemExit(f"ERROR: distribution Info.plist metadata {k} resolved to empty string")
+    info[k] = v
+
+with info_p.open("wb") as f:
+    plistlib.dump(info, f, fmt=plistlib.FMT_XML)
+PY
+}
+
 stage_ios_info_plist_and_verify() {
   local app_dir="$1"
   local bin_path="$2"
   local bundle_id="$3"
   local effective_ios_scheme="$4"
+  local signing_mode="${5:-development}"
+  local ios_version="${6:-}"
+  local ios_build="${7:-}"
 
   cp "$PKG_DIR/ios/Info.plist" "$app_dir/Info.plist"
   if [ "$bundle_id" != "surf.afk.zan" ]; then
     plutil -replace CFBundleIdentifier -string "$bundle_id" "$app_dir/Info.plist"
+  fi
+  if [ -n "$ios_version" ]; then
+    plutil -replace CFBundleShortVersionString -string "$ios_version" "$app_dir/Info.plist"
+  fi
+  if [ -n "$ios_build" ]; then
+    plutil -replace CFBundleVersion -string "$ios_build" "$app_dir/Info.plist"
+  fi
+  if [ "$signing_mode" = "distribution" ]; then
+    stage_ios_distribution_assets_and_metadata "$app_dir"
   fi
   inject_and_verify_ios_info_plist_oauth_scheme "$app_dir/Info.plist" "$bundle_id" "$effective_ios_scheme"
 
@@ -2087,6 +2286,16 @@ build_ios_device() {
   resolve_xcode_developer_dir iphoneos
   ensure_tmp_root
 
+  local sdk_ver sdk_major
+  sdk_ver="$(xcrun --sdk iphoneos --show-sdk-version)"
+  if [ "$IOS_SIGNING_MODE" = "distribution" ]; then
+    sdk_major="${sdk_ver%%.*}"
+    if [[ ! "$sdk_major" =~ ^[0-9]+$ ]] || [ "$sdk_major" -lt 26 ]; then
+      echo "ERROR: iOS distribution builds require iphoneos SDK >= 26 (found '$sdk_ver')" >&2
+      exit 1
+    fi
+  fi
+
   local bundle_id="${IOS_BUNDLE_ID:-surf.afk.zan}"
   local profile_team_id=""
   local profile_plist="$TMP_ROOT/profile.plist"
@@ -2135,7 +2344,7 @@ build_ios_device() {
     exit 1
   fi
 
-  stage_ios_info_plist_and_verify "$app_dir" "$bin_path" "$bundle_id" "$effective_ios_scheme"
+  stage_ios_info_plist_and_verify "$app_dir" "$bin_path" "$bundle_id" "$effective_ios_scheme" "$IOS_SIGNING_MODE" "$IOS_VERSION" "$IOS_BUILD"
 
   local sign_summary="unsigned (verification only; cannot install on device without --profile)"
   if [ "$IOS_UNSIGNED" -eq 0 ]; then

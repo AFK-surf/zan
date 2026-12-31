@@ -2706,6 +2706,8 @@ jobs:
         run: |
           set -euo pipefail
           PIONC="$PWD/.pion/out/pionc2" bash mobile/scripts/build-mobile-hosts.sh --check-only
+          bash mobile/scripts/ios-testflight-upload.sh --self-test
+          bash mobile/scripts/ios-testflight-distribute.sh --self-test
 
       - name: Run mobile simulator smoke harness self-tests
         run: |

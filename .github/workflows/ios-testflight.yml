@@ -1,0 +1,224 @@
+name: iOS TestFlight (manual)
+# Manual iOS TestFlight release workflow for Zan (surf.afk.zan, Team D9AAN3VJK8).
+# Purely manual (workflow_dispatch only); reuses AFK-surf org-level Apple Distribution cert and ASC API key.
+
+run-name: iOS TestFlight ${{ inputs.version }}${{ inputs.dry_run && ' [dry-run]' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Optional full main commit SHA to release (empty = current main HEAD)
+        required: false
+        type: string
+        default: ''
+      version:
+        description: Marketing version (major.minor.patch)
+        required: true
+        type: string
+        default: '0.1.0'
+      build:
+        description: Optional positive integer build number (empty = git rev-list --count of target SHA)
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: Build, sign, and package IPA without uploading or distributing to App Store Connect (default true; set false for real upload)
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && 'zan-ios-testflight' || format('zan-ios-testflight-{0}', github.ref) }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    if: github.repository_owner == 'AFK-surf' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      release_sha: ${{ steps.resolve.outputs.release_sha }}
+      release_version: ${{ steps.resolve.outputs.release_version }}
+      release_build: ${{ steps.resolve.outputs.release_build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Validate release inputs and resolve SHA/build
+        id: resolve
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+            || { echo "::error::Invalid version '$INPUT_VERSION' (expected strict semver major.minor.patch without leading zeros)"; exit 1; }
+          if [ -n "$INPUT_SHA" ]; then
+            [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]] \
+              || { echo "::error::Invalid sha '$INPUT_SHA' (expected 40-char lowercase hex)"; exit 1; }
+            git cat-file -e "${INPUT_SHA}^{commit}" \
+              || { echo "::error::Commit $INPUT_SHA not found in repository"; exit 1; }
+            git merge-base --is-ancestor "$INPUT_SHA" HEAD \
+              || { echo "::error::Commit $INPUT_SHA is not an ancestor of main ($GITHUB_SHA)"; exit 1; }
+            release_sha="$INPUT_SHA"
+          else
+            release_sha="$(git rev-parse HEAD)"
+          fi
+          if [ -n "$INPUT_BUILD" ]; then
+            [[ "$INPUT_BUILD" =~ ^[1-9][0-9]*$ ]] \
+              || { echo "::error::Invalid build '$INPUT_BUILD' (expected positive integer)"; exit 1; }
+            release_build="$INPUT_BUILD"
+          else
+            release_build="$(git rev-list --count "$release_sha")"
+          fi
+          echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
+          echo "release_version=$INPUT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_build=$release_build" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: sha=$release_sha version=$INPUT_VERSION build=$release_build"
+
+      - name: Run offline mobile packaging and TestFlight script self-tests
+        run: |
+          set -euo pipefail
+          bash mobile/scripts/build-mobile-hosts.sh --check-only
+          bash mobile/scripts/ios-testflight-upload.sh --self-test
+          bash mobile/scripts/ios-testflight-distribute.sh --self-test
+
+  release:
+    needs: guard
+    if: ${{ !cancelled() && needs.guard.result == 'success' && github.repository_owner == 'AFK-surf' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    runs-on: xcode-27
+    timeout-minutes: 20
+    environment: ios-testflight
+    env:
+      RELEASE_SHA: ${{ needs.guard.outputs.release_sha }}
+      RELEASE_VERSION: ${{ needs.guard.outputs.release_version }}
+      RELEASE_BUILD: ${{ needs.guard.outputs.release_build }}
+      IOS_TEAM_ID: ${{ vars.IOS_TEAM_ID || 'D9AAN3VJK8' }}
+      IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'surf.afk.zan' }}
+      IOS_DISTRIBUTION_P12_B64: ${{ secrets.IOS_DISTRIBUTION_P12_B64 }}
+      IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+      IOS_SIGNING_SHA1: ${{ vars.IOS_SIGNING_SHA1 || secrets.IOS_SIGNING_SHA1 }}
+      IOS_APP_PROFILE_B64: ${{ secrets.IOS_APP_PROFILE_B64 }}
+    steps:
+      - name: Select Xcode 27 and require iOS 26+ SDK
+        run: |
+          set -euo pipefail
+          for cand in /Applications/Xcode_27*.app/Contents/Developer /Applications/Xcode.app/Contents/Developer; do
+            if [ -d "$cand" ] && DEVELOPER_DIR="$cand" xcrun --sdk iphoneos --show-sdk-version >/dev/null 2>&1; then
+              export DEVELOPER_DIR="$cand"
+              echo "DEVELOPER_DIR=$cand" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+          v="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK $v"
+          xcodebuild -version
+          major="${v%%.*}"
+          [[ "$major" =~ ^[0-9]+$ ]] && [ "$major" -ge 26 ] \
+            || { echo "::error::iOS SDK $v: App Store Connect requires iOS 26 SDK or later"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.guard.outputs.release_sha }}
+          persist-credentials: false
+
+      - name: Run macOS signing contract self-test
+        run: bash mobile/scripts/ios-testflight-sign.sh --self-test
+
+      - name: Load pinned mobile Pion revision
+        id: deps
+        run: |
+          set -euo pipefail
+          source mobile/deps.env
+          test -n "${PION_REV}"
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pinned macOS Pion toolchain
+        uses: ./.github/actions/setup-macos-pion
+        env:
+          PION_EMBED_GIT_REV: '1'
+        with:
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
+          use_cache: 'false'
+          save_cache: 'false'
+
+      - name: Build unsigned distribution Zan.app
+        env:
+          ZAN_IOS_OAUTH_CLIENT_ID: ${{ secrets.ZAN_IOS_OAUTH_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          export PIONC="$PWD/.pion/out/pionc2"
+          export PION_QBE="$PWD/.pion/out/qbe"
+          export PION_STD_DIR="$PWD/.pion/std"
+          bash mobile/scripts/build-mobile-hosts.sh \
+            --ios-device --unsigned \
+            --ios-signing-mode distribution \
+            --bundle-id "$IOS_BUNDLE_ID" \
+            --ios-version "$RELEASE_VERSION" \
+            --ios-build "$RELEASE_BUILD" \
+            --out-dir "$RUNNER_TEMP/zan-ios-dist"
+
+      - name: Sign Zan.app and package IPA
+        run: |
+          set -euo pipefail
+          bash mobile/scripts/ios-testflight-sign.sh \
+            --app "$RUNNER_TEMP/zan-ios-dist/ios-device/Zan.app" \
+            --out "$RUNNER_TEMP/zan-ios-dist/Zan-ios-arm64.ipa"
+
+      - name: Upload signed IPA to App Store Connect
+        if: ${{ inputs.dry_run != true }}
+        env:
+          ASC_APP_ID: ${{ vars.IOS_ASC_APP_ID }}
+          ASC_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'surf.afk.zan' }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID || secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID || secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          bash mobile/scripts/ios-testflight-upload.sh \
+            --platform IOS \
+            --ipa "$RUNNER_TEMP/zan-ios-dist/Zan-ios-arm64.ipa"
+
+      - name: Clean temporary signing material
+        if: always()
+        shell: bash
+        run: |
+          for dir in "$RUNNER_TEMP"/zan-ios-*; do
+            [ -d "$dir" ] || continue
+            security delete-keychain "$dir/signing.keychain-db" >/dev/null 2>&1 || true
+            rm -rf "$dir"
+          done
+
+  distribute:
+    needs: [guard, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' && inputs.dry_run != true && github.repository_owner == 'AFK-surf' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ios-testflight
+    env:
+      RELEASE_VERSION: ${{ needs.guard.outputs.release_version }}
+      RELEASE_BUILD: ${{ needs.guard.outputs.release_build }}
+      ASC_APP_ID: ${{ vars.IOS_ASC_APP_ID }}
+      ASC_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'surf.afk.zan' }}
+      ASC_KEY_ID: ${{ vars.ASC_KEY_ID || secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID || secrets.ASC_ISSUER_ID }}
+      ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+      IOS_TESTFLIGHT_GROUP: ${{ vars.IOS_TESTFLIGHT_GROUP || 'Internal Testers' }}
+      ASC_POLL_TRIES: '30'
+      ASC_POLL_SECONDS: '30'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.guard.outputs.release_sha }}
+          persist-credentials: false
+
+      - name: Poll ASC build processing and distribute to internal testers
+        run: bash mobile/scripts/ios-testflight-distribute.sh --platform IOS
