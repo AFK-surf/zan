@@ -198,11 +198,16 @@ run_sign() {
     || fail "security import of the distribution .p12 failed (IOS_DISTRIBUTION_P12_PASSWORD?)"
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$KEYCHAIN" >/dev/null \
     || fail "security set-key-partition-list found no signing key in the temporary keychain"
+  local identities
   if [ "${ZAN_IOS_SIGN_ALLOW_UNTRUSTED:-0}" = 1 ]; then
-    security find-identity -p codesigning "$KEYCHAIN" | grep -iq "$IOS_SIGNING_SHA1" \
+    identities=$(security find-identity -p codesigning "$KEYCHAIN") \
+      || fail "security find-identity failed for temporary keychain"
+    grep -iq "$IOS_SIGNING_SHA1" <<< "$identities" \
       || fail "signing identity $IOS_SIGNING_SHA1 not found in temporary keychain"
   else
-    security find-identity -v -p codesigning "$KEYCHAIN" | grep -iq "$IOS_SIGNING_SHA1" \
+    identities=$(security find-identity -v -p codesigning "$KEYCHAIN") \
+      || fail "security find-identity -v failed for temporary keychain"
+    grep -iq "$IOS_SIGNING_SHA1" <<< "$identities" \
       || fail "valid signing identity $IOS_SIGNING_SHA1 not found in temporary keychain"
   fi
 
