@@ -50,6 +50,30 @@ struct HelperInstallStateSnapshot {
   std::vector<std::pair<std::string, std::string>> dir_bindings;
 };
 
+struct StagedSwitchOutput {
+  std::string from_email, to_email;
+  uint64_t expected_generation = 0;
+};
+
+struct ProbeAccountOutput {
+  std::string probe;  // "has_data" | "empty"
+  std::string from_email, to_email;
+  int device_count = 0;
+  uint64_t expected_generation = 0;
+};
+
+struct ProbeProfileOutput {
+  std::string probe;  // "has_data" | "empty"
+  std::string email, profile_id;
+  bool has_matching_profile = false;
+  int device_count = 0;
+};
+
+struct SyncProfileProjection {
+  std::string state;  // "synced" | "syncing" | "syncs_when_opened" | "paused_mismatch" | "deleted_remotely" | "local_only"
+  std::string paused_email;
+};
+
 struct LegacyRootScanResult {
   bool scanned = false;
   std::vector<std::string> legacy_root_slugs;
@@ -61,11 +85,16 @@ struct SyncInstallArgs {
 struct SyncMoveSpaceArgs {
   std::string space_id, from_bucket, to_bucket;
 };
+struct SyncStagedSwitchArgs {
+  bool stage_switch = false;
+  std::string from_email, profile_name;
+};
 
 struct SyncHelperCommandInput {
   std::string_view subcommand, user_data_dir, profile_slug, scopes_csv;
-  bool confirm = false, no_browser = false;
-  std::string_view expected_email, loopback_base, loopback_keyring_file;
+  bool confirm = false, no_browser = false, stage_switch = false;
+  std::string_view expected_email, from_email, profile_name;
+  std::string_view loopback_base, loopback_keyring_file;
   SyncInstallArgs install_args;
   std::string_view move_space_id, move_from_bucket, move_to_bucket;
 };
@@ -341,6 +370,17 @@ inline std::string ResolveLoopbackKeyringFileName(
   return install_name;
 }
 
+// Validates `--profile-name` (aligned with `sync/pion/src/util.pion` `validate_profile_name_arg`).
+inline std::string ValidateSyncProfileNameArg(std::string_view raw) {
+  const std::string_view trimmed = sync_policy_detail::TrimAsciiWhitespace(raw);
+  if (trimmed.empty() || trimmed.size() > 256 || !sync_policy_detail::IsValidUtf8(trimmed)) return {};
+  for (char ch : trimmed) {
+    const unsigned char b = static_cast<unsigned char>(ch);
+    if (b < 0x20u || b == 0x7Fu) return {};
+  }
+  return std::string(trimmed);
+}
+
 inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput& in) {
   std::vector<std::string> argv;
   if (!IsAllowedSyncSubcommand(in.subcommand) || in.profile_slug.empty()) return argv;
@@ -355,6 +395,10 @@ inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput
       !in.install_args.install_dir.empty() &&
       IsValidSyncBucketArg(in.install_args.bucket_id)) kv("--bucket", in.install_args.bucket_id);
   if (in.no_browser && in.subcommand == "login") argv.emplace_back("--no-browser");
+  if (in.stage_switch) {
+    if (in.subcommand != "login" || in.install_args.install_dir.empty()) return {};
+    argv.emplace_back("--stage-switch");
+  }
   if (in.subcommand == "login" && !in.install_args.login_hint.empty()) {
     if (const std::string lh = ValidateExpectedSyncEmail(in.install_args.login_hint); !lh.empty()) {
       kv("--login-hint", lh);
@@ -368,11 +412,23 @@ inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput
   }
   if (!in.scopes_csv.empty()) kv("--enabled-scopes", in.scopes_csv);
   if (in.confirm) argv.emplace_back("--confirm");
-  if ((in.subcommand == "delete-remote" || in.subcommand == "unlink-profile" || in.subcommand == "move-space") &&
+  if (in.subcommand == "confirm-account-switch" && !in.from_email.empty()) {
+    if (const std::string fe = ValidateExpectedSyncEmail(in.from_email); !fe.empty()) {
+      kv("--from-email", fe);
+    }
+  }
+  if ((in.subcommand == "delete-remote" || in.subcommand == "unlink-profile" ||
+       in.subcommand == "move-space" || in.subcommand == "confirm-account-switch" ||
+       in.subcommand == "confirm-profile-combine") &&
       !in.expected_email.empty()) {
     if (const std::string ve = ValidateExpectedSyncEmail(in.expected_email); !ve.empty()) {
       kv("--expected-email", ve);
     }
+  }
+  if (in.subcommand == "probe-profile" && !in.profile_name.empty()) {
+    const std::string pn = ValidateSyncProfileNameArg(in.profile_name);
+    if (pn.empty()) return {};
+    argv.push_back("--profile-name=" + pn);
   }
   if (in.subcommand == "move-space") {
     if (!in.move_space_id.empty()) kv("--space-id", in.move_space_id);
@@ -380,6 +436,186 @@ inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput
     if (IsValidSyncBucketArg(in.move_to_bucket)) kv("--to-bucket", in.move_to_bucket);
   }
   return argv;
+}
+
+// Strict parser for `login --stage-switch` stdout JSON (`stagedSwitch` object).
+inline std::optional<StagedSwitchOutput> ParseStagedSwitchLoginJson(std::string_view raw_json) {
+  const std::string_view trimmed = sync_policy_detail::TrimAsciiWhitespace(raw_json);
+  if (trimmed.empty() || !IsSafeSyncJsonPayload(trimmed)) return std::nullopt;
+  sync_policy_detail::JsonScanner sc(trimmed);
+  StagedSwitchOutput out;
+  bool found_staged = false;
+  bool bad_staged = false;
+  const bool ok = sync_policy_detail::ForEachObjectField(sc, [&](const std::string& key) -> bool {
+    if (key != "stagedSwitch") return sc.SkipValue(1);
+    if (!sc.Peek('{')) { bad_staged = true; return false; }
+    std::string fe, te;
+    int64_t gen = -1;
+    const bool sw_ok = sync_policy_detail::ForEachObjectField(sc, [&](const std::string& sk) -> bool {
+      if (sk == "fromEmail") return sc.ParseString(&fe);
+      if (sk == "toEmail") return sc.ParseString(&te);
+      if (sk == "expectedGeneration") return sc.ParseInt64(&gen);
+      return sc.SkipValue(2);
+    });
+    if (!sw_ok || gen < 0 || gen > kSyncMaxSafeJsonInt) { bad_staged = true; return false; }
+    fe = ValidateExpectedSyncEmail(fe);
+    te = ValidateExpectedSyncEmail(te);
+    if (fe.empty() || te.empty() || SyncEmailsEqualIgnoreCase(fe, te)) { bad_staged = true; return false; }
+    found_staged = true;
+    out.from_email = std::move(fe);
+    out.to_email = std::move(te);
+    out.expected_generation = static_cast<uint64_t>(gen);
+    return true;
+  });
+  if (!ok || bad_staged || !sc.AtEnd() || !found_staged) return std::nullopt;
+  return out;
+}
+
+inline std::optional<ProbeAccountOutput> ParseProbeAccountJson(std::string_view raw_json) {
+  const std::string_view trimmed = sync_policy_detail::TrimAsciiWhitespace(raw_json);
+  if (trimmed.empty() || !IsSafeSyncJsonPayload(trimmed)) return std::nullopt;
+  sync_policy_detail::JsonScanner sc(trimmed);
+  ProbeAccountOutput out;
+  bool has_probe = false, has_from = false, has_to = false, has_dev = false, has_gen = false;
+  int64_t dev_cnt = -1, exp_gen = -1;
+  const bool ok = sync_policy_detail::ForEachObjectField(sc, [&](const std::string& key) -> bool {
+    if (key == "probe") { has_probe = true; return sc.ParseString(&out.probe); }
+    if (key == "fromEmail") { has_from = true; return sc.ParseString(&out.from_email); }
+    if (key == "toEmail") { has_to = true; return sc.ParseString(&out.to_email); }
+    if (key == "deviceCount") { has_dev = true; return sc.ParseInt64(&dev_cnt); }
+    if (key == "expectedGeneration") { has_gen = true; return sc.ParseInt64(&exp_gen); }
+    return sc.SkipValue(1);
+  });
+  if (!ok || !sc.AtEnd() || !has_probe || !has_from || !has_to || !has_dev || !has_gen ||
+      (out.probe != "has_data" && out.probe != "empty") || dev_cnt < 0 || exp_gen < 0 || exp_gen > kSyncMaxSafeJsonInt)
+    return std::nullopt;
+  out.from_email = ValidateExpectedSyncEmail(out.from_email);
+  out.to_email = ValidateExpectedSyncEmail(out.to_email);
+  if (out.from_email.empty() || out.to_email.empty() ||
+      SyncEmailsEqualIgnoreCase(out.from_email, out.to_email)) {
+    return std::nullopt;
+  }
+  out.device_count = dev_cnt > 1000000 ? 1000000 : static_cast<int>(dev_cnt);
+  out.expected_generation = static_cast<uint64_t>(exp_gen);
+  return out;
+}
+
+inline std::optional<ProbeProfileOutput> ParseProbeProfileJson(std::string_view raw_json) {
+  const std::string_view trimmed = sync_policy_detail::TrimAsciiWhitespace(raw_json);
+  if (trimmed.empty() || !IsSafeSyncJsonPayload(trimmed)) return std::nullopt;
+  sync_policy_detail::JsonScanner sc(trimmed);
+  ProbeProfileOutput out;
+  bool has_probe = false, has_email = false, has_pid = false, has_match = false, has_dev = false;
+  int64_t dev_cnt = -1;
+  const bool ok = sync_policy_detail::ForEachObjectField(sc, [&](const std::string& key) -> bool {
+    if (key == "probe") { has_probe = true; return sc.ParseString(&out.probe); }
+    if (key == "email") { has_email = true; return sc.ParseString(&out.email); }
+    if (key == "profileId") { has_pid = true; return sc.ParseString(&out.profile_id); }
+    if (key == "hasMatchingProfile") { has_match = true; return sc.ParseBool(&out.has_matching_profile); }
+    if (key == "deviceCount") { has_dev = true; return sc.ParseInt64(&dev_cnt); }
+    return sc.SkipValue(1);
+  });
+  if (!ok || !sc.AtEnd() || !has_probe || !has_email || !has_pid || !has_match || !has_dev ||
+      (out.probe != "has_data" && out.probe != "empty") || dev_cnt < 0 || out.profile_id.empty())
+    return std::nullopt;
+  out.email = ValidateExpectedSyncEmail(out.email);
+  out.profile_id = ValidateSyncProfileId(out.profile_id);
+  if (out.email.empty() || out.profile_id.empty()) return std::nullopt;
+  out.device_count = dev_cnt > 1000000 ? 1000000 : static_cast<int>(dev_cnt);
+  return out;
+}
+
+inline bool ParseCancelAccountSwitchJson(std::string_view raw_json) {
+  const std::string_view trimmed = sync_policy_detail::TrimAsciiWhitespace(raw_json);
+  if (trimmed.empty() || !IsSafeSyncJsonPayload(trimmed)) return false;
+  sync_policy_detail::JsonScanner sc(trimmed);
+  bool has_cancelled = false, cancelled = false;
+  const bool ok = sync_policy_detail::ForEachObjectField(sc, [&](const std::string& key) -> bool {
+    if (key == "cancelled") { has_cancelled = true; return sc.ParseBool(&cancelled); }
+    return sc.SkipValue(1);
+  });
+  return ok && sc.AtEnd() && has_cancelled && cancelled;
+}
+
+inline SyncStatusInfo ResolveStagedLoginCommandResult(
+    int exit_code, bool timed_out, bool cancelled, bool aborted,
+    const SyncStatusInfo& disk_status, std::string_view captured_stdout,
+    bool stdout_truncated) {
+  SyncStatusInfo out = disk_status;
+  if (timed_out) {
+    out.staged_switch_error = "sync_command_timeout";
+    return out;
+  }
+  if (cancelled) {
+    out.staged_switch_error = "sync_command_cancelled";
+    return out;
+  }
+  if (aborted) {
+    out.staged_switch_error = "sync_command_aborted";
+    return out;
+  }
+  if (exit_code != 0) {
+    out.staged_switch_error = "sync_command_failed";
+    return out;
+  }
+  if (stdout_truncated) {
+    out.staged_switch_error = "sync_output_truncated";
+    return out;
+  }
+  if (auto sw = ParseStagedSwitchLoginJson(captured_stdout)) {
+    out.staged_switch_active = true;
+    out.staged_from_email = std::move(sw->from_email);
+    out.staged_to_email = std::move(sw->to_email);
+    out.staged_expected_generation = sw->expected_generation;
+  }
+  return out;
+}
+
+inline SyncStatusInfo ResolveConfirmSwitchCommandResult(
+    int exit_code, bool timed_out, bool cancelled,
+    const SyncStatusInfo& disk_status, std::string_view expected_email) {
+  SyncStatusInfo st;
+  if (timed_out || cancelled || exit_code != 0) {
+    st.state = "error";
+    st.message = timed_out ? "sync_command_timeout" : (cancelled ? "sync_command_cancelled" : "sync_command_failed");
+    return st;
+  }
+  const std::string ve = ValidateExpectedSyncEmail(expected_email);
+  if (disk_status.state == "error" || disk_status.state == "signed_out" ||
+      disk_status.state == "paused_reauth" || ve.empty() ||
+      !SyncEmailsEqualIgnoreCase(disk_status.account_email, ve)) {
+    st.state = "error"; st.message = "confirm_status_mismatch"; return st;
+  }
+  st = disk_status; st.state = "ok"; return st;
+}
+
+// Projects per-profile sync state for `syncStatus.profiles[]` (aligned with `sync_ui.pion:424-455`).
+inline SyncProfileProjection ProjectSyncProfileItemState(
+    const InstallSyncConfig& cfg,
+    std::string_view local_profile_dir,
+    bool is_loaded,
+    bool is_syncing,
+    bool is_foreign_paused_mem,
+    std::string_view fallback_foreign_email = {}) {
+  if (!cfg.feature_enabled || !cfg.enabled || cfg.account_email.empty()) {
+    return {"local_only", {}};
+  }
+  const ProfileBucketBinding* b = FindProfileBucketBinding(cfg, local_profile_dir);
+  if ((b && b->foreign_account_paused) || is_foreign_paused_mem) {
+    std::string pe = (b && !b->foreign_account_email.empty())
+                         ? b->foreign_account_email
+                         : ValidateExpectedSyncEmail(fallback_foreign_email);
+    return {"paused_mismatch", std::move(pe)};
+  }
+  if (b && IsUnlinkedRemoteDeleteActiveForAccount(cfg, *b)) {
+    return {"deleted_remotely", {}};
+  }
+  if (ShouldBlockUploadForProfile(cfg, local_profile_dir)) {
+    return {"local_only", {}};
+  }
+  if (is_syncing) return {"syncing", {}};
+  if (!is_loaded) return {"syncs_when_opened", {}};
+  return {"synced", {}};
 }
 
 namespace install_sync_detail {

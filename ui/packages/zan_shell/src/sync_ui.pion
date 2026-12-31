@@ -424,9 +424,9 @@ fn sj_parse_sync_scopes(j : SnapJson) -> (Bool, SyncScopesState) {
 fn sj_parse_sync_profile_state(raw : String) -> SyncProfileState {
   if raw == "synced" { SyncProfileState::Synced }
   else if raw == "syncing" { SyncProfileState::Syncing }
-  else if raw == "inactive" || raw == "not_opened" || raw == "syncs_when_opened" { SyncProfileState::SyncsWhenOpened }
-  else if raw == "paused_mismatch" || raw == "paused_other_account" { SyncProfileState::PausedMismatch }
-  else if raw == "deleted_remotely" || raw == "remote_deleted" { SyncProfileState::DeletedRemotely }
+  else if raw == "inactive" || raw == "syncs_when_opened" { SyncProfileState::SyncsWhenOpened }
+  else if raw == "paused_mismatch" { SyncProfileState::PausedMismatch }
+  else if raw == "deleted_remotely" { SyncProfileState::DeletedRemotely }
   else { SyncProfileState::LocalOnly }
 }
 
@@ -443,7 +443,7 @@ fn sj_parse_sync_profiles(j : SnapJson) -> Array[SyncProfileStatusItem] {
         if sj_key_eq(j, "profileId") { profile_id = sj_read_str(j, "") }
         else if sj_key_eq(j, "name") { name = sj_read_str(j, "") }
         else if sj_key_eq(j, "state") { state = sj_parse_sync_profile_state(sj_read_str(j, "")) }
-        else if sj_key_eq(j, "pausedEmail") || sj_key_eq(j, "previousEmail") { paused_email = sj_read_str(j, "") }
+        else if sj_key_eq(j, "pausedEmail") { paused_email = sj_read_str(j, "") }
         else { sj_skip(j) }
       }
       if profile_id != "" || name != "" {

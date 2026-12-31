@@ -134,7 +134,8 @@ SyncStatusInfo RunSyncCommandBlocking(
     OAuthLaunchCallback on_auth_url = {},
     bool allow_avatar_read = false,
     const SyncInstallArgs& install_args = {},
-    const SyncMoveSpaceArgs& move_args = {});
+    const SyncMoveSpaceArgs& move_args = {},
+    const SyncStagedSwitchArgs& staged_args = {});
 
 // Serializes `SyncStatusInfo` + per-category `SyncPrefs` into the snapshot /
 // RPC dict format (`syncStatus`).

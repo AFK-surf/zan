@@ -513,11 +513,18 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                                       OAuthLaunchCallback on_auth_url,
                                       bool allow_avatar_read,
                                       const SyncInstallArgs& install_args,
-                                      const SyncMoveSpaceArgs& move_args) {
+                                      const SyncMoveSpaceArgs& move_args,
+                                      const SyncStagedSwitchArgs& staged_args) {
+  const bool is_json_stdout_cmd =
+      subcommand == "move-space" || subcommand == "probe-account" ||
+      subcommand == "cancel-account-switch" || subcommand == "probe-profile";
+  const bool is_staged_cmd =
+      is_json_stdout_cmd || subcommand == "confirm-account-switch" ||
+      subcommand == "confirm-profile-combine";
   const bool can_read_avatar =
       allow_avatar_read && subcommand != "logout" &&
       subcommand != "delete-remote" && subcommand != "unlink-profile" &&
-      subcommand != "move-space";
+      !is_staged_cmd;
   const SyncOAuthConfig oauth = ReadSyncOAuthConfigBlocking(exe_dir);
   if (!IsAllowedSyncSubcommand(subcommand)) {
     SyncStatusInfo err;
@@ -539,6 +546,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   }
 
   std::string valid_expected_email;
+  std::string valid_from_email;
   if (subcommand == "delete-remote") {
     valid_expected_email = ValidateExpectedSyncEmail(expected_email);
     if (!confirm || valid_expected_email.empty()) {
@@ -546,6 +554,35 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
           user_data_dir, exe_dir, valid_profile, enabled);
       err.state = "error";
       err.message = "Please confirm deleting cloud data again.";
+      return err;
+    }
+  } else if (staged_args.stage_switch &&
+             (subcommand != "login" || install_args.install_dir.empty())) {
+    SyncStatusInfo err;
+    err.state = "error";
+    err.message = "staged_switch_invalid_args";
+    return err;
+  } else if (subcommand == "probe-profile" && !staged_args.profile_name.empty() &&
+             ValidateSyncProfileNameArg(staged_args.profile_name).empty()) {
+    SyncStatusInfo err;
+    err.state = "error";
+    err.message = "probe_profile_invalid_args";
+    return err;
+  } else if (subcommand == "confirm-account-switch") {
+    valid_from_email = ValidateExpectedSyncEmail(staged_args.from_email);
+    valid_expected_email = ValidateExpectedSyncEmail(expected_email);
+    if (!confirm || valid_from_email.empty() || valid_expected_email.empty()) {
+      SyncStatusInfo err;
+      err.state = "error";
+      err.message = "confirm_account_switch_invalid_args";
+      return err;
+    }
+  } else if (subcommand == "confirm-profile-combine") {
+    valid_expected_email = ValidateExpectedSyncEmail(expected_email);
+    if (!confirm || valid_expected_email.empty()) {
+      SyncStatusInfo err;
+      err.state = "error";
+      err.message = "confirm_profile_combine_invalid_args";
       return err;
     }
   } else if ((subcommand == "unlink-profile" || subcommand == "move-space") &&
@@ -614,7 +651,10 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   cmd_in.profile_slug = valid_profile;
   cmd_in.scopes_csv = scopes_csv;
   cmd_in.confirm = confirm;
+  cmd_in.stage_switch = staged_args.stage_switch;
   cmd_in.expected_email = valid_expected_email;
+  cmd_in.from_email = valid_from_email;
+  cmd_in.profile_name = staged_args.profile_name;
   cmd_in.no_browser = intercept_login_url;
   cmd_in.loopback_base = loopback_base;
   std::string loopback_keyring_utf8;
@@ -664,12 +704,20 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   base::LaunchOptions opts;
   base::File pipe_read;
   base::File pipe_write;
-  const bool capture_move_stdout = (subcommand == "move-space");
-  if (intercept_login_url || capture_move_stdout) {
+  const bool capture_login_staged =
+      (subcommand == "login") && staged_args.stage_switch;
+  const bool capture_stdout = is_json_stdout_cmd || capture_login_staged;
+  if (intercept_login_url || capture_stdout) {
     if (!CreateStdoutPipe(&pipe_read, &pipe_write)) {
       LOG(WARNING) << "[zan-sync] failed to create stdout pipe for " << subcommand;
-      if (capture_move_stdout) {
+      if (subcommand == "move-space") {
         return ResolveMoveSpaceCommandResult(-1, false, false, "move_space_pipe_failed");
+      }
+      if (is_json_stdout_cmd) {
+        SyncStatusInfo err;
+        err.state = "error";
+        err.message = "sync_pipe_failed";
+        return err;
       }
       SyncStatusInfo failed = ReadSyncStatusBlocking(
           user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
@@ -743,33 +791,34 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   auto invalid_auth_url = std::make_shared<std::atomic<bool>>(false);
   auto open_state = std::make_shared<std::atomic<int>>(kAuthUrlOpenPending);
   auto stop_reader = std::make_shared<std::atomic<bool>>(false);
-  std::string move_stdout;
-  bool move_stdout_truncated = false;
+  std::string captured_stdout;
+  bool captured_stdout_truncated = false;
   std::thread reader_thread;
-  if (capture_move_stdout) {
+  if (capture_stdout && !intercept_login_url) {
     reader_thread = std::thread(
-        [&move_stdout, &move_stdout_truncated](
+        [&captured_stdout, &captured_stdout_truncated](
             base::File read_file,
             std::shared_ptr<std::atomic<bool>> stop_flag,
             std::chrono::steady_clock::time_point read_deadline) {
           uint8_t chunk[256];
-          constexpr size_t kMaxMoveStdout = kMaxStopDrainBytes;
+          constexpr size_t kMaxCaptured = kMaxStopDrainBytes;
           while (true) {
             const size_t n = ReadPipeChunkBounded(
                 read_file, chunk, sizeof(chunk), *stop_flag, read_deadline);
             if (n == 0) break;
-            if (move_stdout.size() + n > kMaxMoveStdout) {
-              move_stdout_truncated = true;
+            if (captured_stdout.size() + n > kMaxCaptured) {
+              captured_stdout_truncated = true;
               break;
             }
-            for (size_t i = 0; i < n; ++i) move_stdout.push_back(static_cast<char>(chunk[i]));
+            for (size_t i = 0; i < n; ++i) captured_stdout.push_back(static_cast<char>(chunk[i]));
           }
           read_file.Close();
         },
         std::move(pipe_read), stop_reader, reader_deadline);
   } else if (intercept_login_url) {
     reader_thread = std::thread(
-        [](base::File read_file, OAuthLaunchCallback launch_cb,
+        [&captured_stdout, &captured_stdout_truncated, capture_login_staged](
+            base::File read_file, OAuthLaunchCallback launch_cb,
            std::shared_ptr<std::atomic<bool>> invalid_flag,
            std::shared_ptr<std::atomic<int>> open_st,
            std::shared_ptr<std::atomic<bool>> stop_flag,
@@ -782,7 +831,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
           size_t stop_drain_remaining = kMaxStopDrainBytes;
           auto effective_deadline = read_deadline;
           uint8_t chunk[256];
-          while (!handled) {
+          while (!handled || capture_login_staged) {
             if (!stop_seen && stop_flag->load(std::memory_order_acquire)) {
               stop_seen = true;
               const auto stop_deadline =
@@ -806,6 +855,14 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
             }
             for (size_t i = 0; i < n; ++i) {
               const char ch = static_cast<char>(chunk[i]);
+              if (handled) {
+                if (captured_stdout.size() >= kMaxStopDrainBytes) {
+                  captured_stdout_truncated = true;
+                } else {
+                  captured_stdout.push_back(ch);
+                }
+                continue;
+              }
               if (ch == '\n') {
                 ++lines_seen;
                 const bool is_auth_line =
@@ -820,9 +877,12 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                   } else {
                     handled = true;
                     invalid_flag->store(true, std::memory_order_release);
+                    line_buf.clear();
+                    break;
                   }
                   line_buf.clear();
-                  break;
+                  if (!capture_login_staged) break;
+                  continue;
                 }
                 line_buf.clear();
                 if (lines_seen >= kMaxLeadingNoiseLines) {
@@ -840,7 +900,9 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
               }
               line_buf.push_back(ch);
             }
-            if (handled) break;
+            if (handled && (!capture_login_staged || invalid_flag->load(std::memory_order_acquire))) {
+              break;
+            }
           }
           read_file.Close();
         },
@@ -922,7 +984,77 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   if (subcommand == "move-space") {
     return ResolveMoveSpaceCommandResult(exit_code, timed_out,
                                          user_cancelled || aborted, {},
-                                         move_stdout, move_stdout_truncated);
+                                         captured_stdout, captured_stdout_truncated);
+  }
+  if (subcommand == "probe-account" || subcommand == "probe-profile" ||
+      subcommand == "cancel-account-switch") {
+    SyncStatusInfo st;
+    if (timed_out || user_cancelled || aborted || exit_code != 0 ||
+        captured_stdout_truncated) {
+      st.state = "error";
+      st.message = timed_out
+                       ? "sync_command_timeout"
+                       : ((user_cancelled || aborted)
+                              ? "sync_command_cancelled"
+                              : (captured_stdout_truncated
+                                     ? "sync_output_truncated"
+                                     : "sync_command_failed"));
+      return st;
+    }
+    if (subcommand == "probe-account") {
+      if (auto p = ParseProbeAccountJson(captured_stdout)) {
+        st.state = "ok";
+        st.probe_state = std::move(p->probe);
+        st.staged_from_email = std::move(p->from_email);
+        st.staged_to_email = std::move(p->to_email);
+        st.probe_device_count = p->device_count;
+        st.staged_expected_generation = p->expected_generation;
+      } else {
+        st.state = "error";
+        st.message = "probe_account_invalid_output";
+      }
+      return st;
+    }
+    if (subcommand == "probe-profile") {
+      if (auto p = ParseProbeProfileJson(captured_stdout);
+          p && p->profile_id == valid_profile) {
+        st.state = "ok";
+        st.probe_state = std::move(p->probe);
+        st.account_email = std::move(p->email);
+        st.device_id = std::move(p->profile_id);
+        st.probe_has_matching_profile = p->has_matching_profile;
+        st.probe_device_count = p->device_count;
+      } else {
+        st.state = "error";
+        st.message = "probe_profile_invalid_output";
+      }
+      return st;
+    }
+    if (ParseCancelAccountSwitchJson(captured_stdout)) {
+      st.state = "ok";
+    } else {
+      st.state = "error";
+      st.message = "cancel_account_switch_invalid_output";
+    }
+    return st;
+  }
+  if (subcommand == "confirm-account-switch" ||
+      subcommand == "confirm-profile-combine") {
+    SyncStatusInfo disk;
+    if (!timed_out && !user_cancelled && !aborted && exit_code == 0) {
+      disk = ReadSyncStatusBlocking(user_data_dir, exe_dir, valid_profile,
+                                    /*enabled=*/true, allow_avatar_now());
+    }
+    return ResolveConfirmSwitchCommandResult(
+        exit_code, timed_out, user_cancelled || aborted, disk, expected_email);
+  }
+  if (capture_login_staged) {
+    SyncStatusInfo disk = ReadSyncStatusBlocking(
+        user_data_dir, exe_dir, valid_profile, enabled,
+        user_cancelled ? false : allow_avatar_now());
+    return ResolveStagedLoginCommandResult(
+        exit_code, timed_out, user_cancelled, aborted, disk, captured_stdout,
+        captured_stdout_truncated);
   }
   if (timed_out) {
     SyncStatusInfo disk = ReadSyncStatusBlocking(

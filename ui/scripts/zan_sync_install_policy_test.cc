@@ -360,6 +360,251 @@ void TestLoopbackKeyringPathResolution() {
   }
 }
 
+void TestStagedSwitchArgvParsersAndProfileProjection() {
+  // 1. BuildSyncHelperArgv for login --stage-switch and all 5 new subcommands.
+  {
+    auto in = MakeCmdInput("login", "/data/udd", "default", "/data/udd", "");
+    in.no_browser = true;
+    in.stage_switch = true;
+    const auto argv = zan::BuildSyncHelperArgv(in);
+    CHECK(HasArg(argv, "--no-browser"));
+    CHECK(HasArg(argv, "--stage-switch"));
+    CHECK(HasArgPair(argv, "--install-dir", "/data/udd"));
+
+    // Without install_dir (or outside login), --stage-switch fails closed.
+    in.install_args.install_dir.clear();
+    CHECK(zan::BuildSyncHelperArgv(in).empty());
+    auto non_login = MakeCmdInput("sync", "/data/udd", "default", "/data/udd", "");
+    non_login.stage_switch = true;
+    CHECK(zan::BuildSyncHelperArgv(non_login).empty());
+  }
+  {
+    auto in = MakeCmdInput("probe-account", "/data/udd", "default", "/data/udd", "");
+    const auto argv = zan::BuildSyncHelperArgv(in);
+    CHECK(!argv.empty() && argv[0] == "probe-account");
+    CHECK(HasArgPair(argv, "--install-dir", "/data/udd"));
+    CHECK(HasArgPair(argv, "--data-dir", "/data/udd"));
+  }
+  {
+    auto in = MakeCmdInput("cancel-account-switch", "/data/udd", "default", "/data/udd", "");
+    const auto argv = zan::BuildSyncHelperArgv(in);
+    CHECK(!argv.empty() && argv[0] == "cancel-account-switch");
+    CHECK(HasArgPair(argv, "--install-dir", "/data/udd"));
+  }
+  {
+    auto in = MakeCmdInput("confirm-account-switch", "/data/udd", "profile-1", "/data/udd", "");
+    in.confirm = true;
+    in.from_email = "alice@example.com";
+    in.expected_email = "bob@example.com";
+    const auto argv = zan::BuildSyncHelperArgv(in);
+    CHECK(HasArg(argv, "--confirm"));
+    CHECK(HasArgPair(argv, "--profile", "profile-1"));
+    CHECK(HasArgPair(argv, "--from-email", "alice@example.com"));
+    CHECK(HasArgPair(argv, "--expected-email", "bob@example.com"));
+  }
+  {
+    auto in = MakeCmdInput("probe-profile", "/data/udd", "profile-1", "/data/udd", "");
+    in.profile_name = "Work Profile";
+    const auto argv = zan::BuildSyncHelperArgv(in);
+    CHECK(HasArgPair(argv, "--profile", "profile-1"));
+    CHECK(HasArg(argv, "--profile-name=Work Profile"));
+    for (const char* tricky : {"- Work -", "/dev stuff", "-x --profile default"}) {
+      in.profile_name = tricky;
+      const auto argv_tricky = zan::BuildSyncHelperArgv(in);
+      CHECK(HasArg(argv_tricky, std::string("--profile-name=") + tricky));
+    }
+    in.profile_name = "Bad\nName";
+    CHECK(zan::BuildSyncHelperArgv(in).empty());
+    in.profile_name = "   ";
+    CHECK(zan::BuildSyncHelperArgv(in).empty());
+  }
+  {
+    auto in = MakeCmdInput("confirm-profile-combine", "/data/udd", "profile-1", "/data/udd", "");
+    in.confirm = true;
+    in.expected_email = "bob@example.com";
+    const auto argv = zan::BuildSyncHelperArgv(in);
+    CHECK(HasArg(argv, "--confirm"));
+    CHECK(HasArgPair(argv, "--profile", "profile-1"));
+    CHECK(HasArgPair(argv, "--expected-email", "bob@example.com"));
+  }
+
+  // 2. Strict JSON parsers.
+  {
+    const auto ok = zan::ParseStagedSwitchLoginJson(
+        R"({"state":"synced","stagedSwitch":{"fromEmail":"alice@example.com","toEmail":"bob@example.com","expectedGeneration":7}})");
+    CHECK(ok.has_value() && ok->from_email == "alice@example.com" &&
+          ok->to_email == "bob@example.com" && ok->expected_generation == 7);
+    CHECK(!zan::ParseStagedSwitchLoginJson(R"({"state":"synced","stagedSwitch":null})").has_value());
+    CHECK(!zan::ParseStagedSwitchLoginJson(R"({"state":"synced"})").has_value());
+    CHECK(!zan::ParseStagedSwitchLoginJson(
+               R"({"stagedSwitch":{"fromEmail":"a@example.com","toEmail":"a@example.com","expectedGeneration":1}})")
+               .has_value());
+    CHECK(!zan::ParseStagedSwitchLoginJson(
+               R"({"stagedSwitch":{"fromEmail":"a@example.com","toEmail":"b@example.com","expectedGeneration":-1}})")
+               .has_value());
+    CHECK(!zan::ParseStagedSwitchLoginJson(
+               R"({"access_token":"x","stagedSwitch":{"fromEmail":"a@example.com","toEmail":"b@example.com","expectedGeneration":1}})")
+               .has_value());
+  }
+  {
+    const auto ok = zan::ParseProbeAccountJson(
+        R"({"probe":"has_data","fromEmail":"alice@example.com","toEmail":"bob@example.com","deviceCount":3,"expectedGeneration":7})");
+    CHECK(ok.has_value() && ok->probe == "has_data" && ok->device_count == 3 &&
+          ok->expected_generation == 7);
+    const auto empty = zan::ParseProbeAccountJson(
+        R"({"probe":"empty","fromEmail":"alice@example.com","toEmail":"bob@example.com","deviceCount":0,"expectedGeneration":7})");
+    CHECK(empty.has_value() && empty->probe == "empty" && empty->device_count == 0);
+    CHECK(!zan::ParseProbeAccountJson(
+               R"({"probe":"checking","fromEmail":"a@example.com","toEmail":"b@example.com","deviceCount":0,"expectedGeneration":1})")
+               .has_value());
+    CHECK(!zan::ParseProbeAccountJson(
+               R"({"probe":"has_data","fromEmail":"a@example.com","toEmail":"b@example.com","deviceCount":-1,"expectedGeneration":1})")
+               .has_value());
+    CHECK(!zan::ParseProbeAccountJson(
+               R"({"probe":"has_data","fromEmail":"a@example.com","toEmail":"A@EXAMPLE.COM","deviceCount":1,"expectedGeneration":1})")
+               .has_value());
+    CHECK(!zan::ParseProbeAccountJson(
+               R"({"refresh_token":"x","probe":"empty","fromEmail":"a@example.com","toEmail":"b@example.com","deviceCount":0,"expectedGeneration":1})")
+               .has_value());
+  }
+  {
+    const auto ok = zan::ParseProbeProfileJson(
+        R"({"probe":"has_data","email":"bob@example.com","profileId":"profile-1","hasMatchingProfile":true,"deviceCount":2})");
+    CHECK(ok.has_value() && ok->probe == "has_data" && ok->email == "bob@example.com" &&
+          ok->profile_id == "profile-1" && ok->has_matching_profile && ok->device_count == 2);
+    CHECK(!zan::ParseProbeProfileJson(
+               R"({"probe":"empty","email":"bob@example.com","profileId":"","hasMatchingProfile":false,"deviceCount":0})")
+               .has_value());
+    CHECK(!zan::ParseProbeProfileJson(
+               R"({"probe":"empty","email":"bob@example.com","profileId":"../bad","hasMatchingProfile":false,"deviceCount":0})")
+               .has_value());
+    CHECK(!zan::ParseProbeProfileJson(
+               R"({"id_token":"x","probe":"empty","email":"bob@example.com","profileId":"profile-1","hasMatchingProfile":false,"deviceCount":0})")
+               .has_value());
+  }
+  {
+    CHECK(zan::ParseCancelAccountSwitchJson(R"({"cancelled":true})"));
+    CHECK(!zan::ParseCancelAccountSwitchJson(R"({"cancelled":false})"));
+    CHECK(!zan::ParseCancelAccountSwitchJson(R"({})"));
+    CHECK(!zan::ParseCancelAccountSwitchJson(R"({"cancelled":true,"access_token":"x"})"));
+  }
+
+  // 2b. ResolveStagedLoginCommandResult preserves healthy account A on failure/timeout.
+  {
+    zan::SyncStatusInfo healthy_a;
+    healthy_a.state = "synced";
+    healthy_a.account_email = "alice@example.com";
+    healthy_a.message = "";
+    const auto r_to = zan::ResolveStagedLoginCommandResult(
+        0, true, false, false, healthy_a, "", false);
+    CHECK(r_to.state == "synced" && r_to.account_email == "alice@example.com" &&
+          r_to.message.empty() && !r_to.staged_switch_active &&
+          r_to.staged_switch_error == "sync_command_timeout");
+    const auto r_nz = zan::ResolveStagedLoginCommandResult(
+        1, false, false, false, healthy_a, "", false);
+    CHECK(r_nz.state == "synced" && r_nz.account_email == "alice@example.com" &&
+          r_nz.message.empty() && !r_nz.staged_switch_active &&
+          r_nz.staged_switch_error == "sync_command_failed");
+    const auto r_ca = zan::ResolveStagedLoginCommandResult(
+        0, false, true, false, healthy_a, "", false);
+    CHECK(r_ca.state == "synced" && r_ca.staged_switch_error == "sync_command_cancelled");
+    const auto r_ab = zan::ResolveStagedLoginCommandResult(
+        0, false, false, true, healthy_a, "", false);
+    CHECK(r_ab.state == "synced" && r_ab.staged_switch_error == "sync_command_aborted");
+    const auto r_tr = zan::ResolveStagedLoginCommandResult(
+        0, false, false, false, healthy_a, "{}", true);
+    CHECK(r_tr.state == "synced" && r_tr.staged_switch_error == "sync_output_truncated");
+    const auto r_sw = zan::ResolveStagedLoginCommandResult(
+        0, false, false, false, healthy_a,
+        R"({"stagedSwitch":{"fromEmail":"alice@example.com","toEmail":"bob@example.com","expectedGeneration":4}})",
+        false);
+    CHECK(r_sw.state == "synced" && r_sw.staged_switch_active &&
+          r_sw.staged_switch_error.empty() &&
+          r_sw.staged_from_email == "alice@example.com" &&
+          r_sw.staged_to_email == "bob@example.com" &&
+          r_sw.staged_expected_generation == 4);
+    const auto r_same = zan::ResolveStagedLoginCommandResult(
+        0, false, false, false, healthy_a, R"({"state":"synced"})", false);
+    CHECK(r_same.state == "synced" && !r_same.staged_switch_active &&
+          r_same.staged_switch_error.empty());
+  }
+
+  // 2c. ResolveConfirmSwitchCommandResult strict exit/status adjudication.
+  {
+    zan::SyncStatusInfo stale_paused;
+    stale_paused.state = "paused_reauth";
+    stale_paused.account_email = "bob@example.com";
+    // Non-zero exit with stale paused_reauth MUST return error (never ok/paused_reauth).
+    const auto r_nz = zan::ResolveConfirmSwitchCommandResult(
+        1, false, false, stale_paused, "bob@example.com");
+    CHECK(r_nz.state == "error" && r_nz.message == "sync_command_failed");
+    // Timeout MUST return error even if disk status looks synced.
+    zan::SyncStatusInfo ok_disk;
+    ok_disk.state = "synced";
+    ok_disk.account_email = "bob@example.com";
+    const auto r_to = zan::ResolveConfirmSwitchCommandResult(
+        0, true, false, ok_disk, "bob@example.com");
+    CHECK(r_to.state == "error" && r_to.message == "sync_command_timeout");
+    // Cancelled MUST return error.
+    const auto r_ca = zan::ResolveConfirmSwitchCommandResult(
+        0, false, true, ok_disk, "bob@example.com");
+    CHECK(r_ca.state == "error" && r_ca.message == "sync_command_cancelled");
+    // Exit 0 with paused_reauth disk status MUST return error.
+    const auto r_pr = zan::ResolveConfirmSwitchCommandResult(
+        0, false, false, stale_paused, "bob@example.com");
+    CHECK(r_pr.state == "error" && r_pr.message == "confirm_status_mismatch");
+    // Exit 0 with wrong account email MUST return error.
+    const auto r_em = zan::ResolveConfirmSwitchCommandResult(
+        0, false, false, ok_disk, "alice@example.com");
+    CHECK(r_em.state == "error" && r_em.message == "confirm_status_mismatch");
+    // Exit 0 with valid synced status & matching email (case-insensitive) -> ok!
+    const auto r_ok = zan::ResolveConfirmSwitchCommandResult(
+        0, false, false, ok_disk, "BOB@EXAMPLE.COM");
+    CHECK(r_ok.state == "ok" && r_ok.account_email == "bob@example.com");
+  }
+
+  // 3. ProjectSyncProfileItemState (all 6 states).
+  {
+    zan::InstallSyncConfig cfg;
+    CHECK(zan::ProjectSyncProfileItemState(cfg, "Default", true, false, false).state == "local_only");
+    cfg.feature_enabled = cfg.enabled = true;
+    cfg.account_email = "bob@example.com";
+    cfg.primary_profile_slug = "default";
+    CHECK(zan::ResolveOrAssignSyncBucket(cfg, "Default").has_value());
+    CHECK(zan::ResolveOrAssignSyncBucket(cfg, "Profile 1", "p_1111222233334444").has_value());
+    CHECK(zan::ResolveOrAssignSyncBucket(cfg, "Profile 2", "p_5555666677778888").has_value());
+    CHECK(zan::ResolveOrAssignSyncBucket(cfg, "Profile 3", "p_9999aaaabbbbcccc").has_value());
+
+    CHECK(zan::ProjectSyncProfileItemState(cfg, "Default", true, false, false).state == "synced");
+    CHECK(zan::ProjectSyncProfileItemState(cfg, "Default", true, true, false).state == "syncing");
+    CHECK(zan::ProjectSyncProfileItemState(cfg, "Default", false, false, false).state == "syncs_when_opened");
+
+    cfg.bucket_bindings[1].foreign_account_paused = true;
+    cfg.bucket_bindings[1].foreign_account_email = "alice@example.com";
+    const auto p1 = zan::ProjectSyncProfileItemState(cfg, "Profile 1", true, false, false);
+    CHECK(p1.state == "paused_mismatch" && p1.paused_email == "alice@example.com");
+
+    const auto p_mem = zan::ProjectSyncProfileItemState(cfg, "Profile 4", false, false, true, "carol@example.com");
+    CHECK(p_mem.state == "paused_mismatch" && p_mem.paused_email == "carol@example.com");
+
+    CHECK(zan::UnlinkRemoteDeletedProfile(cfg, "p_5555666677778888"));
+    CHECK(zan::ProjectSyncProfileItemState(cfg, "Profile 2", true, false, false).state == "deleted_remotely");
+
+    cfg.bucket_bindings[3].legacy_root_conflict_paused = true;
+    CHECK(zan::ProjectSyncProfileItemState(cfg, "Profile 3", true, false, false).state == "local_only");
+
+    // Unbound Default profile when primary_profile_slug is non-default must stay local_only
+    // (aligned with ShouldBlockUploadForProfile).
+    zan::InstallSyncConfig non_default_primary;
+    non_default_primary.feature_enabled = non_default_primary.enabled = true;
+    non_default_primary.account_email = "bob@example.com";
+    non_default_primary.primary_profile_slug = "profile-1";
+    CHECK(zan::ProjectSyncProfileItemState(non_default_primary, "Default", true, false, false).state == "local_only");
+    CHECK(zan::ProjectSyncProfileItemState(non_default_primary, "Default", false, false, false).state == "local_only");
+    CHECK(zan::ProjectSyncProfileItemState(non_default_primary, "Default", true, true, false).state == "local_only");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -369,6 +614,7 @@ int main() {
   TestStrictMonotonicAuthGeneration();
   TestExplicitAllOffScopesAndValidation();
   TestLoopbackKeyringPathResolution();
+  TestStagedSwitchArgvParsersAndProfileProjection();
   if (g_failures != 0) {
     std::cerr << g_failures << " test(s) failed\n";
     return EXIT_FAILURE;
