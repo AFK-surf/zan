@@ -44,6 +44,7 @@ import os
 from pathlib import Path
 import re
 from socketserver import ThreadingTCPServer
+import subprocess
 import sys
 import threading
 import time
@@ -153,6 +154,59 @@ def _assert_zero_crash_dumps(user_data_dir: Path, stage: str) -> None:
         raise AssertionError(f"{stage} failed: unexpected crash dumps (.dmp): {dumps}")
 
 
+def _find_zan_sync_pids(browser_pid: int, user_data_dir: Path) -> list[int]:
+    """Cross-platform probe for active `zan-sync` / `zan-sync.exe` processes tied to this run."""
+    found = set(s5._find_zan_sync_child_pids(browser_pid, user_data_dir))
+    if sys.platform != "win32":
+        return sorted(found)
+
+    import psutil  # noqa: E402
+
+    udd_norm = os.path.normcase(str(user_data_dir.resolve()))
+    child_pids: set[int] = set()
+    try:
+        child_pids = {p.pid for p in psutil.Process(browser_pid).children(recursive=True)}
+    except psutil.Error:
+        pass
+
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if "zan-sync" not in name and "zan_sync" not in name:
+                continue
+            if proc.pid in child_pids:
+                found.add(proc.pid)
+                continue
+            cmd_norm = os.path.normcase(" ".join(proc.cmdline()))
+            if udd_norm in cmd_norm:
+                found.add(proc.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    if not found:
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq zan-sync.exe", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            for line in res.stdout.splitlines():
+                line = line.strip()
+                if not line or line.startswith("INFO:"):
+                    continue
+                parts = [p.strip().strip('"') for p in line.split(",")]
+                if len(parts) >= 2 and parts[0].lower() == "zan-sync.exe" and parts[1].isdigit():
+                    pid = int(parts[1])
+                    if pid in child_pids:
+                        found.add(pid)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return sorted(found)
+
+
 def _hold_and_assert_alive(
     browser,
     seconds: float,
@@ -167,12 +221,96 @@ def _hold_and_assert_alive(
                 f"{stage}: browser exited early with code {browser.proc.returncode}"
             )
         if forbid_sync_procs_dir is not None:
-            pids = s5._find_zan_sync_child_pids(browser.proc.pid, forbid_sync_procs_dir)
+            pids = _find_zan_sync_pids(browser.proc.pid, forbid_sync_procs_dir)
             if pids:
                 raise AssertionError(
                     f"{stage}: unexpected zan-sync child process(es) active: {pids}"
                 )
         time.sleep(0.25)
+    if forbid_sync_procs_dir is not None:
+        print(
+            f"[sync-procs] {stage}: verified 0 zan-sync child processes over {seconds:.2f}s hold",
+            flush=True,
+        )
+
+
+def _distinct_browser_window_ids(browser) -> set[int]:
+    """Return distinct Chromium browser window IDs across all live page targets via CDP."""
+    targets = browser.cdp("Target.getTargets")["targetInfos"]
+    wids: set[int] = set()
+    for target in targets:
+        if target.get("type") != "page":
+            continue
+        try:
+            wid = browser.cdp("Browser.getWindowForTarget", targetId=target["targetId"]).get(
+                "windowId"
+            )
+            if isinstance(wid, int):
+                wids.add(wid)
+        except Exception:
+            continue
+    return wids
+
+
+def _unpinned_target_for_windows(
+    browser,
+    window_ids: set[int],
+    pinned_urls: set[str],
+) -> str | None:
+    """Return a live page `targetId` in `window_ids` whose URL is not currently pinned."""
+    targets = browser.cdp("Target.getTargets")["targetInfos"]
+    fallback_tid: str | None = None
+    for target in targets:
+        if target.get("type") != "page":
+            continue
+        tid = str(target.get("targetId") or "")
+        if not tid:
+            continue
+        try:
+            wid = browser.cdp("Browser.getWindowForTarget", targetId=tid).get("windowId")
+        except Exception:
+            continue
+        if wid not in window_ids:
+            continue
+        if fallback_tid is None:
+            fallback_tid = tid
+        if str(target.get("url") or "") not in pinned_urls:
+            return tid
+    return fallback_tid
+
+
+def _switch_active_profile_window(
+    browser,
+    profiles_gate,
+    tabs_mod,
+    target_display_name: str,
+    previous_display_name: str,
+    *,
+    keep_settings_open: bool = False,
+) -> None:
+    """Switch focus to another profile window via Settings while keeping the previous window alive."""
+    if not tabs_mod.find_control(browser.desktop, "Filter Settings", "Edit"):
+        browser.settings()
+    switch_btn = "Switch to Profile " + target_display_name
+    prev_btn = "Switch to Profile " + previous_display_name
+    browser.click(switch_btn, control_type="Button")
+    profiles_gate.until(
+        f"switch action moved focus to {target_display_name}",
+        lambda: not tabs_mod.find_control(browser.desktop, switch_btn, "Button"),
+        browser.proc,
+        seconds=20,
+    )
+    if not tabs_mod.find_control(browser.desktop, "Filter Settings", "Edit"):
+        browser.settings()
+    browser.control(prev_btn, control_type="Button")
+    if tabs_mod.find_control(browser.desktop, switch_btn, "Button"):
+        raise RuntimeError(
+            f"Target profile {target_display_name!r} still offers Switch after becoming active"
+        )
+    if not keep_settings_open:
+        profiles_gate.close_settings(
+            browser, f"Settings closed after switching to {target_display_name}"
+        )
 
 
 def _create_named_profile_in_settings(browser, profiles_gate, display_name: str) -> None:
@@ -193,8 +331,28 @@ def _pin_and_capture_id(
     profile_id: str,
     url: str,
     title: str,
+    *,
+    target_window_ids: set[int] | None = None,
 ) -> str:
-    p2p._pin_tab_in_profile(browser, profiles_gate, tabs_mod, title, url)
+    if target_window_ids:
+        existing_pinned = set(p2p.pinned_urls(p2p.read_profile_store(user_data_dir, profile_id)))
+        target_id = _unpinned_target_for_windows(browser, target_window_ids, existing_pinned)
+        if not target_id:
+            raise RuntimeError(
+                f"No live page target found in windows {sorted(target_window_ids)} for {profile_id}"
+            )
+        session = browser.cdp("Target.attachToTarget", targetId=target_id, flatten=True)[
+            "sessionId"
+        ]
+        try:
+            browser.cdp("Page.navigate", session=session, url=url)
+            browser.control(title, control_type="TabItem")
+        finally:
+            browser.cdp("Target.detachFromTarget", sessionId=session)
+        tabs_mod.open_tab_context_menu(browser, profiles_gate.until, title, pinned=False)
+        tabs_mod.choose(browser, profiles_gate.until, "Pin Tab")
+    else:
+        p2p._pin_tab_in_profile(browser, profiles_gate, tabs_mod, title, url)
     profiles_gate.until(
         f"{profile_id} pin persisted on disk ({title})",
         lambda: url in p2p.pinned_urls(p2p.read_profile_store(user_data_dir, profile_id)),
@@ -283,8 +441,12 @@ def run_inv2_inv3_inv4_inv6(
                 if str(ist.get("account_email", "")).lower() != ALICE_EMAIL:
                     return False
                 dev_id = str(ist.get("device_id") or "")
-                if dev_id != legacy_dev_id:
+                if not dev_id:
                     return False
+                if dev_id != legacy_dev_id:
+                    raise AssertionError(
+                        f"INV2 failed: migrated device_id ({dev_id!r}) != legacy device_id ({legacy_dev_id!r}): {ist}"
+                    )
                 doc = _find_bucket_spaces_doc(mock_state.account_files(ALICE_EMAIL), dev_id)
                 return p2p._has_live_pin_in_spaces_doc(doc, pin_def_1_id, url_def_1)
 
@@ -419,6 +581,7 @@ def run_inv2_inv3_inv4_inv6(
             raise AssertionError("INV4 precondition failed: bob@example.com already has Drive files")
 
         url_p2, title_p2 = fx["p2_foreign"]
+        inv4_hold_s = max(8.0, 2.0 * float(inv2_first_upload_s))
         with profiles_gate.launch(
             sync_browser_exe,
             data_dir,
@@ -430,7 +593,12 @@ def run_inv2_inv3_inv4_inv6(
             pin_p2_id = _pin_and_capture_id(
                 br_p2, profiles_gate, tabs_mod, data_dir, profile_2_id, url_p2, title_p2
             )
-            _hold_and_assert_alive(br_p2, 6.0, "INV4 foreign profile hold")
+            _hold_and_assert_alive(
+                br_p2,
+                inv4_hold_s,
+                "INV4 foreign profile hold",
+                forbid_sync_procs_dir=data_dir,
+            )
             br_p2.check("INV4 complete")
 
         bob_drive_files = len(mock_state.account_files(BOB_EMAIL))
@@ -461,10 +629,15 @@ def run_inv2_inv3_inv4_inv6(
             "status": "PASS",
             "profile_2_id": profile_2_id,
             "bob_drive_files": bob_drive_files,
+            "hold_seconds": round(inv4_hold_s, 2),
         }
-        print(f"[INV4] PASS foreign {profile_2_id} ({BOB_EMAIL}) strictly isolated", flush=True)
+        print(
+            f"[INV4] PASS foreign {profile_2_id} ({BOB_EMAIL}) strictly isolated "
+            f"(hold_s={inv4_hold_s:.2f})",
+            flush=True,
+        )
 
-        # ---- INV6: Secondary window (Profile 1) real UI Sign Out -> browser-wide stop & no resurrection ----
+        # ---- INV6: Dual-active concurrent windows (Default + Profile 1) -> secondary UI Sign Out ----
         url_p1_post, title_p1_post = fx["p1_post_signout"]
         url_def_post, title_def_post = fx["def_post_signout"]
 
@@ -478,17 +651,59 @@ def run_inv2_inv3_inv4_inv6(
             raise AssertionError(
                 f"INV6 precondition failed: Default status.json must be active/signed-in before Sign Out: {def_status_pre}"
             )
+        print(
+            f"[INV6] verified pre-signout active state: default_state={def_status_pre.get('state')!r} "
+            f"account={def_status_pre.get('account_email')!r}",
+            flush=True,
+        )
 
+        default_display_name = names.get(DEFAULT_PROFILE_ID) or DEFAULT_PROFILE_ID
         with profiles_gate.launch(
             sync_browser_exe,
             data_dir,
             override,
-            profile_id=profile_1_id,
-            title="INV6 Profile 1 Sign Out",
+            profile_id=DEFAULT_PROFILE_ID,
+            title="INV6 Dual-Active Sign Out",
             **mp_extra,
-        ) as br_p1_so:
+        ) as br_dual:
+            default_window_ids = profiles_gate.until(
+                "INV6 Default window active via CDP",
+                lambda: _distinct_browser_window_ids(br_dual),
+                br_dual.proc,
+                seconds=20,
+            )
+
+            # Open secondary Profile 1 window via Settings -> Switch while keeping Default alive.
+            _switch_active_profile_window(
+                br_dual,
+                profiles_gate,
+                tabs_mod,
+                PROFILE_1_NAME,
+                default_display_name,
+                keep_settings_open=True,
+            )
+            dual_window_ids = profiles_gate.until(
+                "INV6 both Default and Profile 1 windows simultaneously alive",
+                lambda: (
+                    wids
+                    if len(wids := _distinct_browser_window_ids(br_dual)) >= 2
+                    and default_window_ids.issubset(wids)
+                    else None
+                ),
+                br_dual.proc,
+                seconds=20,
+            )
+            p1_window_ids = dual_window_ids - default_window_ids
+            print(
+                f"[INV6] dual-active concurrent windows live: "
+                f"default_windows={sorted(default_window_ids)} "
+                f"p1_windows={sorted(p1_window_ids)} active_profile={profile_1_id}",
+                flush=True,
+            )
+
+            # Click real UI Sign Out in the secondary Profile 1 window while Default window is still live.
             s5.sign_out_in_settings(
-                br_p1_so,
+                br_dual,
                 profiles_gate,
                 data_dir,
                 profile_id=profile_1_id,
@@ -496,57 +711,69 @@ def run_inv2_inv3_inv4_inv6(
                 multi_profile=True,
             )
 
-            # Verify BOTH Default and Profile 1 status.json converge to signed_out + install_state marked signed_out.
+            # Verify BOTH windows remain open AND both Default + Profile 1 converge to signed_out live.
+            still_open_wids = _distinct_browser_window_ids(br_dual)
+            if len(still_open_wids) < 2 or not default_window_ids.issubset(still_open_wids):
+                raise AssertionError(
+                    f"INV6 failed: expected both windows still alive after Sign Out, got {sorted(still_open_wids)}"
+                )
             profiles_gate.until(
-                "INV6 Default and Profile 1 status.json converged to signed_out",
+                "INV6 Default and Profile 1 status.json converged to signed_out while both windows alive",
                 lambda: (
                     s5.read_status_json(data_dir, slug=DEFAULT_SLUG).get("state") == "signed_out"
                     and s5.read_status_json(data_dir, slug=slug_p1).get("state") == "signed_out"
                     and bool(_read_install_state(data_dir).get("signed_out", False))
                 ),
-                br_p1_so.proc,
+                br_dual.proc,
                 seconds=25,
             )
             uploads_after_signout = len(mock_state.history_snapshot())
 
-            # Local write in Profile 1 after Sign Out -> 0 new uploads & 0 zan-sync child processes.
+            # Local write in secondary Profile 1 window after Sign Out -> 0 new uploads & 0 zan-sync procs.
             _pin_and_capture_id(
-                br_p1_so, profiles_gate, tabs_mod, data_dir, profile_1_id, url_p1_post, title_p1_post
+                br_dual,
+                profiles_gate,
+                tabs_mod,
+                data_dir,
+                profile_1_id,
+                url_p1_post,
+                title_p1_post,
+                target_window_ids=p1_window_ids,
             )
             _hold_and_assert_alive(
-                br_p1_so, 6.0, "INV6 Profile 1 post-signout hold", forbid_sync_procs_dir=data_dir
+                br_dual, 6.0, "INV6 Profile 1 dual-window post-signout hold", forbid_sync_procs_dir=data_dir
             )
             if len(mock_state.history_snapshot()) != uploads_after_signout:
                 raise AssertionError(
                     f"INV6 failed: Profile 1 uploaded after Sign Out "
                     f"({uploads_after_signout} -> {len(mock_state.history_snapshot())})"
                 )
-            br_p1_so.check("INV6 Profile 1 signed out & silent")
 
-        # Local write in Default after secondary-window Sign Out -> 0 new uploads & 0 zan-sync child processes.
-        with profiles_gate.launch(
-            sync_browser_exe,
-            data_dir,
-            override,
-            profile_id=DEFAULT_PROFILE_ID,
-            title="INV6 Default Post SignOut",
-            **mp_extra,
-        ) as br_def_post:
+            # Switch back to the STILL-ALIVE Default window and verify local write -> 0 new uploads & 0 procs.
+            _switch_active_profile_window(
+                br_dual,
+                profiles_gate,
+                tabs_mod,
+                default_display_name,
+                PROFILE_1_NAME,
+                keep_settings_open=False,
+            )
             _pin_and_capture_id(
-                br_def_post,
+                br_dual,
                 profiles_gate,
                 tabs_mod,
                 data_dir,
                 DEFAULT_PROFILE_ID,
                 url_def_post,
                 title_def_post,
+                target_window_ids=default_window_ids,
             )
             _hold_and_assert_alive(
-                br_def_post, 6.0, "INV6 Default post-signout hold", forbid_sync_procs_dir=data_dir
+                br_dual, 6.0, "INV6 Default dual-window post-signout hold", forbid_sync_procs_dir=data_dir
             )
             if len(mock_state.history_snapshot()) != uploads_after_signout:
                 raise AssertionError(
-                    f"INV6 failed: Default uploaded after secondary-window Sign Out "
+                    f"INV6 failed: Default uploaded after concurrent secondary-window Sign Out "
                     f"({uploads_after_signout} -> {len(mock_state.history_snapshot())})"
                 )
             def_status_post = s5.read_status_json(data_dir, slug=DEFAULT_SLUG)
@@ -554,7 +781,7 @@ def run_inv2_inv3_inv4_inv6(
                 raise AssertionError(
                     f"INV6 failed: Default status.json expected state='signed_out', got: {def_status_post}"
                 )
-            br_def_post.check("INV6 Default silent after secondary Sign Out")
+            br_dual.check("INV6 dual-active windows signed out & silent")
 
         # Clean restarts for BOTH Profile 1 and Default -> no resurrection, 0 new uploads, 0 zan-sync procs.
         for label, pid in (("Profile 1 restart", profile_1_id), ("Default restart", DEFAULT_PROFILE_ID)):
@@ -591,11 +818,14 @@ def run_inv2_inv3_inv4_inv6(
         delta_uploads = len(mock_state.history_snapshot()) - uploads_after_signout
         report["inv6_secondary_signout_and_non_resurrection"] = {
             "status": "PASS",
+            "dual_active_concurrent_windows": True,
+            "concurrent_window_count": len(dual_window_ids),
             "signout_window_profile": profile_1_id,
             "uploads_after_signout": delta_uploads,
         }
         print(
-            f"[INV6] PASS secondary-window ({profile_1_id}) UI Sign Out stopped all profiles and survived restarts",
+            f"[INV6] PASS dual-active concurrent windows ({len(dual_window_ids)} windows) "
+            f"secondary-window ({profile_1_id}) UI Sign Out stopped all profiles and survived restarts",
             flush=True,
         )
 
@@ -651,7 +881,10 @@ def run_inv5_scan_eacces_self_heal(
             try:
                 p1_state_path.read_text(encoding="utf-8")
             except PermissionError:
-                pass
+                print(
+                    f"[INV5] verified chmod 000 PermissionError probe on {p1_state_path}",
+                    flush=True,
+                )
             else:
                 raise AssertionError(
                     f"INV5 precondition failed: reading {p1_state_path} after chmod 000 did not raise PermissionError"
@@ -695,6 +928,13 @@ def run_inv5_scan_eacces_self_heal(
                     raise AssertionError(
                         f"INV5 failed: erroneous profile-1 binding during EACCES: {ist_blocked}"
                     )
+                print(
+                    f"[INV5] verified EACCES blocked state: uploads_delta=0 "
+                    f"install_state_exists={ist_blocked_path.exists()} "
+                    f"migrated={ist_blocked.get('migrated')!r} "
+                    f"bindings={sorted((ist_blocked.get('dir_bindings') or {}).keys())}",
+                    flush=True,
+                )
                 _assert_zero_crash_dumps(data_dir, "INV5 (during EACCES)")
 
                 # Restore permissions WITHOUT restarting the browser -> backoff retry self-heals!
@@ -705,8 +945,12 @@ def run_inv5_scan_eacces_self_heal(
                     if not ist.get("migrated") or ist.get("signed_out"):
                         return False
                     dev_id = str(ist.get("device_id") or "")
-                    if dev_id != dev_inv5_id:
+                    if not dev_id:
                         return False
+                    if dev_id != dev_inv5_id:
+                        raise AssertionError(
+                            f"INV5 failed: healed device_id ({dev_id!r}) != expected device_id ({dev_inv5_id!r}): {ist}"
+                        )
                     doc = _find_bucket_spaces_doc(mock_state.account_files(ALICE_EMAIL), dev_id)
                     return p2p._has_live_pin_in_spaces_doc(doc, pin_inv5_id, url_inv5)
 
@@ -743,14 +987,17 @@ def run_all(
     silence_seconds: float = 12.0,
     report_json: str = "",
 ) -> dict[str, Any]:
-    if sys.platform == "win32":
-        raise RuntimeError(
-            "multi_profile_sync_e2e.py requires POSIX chmod 000 for INV5 and is currently macOS-only"
-        )
-
-    import mac_candidate  # noqa: E402
     import profiles as profiles_gate  # noqa: E402
     import tabs as tabs_mod  # noqa: E402
+
+    if sys.platform == "win32":
+        import win_candidate  # noqa: E402
+
+        candidate_ctx = win_candidate.candidate
+    else:
+        import mac_candidate  # noqa: E402
+
+        candidate_ctx = mac_candidate.candidate
 
     exe_path = s5.resolve_browser_executable(exe)
     lib_path = Path(ui).resolve(strict=True) if ui else None
@@ -765,7 +1012,7 @@ def run_all(
 
     profiles_gate.until = _until_with_cold_launch_budget
     try:
-        with mac_candidate.candidate(exe_path, lib_path) as (browser_exe, override):
+        with candidate_ctx(exe_path, lib_path) as (browser_exe, override):
             # INV1: Default-OFF zero interference.
             s5.run_stage1_default_off_silence(
                 browser_exe, override, profiles_gate, hold_seconds=silence_seconds
@@ -792,20 +1039,30 @@ def run_all(
                                 tabs_mod,
                             )
                         )
-                        report["inv5_scan_eacces_self_heal"] = run_inv5_scan_eacces_self_heal(
-                            sync_browser_exe,
-                            override,
-                            helper_bin,
-                            mock_base_url,
-                            mock_state,
-                            mock_mod,
-                            fx,
-                            profiles_gate,
-                            tabs_mod,
-                            inv2_first_upload_s=float(
-                                report["inv2_legacy_migration"]["first_upload_seconds"]
-                            ),
-                        )
+                        if sys.platform == "win32":
+                            report["inv5_scan_eacces_self_heal"] = {
+                                "status": "SKIPPED_POSIX_ONLY",
+                                "reason": "INV5 requires POSIX chmod 000 EACCES read-denial on state.json",
+                            }
+                            print(
+                                "[INV5] SKIPPED_POSIX_ONLY (Windows does not enforce POSIX chmod 000 read-denial)",
+                                flush=True,
+                            )
+                        else:
+                            report["inv5_scan_eacces_self_heal"] = run_inv5_scan_eacces_self_heal(
+                                sync_browser_exe,
+                                override,
+                                helper_bin,
+                                mock_base_url,
+                                mock_state,
+                                mock_mod,
+                                fx,
+                                profiles_gate,
+                                tabs_mod,
+                                inv2_first_upload_s=float(
+                                    report["inv2_legacy_migration"]["first_upload_seconds"]
+                                ),
+                            )
 
             report_text = json.dumps(report, indent=2, sort_keys=True) + "\n"
             if report_json:
@@ -813,9 +1070,14 @@ def run_all(
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(report_text, encoding="utf-8")
             print(f"REPORT_JSON: {json.dumps(report, sort_keys=True)}", flush=True)
+            inv_summary = (
+                "INV1..INV4,INV6 PASS (INV5=SKIPPED_POSIX_ONLY)"
+                if sys.platform == "win32"
+                else "INV1..INV6 ALL PASS"
+            )
             print(
                 f"PASS multi_profile_sync_e2e helper_sha256={helper_sha[:12]} "
-                f"invariants=INV1..INV6 ALL PASS",
+                f"invariants={inv_summary}",
                 flush=True,
             )
             return report

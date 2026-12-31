@@ -676,24 +676,35 @@ jobs:
               --report-json "$RUNNER_TEMP/sync-five-scopes-report.json"
           fi
 
-      - name: Run multi-profile 5+1 real-browser sync E2E (macOS)
-        if: runner.os == 'macOS'
-        timeout-minutes: 10
+      - name: Run multi-profile 5+1 real-browser sync E2E
+        timeout-minutes: 12
         shell: bash
         env:
           ZAN_ENGINE_STAGE_ROOT: ${{ runner.temp }}/zan-engine-stage
         run: |
           set -euo pipefail
-          staged_app="$(find "$RUNNER_TEMP/sync-host" -maxdepth 1 -name '*.app' | head -n 1)"
-          test -n "$staged_app" && test -d "$staged_app"
-          bundled_helper="$staged_app/Contents/MacOS/zan-sync"
-          test -x "$bundled_helper"
-          python ui/scripts/real_browser/multi_profile_sync_e2e.py \
-            --exe "$staged_app" \
-            --ui "${CANDIDATE:?}" \
-            --zan-sync-bin "$bundled_helper" \
-            --silence-seconds 12 \
-            --report-json "$RUNNER_TEMP/multi-profile-sync-report.json"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            staged_app="$(find "$RUNNER_TEMP/sync-host" -maxdepth 1 -name '*.app' | head -n 1)"
+            test -n "$staged_app" && test -d "$staged_app"
+            bundled_helper="$staged_app/Contents/MacOS/zan-sync"
+            test -x "$bundled_helper"
+            python ui/scripts/real_browser/multi_profile_sync_e2e.py \
+              --exe "$staged_app" \
+              --ui "${CANDIDATE:?}" \
+              --zan-sync-bin "$bundled_helper" \
+              --silence-seconds 12 \
+              --report-json "$RUNNER_TEMP/multi-profile-sync-report.json"
+          else
+            staged_exe="$RUNNER_TEMP/sync-host/app/chrome.exe"
+            bundled_helper="$RUNNER_TEMP/sync-host/app/zan-sync.exe"
+            test -f "$staged_exe" && test -f "$bundled_helper"
+            python ui/scripts/real_browser/multi_profile_sync_e2e.py \
+              --exe "$staged_exe" \
+              --ui "${CANDIDATE:?}" \
+              --zan-sync-bin "$bundled_helper" \
+              --silence-seconds 12 \
+              --report-json "$RUNNER_TEMP/multi-profile-sync-report.json"
+          fi
 
       - name: Print five-scope report to step summary
         if: always()

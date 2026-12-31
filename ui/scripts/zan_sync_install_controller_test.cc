@@ -3179,6 +3179,7 @@ void TestCoordinatorPolicyDecisionsAndGateState() {
           {"case_insensitive_match",    true, false, true,  1, 2, false, false, false, false, false, "alice@example.com", "", "Alice@Example.com", zan::InstallChangeAction::kReconcileAndWake, false, true},
           {"foreign_email_gen_adv",     true, false, true,  1, 2, false, false, false, false, false, "alice@example.com", "", "bob@example.com",   zan::InstallChangeAction::kSignOutOrRefresh, false, true},
           {"foreign_email_same_gen",    true, false, true,  2, 2, false, false, false, false, false, "alice@example.com", "", "bob@example.com",   zan::InstallChangeAction::kReconcileAndWake, false, true},
+          {"foreign_email_stale_gen",   true, false, true,  2, 1, false, false, false, false, false, "alice@example.com", "", "bob@example.com",   zan::InstallChangeAction::kReconcileAndWake, false, true},
           // Login committing with foreign in-flight email does not stay committing.
           {"foreign_inflight_login",    true, false, true,  1, 2, true,  false, false, false, false, "alice@example.com", "bob@example.com", "bob@example.com", zan::InstallChangeAction::kSignOutOrRefresh, false, true},
       };
