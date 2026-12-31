@@ -121,7 +121,34 @@ def unique(rows, name):
 
 def artifact(rows, run, attempt, platform, release, expected=None, *, trace=False):
     kind = "trace" if trace else "release" if release else "browser"
-    row = unique(rows, f"zan-{kind}-{platform}-attempt-{attempt}")
+    prefix = f"zan-{kind}-{platform}-attempt-"
+    exact_name = f"{prefix}{attempt}"
+    exact = [r for r in rows if r["name"] == exact_name]
+    if exact:
+        require(len(exact) == 1, f"Expected one {exact_name}, got {len(exact)}")
+        row = exact[0]
+    elif attempt > 1:
+        pattern = re.compile(rf"^{re.escape(prefix)}([1-9][0-9]*)$")
+        prior = []
+        for candidate in rows:
+            if (candidate.get("workflow_run") or {}).get("id") != run or candidate.get("expired") is not False:
+                continue
+            match = pattern.fullmatch(candidate.get("name", ""))
+            if match is None:
+                continue
+            prior_attempt = int(match.group(1))
+            if 1 <= prior_attempt < attempt:
+                prior.append((prior_attempt, candidate))
+        require(
+            bool(prior),
+            f"Missing build artifact {exact_name} (and no prior attempt 1..{attempt - 1} in run {run})",
+        )
+        best_attempt = max(k for k, _ in prior)
+        best = [candidate for k, candidate in prior if k == best_attempt]
+        require(len(best) == 1, f"Expected one {prefix}{best_attempt}, got {len(best)}")
+        row = best[0]
+    else:
+        require(False, f"Missing build artifact {exact_name} in run {run}")
     require(row["workflow_run"]["id"] == run and row["expired"] is False, f"Wrong run or expired {row['name']}")
     identity = str(row["id"]), row["digest"]
     require(re.fullmatch("[1-9][0-9]*", identity[0]) and re.fullmatch("sha256:[a-f0-9]{64}", identity[1]),

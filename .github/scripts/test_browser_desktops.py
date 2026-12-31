@@ -214,10 +214,50 @@ class DesktopTest(unittest.TestCase):
             return gates.artifact(rows, 42, 2, platform, True, ("31", row["digest"]))
         self.assertEqual(select([row]), row)
         for rows in ([], [row, row], [dict(row, expired=True)], [dict(row, workflow_run={"id": 43})],
-                     [dict(row, name=row["name"][:-1]+"1")], [dict(row, id=32)],
+                     [dict(row, name=row["name"][:-1]+"3")], [dict(row, id=32)],
                      [dict(row, digest="")], [dict(row, digest="sha256:" + "9"*64)]):
             with self.assertRaises(ValueError):
                 select(rows)
+
+    def test_artifact_prefers_exact_attempt_over_prior_attempt(self):
+        platform = "win32-x64"
+        a1 = dict(id=30, digest="sha256:" + "a" * 64, name=f"zan-browser-{platform}-attempt-1",
+                  workflow_run={"id": 42}, expired=False)
+        a2 = dict(id=31, digest="sha256:" + "b" * 64, name=f"zan-browser-{platform}-attempt-2",
+                  workflow_run={"id": 42}, expired=False)
+        self.assertEqual(gates.artifact([a1, a2], 42, 2, platform, False, ("31", a2["digest"])), a2)
+        with self.assertRaisesRegex(ValueError, "Wrong run or expired"):
+            gates.artifact([a1, dict(a2, expired=True)], 42, 2, platform, False, ("31", a2["digest"]))
+
+    def test_artifact_falls_back_to_highest_prior_attempt_on_rerun(self):
+        platform = "win32-x64"
+        a1 = dict(id=30, digest="sha256:" + "a" * 64, name=f"zan-browser-{platform}-attempt-1",
+                  workflow_run={"id": 42}, expired=False)
+        a2 = dict(id=31, digest="sha256:" + "b" * 64, name=f"zan-browser-{platform}-attempt-2",
+                  workflow_run={"id": 42}, expired=False)
+        self.assertEqual(gates.artifact([a1], 42, 2, platform, False, ("30", a1["digest"])), a1)
+        self.assertEqual(gates.artifact([a1, a2], 42, 3, platform, False, ("31", a2["digest"])), a2)
+        self.assertEqual(
+            gates.artifact([a1, dict(a2, expired=True)], 42, 3, platform, False, ("30", a1["digest"])),
+            a1,
+        )
+
+    def test_artifact_fallback_fails_on_missing_wrong_run_or_duplicate_prior(self):
+        platform = "win32-x64"
+        a1 = dict(id=30, digest="sha256:" + "a" * 64, name=f"zan-browser-{platform}-attempt-1",
+                  workflow_run={"id": 42}, expired=False)
+        for rows in (
+            [],
+            [dict(a1, workflow_run={"id": 99})],
+            [dict(a1, expired=True)],
+            [dict(a1, name=f"zan-browser-{platform}-attempt-3")],
+        ):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "run 42"):
+                gates.artifact(rows, 42, 2, platform, False, ("30", a1["digest"]))
+        with self.assertRaisesRegex(ValueError, "run 42"):
+            gates.artifact([], 42, 1, platform, False, ("30", a1["digest"]))
+        with self.assertRaisesRegex(ValueError, "got 2"):
+            gates.artifact([a1, dict(a1, id=31)], 42, 2, platform, False, ("30", a1["digest"]))
 
     def test_windows_zip_path_for_git_bash(self):
         # sha256sum escapes a backslash in the filename by prefixing the hash with another.
