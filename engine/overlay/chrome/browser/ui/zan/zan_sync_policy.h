@@ -1315,17 +1315,37 @@ inline std::optional<std::string> ExtractAuthUrlLine(std::string_view line) {
   return std::string(line.substr(kPrefix.size()));
 }
 
+inline std::string NormalizeLoopbackBaseUrl(std::string_view raw);
+
 // Strict origin validator for OAuth URLs launched inside a Zan foreground tab.
-// Allows ONLY `https://accounts.google.com/...` with no whitespace, control
-// chars, `#`, `\`, non-default ports, or lookalike origins.
-inline bool ValidateOAuthLaunchUrl(std::string_view raw) {
+// Allows `https://accounts.google.com/...` unconditionally, and when
+// `allowed_loopback_base` is non-empty (supplied only by non-official dev
+// builds with an isolated `--user-data-dir` and `--zan-sync-loopback-base`),
+// also allows URLs matching `NormalizeLoopbackBaseUrl(allowed_loopback_base)` +
+// `/` + non-empty path. Always rejects whitespace, control chars, `#`, `\`,
+// non-loopback bases, cross-port, userinfo, and lookalike origins.
+inline bool ValidateOAuthLaunchUrl(std::string_view raw,
+                                   std::string_view allowed_loopback_base = {}) {
   if (raw.empty() || raw.size() > kMaxAuthUrlLineBytes) return false;
   for (unsigned char c : raw) {
     if (c <= 0x20u || c >= 0x7Fu || c == '#' || c == '\\') return false;
   }
   constexpr std::string_view kProdPrefix = "https://accounts.google.com/";
-  return raw.size() > kProdPrefix.size() &&
-         raw.substr(0, kProdPrefix.size()) == kProdPrefix;
+  if (raw.size() > kProdPrefix.size() &&
+      raw.substr(0, kProdPrefix.size()) == kProdPrefix) {
+    return true;
+  }
+  if (!allowed_loopback_base.empty()) {
+    const std::string normalized_base =
+        NormalizeLoopbackBaseUrl(allowed_loopback_base);
+    if (!normalized_base.empty() &&
+        raw.size() > normalized_base.size() + 1 &&
+        raw.substr(0, normalized_base.size()) == normalized_base &&
+        raw[normalized_base.size()] == '/') {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Projects the user-visible `SyncStatusInfo` view for `StatusToDict()`:

@@ -766,6 +766,83 @@ void TestOAuthLaunchUrlAndExtractLine() {
     Check(!zan::ValidateOAuthLaunchUrl(bad),
           (std::string("prod must reject: ") + bad).c_str());
   }
+
+  // 1. Official build must always fail-closed on loopback OAuth URLs.
+  const std::string official_resolved = zan::ResolveLoopbackBaseUrlForBuild(
+      "http://127.0.0.1:18443", /*is_official_build=*/true,
+      /*is_isolated_user_data_dir=*/true);
+  Check(official_resolved.empty(),
+        "official build resolves loopback base to empty");
+  Check(!zan::ValidateOAuthLaunchUrl("http://127.0.0.1:18443/oauth/auth",
+                                     official_resolved),
+        "official build rejects loopback OAuth URL");
+  Check(zan::ValidateOAuthLaunchUrl(
+            "https://accounts.google.com/o/oauth2/v2/auth", official_resolved),
+        "official build still allows Google OAuth URL");
+
+  // 2. Dev build with non-isolated user-data-dir must always fail-closed.
+  const std::string non_isolated_resolved = zan::ResolveLoopbackBaseUrlForBuild(
+      "http://127.0.0.1:18443", /*is_official_build=*/false,
+      /*is_isolated_user_data_dir=*/false);
+  Check(non_isolated_resolved.empty(),
+        "non-isolated dev build resolves loopback base to empty");
+  Check(!zan::ValidateOAuthLaunchUrl("http://127.0.0.1:18443/oauth/auth",
+                                     non_isolated_resolved),
+        "non-isolated dev build rejects loopback OAuth URL");
+
+  // 3. Dev build with isolated user-data-dir allows exact loopback origin + path.
+  const std::string dev_resolved = zan::ResolveLoopbackBaseUrlForBuild(
+      "http://127.0.0.1:18443", /*is_official_build=*/false,
+      /*is_isolated_user_data_dir=*/true);
+  Check(dev_resolved == "http://127.0.0.1:18443",
+        "isolated dev build resolves loopback base");
+  Check(zan::ValidateOAuthLaunchUrl(
+            "http://127.0.0.1:18443/oauth/authorize?state=1", dev_resolved),
+        "isolated dev build allows exact loopback OAuth URL");
+  Check(zan::ValidateOAuthLaunchUrl(
+            "http://127.0.0.1:18443/oauth/authorize?state=1",
+            "http://127.0.0.1:18443/"),
+        "trailing slash on allowed_loopback_base normalizes and allows exact match");
+  Check(zan::ValidateOAuthLaunchUrl(
+            "http://[::1]:18443/oauth/authorize?state=1",
+            "http://[::1]:18443/"),
+        "IPv6 loopback origin normalizes and allows exact match");
+  Check(zan::ValidateOAuthLaunchUrl(
+            "https://accounts.google.com/o/oauth2/v2/auth?state=1",
+            dev_resolved),
+        "isolated dev build still allows Google OAuth URL");
+
+  // 4. Origin confusion, boundary, control-char, and hostile base attacks all rejected.
+  const char* kBadLoopback[] = {
+      "http://127.0.0.1:18444/oauth",
+      "http://127.0.0.1:18443.evil.com/oauth",
+      "http://127.0.0.1:18443@evil.com/oauth",
+      "http://127.0.0.1:18443/",
+      "http://127.0.0.1:18443",
+      "http://127.0.0.1:18443?x=1",
+      "https://127.0.0.1:18443/oauth",
+      "http://127.0.0.1:18443/oauth#frag",
+      "http://127.0.0.1:18443/oauth\\x",
+      "http://127.0.0.1:18443/oauth?a=1 b",
+      "http://127.0.0.1:18443/oauth\r\n",
+      "http://127.0.0.1:18443/oauth\x01",
+      "http://127.0.0.1:18443/oauth\x7f",
+  };
+  for (const char* bad : kBadLoopback) {
+    Check(!zan::ValidateOAuthLaunchUrl(bad, dev_resolved),
+          (std::string("loopback must reject: ") + bad).c_str());
+  }
+  const std::string overlong_loopback =
+      "http://127.0.0.1:18443/oauth?pad=" +
+      std::string(zan::kMaxAuthUrlLineBytes, 'a');
+  Check(!zan::ValidateOAuthLaunchUrl(overlong_loopback, dev_resolved),
+        "oversized loopback OAuth URL rejected");
+  Check(!zan::ValidateOAuthLaunchUrl("https://evil.com/oauth",
+                                     "https://evil.com"),
+        "defense-in-depth rejects non-loopback allowed_loopback_base");
+  Check(!zan::ValidateOAuthLaunchUrl("http://localhost:18443/oauth",
+                                     "http://localhost:18443"),
+        "defense-in-depth rejects non-numeric hostname base");
 }
 
 void TestBoundedPipeAndProcessCleanup() {

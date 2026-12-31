@@ -867,7 +867,8 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
            std::shared_ptr<std::atomic<bool>> invalid_flag,
            std::shared_ptr<std::atomic<int>> open_st,
            std::shared_ptr<std::atomic<bool>> stop_flag,
-           std::chrono::steady_clock::time_point read_deadline) {
+           std::chrono::steady_clock::time_point read_deadline,
+           std::string allowed_loopback_base) {
           constexpr int kMaxLeadingNoiseLines = 16;
           std::string line_buf;
           int lines_seen = 0;
@@ -916,7 +917,9 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
                 if (is_auth_line) {
                   std::optional<std::string> extracted =
                       ExtractAuthUrlLine(line_buf);
-                  if (extracted && ValidateOAuthLaunchUrl(*extracted)) {
+                  if (extracted &&
+                      ValidateOAuthLaunchUrl(*extracted,
+                                             allowed_loopback_base)) {
                     handled = true;
                     std::move(launch_cb).Run(std::move(*extracted), open_st);
                   } else {
@@ -952,7 +955,7 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
           read_file.Close();
         },
         std::move(pipe_read), std::move(on_auth_url), invalid_auth_url,
-        open_state, stop_reader, reader_deadline);
+        open_state, stop_reader, reader_deadline, loopback_base);
   }
 
   int exit_code = 0;
