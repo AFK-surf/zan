@@ -481,7 +481,7 @@ void TestUnlinkProfileCliArgvBuilder() {
   in.user_data_dir = "/data/zan-udd";
   in.profile_slug = "profile-1";
   in.expected_email = "alice@example.com";
-  in.install_args = {"/data/zan-udd", "p_work", "default"};
+  in.install_args = {"/data/zan-udd", "p_work", "default", ""};
   const auto argv = zan::BuildSyncHelperArgv(in);
   auto has_pair = [&](std::string_view k, std::string_view v) {
     for (size_t i = 0; i + 1 < argv.size(); ++i)

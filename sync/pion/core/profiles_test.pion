@@ -367,7 +367,7 @@ test "profiles_cross_bucket_space_move_and_authoritative_ownership_version_check
   // 1. Write-side 3-step plan incorporates max(now, prev_owner_ts, src_space_lww_ts, dst_space_lww_ts) + 1 and preserves `order`.
   let plan = pf_ok(
     plan_cross_bucket_space_move(
-      "space-move", "p-main", "p-work", catalog, 100L, 500L,
+      "space-move", "p-main", "p-work", catalog, 100L, 500L, 2,
       src_space_lww_ts=650L, dst_space_lww_ts=720L, order=Some(4L),
     ),
     "move plan",
@@ -380,13 +380,15 @@ test "profiles_cross_bucket_space_move_and_authoritative_ownership_version_check
   assert(plan.steps[1].kind == CrossBucketMoveStepKind::UpdateSpaceOwnerIndex && plan.steps[1].profile_id == "p-work" && plan.steps[1].timestamp_ms == 721L, "step 2 index")
   assert(plan.steps[2].kind == CrossBucketMoveStepKind::WriteSourceBucketTombstone && plan.steps[2].profile_id == "p-main" && plan.steps[2].timestamp_ms == 721L, "step 3 source tomb")
 
-  // Rejects deleted/missing target profiles, same profile, negative/overflowing timestamps.
-  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-dead", catalog, 100L, 0L).is_err(), "deleted target rejected")
-  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-missing", catalog, 100L, 0L).is_err(), "missing target rejected")
-  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-main", catalog, 100L, 0L).is_err(), "same profile rejected")
-  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, -1L, 0L).is_err(), "negative now rejected")
-  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, 100L, 0L, src_space_lww_ts=k_max_safe_ms).is_err(), "src overflow rejected")
-  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, 100L, 0L, dst_space_lww_ts=k_max_safe_ms).is_err(), "dst overflow rejected")
+  // Rejects deleted/missing target profiles, same profile, negative/overflowing timestamps, and last live space.
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-dead", catalog, 100L, 0L, 2).is_err(), "deleted target rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-missing", catalog, 100L, 0L, 2).is_err(), "missing target rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-main", catalog, 100L, 0L, 2).is_err(), "same profile rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, -1L, 0L, 2).is_err(), "negative now rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, 100L, 0L, 2, src_space_lww_ts=k_max_safe_ms).is_err(), "src overflow rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, 100L, 0L, 2, dst_space_lww_ts=k_max_safe_ms).is_err(), "dst overflow rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, 100L, 0L, 1).is_err(), "last live space rejected")
+  assert(plan_cross_bucket_space_move("space-1", "p-main", "p-work", catalog, 100L, 0L, 0).is_err(), "zero live space rejected")
 
   // 2. Read-side authoritative resolution:
   // - space-active: target p-work has fresh content (ts=600 >= owner 600), stale legacy writeback in p-main -> OwnedActive.

@@ -43,6 +43,9 @@ fn dispatch(w : World, args : Array[String]) -> Result[String, String] {
   if cfg.expected_email.is_some() && sub != "delete-remote" && sub != "unlink-profile" && sub != "move-space" {
     return Err("--expected-email is only valid with delete-remote, unlink-profile, or move-space")
   }
+  if cfg.login_hint.is_some() && sub != "login" {
+    return Err("--login-hint is only valid with login")
+  }
   if cfg.bucket.is_some() && sub != "sync" && sub != "unlink-profile" {
     return Err("--bucket is only valid with sync or unlink-profile")
   }

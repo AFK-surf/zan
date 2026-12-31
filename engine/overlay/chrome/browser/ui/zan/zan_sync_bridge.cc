@@ -664,9 +664,13 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   base::LaunchOptions opts;
   base::File pipe_read;
   base::File pipe_write;
-  if (intercept_login_url) {
+  const bool capture_move_stdout = (subcommand == "move-space");
+  if (intercept_login_url || capture_move_stdout) {
     if (!CreateStdoutPipe(&pipe_read, &pipe_write)) {
-      LOG(WARNING) << "[zan-sync] failed to create stdout pipe for login";
+      LOG(WARNING) << "[zan-sync] failed to create stdout pipe for " << subcommand;
+      if (capture_move_stdout) {
+        return ResolveMoveSpaceCommandResult(-1, false, false, "move_space_pipe_failed");
+      }
       SyncStatusInfo failed = ReadSyncStatusBlocking(
           user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
       failed.state = "error";
@@ -726,8 +730,31 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   auto invalid_auth_url = std::make_shared<std::atomic<bool>>(false);
   auto open_state = std::make_shared<std::atomic<int>>(kAuthUrlOpenPending);
   auto stop_reader = std::make_shared<std::atomic<bool>>(false);
+  std::string move_stdout;
+  bool move_stdout_truncated = false;
   std::thread reader_thread;
-  if (intercept_login_url) {
+  if (capture_move_stdout) {
+    reader_thread = std::thread(
+        [&move_stdout, &move_stdout_truncated](
+            base::File read_file,
+            std::shared_ptr<std::atomic<bool>> stop_flag,
+            std::chrono::steady_clock::time_point read_deadline) {
+          uint8_t chunk[256];
+          constexpr size_t kMaxMoveStdout = kMaxStopDrainBytes;
+          while (true) {
+            const size_t n = ReadPipeChunkBounded(
+                read_file, chunk, sizeof(chunk), *stop_flag, read_deadline);
+            if (n == 0) break;
+            if (move_stdout.size() + n > kMaxMoveStdout) {
+              move_stdout_truncated = true;
+              break;
+            }
+            for (size_t i = 0; i < n; ++i) move_stdout.push_back(static_cast<char>(chunk[i]));
+          }
+          read_file.Close();
+        },
+        std::move(pipe_read), stop_reader, reader_deadline);
+  } else if (intercept_login_url) {
     reader_thread = std::thread(
         [](base::File read_file, OAuthLaunchCallback launch_cb,
            std::shared_ptr<std::atomic<bool>> invalid_flag,
@@ -881,7 +908,8 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   }
   if (subcommand == "move-space") {
     return ResolveMoveSpaceCommandResult(exit_code, timed_out,
-                                         user_cancelled || aborted);
+                                         user_cancelled || aborted, {},
+                                         move_stdout, move_stdout_truncated);
   }
   if (timed_out) {
     SyncStatusInfo disk = ReadSyncStatusBlocking(

@@ -973,9 +973,9 @@ test "cross_bucket_space_move_atomic_order_recovery_and_ownership_filter" (w : W
   let r1 = execute_cross_bucket_space_move(
     "devA", "sp-move", "p_main", "p_work", base_idx, Some(base_idx),
     src_doc, Some(src_doc), dst_doc, Some(dst_doc), 200L,
-    fn(_) { log1.push("target"); Err("simulated target write error") },
+    fn(_, _) { log1.push("target"); Err("simulated target write error") },
     fn(_) { log1.push("index"); Ok(()) },
-    fn(_) { log1.push("source"); Ok(()) },
+    fn(_, _) { log1.push("source"); Ok(()) },
   )
   assert(r1.is_err() && log1 == ["target"], "Step 1 failure aborts before index and source tombstone")
 
@@ -987,9 +987,9 @@ test "cross_bucket_space_move_atomic_order_recovery_and_ownership_filter" (w : W
   let r2 = execute_cross_bucket_space_move(
     "devA", "sp-move", "p_main", "p_work", saved_idx, Some(saved_idx),
     saved_src, Some(saved_src), saved_dst, Some(saved_dst), 200L,
-    fn(d) { log2.push("target"); saved_dst = d; Ok(()) },
+    fn(d, _) { log2.push("target"); saved_dst = d; Ok(()) },
     fn(_) { log2.push("index"); Err("simulated index write error") },
-    fn(d) { log2.push("source"); saved_src = d; Ok(()) },
+    fn(d, _) { log2.push("source"); saved_src = d; Ok(()) },
   )
   assert(r2.is_err() && log2 == ["target", "index"], "Step 2 failure aborts before source tombstone")
   assert(is_live_in(saved_src.spaces, "sp-move"), "source still live after Step 2 failure")
@@ -999,9 +999,9 @@ test "cross_bucket_space_move_atomic_order_recovery_and_ownership_filter" (w : W
   let r3 = execute_cross_bucket_space_move(
     "devA", "sp-move", "p_main", "p_work", saved_idx, Some(saved_idx),
     saved_src, Some(saved_src), saved_dst, Some(saved_dst), 250L,
-    fn(d) { log3.push("target"); saved_dst = d; Ok(()) },
+    fn(d, _) { log3.push("target"); saved_dst = d; Ok(()) },
     fn(i) { log3.push("index"); saved_idx = i; Ok(()) },
-    fn(_) { log3.push("source"); Err("simulated crash before Step 3") },
+    fn(_, _) { log3.push("source"); Err("simulated crash before Step 3") },
   )
   assert(r3.is_err() && log3 == ["target", "index", "source"], "strict 3-step order target -> index -> source")
 
@@ -1016,18 +1016,21 @@ test "cross_bucket_space_move_atomic_order_recovery_and_ownership_filter" (w : W
   assert(find_lww_by_id(pull_src_half.pinned_tabs, "pt-1").is_none(), "source holds moved-away live child without synthetic tombstone")
   assert(is_live_in(pull_src_half.spaces, "sp-keep"), "source keeps unmoved sibling space")
 
-  // 3c. Crash re-entry after Step 2: completes ONLY Step 3 (1 write), then repeat is 0-write idempotent!
+  // 3c. Crash re-entry after Step 2: completes ONLY Step 3 (1 write), passes exact owner_ts (NOT bumped doc.updated_at_ms)!
   let log4 : Array[String] = []
+  let mut resumed_move_ts = 0L
+  let bumped_src = zan_sync_core::SpacesDoc::{ ..saved_src, updated_at_ms: 99999L }
   let r4 = execute_cross_bucket_space_move(
     "devA", "sp-move", "p_main", "p_work", saved_idx, Some(saved_idx),
-    saved_src, Some(saved_src), saved_dst, Some(saved_dst), 300L,
-    fn(d) { log4.push("target"); saved_dst = d; Ok(()) },
+    bumped_src, Some(bumped_src), saved_dst, Some(saved_dst), 300L,
+    fn(d, _) { log4.push("target"); saved_dst = d; Ok(()) },
     fn(i) { log4.push("index"); saved_idx = i; Ok(()) },
-    fn(d) { log4.push("source"); saved_src = d; Ok(()) },
+    fn(d, mts) { log4.push("source"); saved_src = d; resumed_move_ts = mts; Ok(()) },
   )
   match r4 {
     Ok(o4) => {
       assert(o4.resumed_step3 && !o4.already_converged && o4.steps_written == 1 && log4 == ["source"], "re-entry resumes ONLY Step 3")
+      assert(resumed_move_ts == o4.owner_updated_at_ms && resumed_move_ts < 99999L, "Step 3 callback receives exact move_ts, not doc.updated_at_ms")
       assert(match find_lww_by_id(saved_src.spaces, "sp-move") { Some(e) => e.deleted_at_ms == Some(o4.owner_updated_at_ms), None => false }, "source space tombstoned")
     }
     Err(_) => assert(false, "r4 must succeed")
@@ -1044,9 +1047,9 @@ test "cross_bucket_space_move_atomic_order_recovery_and_ownership_filter" (w : W
   let r5 = execute_cross_bucket_space_move(
     "devA", "sp-move", "p_main", "p_work", saved_idx, Some(saved_idx),
     saved_src, Some(saved_src), saved_dst, Some(saved_dst), 350L,
-    fn(_) { log5.push("target"); Ok(()) },
+    fn(_, _) { log5.push("target"); Ok(()) },
     fn(_) { log5.push("index"); Ok(()) },
-    fn(_) { log5.push("source"); Ok(()) },
+    fn(_, _) { log5.push("source"); Ok(()) },
   )
   match r5 {
     Ok(o5) => assert(o5.already_converged && o5.steps_written == 0 && log5.is_empty(), "already converged move is 0-write idempotent")
@@ -1066,24 +1069,24 @@ test "cross_bucket_space_move_atomic_order_recovery_and_ownership_filter" (w : W
   assert(execute_cross_bucket_space_move(
     "devA", "sp-keep", "p_main", "p_dead", base_idx, Some(base_idx),
     src_doc, Some(src_doc), dst_doc, Some(dst_doc), 400L,
-    fn(_) { Ok(()) }, fn(_) { Ok(()) }, fn(_) { Ok(()) },
+    fn(_, _) { Ok(()) }, fn(_) { Ok(()) }, fn(_, _) { Ok(()) },
   ).is_err(), "deleted target profile rejected")
   let one_sp_src = zan_sync_core::SpacesDoc::{ ..zan_sync_core::empty_spaces_doc(), updated_at_ms: 150L, spaces: [mk_sp("sp-only", "Only", 150L, None)] }
   assert(execute_cross_bucket_space_move(
     "devA", "sp-only", "p_main", "p_work", base_idx, Some(base_idx),
     one_sp_src, Some(one_sp_src), dst_doc, Some(dst_doc), 400L,
-    fn(_) { Ok(()) }, fn(_) { Ok(()) }, fn(_) { Ok(()) },
+    fn(_, _) { Ok(()) }, fn(_) { Ok(()) }, fn(_, _) { Ok(()) },
   ).is_err(), "moving last live space out of source profile rejected")
   assert(execute_cross_bucket_space_move(
     "devA", "sp-move", "p_ghost", "p_work", saved_idx, Some(saved_idx),
     zan_sync_core::empty_spaces_doc(), None, saved_dst, Some(saved_dst), 400L,
-    fn(_) { Ok(()) }, fn(_) { Ok(()) }, fn(_) { Ok(()) },
+    fn(_, _) { Ok(()) }, fn(_) { Ok(()) }, fn(_, _) { Ok(()) },
   ).is_err(), "invalid/unknown source profile rejected without silent fallback")
   let dst_tomb_newer = zan_sync_core::SpacesDoc::{ ..dst_doc, spaces: [mk_sp("sp-dst", "DstOnly", 110L, None), mk_sp("sp-move", "Del", 500L, Some(500L))] }
   assert(execute_cross_bucket_space_move(
     "devA", "sp-move", "p_main", "p_work", base_idx, Some(base_idx),
     src_doc, Some(src_doc), dst_tomb_newer, Some(dst_tomb_newer), 400L,
-    fn(_) { Ok(()) }, fn(_) { Ok(()) }, fn(_) { Ok(()) },
+    fn(_, _) { Ok(()) }, fn(_) { Ok(()) }, fn(_, _) { Ok(()) },
   ).is_err(), "destination newer deletion tombstone must not be resurrected")
   let dst_live_newer = zan_sync_core::SpacesDoc::{ ..dst_doc, spaces: [mk_sp("sp-dst", "DstOnly", 110L, None), mk_sp("sp-move", "NewerDst", 500L, None)] }
   let owned_dst_idx = zan_sync_core::ProfileIndexDoc::{
@@ -1093,7 +1096,7 @@ test "cross_bucket_space_move_atomic_order_recovery_and_ownership_filter" (w : W
   assert(execute_cross_bucket_space_move(
     "devA", "sp-move", "p_main", "p_work", owned_dst_idx, Some(owned_dst_idx),
     src_doc, Some(src_doc), dst_live_newer, Some(dst_live_newer), 400L,
-    fn(_) { Ok(()) }, fn(_) { Ok(()) }, fn(_) { Ok(()) },
+    fn(_, _) { Ok(()) }, fn(_) { Ok(()) }, fn(_, _) { Ok(()) },
   ).is_err(), "destination owned newer live edit must not be overwritten by stale source")
   // Child ts > now_ms (skewed peer with larger device_id): move_ts must be strictly > child_ts (no tie!)
   let skewed_src = zan_sync_core::SpacesDoc::{
@@ -1103,7 +1106,7 @@ test "cross_bucket_space_move_atomic_order_recovery_and_ownership_filter" (w : W
   let r_skew = execute_cross_bucket_space_move(
     "devA", "sp-move", "p_main", "p_work", base_idx, Some(base_idx),
     skewed_src, Some(skewed_src), dst_doc, Some(dst_doc), 400L,
-    fn(_) { Ok(()) }, fn(_) { Ok(()) }, fn(d) { skew_src_out = d; Ok(()) },
+    fn(_, _) { Ok(()) }, fn(_) { Ok(()) }, fn(d, _) { skew_src_out = d; Ok(()) },
   )
   match r_skew {
     Ok(os) => {
@@ -1115,4 +1118,77 @@ test "cross_bucket_space_move_atomic_order_recovery_and_ownership_filter" (w : W
   }
   assert(dispatch(w, ["zan-sync", "move-space", "--data-dir", "/tmp/x"]).is_err(), "move-space requires --install-dir")
   assert(dispatch(w, ["zan-sync", "sync", "--data-dir", "/tmp/x", "--install-dir", "/tmp/x", "--space-id", "sp1"]).is_err(), "--space-id rejected outside move-space")
+  assert(dispatch(w, ["zan-sync", "sync", "--data-dir", "/tmp/x", "--login-hint", "lin@example.com"]).is_err(), "--login-hint rejected outside login")
+  let auth_with_hint = zan_sync_core::build_google_auth_url("https://accounts.google.com/o/oauth2/v2/auth", "cid", "http://127.0.0.1:1/cb", "st", "ch", login_hint=Some("lin@example.com"))
+  assert(auth_with_hint.contains("&login_hint=lin%40example.com"), "build_google_auth_url appends encoded login_hint")
+  // Pending-move ack TTL, clock-rollback, cloud-truth moved_out, reverse-move eff_ts clamp, and atomic record_intent failure:
+  let rem_tomb = Some(mk_sp("sp-1", "", 1000L, Some(1000L)))
+  let rem_live = Some(mk_sp("sp-1", "Live", 1000L, None))
+  assert(!is_pending_move_acked(1000L, true, None, rem_tomb, 0L), "loc=None with now=0 must not ack")
+  assert(!is_pending_move_acked(1000L, true, None, rem_tomb, 500L), "clock rollback must not ack")
+  assert(!is_pending_move_acked(1000L, true, None, rem_tomb, 1000L + PENDING_MOVE_PRUNE_TTL_MS - 1L), "before 24h TTL must not ack")
+  assert(is_pending_move_acked(1000L, true, None, rem_tomb, 1000L + PENDING_MOVE_PRUNE_TTL_MS), "at 24h TTL with remote tombstone prunes")
+  assert(!is_pending_move_acked(1000L, true, Some(mk_sp("sp-1", "Live", 2000L, None)), rem_tomb, 1000L + PENDING_MOVE_PRUNE_TTL_MS), "local live entry never acks moved_out")
+  assert(is_pending_move_acked(1000L, true, Some(mk_sp("sp-1", "", 1000L, Some(1000L))), None, 0L), "local tombstone >= ts acks immediately")
+  assert(is_pending_move_acked(1050L, true, Some(mk_sp("sp-1", "", 1000L, Some(1000L))), rem_tomb, 0L), "eff_ts clamps to remote tombstone ts after failed reverse move")
+  assert(is_pending_move_acked(1000L, false, Some(mk_sp("sp-1", "Live", 1000L, None)), rem_live, 0L), "target live entry >= ts acks immediately")
+  assert(!is_pending_move_acked(1000L, false, None, None, 1000L + PENDING_MOVE_PRUNE_TTL_MS - 1L), "failed Step 1 target pending entry waits 24h TTL")
+  assert(is_pending_move_acked(1000L, false, None, None, 1000L + PENDING_MOVE_PRUNE_TTL_MS), "failed Step 1 target pending entry prunes at 24h TTL")
+  let owner_work_idx = zan_sync_core::ProfileIndexDoc::{
+    ..base_idx,
+    space_owners: [zan_sync_core::LwwEntry::{ id: "sp-1", updated_at_ms: 1000L, deleted_at_ms: None, raw_fields: [json::JsonField::{ key: "id", value: json::JsonValue::JStr("sp-1") }, json::JsonField::{ key: "profile_id", value: json::JsonValue::JStr("p_work") }, json::JsonField::{ key: "updated_at_ms", value: json::JsonValue::JInt(1000L) }] }],
+  }
+  assert(is_space_moved_out("sp-1", 1050L, "p_main", Some(owner_work_idx), None), "space_owners pointing to p_work marks sp-1 moved_out on p_main even if min_ts bumped to 1050")
+  assert(!is_space_moved_out("sp-1", 1050L, "p_work", Some(owner_work_idx), None), "space_owners pointing to p_work is NOT moved_out on p_work")
+  let owner_back_idx = zan_sync_core::ProfileIndexDoc::{
+    ..base_idx,
+    space_owners: [zan_sync_core::LwwEntry::{ id: "sp-1", updated_at_ms: 1200L, deleted_at_ms: None, raw_fields: [json::JsonField::{ key: "id", value: json::JsonValue::JStr("sp-1") }, json::JsonField::{ key: "profile_id", value: json::JsonValue::JStr("p_main") }, json::JsonField::{ key: "updated_at_ms", value: json::JsonValue::JInt(1200L) }] }],
+  }
+  let rem_stale_tomb_doc = zan_sync_core::SpacesDoc::{ updated_at_ms: 1000L, spaces: [mk_sp("sp-1", "", 1000L, Some(1000L))], favorites: [], folders: [], pinned_tabs: [], archived_tabs: [], boosts: [], extra: [] }
+  assert(!is_space_moved_out("sp-1", 1000L, "p_main", Some(owner_back_idx), Some(rem_stale_tomb_doc)), "newer cloud move-back owner_ts > rem_tomb_ts overrides stale local tombstone")
+  let intent_log : Array[String] = []
+  assert(execute_cross_bucket_space_move(
+    "devA", "sp-move", "p_main", "p_work", base_idx, Some(base_idx),
+    src_doc, Some(src_doc), dst_doc, Some(dst_doc), 500L,
+    fn(_, _) { intent_log.push("target"); Ok(()) },
+    fn(_) { intent_log.push("index"); Ok(()) },
+    fn(_, _) { intent_log.push("source"); Ok(()) },
+    record_intent=fn(_, _) { Err("simulated batch intent write failure") },
+  ).is_err() && intent_log.is_empty(), "record_intent failure aborts with strictly 0 Drive writes")
+  match validate_expected_email("bad-email", flag_name="--login-hint") {
+    Err(e) => assert(e.contains("invalid --login-hint"), "login-hint error names --login-hint")
+    Ok(_) => assert(false, "invalid login-hint must fail")
+  }
+  // merge_pending_moved_spaces: per-collection isolation + stripped_ids preserves remote unmoved sp-B same-ID child!
+  let mk_child = fn(id : String, sid : Option[String], ts : Int64, del : Option[Int64]) {
+    let fs : Array[json::JsonField] = [json::JsonField::{ key: "id", value: json::JsonValue::JStr(id) }, json::JsonField::{ key: "updated_at_ms", value: json::JsonValue::JInt(ts) }]
+    if sid is Some(s) { fs.push(json::JsonField::{ key: "space_id", value: json::JsonValue::JStr(s) }) }
+    if del is Some(d) { fs.push(json::JsonField::{ key: "deleted_at_ms", value: json::JsonValue::JInt(d) }) }
+    zan_sync_core::LwwEntry::{ id, updated_at_ms: ts, deleted_at_ms: del, raw_fields: fs }
+  }
+  let rem_iso = zan_sync_core::SpacesDoc::{
+    updated_at_ms: 80L,
+    spaces: [mk_sp("sp-A", "", 50L, Some(50L)), mk_sp("sp-B", "B", 80L, None)],
+    favorites: [mk_child("x", Some("sp-B"), 80L, None)],
+    folders: [],
+    pinned_tabs: [mk_child("x", None, 20L, Some(20L))],
+    archived_tabs: [], boosts: [], extra: [],
+  }
+  let loc_iso = zan_sync_core::SpacesDoc::{
+    updated_at_ms: 50L,
+    spaces: [mk_sp("sp-A", "A", 50L, None), mk_sp("sp-B", "B", 40L, None)],
+    favorites: [mk_child("x", Some("sp-A"), 50L, None)],
+    folders: [],
+    pinned_tabs: [mk_child("x", Some("sp-B"), 40L, None)],
+    archived_tabs: [], boosts: [], extra: [],
+  }
+  let unacked_iso : Map[String, Int64] = Map::new(); unacked_iso.set("sp-A", 50L)
+  let moved_out_iso : Map[String, Bool] = Map::new(); moved_out_iso.set("sp-A", true)
+  let merged_iso = merge_pending_moved_spaces("devA", rem_iso, loc_iso, unacked_iso, moved_out_iso)
+  let a_sp = find_lww_by_id(merged_iso.spaces, "sp-A")
+  assert(a_sp is Some(e) && e.deleted_at_ms == Some(50L), "moved_out sp-A live local entry stripped; remote tombstone preserved without synthetic bump")
+  let b_fav = find_lww_by_id(merged_iso.favorites, "x")
+  assert(b_fav is Some(e) && e.deleted_at_ms.is_none() && entry_space_id(e) == Some("sp-B") && lww_entry_ts(e) == 80L, "stripped_ids preserves remote sp-B live favorite id=x when old sp-A favorite id=x is stripped")
+  let b_pin = find_lww_by_id(merged_iso.pinned_tabs, "x")
+  assert(b_pin is Some(e) && e.deleted_at_ms.is_none() && lww_entry_ts(e) == 40L, "cross-collection unmoved sp-B restored pinned_tab ts=40 survives merge")
 }

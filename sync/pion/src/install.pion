@@ -495,6 +495,7 @@ pub fn commit_pending_auth_locked(
   }
   clear_all_profiles_avatar_cache(w, cfg)?
   clear_all_profiles_peer_cache(w, cfg)?
+  clear_pending_moves(w, cfg)?
   let mut paused = ist.paused_foreign_dirs
   let sync_root = if cfg.data_dir.length() > 0 { path_join(cfg.data_dir, "sync") } else { "" }
   let names = list_profile_subdir_names(w, sync_root)?

@@ -3755,6 +3755,435 @@ def run_all_tests(bin_path):
             assert res2_j["already_converged"] is True and res2_j["steps_written"] == 0, res2_j
             print("[PASS] 16. Cross-bucket move-space real Drive E2E (Case A, Case B zero-loss, last-space guard, Step 2 crash resume & idempotency)")
 
+            # 17) Part 2B-3 hardening (P2-A write-ahead & corrupt fail-closed, P2-B exact move_ts & full-path clear,
+            #     P2-C source-bucket tombstone-only ack) + #1735 --login-hint & account-switch gate (Cancel 0-write,
+            #     Confirm combine without same-name secondary profile auto-merge).
+            h_email_a = "p2b3-a@example.com"
+            h_email_b = "p2b3-b@example.com"
+            with state.lock:
+                state.about_email = h_email_a
+            h_dir = os.path.join(tmp, "p2b3_h")
+            h_kr = os.path.join(tmp, "p2b3_h.kr")
+            assert do_inst_login(h_dir, h_kr, profile="default", confirm=False)[0] == 0
+            h_id = json.load(open(os.path.join(h_dir, "sync", "install_state.json")))["device_id"]
+            os.makedirs(pdir(h_dir, "work"), exist_ok=True)
+            h_ts = int(time.time() * 1000) - 90000
+            h_idx = {
+                "schema_version": 1, "primary_profile_id": "p_main", "updated_at_ms": h_ts,
+                "profiles": [
+                    {"id": "p_main", "name": "Main", "order": 0, "updated_at_ms": h_ts},
+                    {"id": "p_work", "name": "Work", "order": 1, "updated_at_ms": h_ts},
+                ],
+                "space_owners": [],
+            }
+            state.add_file(f"v1/devices/{h_id}/index.json", json.dumps(h_idx).encode("utf-8"), email=h_email_a)
+            h_prim_ob = {
+                "account_email": h_email_a,
+                "meta": {"schema_version": 1, "device_name": "H1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": h_ts},
+                "spaces": {
+                    "updated_at_ms": h_ts,
+                    "spaces": [
+                        {"id": "sp_h_keep", "name": "Keep", "updated_at_ms": h_ts},
+                        {"id": "sp_p2a", "name": "P2A", "updated_at_ms": h_ts},
+                        {"id": "sp_p2c", "name": "P2C", "updated_at_ms": h_ts},
+                    ],
+                    "favorites": [{"id": "fav_p2a", "space_id": "sp_p2a", "title": "FP2A", "url": "https://fav.example", "updated_at_ms": h_ts}],
+                    "folders": [{"id": "fld_p2a", "space_id": "sp_p2a", "title": "LP2A", "url": "https://fld.example", "updated_at_ms": h_ts}],
+                    "pinnedTabs": [{"id": "pt_p2a", "space_id": "sp_p2a", "title": "PP2A", "url": "https://pt.example", "updated_at_ms": h_ts}],
+                    "archivedTabs": [{"id": "at_p2a", "space_id": "sp_p2a", "title": "AP2A", "url": "https://at.example", "updated_at_ms": h_ts}],
+                    "boosts": [],
+                },
+            }
+            h_work_ob = {
+                "account_email": h_email_a,
+                "meta": {"schema_version": 1, "device_name": "H1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": h_ts},
+                "spaces": {
+                    "updated_at_ms": h_ts,
+                    "spaces": [{"id": "sp_h_w0", "name": "Work0", "updated_at_ms": h_ts}],
+                    "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": [],
+                },
+            }
+            json.dump(h_prim_ob, open(os.path.join(pdir(h_dir, "default"), "outbox.json"), "w"))
+            json.dump(h_work_ob, open(os.path.join(pdir(h_dir, "work"), "outbox.json"), "w"))
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+
+            pm_path = os.path.join(h_dir, "sync", "pending_moves.json")
+            # (17a) P2-A: unwritable pending_moves.json aborts move-space with 0 Drive writes
+            os.makedirs(pm_path, exist_ok=True)
+            with state.lock:
+                state.drive_requests.clear()
+            r_p2a_unw = mv_run(h_dir, h_kr, "move-space", ["--space-id", "sp_p2a", "--from-bucket", "primary", "--to-bucket", "p_work"])
+            assert r_p2a_unw.returncode != 0, "unwritable pending_moves.json must abort move-space"
+            with state.lock:
+                p2a_muts = [r for r in state.drive_requests if r[0] in ("POST", "PATCH", "DELETE")]
+            assert len(p2a_muts) == 0, f"unwritable pending_moves.json must make 0 Drive writes: {p2a_muts}"
+            os.rmdir(pm_path)
+
+            # (17b) P2-A: corrupt pending_moves.json fails closed on sync with 0 Drive writes
+            open(pm_path, "w").write("{corrupt")
+            with state.lock:
+                state.drive_requests.clear()
+            r_p2a_corrupt = mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"])
+            assert r_p2a_corrupt.returncode != 0, "corrupt pending_moves.json must fail closed"
+            with state.lock:
+                p2a_cmuts = [r for r in state.drive_requests if r[0] in ("POST", "PATCH", "DELETE")]
+            assert len(p2a_cmuts) == 0, f"corrupt pending_moves.json must make 0 Drive writes: {p2a_cmuts}"
+            os.remove(pm_path)
+
+            # (17c) P2-B: Step 2 crash + bumped source doc updated_at_ms -> Step 3 resume records exact move_ts, NOT doc.updated_at_ms
+            step2_ts = h_ts + 20000
+            with state.lock:
+                hf = state.account_files(h_email_a)
+                hp_rec = next(f for f in hf.values() if f["name"] == f"v1/devices/{h_id}/spaces.json")
+                hw_rec = next(f for f in hf.values() if f["name"] == f"v1/devices/{h_id}/profiles/p_work/spaces.json")
+                hi_rec = next(f for f in hf.values() if f["name"] == f"v1/devices/{h_id}/index.json")
+                hpd = json.loads(hp_rec["content"].decode("utf-8"))
+                hpd["updated_at_ms"] = step2_ts + 5000
+                hpd["spaces"].append({"id": "sp_p2b", "name": "P2B", "updated_at_ms": step2_ts - 10})
+                hp_rec["content"] = json.dumps(hpd).encode("utf-8"); hp_rec["version"] = str(int(hp_rec["version"]) + 1)
+                hwd = json.loads(hw_rec["content"].decode("utf-8"))
+                hwd["spaces"].append({"id": "sp_p2b", "name": "P2B", "updated_at_ms": step2_ts})
+                hw_rec["content"] = json.dumps(hwd).encode("utf-8"); hw_rec["version"] = str(int(hw_rec["version"]) + 1)
+                hid = json.loads(hi_rec["content"].decode("utf-8"))
+                hid["space_owners"].append({"id": "sp_p2b", "profile_id": "p_work", "updated_at_ms": step2_ts})
+                hi_rec["content"] = json.dumps(hid).encode("utf-8"); hi_rec["version"] = str(int(hi_rec["version"]) + 1)
+            r_p2b_res = mv_run(h_dir, h_kr, "move-space", ["--space-id", "sp_p2b", "--from-bucket", "primary", "--to-bucket", "p_work"])
+            assert r_p2b_res.returncode == 0, r_p2b_res.stderr
+            p2b_out = json.loads(r_p2b_res.stdout)
+            assert p2b_out["resumed_step3"] is True and p2b_out["owner_updated_at_ms"] == step2_ts, p2b_out
+            pm_after_res = json.load(open(pm_path))
+            assert pm_after_res["|sp_p2b"] == step2_ts, pm_after_res
+            # Local primary outbox now has tombstone at step2_ts -> sync clears sp_p2b from pending_moves.json!
+            h_prim_ob_ack = json.loads(json.dumps(h_prim_ob))
+            h_prim_ob_ack["spaces"]["spaces"].append({"id": "sp_p2b", "updated_at_ms": step2_ts, "deleted_at_ms": step2_ts})
+            h_prim_ob_ack["spaces"]["updated_at_ms"] = step2_ts
+            json.dump(h_prim_ob_ack, open(os.path.join(pdir(h_dir, "default"), "outbox.json"), "w"))
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            pm_after_ack = json.load(open(pm_path)) if os.path.exists(pm_path) else {}
+            assert "|sp_p2b" not in pm_after_ack, pm_after_ack
+
+            # (17d) P2-C: source-bucket pending move must NEVER ack on a race-window LIVE entry, only on tombstone
+            r_p2c = mv_run(h_dir, h_kr, "move-space", ["--space-id", "sp_p2c", "--from-bucket", "primary", "--to-bucket", "p_work"])
+            assert r_p2c.returncode == 0, r_p2c.stderr
+            p2c_ts = json.loads(r_p2c.stdout)["owner_updated_at_ms"]
+            h_prim_race = json.loads(json.dumps(h_prim_ob_ack))
+            for s in h_prim_race["spaces"]["spaces"]:
+                if s["id"] == "sp_p2c":
+                    s["updated_at_ms"] = p2c_ts + 100
+                    s["name"] = "RaceLiveEdit"
+            h_prim_race["spaces"]["updated_at_ms"] = p2c_ts + 100
+            json.dump(h_prim_race, open(os.path.join(pdir(h_dir, "default"), "outbox.json"), "w"))
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            pm_after_race = json.load(open(pm_path))
+            assert pm_after_race.get("|sp_p2c") == p2c_ts, f"live entry must NOT ack source pending move: {pm_after_race}"
+            with state.lock:
+                hp_after_race = json.loads(next(f for f in state.account_files(h_email_a).values() if f["name"] == f"v1/devices/{h_id}/spaces.json")["content"].decode("utf-8"))
+            sp_p2c_cloud = next(s for s in hp_after_race["spaces"] if s["id"] == "sp_p2c")
+            assert sp_p2c_cloud.get("deleted_at_ms", 0) > 0, f"cloud source tombstone must survive race live outbox: {sp_p2c_cloud}"
+            # Now write a tombstone for sp_p2c at p2c_ts + 200 -> sync cleanly acks and removes from pending_moves!
+            for s in h_prim_race["spaces"]["spaces"]:
+                if s["id"] == "sp_p2c":
+                    s["updated_at_ms"] = p2c_ts + 200
+                    s["deleted_at_ms"] = p2c_ts + 200
+            h_prim_race["spaces"]["updated_at_ms"] = p2c_ts + 200
+            json.dump(h_prim_race, open(os.path.join(pdir(h_dir, "default"), "outbox.json"), "w"))
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            pm_after_tomb = json.load(open(pm_path)) if os.path.exists(pm_path) else {}
+            assert "|sp_p2c" not in pm_after_tomb, pm_after_tomb
+
+            # (17g) R4 P1-1: loc.is_none() must NOT ack; 4 child types + legacy no-space_id tombstone survive omit + stale replay;
+            #       same-ID x0 across all 4 child types on unmoved sp_h_keep (T+50) survives stale pre-move outbox replay (which had sp_p2a/x0)!
+            # Seed sp_p2a with same-ID x0 in all 4 child types before moving sp_p2a
+            h_prim_with_x0 = json.loads(json.dumps(h_prim_ob))
+            for ck in ("favorites", "folders", "pinnedTabs", "archivedTabs"):
+                h_prim_with_x0["spaces"][ck].append({"id": "x0", "space_id": "sp_p2a", "title": f"OldA_{ck}", "url": "https://a.example", "updated_at_ms": h_ts + 5})
+            h_prim_with_x0["spaces"]["updated_at_ms"] = h_ts + 5
+            json.dump(h_prim_with_x0, open(os.path.join(pdir(h_dir, "default"), "outbox.json"), "w"))
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            r_p11 = mv_run(h_dir, h_kr, "move-space", ["--space-id", "sp_p2a", "--from-bucket", "primary", "--to-bucket", "p_work"])
+            assert r_p11.returncode == 0, r_p11.stderr
+            p11_ts = json.loads(r_p11.stdout)["owner_updated_at_ms"]
+            # Inject a legacy remote child tombstone without space_id to test backwards compatibility
+            with state.lock:
+                hp_leg_rec = next(f for f in state.account_files(h_email_a).values() if f["name"] == f"v1/devices/{h_id}/spaces.json")
+                hp_leg_d = json.loads(hp_leg_rec["content"].decode("utf-8"))
+                hp_leg_d["favorites"].append({"id": "fav_legacy_nosid", "updated_at_ms": p11_ts, "deleted_at_ms": p11_ts})
+                hp_leg_rec["content"] = json.dumps(hp_leg_d).encode("utf-8"); hp_leg_rec["version"] = str(int(hp_leg_rec["version"]) + 1)
+            # First sync: outbox temporarily omits sp_p2a, writes same-ID x0 (T+50) on unmoved sp_h_keep across all 4 child types
+            h_prim_omit = json.loads(json.dumps(h_prim_race))
+            h_prim_omit["spaces"]["spaces"] = [s for s in h_prim_omit["spaces"]["spaces"] if s["id"] != "sp_p2a"]
+            for ck in ("favorites", "folders", "pinnedTabs", "archivedTabs"):
+                h_prim_omit["spaces"][ck] = [{"id": "x0", "space_id": "sp_h_keep", "title": f"KeepB_{ck}", "url": "https://b.example", "updated_at_ms": p11_ts + 50}]
+            h_prim_omit["spaces"]["updated_at_ms"] = p11_ts + 50
+            json.dump(h_prim_omit, open(os.path.join(pdir(h_dir, "default"), "outbox.json"), "w"))
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            pm_after_omit = json.load(open(pm_path))
+            assert pm_after_omit.get("|sp_p2a") == p11_ts, f"loc.is_none() must NOT prematurely ack |sp_p2a: {pm_after_omit}"
+            # Next sync: replay pre-move stale outbox containing live sp_p2a + 4 live children + old sp_p2a/x0 ->
+            # sp_p2a & its 4 children stay tombstoned, AND unmoved sp_h_keep/x0 (T+50) survives in BOTH cloud & inbox!
+            json.dump(h_prim_with_x0, open(os.path.join(pdir(h_dir, "default"), "outbox.json"), "w"))
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            with state.lock:
+                hp_after_replay = json.loads(next(f for f in state.account_files(h_email_a).values() if f["name"] == f"v1/devices/{h_id}/spaces.json")["content"].decode("utf-8"))
+            hp_inbox_replay = json.load(open(os.path.join(pdir(h_dir, "default"), "inbox.json")))["spaces"]
+            sp_p11_cloud = next(s for s in hp_after_replay["spaces"] if s["id"] == "sp_p2a")
+            assert sp_p11_cloud.get("deleted_at_ms", 0) >= p11_ts, f"stale outbox replay must NOT resurrect sp_p2a: {sp_p11_cloud}"
+            for ck, cid in (("favorites", "fav_p2a"), ("folders", "fld_p2a"), ("pinnedTabs", "pt_p2a"), ("archivedTabs", "at_p2a")):
+                ce = next((x for x in hp_after_replay[ck] if x["id"] == cid), None)
+                assert ce is not None and ce.get("deleted_at_ms", 0) >= p11_ts, f"child {ck}/{cid} resurrected on replay: {ce}"
+                for label, doc in (("cloud", hp_after_replay), ("inbox", hp_inbox_replay)):
+                    x0_e = next((x for x in doc[ck] if x["id"] == "x0"), None)
+                    assert x0_e is not None and not x0_e.get("deleted_at_ms") and x0_e.get("space_id") == "sp_h_keep" and x0_e.get("updated_at_ms") == p11_ts + 50, (
+                        f"{label} {ck}/x0 must keep unmoved sp_h_keep entry (T+50), got: {x0_e}"
+                    )
+            assert any(x["id"] == "fav_legacy_nosid" and x.get("deleted_at_ms", 0) >= p11_ts for x in hp_after_replay["favorites"]), "legacy no-space_id tombstone must be preserved"
+
+            # (17h) R4 P1-2: reverse move work->primary failing at Step 1 (HTTP 403) MUST NOT flip primary to LIVE or ack;
+            #       target bucket child restore (T+20 del -> T+40 live) stays LIVE and acks;
+            #       explicit retry of reverse move succeeds cleanly; non-int/object/duplicate pending_moves fail closed (0 Drive writes).
+            with state.lock:
+                state.force_patch_500_name = f"v1/devices/{h_id}/spaces.json"
+            r_rev_403 = mv_run(h_dir, h_kr, "move-space", ["--space-id", "sp_p2a", "--from-bucket", "p_work", "--to-bucket", "primary"])
+            with state.lock:
+                state.force_patch_500_name = None
+            assert r_rev_403.returncode != 0, "reverse move with forced Step 1 403 must fail"
+            # Primary writes a live edit at T+1000 and syncs -> cloud primary MUST stay tombstoned & pending_moves entry MUST stay!
+            h_prim_rev_live = json.loads(json.dumps(h_prim_race))
+            for s in h_prim_rev_live["spaces"]["spaces"]:
+                if s["id"] == "sp_p2a":
+                    s["updated_at_ms"] = p11_ts + 1000
+                    s["name"] = "Reverse403LiveEdit"
+            h_prim_rev_live["spaces"]["updated_at_ms"] = p11_ts + 1000
+            json.dump(h_prim_rev_live, open(os.path.join(pdir(h_dir, "default"), "outbox.json"), "w"))
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            pm_after_rev403 = json.load(open(pm_path))
+            assert "|sp_p2a" in pm_after_rev403, f"failed reverse move must NOT ack primary pending entry: {pm_after_rev403}"
+            with state.lock:
+                hp_after_rev403 = json.loads(next(f for f in state.account_files(h_email_a).values() if f["name"] == f"v1/devices/{h_id}/spaces.json")["content"].decode("utf-8"))
+            assert next(s for s in hp_after_rev403["spaces"] if s["id"] == "sp_p2a").get("deleted_at_ms", 0) > 0, "failed reverse move must NOT flip primary cloud tombstone to live"
+            # Target bucket (p_work): remote fav_p2a deleted at T+20, local restores fav_p2a LIVE at T+40 -> stays LIVE and acks p_work!
+            with state.lock:
+                hw_leg_rec = next(f for f in state.account_files(h_email_a).values() if f["name"] == f"v1/devices/{h_id}/profiles/p_work/spaces.json")
+                hw_leg_d = json.loads(hw_leg_rec["content"].decode("utf-8"))
+                hw_leg_d["favorites"] = [x for x in hw_leg_d["favorites"] if x["id"] != "fav_p2a"] + [{"id": "fav_p2a", "space_id": "sp_p2a", "updated_at_ms": p11_ts + 20, "deleted_at_ms": p11_ts + 20}]
+                hw_leg_rec["content"] = json.dumps(hw_leg_d).encode("utf-8"); hw_leg_rec["version"] = str(int(hw_leg_rec["version"]) + 1)
+            pm_work_ts = pm_after_rev403["profiles/p_work/|sp_p2a"]
+            h_work_restore = json.loads(json.dumps(h_work_ob))
+            h_work_restore["spaces"]["spaces"].append({"id": "sp_p2a", "name": "P2A", "updated_at_ms": pm_work_ts + 40})
+            h_work_restore["spaces"]["favorites"] = [{"id": "fav_p2a", "space_id": "sp_p2a", "title": "RestoredFav", "url": "https://fav.example", "updated_at_ms": pm_work_ts + 40}]
+            h_work_restore["spaces"]["updated_at_ms"] = pm_work_ts + 40
+            json.dump(h_work_restore, open(os.path.join(pdir(h_dir, "work"), "outbox.json"), "w"))
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+            with state.lock:
+                hw_after_restore = json.loads(next(f for f in state.account_files(h_email_a).values() if f["name"] == f"v1/devices/{h_id}/profiles/p_work/spaces.json")["content"].decode("utf-8"))
+            fav_restored = next((x for x in hw_after_restore["favorites"] if x["id"] == "fav_p2a"), None)
+            assert fav_restored is not None and not fav_restored.get("deleted_at_ms"), f"target bucket must NOT swallow restored favorite: {fav_restored}"
+            pm_after_target_ack = json.load(open(pm_path)) if os.path.exists(pm_path) else {}
+            assert "profiles/p_work/|sp_p2a" not in pm_after_target_ack, f"target entry must ack cleanly: {pm_after_target_ack}"
+            # Explicit retry of reverse move work->primary now succeeds cleanly!
+            r_rev_ok = mv_run(h_dir, h_kr, "move-space", ["--space-id", "sp_p2a", "--from-bucket", "p_work", "--to-bucket", "primary"])
+            assert r_rev_ok.returncode == 0, r_rev_ok.stderr
+
+            # (17j) R5 cross-device round-trip move regression (BOTH directions: primary->work->primary & work->primary->work):
+            #       D1 moves space out (unacked in D1 pending_moves.json) -> D2 syncs both buckets & moves it back (3 steps) ->
+            #       D1 syncs to get live space, edits name + 4 child types at T3, syncs ->
+            #       D1 cloud & D1/D2 inbox immediately show T3 name + 4/4 children AND D1 pending_moves.json acks cleanly!
+            h2_dir = os.path.join(tmp, "p2b3_h2")
+            h2_kr = os.path.join(tmp, "p2b3_h2.kr")
+            assert do_inst_login(h2_dir, h2_kr, profile="default", confirm=False)[0] == 0
+            os.makedirs(pdir(h2_dir, "work"), exist_ok=True)
+            assert mv_run(h2_dir, h2_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(h2_dir, h2_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+            for rt_tag, src_prof, src_bkt, dst_bkt, src_pm_pfx, src_cloud_rel, rt_sp in (
+                ("p2w2p", "default", "primary", "p_work", "|", f"v1/devices/{h_id}/spaces.json", "sp_p2a"),
+                ("w2p2w", "work", "p_work", "primary", "profiles/p_work/|", f"v1/devices/{h_id}/profiles/p_work/spaces.json", "sp_rt_w"),
+            ):
+                if rt_sp == "sp_rt_w":
+                    # Seed sp_rt_w + 4 child types in p_work on D1 (alongside sp_h_w0 so p_work has >=2 live spaces)
+                    rt_seed_ts = int(time.time() * 1000) + 2000
+                    w_seed = json.loads(json.dumps(h_work_ob))
+                    w_seed["spaces"]["spaces"].append({"id": rt_sp, "name": "RtWork", "updated_at_ms": rt_seed_ts})
+                    for ck, cid in (("favorites", "rt_fav"), ("folders", "rt_fld"), ("pinnedTabs", "rt_pt"), ("archivedTabs", "rt_at")):
+                        w_seed["spaces"][ck] = [{"id": cid, "space_id": rt_sp, "title": f"Init_{ck}", "url": "https://rt.example", "updated_at_ms": rt_seed_ts}]
+                    w_seed["spaces"]["updated_at_ms"] = rt_seed_ts
+                    json.dump(w_seed, open(os.path.join(pdir(h_dir, "work"), "outbox.json"), "w"))
+                    assert mv_run(h_dir, h_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+                # D1 moves rt_sp out (leaving D1 pending_moves unacked)
+                r_d1_out = mv_run(h_dir, h_kr, "move-space", ["--space-id", rt_sp, "--from-bucket", src_bkt, "--to-bucket", dst_bkt])
+                assert r_d1_out.returncode == 0, f"{rt_tag} D1 move out failed: {r_d1_out.stderr}"
+                t1_out = json.loads(r_d1_out.stdout)["owner_updated_at_ms"]
+                assert json.load(open(pm_path)).get(f"{src_pm_pfx}{rt_sp}") == t1_out
+                # D2 syncs both buckets and moves rt_sp back to src_bkt (3 steps succeed)
+                assert mv_run(h2_dir, h2_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+                assert mv_run(h2_dir, h2_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+                r_d2_back = mv_run(h2_dir, h2_kr, "move-space", ["--space-id", rt_sp, "--from-bucket", dst_bkt, "--to-bucket", src_bkt])
+                assert r_d2_back.returncode == 0, f"{rt_tag} D2 move back failed: {r_d2_back.stderr}"
+                t2_back = json.loads(r_d2_back.stdout)["owner_updated_at_ms"]
+                assert t2_back > t1_out
+                # D1 syncs src_bkt to receive live rt_sp, then edits name + all 4 child types at T3 > T2 and syncs
+                assert mv_run(h_dir, h_kr, "sync", ["--profile", src_prof, "--bucket", src_bkt, "--enabled-scopes", "spaces"]).returncode == 0
+                t3_edit = max(int(time.time() * 1000), t2_back) + 500
+                d1_in_sp = json.load(open(os.path.join(pdir(h_dir, src_prof), "inbox.json")))["spaces"]
+                assert any(s["id"] == rt_sp and not s.get("deleted_at_ms") for s in d1_in_sp["spaces"]), f"{rt_tag} D1 inbox missing returned {rt_sp}"
+                d1_edit_ob = {
+                    "account_email": h_email_a,
+                    "meta": {"schema_version": 1, "device_name": "H1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": t3_edit},
+                    "spaces": {
+                        "updated_at_ms": t3_edit,
+                        "spaces": [
+                            {"id": rt_sp, "name": f"Edited_{rt_tag}", "updated_at_ms": t3_edit} if s["id"] == rt_sp else s
+                            for s in d1_in_sp["spaces"]
+                        ],
+                        "favorites": [{"id": f"c_fav_{rt_tag}", "space_id": rt_sp, "title": f"Fav_{rt_tag}", "url": "https://t3.example", "updated_at_ms": t3_edit}],
+                        "folders": [{"id": f"c_fld_{rt_tag}", "space_id": rt_sp, "title": f"Fld_{rt_tag}", "url": "https://t3.example", "updated_at_ms": t3_edit}],
+                        "pinnedTabs": [{"id": f"c_pt_{rt_tag}", "space_id": rt_sp, "title": f"Pt_{rt_tag}", "url": "https://t3.example", "updated_at_ms": t3_edit}],
+                        "archivedTabs": [{"id": f"c_at_{rt_tag}", "space_id": rt_sp, "title": f"At_{rt_tag}", "url": "https://t3.example", "updated_at_ms": t3_edit}],
+                        "boosts": [],
+                    },
+                }
+                json.dump(d1_edit_ob, open(os.path.join(pdir(h_dir, src_prof), "outbox.json"), "w"))
+                assert mv_run(h_dir, h_kr, "sync", ["--profile", src_prof, "--bucket", src_bkt, "--enabled-scopes", "spaces"]).returncode == 0
+                assert mv_run(h2_dir, h2_kr, "sync", ["--profile", src_prof, "--bucket", src_bkt, "--enabled-scopes", "spaces"]).returncode == 0
+                with state.lock:
+                    d1_cloud_rt = json.loads(next(f for f in state.account_files(h_email_a).values() if f["name"] == src_cloud_rel)["content"].decode("utf-8"))
+                d1_in_rt = json.load(open(os.path.join(pdir(h_dir, src_prof), "inbox.json")))["spaces"]
+                d2_in_rt = json.load(open(os.path.join(pdir(h2_dir, src_prof), "inbox.json")))["spaces"]
+                for lbl, doc in (("D1_cloud", d1_cloud_rt), ("D1_inbox", d1_in_rt), ("D2_inbox", d2_in_rt)):
+                    sp_e = next((s for s in doc["spaces"] if s["id"] == rt_sp), None)
+                    assert sp_e is not None and not sp_e.get("deleted_at_ms") and sp_e.get("name") == f"Edited_{rt_tag}", f"{rt_tag} {lbl} space mismatch: {sp_e}"
+                    for ck, cid in (("favorites", f"c_fav_{rt_tag}"), ("folders", f"c_fld_{rt_tag}"), ("pinnedTabs", f"c_pt_{rt_tag}"), ("archivedTabs", f"c_at_{rt_tag}")):
+                        ce = next((x for x in doc[ck] if x["id"] == cid), None)
+                        assert ce is not None and not ce.get("deleted_at_ms") and ce.get("updated_at_ms") == t3_edit, f"{rt_tag} {lbl} {ck}/{cid} missing: {ce}"
+                pm_after_rt = json.load(open(pm_path)) if os.path.exists(pm_path) else {}
+                assert f"{src_pm_pfx}{rt_sp}" not in pm_after_rt, f"{rt_tag} D1 pending_moves must ack after round-trip edit: {pm_after_rt}"
+            for bad_label, bad_raw in (
+                ("object entry", json.dumps({"|sp_p2a": {"ts": p11_ts, "tombstone": True}})),
+                ("non-positive int", json.dumps({"|sp_p2a": 0})),
+                ("duplicate key", f'{{"|sp_p2a":{p11_ts},"|sp_p2a":{p11_ts + 1}}}'),
+            ):
+                open(pm_path, "w").write(bad_raw)
+                with state.lock:
+                    state.drive_requests.clear()
+                r_bad_pm = mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"])
+                assert r_bad_pm.returncode != 0, f"{bad_label} must fail closed"
+                with state.lock:
+                    bad_muts = [r for r in state.drive_requests if r[0] in ("POST", "PATCH", "DELETE")]
+                assert len(bad_muts) == 0, f"{bad_label} must make 0 Drive writes: {bad_muts}"
+
+            # (17i) R2/R3 P1-3: corrupt pending_moves.json fails closed with 0 Drive writes/deletes across ALL paths:
+            #       (a) meta-only outbox + duplicate remote meta.json -> 0 DELETE / 0 PATCH;
+            #       (b) missing outbox.json + --open-tabs --enabled-scopes spaces,tabs -> 0 PATCH / 0 DELETE.
+            open(pm_path, "w").write("{corrupt")
+            dup_meta_fid = state.add_file(
+                f"v1/devices/{h_id}/meta.json",
+                json.dumps({"schema_version": 1, "device_id": h_id, "device_name": "OldDup", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": h_ts - 1000}).encode("utf-8"),
+                modified_time="2020-01-01T00:00:00.000Z", email=h_email_a,
+            )
+            json.dump({
+                "account_email": h_email_a,
+                "meta": {"schema_version": 1, "device_name": "H1-MetaChanged", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": p11_ts + 999},
+            }, open(os.path.join(pdir(h_dir, "default"), "outbox.json"), "w"))
+            with state.lock:
+                state.drive_requests.clear()
+            r_p13a = mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"])
+            assert r_p13a.returncode != 0, "corrupt pending_moves.json with meta-only outbox + dup meta must fail closed"
+            with state.lock:
+                p13a_muts = [r for r in state.drive_requests if r[0] in ("POST", "PATCH", "DELETE")]
+            assert len(p13a_muts) == 0, f"corrupt pending_moves.json must make 0 Drive writes/deletes: {p13a_muts}"
+            os.remove(os.path.join(pdir(h_dir, "default"), "outbox.json"))
+            with state.lock:
+                state.drive_requests.clear()
+            r_p13b = mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--open-tabs", "--enabled-scopes", "spaces,tabs"])
+            assert r_p13b.returncode != 0, "corrupt pending_moves.json with missing outbox + --open-tabs must fail closed"
+            with state.lock:
+                p13b_muts = [r for r in state.drive_requests if r[0] in ("POST", "PATCH", "DELETE")]
+                state.account_files(h_email_a).pop(dup_meta_fid, None)
+            assert len(p13b_muts) == 0, f"corrupt pending_moves.json with missing outbox must make 0 Drive writes/deletes: {p13b_muts}"
+            json.dump({"profiles/p_work/|sp_p2a": p11_ts}, open(pm_path, "w"))
+
+            # (17e) P2-B: logout & delete-remote clear pending_moves.json + #1735 --login-hint in AUTH_URL & error flag name
+            r_bad_hint = mv_run(h_dir, h_kr, "login", ["--no-browser", "--profile", "default", "--login-hint", "bad-email"])
+            assert r_bad_hint.returncode != 0 and "invalid --login-hint" in r_bad_hint.stderr, r_bad_hint.stderr
+            assert os.path.exists(pm_path), "p_work pending move for sp_p2c should still exist before logout"
+            assert mv_run(h_dir, h_kr, "logout", ["--profile", "default"]).returncode == 0
+            assert not os.path.exists(pm_path), "logout must clear pending_moves.json"
+            # Verify --login-hint reaches AUTH_URL
+            p_hint = subprocess.Popen([
+                bin_path, "login", "--no-browser", "--data-dir", h_dir, "--install-dir", h_dir,
+                "--profile", "default", "--keyring-file", h_kr, "--login-hint", h_email_a,
+                "--auth-url", f"{base_url}/oauth2/auth", "--token-url", f"{base_url}/oauth2/token",
+                "--api-base", f"{base_url}/drive/v3", "--upload-base", f"{base_url}/upload/drive/v3",
+            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=inst_env)
+            hint_line = p_hint.stdout.readline().strip()
+            assert hint_line.startswith("AUTH_URL=") and "login_hint=p2b3-a%40example.com" in hint_line, hint_line
+            qs_h = urllib.parse.parse_qs(urllib.parse.urlparse(hint_line[len("AUTH_URL="):]).query)
+            with urllib.request.urlopen(f"{qs_h['redirect_uri'][0]}?code=hint_code&state={qs_h['state'][0]}", timeout=10) as resp_h:
+                assert resp_h.status == 200
+            _, err_h = p_hint.communicate(timeout=15)
+            assert p_hint.returncode == 0, err_h
+            # Verify delete-remote --confirm clears pending_moves.json
+            json.dump({"|sp_tmp": 1}, open(pm_path, "w"))
+            assert mv_run(h_dir, h_kr, "delete-remote", ["--profile", "default", "--confirm"]).returncode == 0
+            assert not os.path.exists(pm_path), "delete-remote must clear pending_moves.json"
+
+            # (17f) #1735 account-switch gate: A -> B without --confirm pauses both profiles (Cancel = 0 Drive writes),
+            #       then --confirm clears pending_moves and merges cleanly without auto-merging same-name secondary profile!
+            assert do_inst_login(h_dir, h_kr, profile="default", confirm=False)[0] == 0
+            json.dump({"|sp_sw_clear": 1}, open(pm_path, "w"))
+            # Pre-seed remote B with a secondary profile ALSO named "Work" (different id: p_b_work)
+            state.add_file(f"v1/devices/remote_b_dev/index.json", json.dumps({
+                "schema_version": 1, "primary_profile_id": "p_b_main", "updated_at_ms": h_ts,
+                "profiles": [
+                    {"id": "p_b_main", "name": "Main", "order": 0, "updated_at_ms": h_ts},
+                    {"id": "p_b_work", "name": "Work", "order": 1, "updated_at_ms": h_ts},
+                ],
+                "space_owners": [],
+            }).encode("utf-8"), email=h_email_b)
+            state.add_file(f"v1/devices/remote_b_dev/profiles/p_b_work/spaces.json", json.dumps({
+                "updated_at_ms": h_ts,
+                "spaces": [{"id": "sp_b_remote_work", "name": "RemoteBWork", "updated_at_ms": h_ts}],
+                "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": [],
+            }).encode("utf-8"), email=h_email_b)
+            with state.lock:
+                state.about_email = h_email_b
+            rc_sw0, out_sw0, err_sw0 = do_inst_login(h_dir, h_kr, profile="default", confirm=False)
+            assert rc_sw0 == 0, err_sw0
+            assert json.loads(out_sw0)["state"] == "paused_reauth", out_sw0
+            # Cancel path: unconfirmed sync on default/work MUST fail with 0 Drive writes to B
+            with state.lock:
+                state.drive_requests.clear()
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode != 0
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode != 0
+            with state.lock:
+                b_cancel_muts = [r for r in state.drive_requests if r[0] in ("POST", "PATCH", "DELETE")]
+            assert len(b_cancel_muts) == 0, f"unconfirmed account switch must make 0 Drive writes: {b_cancel_muts}"
+            # Confirm path: login --confirm clears pending_moves.json and lets B sync cleanly without colliding p_b_work
+            rc_sw1, out_sw1, err_sw1 = do_inst_login(h_dir, h_kr, profile="default", confirm=True)
+            assert rc_sw1 == 0, err_sw1
+            assert not os.path.exists(pm_path), "account switch --confirm must clear pending_moves.json"
+            rc_sw2, out_sw2, err_sw2 = do_inst_login(h_dir, h_kr, profile="work", confirm=True)
+            assert rc_sw2 == 0, err_sw2
+            json.dump({
+                "account_email": h_email_b,
+                "meta": {"schema_version": 1, "device_name": "H1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": h_ts + 30000},
+                "spaces": {"updated_at_ms": h_ts + 30000, "spaces": [{"id": "sp_b_local_main", "name": "LocalBMain", "updated_at_ms": h_ts + 30000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            }, open(os.path.join(pdir(h_dir, "default"), "outbox.json"), "w"))
+            json.dump({
+                "account_email": h_email_b,
+                "meta": {"schema_version": 1, "device_name": "H1", "platform": "macos", "app_version": "0.7.0", "updated_at_ms": h_ts + 30000},
+                "spaces": {"updated_at_ms": h_ts + 30000, "spaces": [{"id": "sp_b_local_work", "name": "LocalBWork", "updated_at_ms": h_ts + 30000}], "favorites": [], "folders": [], "pinnedTabs": [], "archivedTabs": [], "boosts": []},
+            }, open(os.path.join(pdir(h_dir, "work"), "outbox.json"), "w"))
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "default", "--bucket", "primary", "--enabled-scopes", "spaces"]).returncode == 0
+            assert mv_run(h_dir, h_kr, "sync", ["--profile", "work", "--bucket", "p_work", "--enabled-scopes", "spaces"]).returncode == 0
+            with state.lock:
+                b_files = state.account_files(h_email_b)
+                b_work_local = [f["name"] for f in b_files.values() if b"sp_b_local_work" in f["content"]]
+                b_work_remote = [f["name"] for f in b_files.values() if b"sp_b_remote_work" in f["content"]]
+            assert any("/profiles/p_work/" in n for n in b_work_local), b_work_local
+            assert any("/profiles/p_b_work/" in n for n in b_work_remote) and not any("/profiles/p_work/" in n for n in b_work_remote), b_work_remote
+            print("[PASS] 17. Part 2B-3 hardening (P2-A/P2-B/P2-C) + #1735 --login-hint & account-switch gate")
+
     finally:
         server.shutdown()
         server.server_close()
