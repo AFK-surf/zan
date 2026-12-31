@@ -558,7 +558,7 @@ jobs:
     name: sync_five_scopes
     if: inputs.sync_five_scopes && inputs.version == ''
     runs-on: ${{ inputs.platform == 'win32-x64' && 'windows-2022' || 'macos-15' }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       ZAN_VERSION: ${{ inputs.version }}
       ZAN_CAPTURE_CRASHPAD: ${{ inputs.platform == 'win32-x64' }}
@@ -676,6 +676,25 @@ jobs:
               --report-json "$RUNNER_TEMP/sync-five-scopes-report.json"
           fi
 
+      - name: Run multi-profile 5+1 real-browser sync E2E (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          ZAN_ENGINE_STAGE_ROOT: ${{ runner.temp }}/zan-engine-stage
+        run: |
+          set -euo pipefail
+          staged_app="$(find "$RUNNER_TEMP/sync-host" -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$staged_app" && test -d "$staged_app"
+          bundled_helper="$staged_app/Contents/MacOS/zan-sync"
+          test -x "$bundled_helper"
+          python ui/scripts/real_browser/multi_profile_sync_e2e.py \
+            --exe "$staged_app" \
+            --ui "${CANDIDATE:?}" \
+            --zan-sync-bin "$bundled_helper" \
+            --silence-seconds 12 \
+            --report-json "$RUNNER_TEMP/multi-profile-sync-report.json"
+
       - name: Print five-scope report to step summary
         if: always()
         shell: bash
@@ -686,13 +705,21 @@ jobs:
             cat "$RUNNER_TEMP/sync-five-scopes-report.json" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
           fi
+          if [[ -f "$RUNNER_TEMP/multi-profile-sync-report.json" ]]; then
+            echo "### Multi-Profile 5+1 Sync E2E Report (${{ inputs.platform }})" >> "$GITHUB_STEP_SUMMARY"
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/multi-profile-sync-report.json" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload five-scope E2E report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sync-five-scopes-report-${{ inputs.platform }}-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/sync-five-scopes-report.json
+          path: |
+            ${{ runner.temp }}/sync-five-scopes-report.json
+            ${{ runner.temp }}/multi-profile-sync-report.json
           if-no-files-found: ignore
           retention-days: 7
 
