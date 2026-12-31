@@ -131,9 +131,15 @@ assert_case() {
   done < "$out_file"
   [[ "$cold" == 1 ]] || fail "${name}: patch_cold missing, duplicated or malformed:
 $(<"$out_file")"
+  local want_ui_mac="${want_ui}" want_ui_offline="${want_ui}" want_ui_win="${want_ui}"
+  if [[ "${want_ui}" == "offline" ]]; then
+    want_ui_mac=false
+    want_ui_offline=true
+    want_ui_win=false
+  fi
   printf -v want 'updater=%s\nupdater_win=%s\nupdater_win_updater=%s\nupdater_win_sync=%s\nupdater_win_sfx=%s\nupdater_win_sfx_pr=%s\nupdater_mac=%s\ninstaller=%s\nui_mac=%s\nui_mac_pr=%s\nui_offline=%s\nui_win=%s\nui_win_pr=%s\nbrowser=%s\nbrowser_full=%s\nrun_extended_smoke=%s\nleak_long=%s\nmobile=%s\n' \
     "${want_updater}" "${want_updater_win}" "${want_updater_win_updater}" "${want_updater_win_sync}" "$want_sfx" "${want_updater_win_sfx_pr}" "${want_updater_mac}" \
-    "${want_installer}" "${want_ui}" "${want_ui_mac_pr}" "${want_ui}" "${want_ui}" "${want_ui_win_pr}" \
+    "${want_installer}" "${want_ui_mac}" "${want_ui_mac_pr}" "${want_ui_offline}" "${want_ui_win}" "${want_ui_win_pr}" \
     "${want_browser}" "${want_browser_full}" "${want_run_extended_smoke}" "${want_leak_long}" "${want_mobile}"
   [[ "${got}" == "${want}" ]] || fail "${name}: got:
 ${got}
@@ -159,7 +165,7 @@ assert_flags() { # <label> <events_csv> <flags_space> <head_sha>
       updater_win_sync) uws=true ;;
       updater_win_updater) uwu=true ;;
       updater_win_sfx) sfx=true ;;
-      installer) inst=true ;; ui) ui=true ;; browser) br=true ;; browser_full) bf=true ;; run_extended_smoke) es=true ;; leak_long) ll=true ;;
+      installer) inst=true ;; ui) ui=true ;; ui_offline) ui=offline ;; browser) br=true ;; browser_full) bf=true ;; run_extended_smoke) es=true ;; leak_long) ll=true ;;
       ui_win_pr) wp=true ;; updater_mac) um=true ;; updater_mac=false) um=false ;;
       ui_mac_pr) mp=true ;; updater_win_sfx_pr) sp=true ;; mobile) mob=true ;;
       *) fail "unknown flag token '${tok}' in ${label}" ;;
@@ -246,6 +252,13 @@ engine-src-and-ui          | pr        | linux ui browser                       
 engine-src-and-updater     | pr        | updater installer ui updater_mac                 | engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc updater/pion/src/update_command.pion
 offline-test-win-layout    | pr,push   | ui ui_win_pr                                     | ui/scripts/win_layout_policy_test.cc
 offline-test-and-real      | pr,mg     | ui browser browser_full run_extended_smoke       | ui/scripts/store_io_test.py ui/scripts/real_browser/profiles.py
+real-browser-multi-profile-sync     | pr,mg | ui_offline                                  | ui/scripts/real_browser/multi_profile_sync_e2e.py
+real-browser-pin-sync-two-profiles  | pr,mg | ui_offline                                  | ui/scripts/real_browser/pin_sync_two_profiles.py
+real-browser-sync-five-scopes       | pr,mg | ui_offline                                  | ui/scripts/real_browser/sync_five_scopes_e2e.py
+real-browser-offline-unit-test      | pr,mg | ui_offline                                  | ui/scripts/real_browser/foo_test.py
+real-browser-offline-win-unit-test  | pr,mg | ui_offline                                  | ui/scripts/real_browser/foo_win_test.py
+real-browser-sync-plus-ext-smoke    | pr,mg | ui browser browser_full run_extended_smoke  | ui/scripts/real_browser/multi_profile_sync_e2e.py ui/scripts/real_browser/extended_smoke.py
+real-browser-sync-plus-sidebar      | pr,mg | ui browser                                  | ui/scripts/real_browser/sync_five_scopes_e2e.py ui/packages/zan_shell/src/sidebar.pion
 offline-test-and-deps      | pr        | all -mobile                                      | ui/scripts/store_io_test.py ui/deps.env
 fail-closed-unknown-root   | pr        | all -leak_long                                   | unknown-root-config.toml
 fail-closed-new-action     | push      | all -leak_long                                   | .github/actions/new-browser-action/action.yml
@@ -295,8 +308,13 @@ check_group ui-special pr,push "ui browser" "ui/packages/zan_shell/src/侧栏.pi
 check_group offline-test pr "ui" \
   ui/scripts/store_io_test.py ui/scripts/mru_switcher_host_test.py ui/scripts/address_anchor_policy_test.cc \
   ui/scripts/window_padding_test.cc.in ui/scripts/real_browser_userdata_test.py "ui/scripts/侧栏_test.py" $'ui/scripts/line1\nline2_test.cc'
+check_group real-browser-offline-only pr,mg "ui_offline" \
+  ui/scripts/real_browser/userdata_test.py ui/scripts/real_browser/pin_sync_two_profiles_test.py \
+  ui/scripts/real_browser/win_gpu_fallback_probe_test.py
 check_group ui-keeps-browser-full pr,mg "ui browser browser_full run_extended_smoke" \
-  ui/scripts/real_browser/profiles.py ui/scripts/real_browser/userdata_test.py ui/scripts/real_browser/deep/probe_test.cc
+  ui/scripts/real_browser/profiles.py ui/scripts/real_browser/extended_smoke.py ui/scripts/real_browser/tabs.py \
+  ui/scripts/real_browser/layout.py ui/scripts/real_browser/mac.py ui/scripts/real_browser/deep/foo_test.py \
+  ui/scripts/real_browser/deep/probe_test.cc
 check_group ui-keeps-browser pr "ui browser" \
   ui/scripts/helpers/shared_test.py ui/scripts/appkit_smoke.m ui/scripts/fetch-deps.sh ui/scripts/store_io_test.py.bak \
   ui/scripts/store_io_test.pyc ui/scripts/store_io_tests.py ui/scripts/window_padding_test.cc.inc \
@@ -381,7 +399,7 @@ assert_rename() { # <tag> <src> <dst> <content> <append> <events_csv> <flags> [r
 }
 assert_rename abi-rename engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h engine/overlay/chrome/browser/ui/zan/zan_embed_surface.h \
   'typedef struct ZanInvarAbi ZanInvarAbi;\nvoid zan_attach(void);\nvoid zan_detach(void);\nvoid zan_frame(void);\n' '' pr,push "linux ui browser browser_full leak_long"
-assert_rename offline-move ui/scripts/probe_test.py ui/scripts/real_browser/probe_test.py \
+assert_rename offline-move ui/scripts/probe_test.py ui/scripts/real_browser/probe.py \
   'import unittest\nclass ProbeTest(unittest.TestCase):\n    def test_probe(self): self.assertTrue(True)\n' '' pr "ui browser browser_full run_extended_smoke" rev
 assert_rename native-to-docs ui/packages/zan_shell/src/movable.pion docs/moved.txt \
   'pub fn panel() -> Int { 42 }\n' '' pr,push "ui browser"
@@ -576,7 +594,25 @@ included, todo = set(), set().union(*map(engine_includes, native))
 while todo:
     h = todo.pop()
     if h not in included: included.add(h); todo |= engine_includes(h) - included
-browser_roots = {p for p in tracked if p.startswith(("ui/scripts/real_browser/", ".github/actions/real-browser/"))}
+DISPATCH_ONLY_SYNC_E2E = frozenset((
+    "ui/scripts/real_browser/multi_profile_sync_e2e.py",
+    "ui/scripts/real_browser/pin_sync_two_profiles.py",
+    "ui/scripts/real_browser/sync_five_scopes_e2e.py",
+))
+def is_real_browser_offline_only(p):
+    if p in DISPATCH_ONLY_SYNC_E2E:
+        return True
+    if p.startswith("ui/scripts/real_browser/") and p.endswith("_test.py"):
+        return "/" not in p[len("ui/scripts/real_browser/"):]
+    return False
+real_browser_offline_only = {p for p in tracked if is_real_browser_offline_only(p)}
+for p in sorted(real_browser_offline_only):
+    modules(p, text(p))
+browser_roots = {
+    p for p in tracked
+    if p.startswith(("ui/scripts/real_browser/", ".github/actions/real-browser/"))
+    and p not in real_browser_offline_only
+}
 own = ("updater/", "installer/", "scripts/release/")
 updater_win_roots = {p for p in tracked if p.startswith("updater/") and p.endswith((".pion", "/pion.toml"))} | {"scripts/release/test-win-machine-installer.ps1"}
 SYNC, _SYNC_BOOL_FLAGS, _SYNC_VALUE_FLAGS, _BAD_SHELL_CHARS = "engine/scripts/sync-engine.mjs", frozenset(("--no-delta",)), frozenset(("--manifest", "--engine-dir", "--platform")), set("`,[]()")
@@ -634,7 +670,11 @@ syncs = [said for p in reach(browser_roots, [(SYNC, "")]) if p in tracked and p 
          for said in [sync_line(fl, idx, p)] if said is not None]
 unread_sync = ([((SYNC, "updater/"))] if syncs and all(nd for nd, _ in syncs) else []) + (
     [(SYNC, "engine/scripts/engine-build-id.mjs"), (SYNC, "engine/scripts/ensure-mac-host.mjs")] if syncs and all(nv for _, nv in syncs) else [])
-held = {("browser", p) for p in included | reach(browser_roots, unread_sync)} | {("updater_win", p) for p in reach(updater_win_roots) if not p.startswith(own)}
+held = (
+    {("browser", p) for p in included | reach(browser_roots, unread_sync)}
+    | {("ui_offline", p) for p in real_browser_offline_only}
+    | {("updater_win", p) for p in reach(updater_win_roots) if not p.startswith(own)}
+)
 if "--repository" in sys.argv[2:]:
     for must in ("engine/overlay/chrome/browser/ui/zan/zan_remote_api.h", "engine/overlay/gpu/ipc/service/zan/zan_gpu_api.h",
                  "engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h", "engine/VERSION", "engine-manifest.json",
@@ -702,6 +742,8 @@ scan_stops() {
 }
 scan_stops "a name this scan cannot read" ui/packages/zan_shell/src/computed.c '#include ZAN_HEADER_NAME'
 scan_stops "cannot be parsed" ui/scripts/real_browser/broken.py 'def broken(:'
+scan_stops "cannot be parsed" ui/scripts/real_browser/multi_profile_sync_e2e.py 'def broken(:'
+scan_stops "by a computed name" ui/scripts/real_browser/foo_test.py 'import importlib' 'importlib.import_module("by_name" + "_test")'
 scan_stops "by a computed name" ui/scripts/real_browser/dynamic.py 'import importlib' 'importlib.import_module("by_name" + "_test")'
 scan_stops "by a computed name" ui/scripts/real_browser/dunder.py 'unread = __import__("unread" + "_test")'
 scan_stops "by a computed name" ui/scripts/real_browser/executed.py 'import builtins' 'builtins.exec("import unread_test")'
@@ -919,10 +961,18 @@ if set(re.findall(r"(?m)^      ([a-z_]+): \$\{\{ steps\.filter\.outputs\.\1 \}\}
     sys.exit("changes outputs != integration-required.py OUTPUTS")
 
 # Evaluate key job if: expressions directly against event/flag truth tables
-def eval_gh_if(expr_str, ui=False, ev="pull_request", win_pr=False, mac_pr=False, sfx=False, sfx_pr=False, only_job=""):
+def eval_gh_if(expr_str, ui=False, ui_mac=None, ui_offline=None, ui_win=None, ev="pull_request", win_pr=False, mac_pr=False, sfx=False, sfx_pr=False, only_job=""):
     py = expr_str
-    py = re.sub(r"needs\.changes\.outputs\.ui(?:_(?:mac|offline|win))? == 'true'", str(ui), py)
-    for k, v in (("ui_win_pr", win_pr), ("ui_mac_pr", mac_pr), ("updater_win_sfx", sfx), ("updater_win_sfx_pr", sfx_pr)):
+    for k, v in (
+        ("ui_mac", ui if ui_mac is None else ui_mac),
+        ("ui_offline", ui if ui_offline is None else ui_offline),
+        ("ui_win", ui if ui_win is None else ui_win),
+        ("ui", ui),
+        ("ui_win_pr", win_pr),
+        ("ui_mac_pr", mac_pr),
+        ("updater_win_sfx", sfx),
+        ("updater_win_sfx_pr", sfx_pr),
+    ):
         py = py.replace(f"needs.changes.outputs.{k} == 'true'", str(v))
     for e in ("pull_request", "schedule", "workflow_dispatch"):
         py = py.replace(f"github.event_name != '{e}'", str(ev != e))
@@ -936,8 +986,11 @@ def eval_gh_if(expr_str, ui=False, ev="pull_request", win_pr=False, mac_pr=False
 for job, args, want in (
     ("native-ui", dict(ui=True, ev="pull_request"), False), ("native-ui", dict(ui=True, ev="pull_request", mac_pr=True), True),
     ("native-ui", dict(ui=True, ev="merge_group"), True), ("native-ui", dict(ui=False, ev="push"), False),
+    ("native-ui", dict(ui_offline=True, ui_mac=False, ui_win=False, ev="merge_group"), False),
     ("native-ui-offline", dict(ui=True, ev="pull_request"), True),
+    ("native-ui-offline", dict(ui_offline=True, ui_mac=False, ui_win=False, ev="merge_group"), True),
     ("native-ui-win", dict(ui=True, ev="pull_request", win_pr=False), False), ("native-ui-win", dict(ui=True, ev="pull_request", win_pr=True), True),
+    ("native-ui-win", dict(ui_offline=True, ui_mac=False, ui_win=False, ev="merge_group"), False),
     ("native-ui-win", dict(ui=True, ev="workflow_dispatch", only_job="browser-win"), True), ("native-ui-win", dict(ui=True, ev="workflow_dispatch", only_job="updater-win-sfx"), False),
     ("updater-win-sfx", dict(sfx=True, ev="pull_request", sfx_pr=False), False), ("updater-win-sfx", dict(sfx=True, ev="pull_request", sfx_pr=True), True),
     ("updater-win-sfx", dict(sfx=True, ev="schedule", sfx_pr=True), False), ("updater-win-sfx", dict(sfx=True, ev="merge_group"), True),
@@ -1134,6 +1187,8 @@ for label, event, draft, cron, outputs, only_job, due in (
     ("draft PR narrow", "pull_request", "true", "", ALL, "", PR_NARROW),
     ("ready PR base", "pull_request", "false", "", {**ALL, "ui_win_pr": "false", "ui_mac_pr": "false", "updater_win_sfx_pr": "false"}, "", PR_JOBS),
     ("UI non-Win PR", "pull_request", "false", "", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline"}),
+    ("PR ui_offline-only", "pull_request", "false", "", {"ui_offline": "true"}, "", {"native-ui-offline"}),
+    ("merge_group ui_offline-only", "merge_group", "", "", {"ui_offline": "true"}, "", {"native-ui-offline"}),
     ("UI Win PR", "pull_request", "false", "", {"ui_mac": "true", "ui_offline": "true", "ui_win": "true", "ui_win_pr": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui-win"}),
     ("UI Mac PR", "pull_request", "false", "", {"ui_mac": "true", "ui_mac_pr": "true", "ui_offline": "true", "ui_win": "true", "browser": "true"}, "", {"native-ui-offline", "native-ui"}),
     ("SFX PR", "pull_request", "false", "", {"updater": "true", "updater_win": "true", "updater_win_updater": "true", "updater_win_sync": "false", "updater_win_sfx": "true", "updater_win_sfx_pr": "true", "installer": "true"}, "", {"updater", "updater-win", "updater-win-sfx"}),
