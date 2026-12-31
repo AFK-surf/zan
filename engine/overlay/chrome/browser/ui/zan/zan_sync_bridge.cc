@@ -704,6 +704,19 @@ SyncStatusInfo RunSyncCommandBlocking(std::string_view subcommand,
   }
 #endif
 
+  if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+    pipe_write.Close();
+    pipe_read.Close();
+    if (subcommand == "move-space") {
+      return ResolveMoveSpaceCommandResult(-1, false, true);
+    }
+    SyncStatusInfo cancelled = ReadSyncStatusBlocking(
+        user_data_dir, exe_dir, valid_profile, enabled, can_read_avatar);
+    cancelled.state = "error";
+    cancelled.message = "Sync was cancelled.";
+    return cancelled;
+  }
+
   base::Process proc = base::LaunchProcess(cmd, opts);
   // Close parent's write end immediately so EOF is observed on child exit.
   pipe_write.Close();

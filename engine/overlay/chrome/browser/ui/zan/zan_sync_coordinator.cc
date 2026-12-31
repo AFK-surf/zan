@@ -721,6 +721,9 @@ void ZanSyncCoordinator::OnConnectionChanged(
   offline_ = type == net::NetworkChangeNotifier::CONNECTION_NONE;
   scheduler_.OnOnlineChanged(!offline_, NowEpochMs());
   if (!offline_ && !suspended_ && scheduler_.is_signed_in()) {
+    if (IsMultiProfileSyncEnabled()) {
+      ZanSyncInstallController::GetInstance()->PumpDueSpaceMovesIfAny();
+    }
     ArmTimer();
   } else if (offline_) {
     timer_.Stop();
@@ -2681,6 +2684,18 @@ void ZanSyncCoordinator::OnScopeAdapterChanged(SyncDirtyKind kind,
   }
   ++dirty_seq_;
   scheduler_.MarkDirty(kind, NowEpochMs());
+  ArmTimer();
+}
+
+void ZanSyncCoordinator::RequestMoveSpaceRefresh() {
+  if (HaltIfProfileDeleted()) return;
+  const SyncPrefs eff = EffectivePrefs();
+  if (!eff.feature_enabled || !eff.enabled || !eff.spaces ||
+      !scheduler_.is_signed_in()) {
+    return;
+  }
+  ++dirty_seq_;
+  scheduler_.MarkDirty(SyncDirtyKind::kStructural, NowEpochMs());
   ArmTimer();
 }
 

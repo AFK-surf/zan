@@ -3428,6 +3428,673 @@ void TestStartupScanIoFailureSelfHealsBothOrderings() {
   }
 }
 
+// 34. Cross-bucket `move-space` state machine: no-op gates, triple-bucket upload barrier
+//     (including follow-up target C), `spaces` scope gate, async disable + cancel_flag +
+//     zero concurrent same-space helpers, scan/verify gate, idempotent retry on in-flight
+//     ABA/ABC timeout, exit code 3 -> bucket_mismatch, and no-index local space_owners cache.
+void TestCrossBucketSpaceMoveStateMachineAndRaceReplay() {
+  struct PendingMoveCall {
+    uint64_t move_id = 0;
+    uint64_t auth_gen = 0;
+    std::string profile_slug;
+    zan::SyncMoveSpaceArgs args;
+    std::string account_email;
+    std::shared_ptr<std::atomic<bool>> cancel_flag;
+    zan::InstallSyncControllerCore::MoveSpaceDoneCallback done;
+  };
+
+  auto make_ready_ctrl = [](int64_t* now_ms_ptr,
+                            std::deque<PendingMoveCall>* calls,
+                            std::vector<int64_t>* retry_delays,
+                            std::vector<std::pair<std::string, std::string>>* completed,
+                            int* state_changes,
+                            int* clears,
+                            zan::InstallSyncControllerCore::PersistFn persist_fn = {}) {
+    zan::InstallSyncControllerCore ctrl(std::move(persist_fn));
+    ctrl.SetNowMsFn([now_ms_ptr]() { return *now_ms_ptr; });
+    ctrl.SetMoveSpaceHelperFn(
+        [calls](uint64_t move_id, uint64_t auth_gen, const std::string& slug,
+                const zan::SyncMoveSpaceArgs& args, const std::string& email,
+                std::shared_ptr<std::atomic<bool>> cancel_flag,
+                zan::InstallSyncControllerCore::MoveSpaceDoneCallback done) {
+          calls->push_back(PendingMoveCall{move_id, auth_gen, slug, args, email,
+                                           std::move(cancel_flag), std::move(done)});
+        });
+    ctrl.SetMoveSpaceRetryCallback(
+        [retry_delays](int64_t d) { retry_delays->push_back(d); });
+    ctrl.SetMoveSpaceCompletedCallback(
+        [completed](const std::string& f, const std::string& t) {
+          completed->emplace_back(f, t);
+        });
+    ctrl.SetMoveSpaceStateChangedCallback([state_changes]() { ++(*state_changes); });
+    ctrl.SetMoveSpaceClearedCallback([clears]() { ++(*clears); });
+
+    zan::InstallSyncConfig init;
+    init.feature_enabled = true;
+    init.enabled = true;
+    init.spaces = true;
+    init.has_explicit_scopes = true;
+    init.account_email = "alice@example.com";
+    init.primary_profile_slug = "default";
+    init.auth_generation = 3;
+    init.bucket_bindings.push_back(
+        {"Default", "primary", "", true, false, false, false});
+    init.bucket_bindings.push_back(
+        {"Profile 1", "p_1111222233334444", "", false, false, false, false});
+    init.bucket_bindings.push_back(
+        {"Profile 2", "p_5555666677778888", "", false, false, false, false});
+    init.bucket_bindings.push_back(
+        {"Profile 3", "p_9999aaaabbbbcccc", "bob@example.com", false, true, false, false});
+    CHECK(ctrl.HydrateFromGlobal(init, true).reason == "hydrated");
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1", "Profile 2", "Profile 3"});
+    CHECK(sid.has_value());
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, 3,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com", false},
+                   zan::ProfileScanObservation{"Profile 1", "alice@example.com", false},
+                   zan::ProfileScanObservation{"Profile 2", "alice@example.com", false},
+                   zan::ProfileScanObservation{"Profile 3", "bob@example.com", false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+    return ctrl;
+  };
+
+  // (a) Precondition no-op gates: invalid space_id, same dir, unowned, foreign, sync off, spaces scope off.
+  {
+    int64_t now = 1000;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears);
+
+    CHECK(!ctrl.QueueSpaceMove("", "Default", "Profile 1", now));
+    CHECK(!ctrl.QueueSpaceMove("../escape", "Default", "Profile 1", now));
+    CHECK(!ctrl.QueueSpaceMove("sp1", "Default", "Default", now));
+    CHECK(!ctrl.QueueSpaceMove("sp1", "Default", "Profile 99", now));  // unowned
+    CHECK(!ctrl.QueueSpaceMove("sp1", "Default", "Profile 3", now));   // foreign paused
+    CHECK(!ctrl.QueueSpaceMove("sp1", "Profile 3", "Default", now));   // foreign paused src
+    CHECK(calls.empty());
+    CHECK(!ctrl.ShouldBlockUpload("Default"));
+    CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+
+    // P1-2: `SetScope("spaces", false)` blocks new moves and cancels in-flight/backoff moves.
+    CHECK(ctrl.QueueSpaceMove("sp_sc", "Default", "Profile 1", now));
+    CHECK(calls.size() == 1 && !calls.front().cancel_flag->load());
+    auto sc_call = std::move(calls.front());
+    calls.pop_front();
+    CHECK(ctrl.SetScope("spaces", false).kind == zan::InstallDecisionKind::kAccept);
+    CHECK(sc_call.cancel_flag->load());
+    CHECK(ctrl.pending_space_move_count() == 0);
+    CHECK(!ctrl.QueueSpaceMove("sp_sc2", "Default", "Profile 1", now));
+    sc_call.done(false, "move_space_cancelled", 0);
+    CHECK(ctrl.active_space_move_helper_count() == 0);
+    CHECK(ctrl.SetScope("spaces", true).kind == zan::InstallDecisionKind::kAccept);
+
+    // Sync disabled -> no-op.
+    CHECK(ctrl.SetSyncEnabled(false, 3).kind == zan::InstallDecisionKind::kAccept);
+    CHECK(!ctrl.QueueSpaceMove("sp1", "Default", "Profile 1", now));
+    CHECK(calls.empty());
+  }
+
+  // (b) P1-1 + P2-2: Normal src->dst, follow-up target C included in upload barrier &
+  //     ResolveOrAssignBucketForProfile(C).allow_upload == false, and local space_owners
+  //     cache populated even before any remote profile_index arrives.
+  {
+    int64_t now = 2000;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears);
+
+    // No remote ObserveProfileIndex has arrived yet!
+    CHECK(ctrl.QueueSpaceMove("sp1", "Default", "Profile 1", now));
+    CHECK(calls.size() == 1);
+    CHECK(calls.front().profile_slug == "default");
+    CHECK(calls.front().args.space_id == "sp1");
+    CHECK(calls.front().args.from_bucket == "primary");
+    CHECK(calls.front().args.to_bucket == "p_1111222233334444");
+    CHECK(calls.front().account_email == "alice@example.com");
+    CHECK(ctrl.ShouldBlockUpload("Default"));
+    CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+    CHECK(!ctrl.ShouldBlockUpload("Profile 2"));
+
+    // Queue follow-up B -> C while A -> B is in-flight: C MUST ALSO be blocked!
+    CHECK(ctrl.QueueSpaceMove("sp1", "Profile 1", "Profile 2", now));
+    CHECK(calls.size() == 1);
+    CHECK(ctrl.ShouldBlockUpload("Default"));
+    CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+    CHECK(ctrl.ShouldBlockUpload("Profile 2"));
+    CHECK(!ctrl.ResolveOrAssignBucketForProfile("Profile 2", "p_unused0000000000").allow_upload);
+
+    auto c1 = std::move(calls.front());
+    calls.pop_front();
+    c1.done(true, "", 500);
+    // A is unblocked, B and C are blocked during B -> C.
+    CHECK(!ctrl.ShouldBlockUpload("Default"));
+    CHECK(ctrl.ShouldBlockUpload("Profile 1"));
+    CHECK(ctrl.ShouldBlockUpload("Profile 2"));
+    CHECK(calls.size() == 1);
+    CHECK(calls.front().args.from_bucket == "p_1111222233334444");
+    CHECK(calls.front().args.to_bucket == "p_5555666677778888");
+    // Local authoritative space_owners cache already works without prior ObserveProfileIndex.
+    CHECK(ctrl.CollectAuthoritativelyOwnedSpaces("Profile 1").count("sp1") == 1);
+    CHECK(ctrl.ShouldHoldRemoteSpace("Default", "sp1"));
+    CHECK(!ctrl.ShouldHoldRemoteSpace("Profile 1", "sp1"));
+
+    auto c2 = std::move(calls.front());
+    calls.pop_front();
+    c2.done(true, "", 600);
+    CHECK(ctrl.pending_space_move_count() == 0);
+    CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+    CHECK(!ctrl.ShouldBlockUpload("Profile 2"));
+    CHECK(ctrl.CollectAuthoritativelyOwnedSpaces("Profile 2").count("sp1") == 1);
+    CHECK(ctrl.ShouldHoldRemoteSpace("Profile 1", "sp1"));
+    CHECK(!ctrl.ShouldHoldRemoteSpace("Profile 2", "sp1"));
+    CHECK(done_pairs.size() == 2);
+
+    // Subsequent real remote profile_index is still accepted (not rejected as stale_profile_index).
+    zan::InboxProfileIndexDoc real_idx;
+    real_idx.schema_version = 1;
+    real_idx.updated_at_ms = 100;
+    real_idx.primary_profile_id = "p_prim_uuid";
+    real_idx.profiles.push_back({"p_prim_uuid", "Default", 100, 0, 0});
+    real_idx.profiles.push_back({"p_5555666677778888", "P2", 100, 0, 1});
+    CHECK(ctrl.ObserveProfileIndex(real_idx, 3, "alice@example.com").kind ==
+          zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.CollectAuthoritativelyOwnedSpaces("Profile 2").count("sp1") == 1);
+  }
+
+  // (c) P1-4: Once A->B has been dispatched and times out, ABA and ABC MUST NOT cancel
+  //     or collapse to A->C; head hop A->B retries idempotently first, then follow-up runs.
+  {
+    int64_t now = 3000;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears);
+
+    // ABA with in-flight timeout:
+    CHECK(ctrl.QueueSpaceMove("sp_aba", "Default", "Profile 1", now));
+    CHECK(calls.size() == 1);
+    CHECK(ctrl.QueueSpaceMove("sp_aba", "Profile 1", "Default", now));
+    auto c1 = std::move(calls.front());
+    calls.pop_front();
+    c1.done(false, "move_space_timeout", 0);
+    // Must still have pending A->B in backoff (NOT cancelled!).
+    CHECK(ctrl.pending_space_move_count() == 1);
+    CHECK(!ctrl.ShouldBlockUpload("Default"));
+    CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+    now += 5000;
+    CHECK(ctrl.PumpSpaceMoves(now));
+    CHECK(calls.size() == 1);
+    CHECK(calls.front().args.from_bucket == "primary");
+    CHECK(calls.front().args.to_bucket == "p_1111222233334444");
+    auto c2 = std::move(calls.front());
+    calls.pop_front();
+    c2.done(true, "", 700);
+    // Only AFTER A->B returns ok does B->A dispatch!
+    CHECK(calls.size() == 1);
+    CHECK(calls.front().args.from_bucket == "p_1111222233334444");
+    CHECK(calls.front().args.to_bucket == "primary");
+    auto c3 = std::move(calls.front());
+    calls.pop_front();
+    c3.done(true, "", 800);
+    CHECK(ctrl.pending_space_move_count() == 0);
+
+    // ABC with in-flight timeout:
+    CHECK(ctrl.QueueSpaceMove("sp_abc", "Default", "Profile 1", now));
+    CHECK(ctrl.QueueSpaceMove("sp_abc", "Profile 1", "Profile 2", now));
+    auto d1 = std::move(calls.front());
+    calls.pop_front();
+    d1.done(false, "move_space_timeout", 0);
+    now += 5000;
+    CHECK(ctrl.PumpSpaceMoves(now));
+    CHECK(calls.size() == 1);
+    // Must retry A->B first, NOT collapse to A->C!
+    CHECK(calls.front().args.from_bucket == "primary");
+    CHECK(calls.front().args.to_bucket == "p_1111222233334444");
+    auto d2 = std::move(calls.front());
+    calls.pop_front();
+    d2.done(true, "", 900);
+    CHECK(calls.size() == 1);
+    CHECK(calls.front().args.from_bucket == "p_1111222233334444");
+    CHECK(calls.front().args.to_bucket == "p_5555666677778888");
+    auto d3 = std::move(calls.front());
+    calls.pop_front();
+    d3.done(true, "", 950);
+    CHECK(ctrl.pending_space_move_count() == 0);
+  }
+
+  // (d) P1-3: Async disable via AsyncGlobalWriter immediately sets cancel_flag & blocks
+  //     new QueueSpaceMove; disable -> re-enable while old helper is still unreturned NEVER
+  //     launches a 2nd concurrent helper for the same space_id; pure-memory ABA cancels before dispatch.
+  {
+    int64_t now = 4000;
+    AsyncGlobalWriter writer;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears,
+                                writer.MakePersistFn());
+    writer.DrainAllOk();
+
+    CHECK(ctrl.QueueSpaceMove("sp_race", "Default", "Profile 1", now));
+    CHECK(calls.size() == 1 && ctrl.active_space_move_helper_count() == 1);
+    auto old_call = std::move(calls.front());
+    calls.pop_front();
+
+    // Start async SetSyncEnabled(false) (NOT yet persisted by AsyncGlobalWriter!).
+    CHECK(ctrl.SetSyncEnabled(false, 3).kind == zan::InstallDecisionKind::kDeferWritePending);
+    CHECK(old_call.cancel_flag->load());
+    CHECK(ctrl.pending_space_move_count() == 0);
+    // While disable is in-flight, QueueSpaceMove MUST immediately reject!
+    CHECK(!ctrl.QueueSpaceMove("sp_race", "Default", "Profile 1", now));
+    writer.DrainAllOk();
+
+    // Re-enable sync while old_call has STILL not returned!
+    CHECK(ctrl.SetSyncEnabled(true, 3, {}, "alice@example.com").kind ==
+          zan::InstallDecisionKind::kDeferWritePending);
+    writer.DrainAllOk();
+    // Queue new move for same space_id: must wait behind old_call (0 concurrent second helper!).
+    CHECK(ctrl.QueueSpaceMove("sp_race", "Default", "Profile 2", now));
+    CHECK(calls.empty());
+    CHECK(ctrl.active_space_move_helper_count() == 1);
+    // Pure in-memory queued (never dispatched) ABA cancels cleanly before old_call returns!
+    CHECK(ctrl.QueueSpaceMove("sp_race", "Profile 2", "Default", now));
+    CHECK(ctrl.pending_space_move_count() == 0);
+
+    // Queue again and let old_call return -> stale result dropped, new move dispatches right away!
+    CHECK(ctrl.QueueSpaceMove("sp_race", "Default", "Profile 2", now));
+    CHECK(calls.empty());
+    old_call.done(true, "", 1234);
+    CHECK(done_pairs.empty());  // stale result discarded!
+    CHECK(calls.size() == 1);
+    CHECK(calls.front().args.to_bucket == "p_5555666677778888");
+    auto new_call = std::move(calls.front());
+    calls.pop_front();
+    new_call.done(true, "", 1300);
+    CHECK(done_pairs.size() == 1 && ctrl.active_space_move_helper_count() == 0);
+  }
+
+  // (e) P1-3 + R4 P1-1: Scan incomplete or needs_helper_verification() defers dispatch
+  //     (0 premature helper spawns) and drops queued move if scan discovers foreign profile.
+  {
+    int64_t now = 4500;
+    std::deque<PendingMoveCall> calls;
+    zan::InstallSyncControllerCore ctrl;
+    ctrl.SetNowMsFn([&now]() { return now; });
+    ctrl.SetMoveSpaceHelperFn(
+        [&calls](uint64_t mid, uint64_t gen, const std::string& slug,
+                 const zan::SyncMoveSpaceArgs& args, const std::string& email,
+                 std::shared_ptr<std::atomic<bool>> cf,
+                 zan::InstallSyncControllerCore::MoveSpaceDoneCallback done) {
+          calls.push_back(PendingMoveCall{mid, gen, slug, args, email, std::move(cf), std::move(done)});
+        });
+    zan::InstallSyncConfig init;
+    init.feature_enabled = init.enabled = init.spaces = init.has_explicit_scopes = true;
+    init.account_email = "alice@example.com";
+    init.primary_profile_slug = "default";
+    init.bucket_bindings.push_back({"Default", "primary", "", true, false, false, false});
+    init.bucket_bindings.push_back({"Profile 1", "p_1111222233334444", "", false, false, false, false});
+    CHECK(ctrl.HydrateFromGlobal(init, true).reason == "hydrated");
+    // Scan not started -> queued without dispatching!
+    CHECK(ctrl.QueueSpaceMove("sp_scan", "Default", "Profile 1", now));
+    CHECK(calls.empty() && ctrl.pending_space_move_count() == 1);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    CHECK(sid.has_value());
+    CHECK(calls.empty());
+    // Scan discovers Profile 1 is foreign -> queued move is dropped on re-validation, 0 dispatch!
+    CHECK(ctrl.CompleteProfileScan(
+                  *sid, 0,
+                  {zan::ProfileScanObservation{"Default", "alice@example.com", false},
+                   zan::ProfileScanObservation{"Profile 1", "bob@example.com", false}})
+              .kind == zan::InstallDecisionKind::kAccept);
+    CHECK(calls.empty() && ctrl.pending_space_move_count() == 0);
+  }
+
+  // (f) P2-1 + bounded backoff: exit code 3 -> bucket_mismatch (permanent drop),
+  //     transient network auth error retries, and backoff does not starve normal sync.
+  {
+    const zan::SyncStatusInfo bm = zan::ResolveMoveSpaceCommandResult(3, false, false);
+    CHECK(bm.state == "error" && bm.message == "bucket_mismatch");
+
+    int64_t now = 5000;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears);
+
+    CHECK(ctrl.QueueSpaceMove("sp_retry", "Default", "Profile 1", now));
+    const std::vector<int64_t> expected_delays = {5000, 15000, 45000, 135000};
+    for (size_t i = 0; i < 4; ++i) {
+      CHECK(ctrl.ShouldBlockUpload("Default"));
+      retries.clear();
+      auto c = std::move(calls.front());
+      calls.pop_front();
+      c.done(false, i == 0 ? "move-space rejected: token refresh failed" : "move_space_timeout", 0);
+      CHECK(!ctrl.ShouldBlockUpload("Default"));
+      CHECK(!ctrl.ShouldBlockUpload("Profile 1"));
+      CHECK(retries.size() == 1 && retries[0] == expected_delays[i]);
+      retries.clear();
+      CHECK(!ctrl.PumpSpaceMoves(now + expected_delays[i] - 1));
+      CHECK(calls.empty() && retries.size() == 1 && retries[0] == 1);
+      now += expected_delays[i];
+      retries.clear();
+      CHECK(ctrl.PumpSpaceMoves(now));
+      CHECK(calls.size() == 1 && retries.empty());
+    }
+    retries.clear();
+    auto clast = std::move(calls.front());
+    calls.pop_front();
+    clast.done(false, "move_space_timeout", 0);
+    CHECK(ctrl.pending_space_move_count() == 0 && retries.empty());
+
+    // Permanent errors drop immediately without scheduling retry.
+    for (const char* perm_err : {"bucket_mismatch", "invalid_account_email"}) {
+      retries.clear();
+      CHECK(ctrl.QueueSpaceMove("sp_perm", "Default", "Profile 1", now));
+      auto cp = std::move(calls.front());
+      calls.pop_front();
+      cp.done(false, perm_err, 0);
+      CHECK(ctrl.pending_space_move_count() == 0 && retries.empty());
+      CHECK(ctrl.last_space_move_error() == perm_err);
+    }
+
+    // P2-1: exit code 0 + truncated/invalid stdout JSON (`move_space_invalid_output`)
+    // has unknown remote outcome -> must retry A->B idempotently and preserve follow-up B->C!
+    const zan::SyncStatusInfo trunc_st =
+        zan::ResolveMoveSpaceCommandResult(0, false, false, {}, "{\"moved\":true", true);
+    CHECK(trunc_st.state == "error" && trunc_st.message == "move_space_invalid_output");
+    retries.clear();
+    CHECK(ctrl.QueueSpaceMove("sp_trunc", "Default", "Profile 1", now));
+    CHECK(ctrl.QueueSpaceMove("sp_trunc", "Profile 1", "Profile 2", now));
+    auto ct1 = std::move(calls.front());
+    calls.pop_front();
+    ct1.done(false, trunc_st.message, 0);
+    CHECK(ctrl.pending_space_move_count() == 1 && retries.size() == 1 && retries[0] == 5000);
+    now += 5000;
+    CHECK(ctrl.PumpSpaceMoves(now));
+    CHECK(calls.size() == 1 && calls.front().args.from_bucket == "primary" &&
+          calls.front().args.to_bucket == "p_1111222233334444");
+    auto ct2 = std::move(calls.front());
+    calls.pop_front();
+    ct2.done(true, "", 1400);
+    CHECK(calls.size() == 1 && calls.front().args.from_bucket == "p_1111222233334444" &&
+          calls.front().args.to_bucket == "p_5555666677778888");
+    auto ct3 = std::move(calls.front());
+    calls.pop_front();
+    ct3.done(true, "", 1500);
+    CHECK(ctrl.pending_space_move_count() == 0);
+  }
+
+  // (h) P1-1: Helper verification (`BeginHelperRefresh(true)`) defers dispatch WITHOUT
+  //     dropping queued/in-flight/backoff moves, settles callbacks cleanly, and resumes on FinishHelperRefresh.
+  {
+    int64_t now = 5500;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears);
+
+    zan::HelperInstallStateSnapshot valid_snap;
+    valid_snap.valid = true;
+    valid_snap.auth_generation = 3;
+    valid_snap.account_email = "alice@example.com";
+
+    // Case 1: In-flight A->B with follow-up B->C completes while BeginHelperRefresh(true) is active.
+    CHECK(ctrl.QueueSpaceMove("sp_v1", "Default", "Profile 1", now));
+    CHECK(ctrl.QueueSpaceMove("sp_v1", "Profile 1", "Profile 2", now));
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    CHECK(ctrl.needs_helper_verification());
+    auto v1 = std::move(calls.front());
+    calls.pop_front();
+    v1.done(true, "", 1600);
+    // Settled (in_flight == 0, owner updated), B->C deferred until verification finishes!
+    CHECK(ctrl.in_flight_space_move_count() == 0);
+    CHECK(ctrl.pending_space_move_count() == 1);
+    CHECK(calls.empty());
+    CHECK(ctrl.CollectAuthoritativelyOwnedSpaces("Profile 1").count("sp_v1") == 1);
+    (void)ctrl.FinishHelperRefresh(valid_snap);
+    // Automatically wakes B->C!
+    CHECK(calls.size() == 1 && calls.front().args.from_bucket == "p_1111222233334444" &&
+          calls.front().args.to_bucket == "p_5555666677778888");
+    auto v2 = std::move(calls.front());
+    calls.pop_front();
+    v2.done(true, "", 1700);
+    CHECK(ctrl.pending_space_move_count() == 0);
+
+    // Case 2: In-flight timeout during BeginHelperRefresh(true) settles in_flight=0 & schedules backoff,
+    //         and due backoff retry hitting BeginHelperRefresh(true) must NOT clear queue, resuming on FinishHelperRefresh!
+    CHECK(ctrl.QueueSpaceMove("sp_v2", "Default", "Profile 1", now));
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    auto vb1 = std::move(calls.front());
+    calls.pop_front();
+    vb1.done(false, "move_space_timeout", 0);
+    CHECK(ctrl.in_flight_space_move_count() == 0 && ctrl.pending_space_move_count() == 1);
+    now += 5000;
+    CHECK(!ctrl.PumpSpaceMoves(now));
+    CHECK(ctrl.pending_space_move_count() == 1 && calls.empty());
+    (void)ctrl.FinishHelperRefresh(valid_snap);
+    CHECK(calls.size() == 1 && calls.front().args.space_id == "sp_v2");
+    auto vb2 = std::move(calls.front());
+    calls.pop_front();
+    vb2.done(true, "", 1800);
+    CHECK(ctrl.pending_space_move_count() == 0);
+
+    // Case 3: Cancel -> re-enable -> queue new move -> old helper returns during verification ->
+    //         FinishHelperRefresh resumes the new move!
+    CHECK(ctrl.QueueSpaceMove("sp_v3", "Default", "Profile 1", now));
+    auto old_v3 = std::move(calls.front());
+    calls.pop_front();
+    CHECK(ctrl.SetSyncEnabled(false, 3).kind == zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.SetSyncEnabled(true, 3, {}, "alice@example.com").kind ==
+          zan::InstallDecisionKind::kAccept);
+    CHECK(ctrl.QueueSpaceMove("sp_v3", "Default", "Profile 2", now));
+    CHECK(calls.empty() && ctrl.pending_space_move_count() == 1);
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    old_v3.done(true, "", 1850);
+    CHECK(calls.empty() && ctrl.active_space_move_helper_count() == 0 &&
+          ctrl.pending_space_move_count() == 1);
+    (void)ctrl.FinishHelperRefresh(valid_snap);
+    CHECK(calls.size() == 1 && calls.front().args.to_bucket == "p_5555666677778888");
+    auto new_v3 = std::move(calls.front());
+    calls.pop_front();
+    new_v3.done(true, "", 1900);
+    CHECK(ctrl.pending_space_move_count() == 0);
+  }
+
+  // (i) P1-2: Pending async enable (`enabled=0` or `spaces=0` in committed config)
+  //     MUST NOT allow QueueSpaceMove until persistence commits!
+  {
+    int64_t now = 5800;
+    AsyncGlobalWriter writer;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears,
+                                writer.MakePersistFn());
+    writer.DrainAllOk();
+
+    // Disable sync and commit.
+    CHECK(ctrl.SetSyncEnabled(false, 3).kind == zan::InstallDecisionKind::kDeferWritePending);
+    writer.DrainAllOk();
+    // Queue async enable (NOT yet committed by writer!).
+    CHECK(ctrl.SetSyncEnabled(true, 3, {}, "alice@example.com").kind ==
+          zan::InstallDecisionKind::kDeferWritePending);
+    CHECK(!ctrl.QueueSpaceMove("sp_en", "Default", "Profile 1", now));
+    CHECK(calls.empty());
+    writer.DrainAllOk();
+
+    // Disable spaces scope and commit, then queue async re-enable (NOT yet committed!).
+    CHECK(ctrl.SetScope("spaces", false).kind == zan::InstallDecisionKind::kDeferWritePending);
+    writer.DrainAllOk();
+    CHECK(ctrl.SetScope("spaces", true).kind == zan::InstallDecisionKind::kDeferWritePending);
+    CHECK(!ctrl.QueueSpaceMove("sp_sp", "Default", "Profile 1", now));
+    CHECK(calls.empty());
+    writer.DrainAllOk();
+    // After commit, QueueSpaceMove succeeds!
+    CHECK(ctrl.QueueSpaceMove("sp_sp", "Default", "Profile 1", now));
+    CHECK(calls.size() == 1);
+    auto c = std::move(calls.front());
+    calls.pop_front();
+    c.done(true, "", 2000);
+  }
+
+  // (j) R4 P1-1: During BeginHelperRefresh(true), A->B completes with queued B->C, then
+  //     local C->A arrives -> merges to B->A (NOT rejected!), and FinishHelperRefresh dispatches B->A!
+  {
+    int64_t now = 6100;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears);
+
+    CHECK(ctrl.QueueSpaceMove("sp_merge", "Default", "Profile 1", now));
+    CHECK(ctrl.QueueSpaceMove("sp_merge", "Profile 1", "Profile 2", now));
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    auto m1 = std::move(calls.front());
+    calls.pop_front();
+    m1.done(true, "", 2100);
+    CHECK(calls.empty() && ctrl.pending_space_move_count() == 1);
+    // Local C->A during helper verification merges queued B->C into B->A!
+    CHECK(ctrl.QueueSpaceMove("sp_merge", "Profile 2", "Default", now));
+    CHECK(calls.empty() && ctrl.pending_space_move_count() == 1);
+
+    zan::HelperInstallStateSnapshot same_snap;
+    same_snap.valid = true;
+    same_snap.auth_generation = 3;
+    same_snap.account_email = "alice@example.com";
+    (void)ctrl.FinishHelperRefresh(same_snap);
+    CHECK(calls.size() == 1 && calls.front().args.from_bucket == "p_1111222233334444" &&
+          calls.front().args.to_bucket == "primary");
+    auto m2 = std::move(calls.front());
+    calls.pop_front();
+    m2.done(true, "", 2200);
+    CHECK(ctrl.CollectAuthoritativelyOwnedSpaces("Default").count("sp_merge") == 1);
+    CHECK(ctrl.CollectAuthoritativelyOwnedSpaces("Profile 2").count("sp_merge") == 0);
+  }
+
+  // (k) R4 P1-2: FinishHelperRefresh receiving signed_out / foreign-account snapshot (same-gen
+  //     and gen 3->4) while persist is pending IMMEDIATELY cancels & clears without deadlock.
+  {
+    int64_t now = 6500;
+    AsyncGlobalWriter writer;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears,
+                                writer.MakePersistFn());
+    writer.DrainAllOk();
+
+    // Same-gen signed_out snapshot while persist is pending -> immediate cancel + clear;
+    // old callback arrives before persist fails -> re-verify original account -> 0 deadlock, 0 blocked!
+    CHECK(ctrl.QueueSpaceMove("sp_inv1", "Default", "Profile 1", now));
+    CHECK(calls.size() == 1);
+    auto h1 = std::move(calls.front());
+    calls.pop_front();
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    zan::HelperInstallStateSnapshot so_same;
+    so_same.valid = true;
+    so_same.signed_out = true;
+    so_same.auth_generation = 3;
+    (void)ctrl.FinishHelperRefresh(so_same);
+    CHECK(h1.cancel_flag->load());
+    CHECK(ctrl.pending_space_move_count() == 0 && ctrl.in_flight_space_move_count() == 0 &&
+          ctrl.active_space_move_helper_count() == 1);
+    // Old callback arrives before persist finishes; persist then fails; re-verify original account.
+    CHECK(!ctrl.OnMoveSpaceFinished(h1.move_id, h1.auth_gen, false, "move_space_cancelled", 0, now));
+    CHECK(ctrl.active_space_move_helper_count() == 0);
+    writer.CompleteNext(false, "disk_full");
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    zan::HelperInstallStateSnapshot orig_snap;
+    orig_snap.valid = true;
+    orig_snap.auth_generation = 3;
+    orig_snap.account_email = "alice@example.com";
+    (void)ctrl.FinishHelperRefresh(orig_snap);
+    writer.DrainAllOk();
+    now += 400000;
+    CHECK(!ctrl.PumpSpaceMoves(now));
+    CHECK(!ctrl.ShouldBlockUpload("Default") && !ctrl.ShouldBlockUpload("Profile 1") &&
+          !ctrl.ShouldBlockUpload("Profile 2"));
+
+    // Gen 3->4 foreign-account snapshot while persist is pending -> immediate cancel + clear!
+    CHECK(ctrl.QueueSpaceMove("sp_inv2", "Default", "Profile 1", now));
+    CHECK(calls.size() == 1);
+    auto h2 = std::move(calls.front());
+    calls.pop_front();
+    CHECK(ctrl.BeginHelperRefresh(/*force_rerun=*/true));
+    zan::HelperInstallStateSnapshot foreign_next;
+    foreign_next.valid = true;
+    foreign_next.auth_generation = 4;
+    foreign_next.account_email = "bob@example.com";
+    (void)ctrl.FinishHelperRefresh(foreign_next);
+    CHECK(h2.cancel_flag->load());
+    CHECK(ctrl.pending_space_move_count() == 0 && ctrl.in_flight_space_move_count() == 0 &&
+          ctrl.active_space_move_helper_count() == 1);
+    h2.done(false, "move_space_cancelled", 0);
+    CHECK(ctrl.active_space_move_helper_count() == 0);
+    writer.DrainAllOk();
+  }
+
+  // (g) auth_generation barrier: SignOutBrowserWide, SetFeatureEnabled(false), MarkShuttingDown.
+  {
+    int64_t now = 6000;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears);
+
+    CHECK(ctrl.QueueSpaceMove("sp_auth", "Default", "Profile 1", now));
+    auto stale_call = std::move(calls.front());
+    calls.pop_front();
+    (void)ctrl.SignOutBrowserWide();
+    CHECK(stale_call.cancel_flag->load() && ctrl.pending_space_move_count() == 0 && clears >= 1);
+    CHECK(!ctrl.OnMoveSpaceFinished(stale_call.move_id, stale_call.auth_gen, true, "", 999, now));
+    CHECK(done_pairs.empty() && retries.empty());
+  }
+  {
+    int64_t now = 7000;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears);
+
+    CHECK(ctrl.QueueSpaceMove("sp_off", "Default", "Profile 1", now));
+    auto stale_call = std::move(calls.front());
+    calls.pop_front();
+    CHECK(ctrl.SetFeatureEnabled(false).kind == zan::InstallDecisionKind::kAccept);
+    CHECK(stale_call.cancel_flag->load() && ctrl.pending_space_move_count() == 0);
+    CHECK(!ctrl.OnMoveSpaceFinished(stale_call.move_id, stale_call.auth_gen, true, "", 1000, now));
+    CHECK(done_pairs.empty());
+  }
+  {
+    int64_t now = 8000;
+    std::deque<PendingMoveCall> calls;
+    std::vector<int64_t> retries;
+    std::vector<std::pair<std::string, std::string>> done_pairs;
+    int changes = 0, clears = 0;
+    auto ctrl = make_ready_ctrl(&now, &calls, &retries, &done_pairs, &changes, &clears);
+
+    CHECK(ctrl.QueueSpaceMove("sp_sd", "Default", "Profile 1", now));
+    auto stale_call = std::move(calls.front());
+    calls.pop_front();
+    ctrl.MarkShuttingDown();
+    CHECK(stale_call.cancel_flag->load() && ctrl.pending_space_move_count() == 0);
+    CHECK(!ctrl.OnMoveSpaceFinished(stale_call.move_id, stale_call.auth_gen, true, "", 1100, now));
+    CHECK(done_pairs.empty());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3464,6 +4131,7 @@ int main() {
   TestTransientInstallDeferralRecoveryAndZeroSpinGuard();
   TestCoordinatorPolicyDecisionsAndGateState();
   TestStartupScanIoFailureSelfHealsBothOrderings();
+  TestCrossBucketSpaceMoveStateMachineAndRaceReplay();
   if (g_failures != 0) {
     std::cerr << g_failures << " test(s) failed\n";
     return EXIT_FAILURE;

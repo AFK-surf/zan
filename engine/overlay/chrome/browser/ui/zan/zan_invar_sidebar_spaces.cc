@@ -23,9 +23,11 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_space_theme_policy.h"
+#include "chrome/browser/ui/zan/zan_sync_install_controller.h"
 #include "chrome/browser/ui/zan/zan_sync_pin_transactions.h"
 #include "chrome/browser/ui/zan/zan_tab_undo_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
+#include "chrome/browser/ui/zan/zan_updater_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "url/gurl.h"
 
@@ -305,7 +307,8 @@ bool ZanInvarSidebar::HandleSpaceInvoke(
                   space_id, profile_id, reinterpret_cast<uintptr_t>(self.get()),
                   base::BindOnce(
                       [](base::WeakPtr<ZanInvarSidebar> self,
-                         std::string src_pid, int32_t sid, uint64_t gen,
+                         std::string src_pid, std::string target_pid,
+                         int32_t sid, uint64_t gen,
                          uint64_t rid, base::WeakPtr<Profile> target,
                          std::string space_id, bool ok, uint64_t /*ver*/,
                          std::string err, base::DictValue applied) {
@@ -327,6 +330,21 @@ bool ZanInvarSidebar::HandleSpaceInvoke(
                         EndProfileSpaceMigration(
                             src_pid, ok ? space_id : std::string(),
                             moved_pin_ids);
+                        if (ok) {
+                          const std::string* applied_from =
+                              applied.FindString("fromProfileId");
+                          const std::string* applied_to =
+                              applied.FindString("toProfileId");
+                          ZanSyncInstallController::GetInstance()
+                              ->OnSpaceMovedAcrossProfiles(
+                                  GetZanUserDataDir(), space_id,
+                                  (applied_from && !applied_from->empty())
+                                      ? *applied_from
+                                      : src_pid,
+                                  (applied_to && !applied_to->empty())
+                                      ? *applied_to
+                                      : target_pid);
+                        }
                         if (!self) {
                           return;
                         }
@@ -342,8 +360,8 @@ bool ZanInvarSidebar::HandleSpaceInvoke(
                             sid, gen, rid, ok,
                             ok ? base::Value(true) : base::Value(std::move(err)));
                       },
-                      self, source_pid, sid, gen, rid, loaded->GetWeakPtr(),
-                      space_id));
+                      self, source_pid, profile_id, sid, gen, rid,
+                      loaded->GetWeakPtr(), space_id));
             },
             weak_factory_.GetWeakPtr(), reply_surface_id, mount_gen_, req_id,
             source_pid, *id, *to));

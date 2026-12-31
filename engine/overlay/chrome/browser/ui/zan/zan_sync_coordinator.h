@@ -77,6 +77,7 @@ class ZanSyncCoordinator
 
   void OnBrowseTabChanged();
   void OnOtherDevicesOpened();
+  void RequestMoveSpaceRefresh();
 
   void RunRpc(std::string subcommand,
               bool confirm,

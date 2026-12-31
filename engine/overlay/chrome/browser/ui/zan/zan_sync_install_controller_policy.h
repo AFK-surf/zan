@@ -6,6 +6,7 @@
 // -Wunsafe-buffer-usage -Werror.
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -317,11 +318,28 @@ inline const char* InstallDecisionReason(InstallDecisionKind kind) {
   return "unknown";
 }
 
+inline constexpr uint32_t kMaxSpaceMoveRetries = 5;
+inline int64_t ComputeSpaceMoveRetryDelayMs(uint32_t attempt) {
+  switch (attempt) {
+    case 0: case 1: return 5000;
+    case 2: return 15000; case 3: return 45000; case 4: return 135000;
+    default: return 300000;
+  }
+}
+inline bool IsPermanentSpaceMoveError(std::string_view err) {
+  return err == "shutting_down" || err == "invalid_account_email" || err == "missing_install_dir" ||
+         err == "invalid_profile" || err == "invalid_space_id" || err == "same_bucket" ||
+         err == "stale_generation" || err == "account_mismatch" || err == "bucket_mismatch";
+}
+
 class InstallSyncControllerCore {
  public:
   using PersistDoneCallback = std::function<void(bool ok, std::string error)>;
   using PersistFn = std::function<void(const InstallSyncConfig&, PersistDoneCallback)>;
   using UnlinkHelperFn = std::function<void(const std::string&, const std::string&, const std::string&, PersistDoneCallback)>;
+  using MoveSpaceDoneCallback = std::function<void(bool ok, std::string error, int64_t owner_updated_at_ms)>;
+  using MoveSpaceHelperFn = std::function<void(uint64_t, uint64_t, const std::string&, const SyncMoveSpaceArgs&,
+                                               const std::string&, std::shared_ptr<std::atomic<bool>>, MoveSpaceDoneCallback)>;
   using CreateLocalProfileFn = std::function<void(const MissingLocalProfilePlanItem&, const std::string&, uint64_t,
                                                   std::function<void(bool, std::string, std::string)>)>;
   using MutateFn = std::function<bool(InstallSyncConfig&)>;
@@ -332,6 +350,11 @@ class InstallSyncControllerCore {
 
   void SetPersistFn(PersistFn fn) { persist_fn_ = std::move(fn); }
   void SetUnlinkHelperFn(UnlinkHelperFn fn) { unlink_helper_fn_ = std::move(fn); }
+  void SetMoveSpaceHelperFn(MoveSpaceHelperFn fn) { move_space_helper_fn_ = std::move(fn); }
+  void SetMoveSpaceRetryCallback(std::function<void(int64_t)> cb) { on_space_move_retry_needed_ = std::move(cb); }
+  void SetMoveSpaceCompletedCallback(std::function<void(const std::string&, const std::string&)> cb) { on_space_move_completed_ = std::move(cb); }
+  void SetMoveSpaceStateChangedCallback(std::function<void()> cb) { on_space_move_state_changed_ = std::move(cb); }
+  void SetMoveSpaceClearedCallback(std::function<void()> cb) { on_space_moves_cleared_ = std::move(cb); }
   void SetCreateLocalProfileFn(CreateLocalProfileFn fn) { create_local_profile_fn_ = std::move(fn); }
   void SetProfileProvisionRetryCallback(std::function<void(int64_t)> cb) { on_provision_retry_needed_ = std::move(cb); }
   void SetProvisionedProfileBoundCallback(std::function<void(const std::string&, const std::string&)> cb) { on_profile_bound_ = std::move(cb); }
@@ -342,6 +365,7 @@ class InstallSyncControllerCore {
   bool shutting_down() const { return shutting_down_; }
   void MarkShuttingDown() {
     shutting_down_ = true;
+    ClearSpaceMoves("shutting_down");
     if (pumping_) return;
     while (!write_queue_.empty()) {
       PendingIntent pi = std::move(write_queue_.front()); write_queue_.pop_front();
@@ -388,6 +412,7 @@ class InstallSyncControllerCore {
       return {HelperRefreshAction::kScheduleRetry, ComputeHelperRefreshRetryDelayMs(++helper_refresh_retry_count_)};
     }
     helper_refresh_retry_count_ = 0;
+    if (CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves();
     if (was_unverified && drain_notify_seq_ == notify_before && CanNotifyDrained()) FireQueueDrained();
     return {HelperRefreshAction::kNone, 0};
   }
@@ -560,6 +585,7 @@ class InstallSyncControllerCore {
     }
     const uint64_t target_gen = min_target_gen.has_value() ? *min_target_gen : (eff + 1);
     high_water_generation_ = (std::max)(high_water_generation_, target_gen);
+    ClearSpaceMoves("sign_out");
     InstallSyncConfig preview = cfg_;
     BrowserWideSignOutPlan plan = ApplyBrowserWideAccountSignOut(preview);
     plan.new_auth_generation = target_gen;
@@ -610,16 +636,21 @@ class InstallSyncControllerCore {
         if (!found) merged.profiles.push_back(prev);
       }
       for (const auto& prev_so : observed_profile_index_->doc.space_owners) {
-        const int64_t pts = SyncLwwEffectiveTs(prev_so.updated_at_ms, prev_so.deleted_at_ms);
+        InboxSpaceOwnerEntry norm_prev = prev_so;
+        if (install_sync_detail::BucketIdEqualsIgnoreCase(norm_prev.profile_id, kPrimarySyncBucketId) &&
+            !merged.primary_profile_id.empty()) {
+          norm_prev.profile_id = merged.primary_profile_id;
+        }
+        const int64_t pts = SyncLwwEffectiveTs(norm_prev.updated_at_ms, norm_prev.deleted_at_ms);
         bool found = false;
         for (auto& cur_so : merged.space_owners) {
-          if (cur_so.space_id != prev_so.space_id) continue;
+          if (cur_so.space_id != norm_prev.space_id) continue;
           found = true;
           const int64_t cts = SyncLwwEffectiveTs(cur_so.updated_at_ms, cur_so.deleted_at_ms);
-          if (pts > cts || (pts == cts && prev_so.deleted_at_ms > 0 && cur_so.deleted_at_ms <= 0)) cur_so = prev_so;
+          if (pts > cts || (pts == cts && norm_prev.deleted_at_ms > 0 && cur_so.deleted_at_ms <= 0)) cur_so = norm_prev;
           break;
         }
-        if (!found) merged.space_owners.push_back(prev_so);
+        if (!found) merged.space_owners.push_back(norm_prev);
       }
     }
     observed_profile_index_ = ObservedProfileIndex{eff_email, observed_auth_gen, std::move(merged)};
@@ -766,6 +797,7 @@ class InstallSyncControllerCore {
   }
   InstallDecision SetFeatureEnabled(bool enabled, PersistDoneCallback done = {}) {
     if (!hydrated_) return Reject(InstallDecisionKind::kDeferScanIncomplete, done, {}, "not_hydrated");
+    if (!enabled) ClearSpaceMoves("feature_disabled");
     PendingIntent pi; pi.kind = IntentKind::kSetFeatureEnabled; pi.bool_arg = enabled;
     return EnqueuePrefIntent(std::move(pi), std::move(done));
   }
@@ -774,6 +806,7 @@ class InstallSyncControllerCore {
     if (!IsValidSyncScopeName(scope)) return Reject(InstallDecisionKind::kRejectInvalidProfile, done, {}, "invalid_scope");
     if (!HasPendingWrite() && !cfg_.feature_enabled)
       return Reject(InstallDecisionKind::kRejectInvalidProfile, done, {}, "sync_feature_disabled");
+    if (scope == "spaces" && !enabled) ClearSpaceMoves("spaces_scope_disabled");
     PendingIntent pi; pi.kind = IntentKind::kSetScope; pi.arg = std::string(scope); pi.bool_arg = enabled;
     return EnqueuePrefIntent(std::move(pi), std::move(done));
   }
@@ -793,11 +826,170 @@ class InstallSyncControllerCore {
       }
     } else if (expected_auth_gen != EffectiveAuthGeneration()) {
       return Reject(InstallDecisionKind::kRejectStaleGeneration, done, {}, "stale_generation");
+    } else {
+      ClearSpaceMoves("sync_disabled");
     }
     PendingIntent pi; pi.kind = IntentKind::kSetSyncEnabled;
     pi.target_gen = expected_auth_gen; pi.bool_arg = enabled; pi.obs_email = valid_email;
     return EnqueuePrefIntent(std::move(pi), std::move(done));
   }
+  size_t pending_space_move_count() const { return space_moves_.size(); }
+  size_t in_flight_space_move_count() const {
+    size_t n = 0; for (const auto& m : space_moves_) if (m.in_flight) ++n; return n;
+  }
+  size_t active_space_move_helper_count() const { return active_space_move_helpers_.size(); }
+  const std::string& last_space_move_error() const { return last_space_move_error_; }
+
+  bool QueueSpaceMove(std::string_view space_id, std::string_view from_dir, std::string_view to_dir,
+                      std::optional<int64_t> now_ms = std::nullopt) {
+    if (!IsSpaceMoveEffectivelyEnabled() || !install_sync_detail::IsValidIndexSpaceId(space_id)) return false;
+    const std::string from_slug = MapProfileDirToSyncSlug(from_dir), to_slug = MapProfileDirToSyncSlug(to_dir);
+    if (from_slug.empty() || to_slug.empty() || from_dir == to_dir ||
+        install_sync_detail::BucketIdEqualsIgnoreCase(from_slug, to_slug)) return false;
+    const ProfileBucketBinding* from_b = FindHealthyMoveBinding(from_dir, from_slug);
+    const ProfileBucketBinding* to_b = FindHealthyMoveBinding(to_dir, to_slug);
+    if (!from_b || !to_b || install_sync_detail::BucketIdEqualsIgnoreCase(from_b->bucket_id, to_b->bucket_id)) return false;
+    const uint64_t gen = EffectiveAuthGeneration();
+    for (size_t i = 0; i < space_moves_.size(); ++i) {
+      auto& ex = space_moves_[i];
+      if (ex.space_id != space_id) continue;
+      if (ex.in_flight || ex.ever_dispatched) {
+        ex.has_follow_up = true;
+        ex.follow_up_to_local_profile_dir = std::string(to_dir);
+        ex.follow_up_to_bucket = to_b->bucket_id;
+        if (!ex.in_flight) { ex.next_retry_after_ms = 0; (void)PumpSpaceMoves(now_ms); }
+        return true;
+      }
+      if (install_sync_detail::BucketIdEqualsIgnoreCase(ex.from_bucket, to_b->bucket_id)) {
+        space_moves_.erase(space_moves_.begin() + static_cast<ptrdiff_t>(i));
+        if (on_space_move_state_changed_) on_space_move_state_changed_();
+        return true;
+      }
+      ex.auth_generation = gen; ex.to_local_profile_dir = std::string(to_dir); ex.to_bucket = to_b->bucket_id;
+      ex.account_email = cfg_.account_email; ex.consecutive_failures = 0; ex.next_retry_after_ms = 0;
+      (void)PumpSpaceMoves(now_ms);
+      return true;
+    }
+    SpaceMoveRequest req;
+    req.move_id = ++next_space_move_id_; req.auth_generation = gen; req.space_id = std::string(space_id);
+    req.from_local_profile_dir = std::string(from_dir); req.to_local_profile_dir = std::string(to_dir);
+    req.from_bucket = from_b->bucket_id; req.to_bucket = to_b->bucket_id; req.account_email = cfg_.account_email;
+    space_moves_.push_back(std::move(req));
+    (void)PumpSpaceMoves(now_ms);
+    return true;
+  }
+
+  bool PumpSpaceMoves(std::optional<int64_t> now_ms = std::nullopt) {
+    if (pumping_space_moves_ || shutting_down_ || !move_space_helper_fn_) return false;
+    if (!IsSpaceMoveEffectivelyEnabled()) {
+      if (!space_moves_.empty()) ClearSpaceMoves("sync_inactive");
+      return false;
+    }
+    if (!CanDispatchSpaceMoveNow()) return false;
+    pumping_space_moves_ = true;
+    const int64_t now = now_ms.value_or(NowMs());
+    const uint64_t cur_gen = EffectiveAuthGeneration();
+    bool dispatched_any = false;
+    while (!shutting_down_ && CanDispatchSpaceMoveNow()) {
+      size_t pick = std::string::npos;
+      for (size_t i = 0; i < space_moves_.size();) {
+        auto& m = space_moves_[i];
+        if (m.in_flight || IsSpaceMoveHelperActive(m.space_id)) { ++i; continue; }
+        const ProfileBucketBinding* fb = FindHealthyMoveBinding(m.from_local_profile_dir, MapProfileDirToSyncSlug(m.from_local_profile_dir));
+        const ProfileBucketBinding* tb = FindHealthyMoveBinding(m.to_local_profile_dir, MapProfileDirToSyncSlug(m.to_local_profile_dir));
+        if (m.auth_generation != cur_gen || !SyncEmailsEqualIgnoreCase(m.account_email, cfg_.account_email) ||
+            !fb || !tb || install_sync_detail::BucketIdEqualsIgnoreCase(fb->bucket_id, tb->bucket_id)) {
+          space_moves_.erase(space_moves_.begin() + static_cast<ptrdiff_t>(i));
+          continue;
+        }
+        m.from_bucket = fb->bucket_id; m.to_bucket = tb->bucket_id;
+        m.auth_generation = cur_gen; m.account_email = cfg_.account_email;
+        if (m.next_retry_after_ms > 0 && now < m.next_retry_after_ms) { ++i; continue; }
+        pick = i; break;
+      }
+      if (pick == std::string::npos) break;
+      auto& m = space_moves_[pick];
+      m.in_flight = true; m.ever_dispatched = true;
+      const uint64_t mid = m.move_id, mgen = m.auth_generation;
+      const std::string sp_id = m.space_id, slug = MapProfileDirToSyncSlug(m.from_local_profile_dir), email = m.account_email;
+      const SyncMoveSpaceArgs args{m.space_id, m.from_bucket, m.to_bucket};
+      auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+      active_space_move_helpers_.push_back({mid, sp_id, cancel_flag});
+      dispatched_any = true;
+      move_space_helper_fn_(mid, mgen, slug, args, email, cancel_flag,
+                            [this, mid, mgen](bool ok, std::string err, int64_t owner_ts) {
+                              (void)OnMoveSpaceFinished(mid, mgen, ok, std::move(err), owner_ts);
+                            });
+      if (shutting_down_) break;
+    }
+    pumping_space_moves_ = false;
+    if (!shutting_down_ && on_space_move_retry_needed_) {
+      int64_t earliest = 0;
+      for (const auto& m : space_moves_)
+        if (!m.in_flight && m.next_retry_after_ms > now && (earliest == 0 || m.next_retry_after_ms < earliest))
+          earliest = m.next_retry_after_ms;
+      if (earliest > now) on_space_move_retry_needed_(earliest - now);
+    }
+    return dispatched_any;
+  }
+
+  bool OnMoveSpaceFinished(uint64_t move_id, uint64_t auth_generation, bool ok, std::string err_msg,
+                           int64_t owner_updated_at_ms = 0, std::optional<int64_t> now_ms = std::nullopt) {
+    ReleaseActiveSpaceMoveHelper(move_id);
+    if (!IsSpaceMoveEffectivelyEnabled()) {
+      ClearSpaceMoves("disabled_on_finish");
+      return false;
+    }
+    if (auth_generation != EffectiveAuthGeneration()) {
+      if (!pumping_space_moves_ && CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves(now_ms);
+      return false;
+    }
+    size_t idx = space_moves_.size();
+    for (size_t i = 0; i < space_moves_.size(); ++i) if (space_moves_[i].move_id == move_id) { idx = i; break; }
+    if (idx == space_moves_.size()) {
+      if (!pumping_space_moves_ && CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves(now_ms);
+      return false;
+    }
+    auto& entry = space_moves_[idx];
+    if (!entry.in_flight || entry.auth_generation != auth_generation ||
+        !SyncEmailsEqualIgnoreCase(entry.account_email, cfg_.account_email)) {
+      if (!pumping_space_moves_ && CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves(now_ms);
+      return false;
+    }
+    entry.in_flight = false;
+    if (ok) {
+      last_space_move_error_.clear();
+      const std::string done_space = entry.space_id, done_from = entry.from_local_profile_dir;
+      const std::string done_to = entry.to_local_profile_dir, done_to_bucket = entry.to_bucket;
+      UpdateObservedSpaceOwnerAfterMove(done_space, done_to_bucket, owner_updated_at_ms);
+      if (entry.has_follow_up &&
+          !install_sync_detail::BucketIdEqualsIgnoreCase(done_to_bucket, entry.follow_up_to_bucket)) {
+        entry.move_id = ++next_space_move_id_; entry.from_local_profile_dir = done_to; entry.from_bucket = done_to_bucket;
+        entry.to_local_profile_dir = std::move(entry.follow_up_to_local_profile_dir);
+        entry.to_bucket = std::move(entry.follow_up_to_bucket);
+        entry.ever_dispatched = false; entry.has_follow_up = false;
+        entry.follow_up_to_local_profile_dir.clear(); entry.follow_up_to_bucket.clear();
+        entry.consecutive_failures = 0; entry.next_retry_after_ms = 0;
+      } else {
+        space_moves_.erase(space_moves_.begin() + static_cast<ptrdiff_t>(idx));
+      }
+      if (on_space_move_completed_) on_space_move_completed_(done_from, done_to);
+      if (!pumping_space_moves_ && CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves(now_ms);
+      return true;
+    }
+    last_space_move_error_ = err_msg.empty() ? "move_space_failed" : err_msg;
+    if (IsPermanentSpaceMoveError(last_space_move_error_) || entry.consecutive_failures + 1 >= kMaxSpaceMoveRetries) {
+      space_moves_.erase(space_moves_.begin() + static_cast<ptrdiff_t>(idx));
+      if (on_space_move_state_changed_) on_space_move_state_changed_();
+      return true;
+    }
+    const int64_t delay_ms = ComputeSpaceMoveRetryDelayMs(++entry.consecutive_failures);
+    entry.next_retry_after_ms = now_ms.value_or(NowMs()) + delay_ms;
+    if (on_space_move_state_changed_) on_space_move_state_changed_();
+    if (on_space_move_retry_needed_ && !shutting_down_) on_space_move_retry_needed_(delay_ms);
+    return true;
+  }
+
   void EnqueueConfigCommit(MutateFn mutate, PersistDoneCallback done = {}) {
     PendingIntent pi; pi.kind = IntentKind::kCustom; pi.custom_mutate = std::move(mutate);
     if (done) pi.dones.push_back(std::move(done));
@@ -814,6 +1006,7 @@ class InstallSyncControllerCore {
       return true;
     if (const ProfileBucketBinding* b = FindProfileBucketBinding(cfg_, local_profile_dir))
       if (IsBindingBlockedByObservedIndex(*b)) return true;
+    if (HasActiveSpaceMoveForProfile(slug)) return true;
     return false;
   }
 
@@ -1369,6 +1562,11 @@ class InstallSyncControllerCore {
                                               PersistDoneCallback done) {
     if (!snap.valid || snap.auth_generation < EffectiveAuthGeneration())
       return Reject(InstallDecisionKind::kRejectStaleGeneration, done);
+    if (snap.signed_out ||
+        (!snap.account_email.empty() && !cfg_.account_email.empty() &&
+         !SyncEmailsEqualIgnoreCase(snap.account_email, cfg_.account_email))) {
+      ClearSpaceMoves("helper_identity_invalidated");
+    }
     high_water_generation_ = (std::max)(high_water_generation_, snap.auth_generation);
     const uint64_t before_writes = persisted_write_count_;
     PendingIntent pi; pi.kind = IntentKind::kApplyHelper; pi.target_gen = snap.auth_generation;
@@ -1404,6 +1602,13 @@ class InstallSyncControllerCore {
       }
     }
     RecomputeMemoryFlagsFromCommitted();
+    if (!space_moves_.empty()) {
+      const uint64_t eff_gen = EffectiveAuthGeneration();
+      const bool invalid = !IsSpaceMoveEffectivelyEnabled() ||
+                           space_moves_.front().auth_generation != eff_gen ||
+                           !SyncEmailsEqualIgnoreCase(space_moves_.front().account_email, cfg_.account_email);
+      if (invalid) ClearSpaceMoves("auth_changed");
+    }
   }
 
   void HandlePostDrainRetry() {
@@ -1461,6 +1666,7 @@ class InstallSyncControllerCore {
     pumping_ = false;
     if (settled_any && !HasPendingWrite() && !shutting_down_) {
       HandlePostDrainRetry();
+      if (CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves();
       if (CanNotifyDrained()) { FireQueueDrained(); return true; }
     }
     return false;
@@ -1505,6 +1711,7 @@ class InstallSyncControllerCore {
     const bool notified = !pumping_ && PumpWriteQueue();
     if (!pumping_ && !HasPendingWrite()) {
       if (retry_emit_count_ == retries_before) HandlePostDrainRetry();
+      if (CanDispatchSpaceMoveNow()) (void)PumpSpaceMoves();
       if (!notified && CanNotifyDrained()) FireQueueDrained();
     }
   }
@@ -1592,30 +1799,132 @@ class InstallSyncControllerCore {
   bool CanNotifyDrained() const { return !HasPendingWrite() && !needs_helper_verification() && on_queue_drained_; }
   void FireQueueDrained() { ++drain_notify_seq_; on_queue_drained_(); }
 
+  struct SpaceMoveRequest {
+    uint64_t move_id = 0, auth_generation = 0;
+    std::string space_id, from_local_profile_dir, to_local_profile_dir;
+    std::string from_bucket, to_bucket, account_email;
+    bool in_flight = false, ever_dispatched = false, has_follow_up = false;
+    std::string follow_up_to_local_profile_dir, follow_up_to_bucket;
+    uint32_t consecutive_failures = 0;
+    int64_t next_retry_after_ms = 0;
+  };
+  struct ActiveMoveHelper {
+    uint64_t move_id = 0;
+    std::string space_id;
+    std::shared_ptr<std::atomic<bool>> cancel_flag;
+  };
+
+  bool IsSpaceMoveEffectivelyEnabled() const {
+    if (shutting_down_ || !hydrated_ || !cfg_.feature_enabled || !cfg_.enabled || !cfg_.spaces ||
+        cfg_.account_email.empty() || has_uncommitted_high_water_generation()) return false;
+    auto disables = [&](const PendingIntent& pi) {
+      return pi.kind == IntentKind::kSignOut ||
+             (pi.kind == IntentKind::kSetFeatureEnabled && !pi.bool_arg) ||
+             (pi.kind == IntentKind::kSetSyncEnabled && !pi.bool_arg) ||
+             (pi.kind == IntentKind::kSetScope && pi.arg == "spaces" && !pi.bool_arg) ||
+             (pi.kind == IntentKind::kApplyHelper && pi.helper_snap.valid &&
+              (pi.helper_snap.signed_out || (!pi.helper_snap.account_email.empty() &&
+               !SyncEmailsEqualIgnoreCase(pi.helper_snap.account_email, cfg_.account_email))));
+    };
+    if (write_in_flight_ && disables(in_flight_intent_)) return false;
+    for (const auto& pi : write_queue_) if (disables(pi)) return false;
+    return true;
+  }
+  bool CanDispatchSpaceMoveNow() const {
+    return IsSpaceMoveEffectivelyEnabled() && scan_state_ == ScanCompleteness::kComplete &&
+           !needs_helper_verification();
+  }
+  bool IsSpaceMoveHelperActive(std::string_view space_id) const {
+    for (const auto& h : active_space_move_helpers_) if (h.space_id == space_id) return true;
+    return false;
+  }
+  void ReleaseActiveSpaceMoveHelper(uint64_t move_id) {
+    for (size_t i = 0; i < active_space_move_helpers_.size(); ++i)
+      if (active_space_move_helpers_[i].move_id == move_id) {
+        active_space_move_helpers_.erase(active_space_move_helpers_.begin() + static_cast<ptrdiff_t>(i)); return;
+      }
+  }
+  const ProfileBucketBinding* FindHealthyMoveBinding(std::string_view dir, std::string_view slug) const {
+    const ProfileBucketBinding* b = FindProfileBucketBinding(cfg_, dir);
+    if (!b || !IsValidSyncBucketArg(b->bucket_id) || b->foreign_account_paused || b->legacy_root_conflict_paused ||
+        IsForeignPausedSlug(slug, {}) || IsLegacyConflictSlug(slug) ||
+        IsUnlinkedRemoteDeleteActiveForAccount(cfg_, *b) || IsBindingBlockedByObservedIndex(*b)) return nullptr;
+    return b;
+  }
+  bool HasActiveSpaceMoveForProfile(std::string_view slug) const {
+    if (slug.empty()) return false;
+    for (const auto& m : space_moves_) {
+      if (!m.in_flight && m.consecutive_failures > 0) continue;
+      if (install_sync_detail::BucketIdEqualsIgnoreCase(MapProfileDirToSyncSlug(m.from_local_profile_dir), slug) ||
+          install_sync_detail::BucketIdEqualsIgnoreCase(MapProfileDirToSyncSlug(m.to_local_profile_dir), slug) ||
+          (m.has_follow_up && install_sync_detail::BucketIdEqualsIgnoreCase(
+                                  MapProfileDirToSyncSlug(m.follow_up_to_local_profile_dir), slug))) return true;
+    }
+    return false;
+  }
+  void ClearSpaceMoves(std::string_view reason) {
+    const bool had = !space_moves_.empty() || !active_space_move_helpers_.empty();
+    for (auto& h : active_space_move_helpers_) if (h.cancel_flag) h.cancel_flag->store(true, std::memory_order_release);
+    space_moves_.clear();
+    if (!reason.empty() && had) last_space_move_error_ = std::string(reason);
+    if (on_space_moves_cleared_) on_space_moves_cleared_();
+  }
+  void UpdateObservedSpaceOwnerAfterMove(std::string_view space_id, std::string_view to_bucket, int64_t owner_ts) {
+    if (owner_ts <= 0 || cfg_.account_email.empty()) return;
+    if (!IsObservedIndexForCurrentAccount(cfg_)) {
+      InboxProfileIndexDoc synth{1, 0, std::string(kPrimarySyncBucketId), {}, {}};
+      for (const auto& b : cfg_.bucket_bindings)
+        if (IsValidSyncBucketArg(b.bucket_id) && !b.foreign_account_paused && !b.legacy_root_conflict_paused &&
+            !IsUnlinkedRemoteDeleteActiveForAccount(cfg_, b))
+          synth.profiles.push_back({b.bucket_id, b.local_profile_dir, 1, 0, std::nullopt});
+      observed_profile_index_ = ObservedProfileIndex{cfg_.account_email, EffectiveAuthGeneration(), std::move(synth)};
+    }
+    auto& doc = observed_profile_index_->doc;
+    const std::string cpid = (install_sync_detail::BucketIdEqualsIgnoreCase(to_bucket, kPrimarySyncBucketId) &&
+                              !doc.primary_profile_id.empty()) ? doc.primary_profile_id : std::string(to_bucket);
+    if (LookupProfileStatusInIndex(doc, cpid) == 0) doc.profiles.push_back({cpid, cpid, 1, 0, std::nullopt});
+    for (auto& so : doc.space_owners) {
+      if (so.space_id != space_id) continue;
+      if (owner_ts >= SyncLwwEffectiveTs(so.updated_at_ms, so.deleted_at_ms)) {
+        so.profile_id = cpid; so.updated_at_ms = owner_ts; so.deleted_at_ms = 0;
+      }
+      return;
+    }
+    doc.space_owners.push_back({std::string(space_id), cpid, owner_ts, 0});
+  }
+
   struct ObservedProfileIndex { std::string account_email; uint64_t auth_generation = 0; InboxProfileIndexDoc doc; };
 
   InstallSyncConfig cfg_, in_flight_candidate_;
   bool hydrated_ = false, write_in_flight_ = false, pumping_ = false, helper_refresh_in_flight_ = false;
-  bool shutting_down_ = false;
+  bool shutting_down_ = false, pumping_space_moves_ = false;
   uint64_t persisted_write_count_ = 0, high_water_generation_ = 0, scan_generation_ = 0;
   uint64_t next_scan_id_ = 0, active_scan_id_ = 0, drain_notify_seq_ = 0, retry_emit_count_ = 0;
   uint64_t refresh_required_epoch_ = 0, refresh_verified_epoch_ = 0, helper_refresh_started_epoch_ = 0;
-  uint64_t last_provision_pump_gen_ = 0;
+  uint64_t last_provision_pump_gen_ = 0, next_space_move_id_ = 0;
   uint32_t helper_refresh_retry_count_ = 0, scan_retry_count_ = 0;
   ScanCompleteness scan_state_ = ScanCompleteness::kNotStarted;
   HelperInstallStateSnapshot committed_helper_snapshot_;
   std::optional<ObservedProfileIndex> observed_profile_index_;
   std::vector<ProfileProvisionSlot> provision_slots_;
+  std::vector<SpaceMoveRequest> space_moves_;
+  std::vector<ActiveMoveHelper> active_space_move_helpers_;
+  std::string last_space_move_error_;
   std::vector<std::string> expected_scan_slugs_, paused_foreign_slugs_, legacy_conflict_slugs_;
   std::vector<ProfileScanObservation> active_scan_observations_, committed_scan_observations_;
   PersistFn persist_fn_;
   UnlinkHelperFn unlink_helper_fn_;
+  MoveSpaceHelperFn move_space_helper_fn_;
   CreateLocalProfileFn create_local_profile_fn_;
   std::function<void()> on_queue_drained_;
   std::function<void(int64_t)> on_refresh_retry_needed_;
   std::function<void(int64_t)> on_scan_retry_needed_;
   std::function<void(int64_t)> on_provision_retry_needed_;
   std::function<void(const std::string&, const std::string&)> on_profile_bound_;
+  std::function<void(int64_t)> on_space_move_retry_needed_;
+  std::function<void(const std::string&, const std::string&)> on_space_move_completed_;
+  std::function<void()> on_space_move_state_changed_;
+  std::function<void()> on_space_moves_cleared_;
   std::function<int64_t()> now_ms_fn_;
   PendingIntent in_flight_intent_;
   std::deque<PendingIntent> write_queue_;
