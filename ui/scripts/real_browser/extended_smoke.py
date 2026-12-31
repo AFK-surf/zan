@@ -1,4 +1,5 @@
-"""Scheduled desktop interactions. Each case owns its browser and profile."""
+"""Scheduled desktop interactions. Stateless cases share a browser session with deterministic reset."""
+from contextlib import ExitStack
 import itertools
 import json
 import re
@@ -360,7 +361,7 @@ def find_download_row(desktop, filename, *, platform=None):
 
 def downloads(b, wait, base):
     folder = b.profile / "downloads"
-    folder.mkdir()
+    folder.mkdir(exist_ok=True)
     b.cdp("Browser.setDownloadBehavior", behavior="allow", downloadPath=str(folder))
     target = layout.probe_target(b)
     session = attach(b, target)
@@ -827,62 +828,473 @@ def system_playback(b, wait, base):
         raise
 
 
-def run(exe, lib, launch, wait, seed_compact_spaces):
-    failed = []
-    start = time.monotonic()
-    cases = [
-        split,
-        flyout_split,
-        tearoff,
-        mru,
-        undo,
-        peek,
-        little_zan,
-        downloads,
-        custom_shortcuts,
-        auto_archive,
-        super_copy,
-        mini_player,
-        theme,
-        system_playback,
-    ]
-    with search_provider() as (base, _, _):
-        for case in cases:
+# Group A: 11 single-launch cases that share one browser session with deterministic
+# between-case reset. Order invariants:
+# - flyout_split MUST run before tearoff (shrinks window to width=760) and
+#   custom_shortcuts (rebinds Toggle Sidebar from Cmd+S / Ctrl+Shift+S to Shift+Cmd/Ctrl+Y).
+# - custom_shortcuts MUST run last in Group A.
+_SHARED_CASES = (
+    split,
+    mru,
+    undo,
+    peek,
+    little_zan,
+    downloads,
+    super_copy,
+    mini_player,
+    flyout_split,
+    tearoff,
+    custom_shortcuts,
+)
+
+
+def _rect_bounds(bounds):
+    return {k: int(bounds[k]) for k in ("left", "top", "width", "height") if k in bounds}
+
+
+def _print_diagnostics(b):
+    try:
+        diag = f"{b.desktop.diagnostics()} {[(t['type'], t['title']) for t in targets(b)]}"
+        print(diag.encode("ascii", "backslashreplace").decode("ascii"), flush=True)
+    except Exception as diag_err:
+        print(f"Diagnostics failed: {type(diag_err).__name__}: {diag_err}", flush=True)
+
+
+def _reset_shared_session(b, wait, origin_window_id, initial_bounds):
+    expected_url = layout.probe_url("Origin")
+    page_targets = [t for t in targets(b) if t["type"] == "page"]
+    origin_pages = []
+    for t in page_targets:
+        tid = t["targetId"]
+        wid = b.cdp("Browser.getWindowForTarget", targetId=tid)["windowId"]
+        if wid != origin_window_id:
+            b.cdp("Target.closeTarget", targetId=tid)
+        else:
+            origin_pages.append(t)
+    if not origin_pages:
+        raise RuntimeError(f"Origin window {origin_window_id} has no remaining page targets")
+
+    kept = next(
+        (t for t in origin_pages if t["url"] == expected_url or t["title"] == "Origin"),
+        origin_pages[0],
+    )
+    kept_id = kept["targetId"]
+    for t in origin_pages:
+        if t["targetId"] != kept_id:
+            b.cdp("Target.closeTarget", targetId=t["targetId"])
+
+    b.cdp("Target.activateTarget", targetId=kept_id)
+    session = attach(b, kept_id)
+    try:
+        try:
+            evaluate(b, session, "window.__zan_reset_stale = 1; true")
+        except KeyError:
+            pass
+        b.cdp("Page.navigate", session=session, url=expected_url)
+
+        current_bounds = _rect_bounds(
+            b.cdp("Browser.getWindowBounds", windowId=origin_window_id)["bounds"]
+        )
+        bounds_changed = current_bounds != initial_bounds
+        if bounds_changed:
+            b.cdp("Browser.setWindowBounds", windowId=origin_window_id, bounds=initial_bounds)
+
+        closed_extra_ids = set()
+
+        def ready():
+            pages = [t for t in targets(b) if t["type"] == "page"]
+            if len(pages) != 1 or pages[0]["targetId"] != kept_id:
+                # Closing the last real tab of a detached window inserts Zan's empty
+                # placeholder tab; closing that placeholder closes the secondary window.
+                for extra in pages:
+                    etid = extra["targetId"]
+                    if etid == kept_id or etid in closed_extra_ids:
+                        continue
+                    try:
+                        ewid = b.cdp("Browser.getWindowForTarget", targetId=etid)["windowId"]
+                        if ewid != origin_window_id:
+                            b.cdp("Target.closeTarget", targetId=etid)
+                            closed_extra_ids.add(etid)
+                    except KeyError:
+                        pass
+                return False
+            if pages[0]["url"] != expected_url or pages[0]["title"] != "Origin":
+                return False
+            try:
+                if not evaluate(
+                    b,
+                    session,
+                    "!window.__zan_reset_stale && document.title === 'Origin' && !document.hidden",
+                ):
+                    return False
+            except KeyError:
+                return False
+            if not b.desktop.find("Tabs"):
+                return False
+            if bounds_changed:
+                cur = _rect_bounds(
+                    b.cdp("Browser.getWindowBounds", windowId=origin_window_id)["bounds"]
+                )
+                if any(abs(cur.get(k, 0) - v) > 2 for k, v in initial_bounds.items()):
+                    return False
+            return True
+
+        wait("shared session reset to single Origin tab", ready, b.proc)
+    finally:
+        try:
+            b.cdp("Target.detachFromTarget", sessionId=session)
+        except Exception:
+            pass
+
+
+def _run_shared_group(exe, lib, launch, wait, base, failed):
+    stack = None
+    b = None
+    origin_window_id = None
+    initial_bounds = None
+
+    def close_session(exc_info=None):
+        nonlocal stack, b, origin_window_id, initial_bounds
+        if stack is not None:
+            old_stack = stack
+            stack = None
+            b = None
+            origin_window_id = None
+            initial_bounds = None
+            if exc_info is not None:
+                try:
+                    old_stack.__exit__(*exc_info)
+                except Exception:
+                    traceback.print_exc()
+            else:
+                old_stack.close()
+
+    def ensure_session():
+        nonlocal stack, b, origin_window_id, initial_bounds
+        if b is not None:
+            return
+        new_stack = ExitStack()
+        try:
+            profile = new_stack.enter_context(scratch("zan-extended-"))
+            browser = new_stack.enter_context(launch(exe, profile, lib, title="Origin"))
+            origin_tid = layout.probe_target(browser)
+            origin_window_id = browser.cdp(
+                "Browser.getWindowForTarget", targetId=origin_tid
+            )["windowId"]
+            initial_bounds = _rect_bounds(
+                browser.cdp("Browser.getWindowBounds", windowId=origin_window_id)["bounds"]
+            )
+        except Exception:
+            exc_info = sys.exc_info()
+            try:
+                new_stack.__exit__(*exc_info)
+            except Exception:
+                traceback.print_exc()
+            raise
+        stack = new_stack
+        b = browser
+
+    try:
+        for idx, case in enumerate(_SHARED_CASES):
             name = case.__name__
             print(f"::group::Extended {name}", flush=True)
+            case_exc = None
             try:
-                with scratch("zan-extended-") as profile:
-                    if case is theme:
-                        seed_compact_spaces(profile)
-                    launch_kwargs = (
-                        {"stderr_path": profile / "browser-stderr.log", "reap_stale_crashpad": True}
-                        if case is system_playback
-                        else {}
-                    )
-                    with launch(exe, profile, lib, title="Origin", **launch_kwargs) as b:
-                        try:
-                            case(b, wait, base)
-                        except Exception:
-                            diag = f"{b.desktop.diagnostics()} {[(t['type'], t['title']) for t in targets(b)]}"
-                            print(diag.encode("ascii", "backslashreplace").decode("ascii"), flush=True)
-                            raise
-                        b.check(name)
-                    if case is theme:
-                        with launch(exe, profile, lib, title="Restart") as b:
-                            theme(b, wait, base, restart=True)
-                            b.check("theme restart")
-                    if case is auto_archive:
-                        wait("auto-archive pref persisted on disk",
-                             lambda: read_auto_archive_pref(profile) == "12h", None, seconds=5)
-                        with launch(exe, profile, lib, title="Restart") as b:
-                            auto_archive(b, wait, base, restart=True)
-                            b.check("auto_archive restart")
+                ensure_session()
+                try:
+                    case(b, wait, base)
+                    b.check(name)
+                except Exception:
+                    _print_diagnostics(b)
+                    raise
                 print(f"PASS {name}", flush=True)
             except Exception:
+                case_exc = sys.exc_info()
                 traceback.print_exc()
                 failed.append(name)
             finally:
+                if case_exc is not None:
+                    close_session(case_exc)
+                elif idx + 1 < len(_SHARED_CASES):
+                    try:
+                        _reset_shared_session(b, wait, origin_window_id, initial_bounds)
+                    except Exception:
+                        reset_exc = sys.exc_info()
+                        print(
+                            f"Shared session reset failed after {name}; restarting clean browser",
+                            flush=True,
+                        )
+                        _print_diagnostics(b)
+                        traceback.print_exc()
+                        failed.append(f"{name} (reset)")
+                        close_session(reset_exc)
                 print("::endgroup::", flush=True)
+    finally:
+        try:
+            close_session()
+        except Exception:
+            traceback.print_exc()
+            failed.append("shared_session_close")
+
+
+def _run_standalone_auto_archive(exe, lib, launch, wait, base, failed):
+    print("::group::Extended auto_archive", flush=True)
+    try:
+        with scratch("zan-extended-") as profile:
+            with launch(exe, profile, lib, title="Origin") as b:
+                try:
+                    auto_archive(b, wait, base)
+                    b.check("auto_archive")
+                except Exception:
+                    _print_diagnostics(b)
+                    raise
+            wait(
+                "auto-archive pref persisted on disk",
+                lambda: read_auto_archive_pref(profile) == "12h",
+                None,
+                seconds=5,
+            )
+            with launch(exe, profile, lib, title="Restart") as b:
+                try:
+                    auto_archive(b, wait, base, restart=True)
+                    b.check("auto_archive restart")
+                except Exception:
+                    _print_diagnostics(b)
+                    raise
+        print("PASS auto_archive", flush=True)
+    except Exception:
+        traceback.print_exc()
+        failed.append("auto_archive")
+    finally:
+        print("::endgroup::", flush=True)
+
+
+def _run_standalone_theme(exe, lib, launch, wait, seed_compact_spaces, base, failed):
+    print("::group::Extended theme", flush=True)
+    try:
+        with scratch("zan-extended-") as profile:
+            seed_compact_spaces(profile)
+            with launch(exe, profile, lib, title="Origin") as b:
+                try:
+                    theme(b, wait, base)
+                    b.check("theme")
+                except Exception:
+                    _print_diagnostics(b)
+                    raise
+            with launch(exe, profile, lib, title="Restart") as b:
+                try:
+                    theme(b, wait, base, restart=True)
+                    b.check("theme restart")
+                except Exception:
+                    _print_diagnostics(b)
+                    raise
+        print("PASS theme", flush=True)
+    except Exception:
+        traceback.print_exc()
+        failed.append("theme")
+    finally:
+        print("::endgroup::", flush=True)
+
+
+def _run_restart_group(exe, lib, launch, wait, seed_compact_spaces, base, failed):
+    # Group B: auto_archive + theme share 1 restart pair (2 launches instead of 4).
+    # auto_archive closes Settings cleanly (verifies Filter Settings gone), whereas theme
+    # only verifies Color 2 gone, so auto_archive MUST run before theme on both launches.
+    # Neither case is marked done until Launch #2 closes cleanly; any shared-session failure
+    # isolates the sibling case onto a fresh profile instead of reusing a dirty/crashed one.
+    auto_archive_done = False
+    theme_done = False
+    run_auto_archive_standalone = False
+    run_theme_standalone = False
+
+    profile_stack = ExitStack()
+    profile_exc = None
+    try:
+        profile = profile_stack.enter_context(scratch("zan-extended-"))
+        seed_compact_spaces(profile)
+
+        launch1_stack = ExitStack()
+        launch1_exc = None
+        auto_archive_l1_ok = False
+        try:
+            b = launch1_stack.enter_context(launch(exe, profile, lib, title="Origin"))
+
+            print("::group::Extended auto_archive", flush=True)
+            try:
+                try:
+                    auto_archive(b, wait, base)
+                    b.check("auto_archive")
+                    auto_archive_l1_ok = True
+                except Exception:
+                    _print_diagnostics(b)
+                    raise
+            except Exception:
+                launch1_exc = sys.exc_info()
+                profile_exc = launch1_exc
+                traceback.print_exc()
+                failed.append("auto_archive")
+                run_theme_standalone = True
+            finally:
+                print("::endgroup::", flush=True)
+
+            if auto_archive_l1_ok:
+                print("::group::Extended theme", flush=True)
+                try:
+                    try:
+                        theme(b, wait, base)
+                        b.check("theme")
+                    except Exception:
+                        _print_diagnostics(b)
+                        raise
+                except Exception:
+                    launch1_exc = sys.exc_info()
+                    profile_exc = launch1_exc
+                    traceback.print_exc()
+                    failed.append("theme")
+                    run_auto_archive_standalone = True
+                finally:
+                    print("::endgroup::", flush=True)
+        finally:
+            if launch1_exc is not None:
+                try:
+                    launch1_stack.__exit__(*launch1_exc)
+                except Exception:
+                    traceback.print_exc()
+            else:
+                launch1_stack.close()
+
+        if not run_theme_standalone and not run_auto_archive_standalone:
+            auto_archive_pref_ok = False
+            print("::group::Extended auto_archive (pref persist)", flush=True)
+            try:
+                wait(
+                    "auto-archive pref persisted on disk",
+                    lambda: read_auto_archive_pref(profile) == "12h",
+                    None,
+                    seconds=5,
+                )
+                auto_archive_pref_ok = True
+            except Exception:
+                profile_exc = sys.exc_info()
+                traceback.print_exc()
+                failed.append("auto_archive")
+            finally:
+                print("::endgroup::", flush=True)
+
+            launch2_stack = ExitStack()
+            launch2_exc = None
+            auto_archive_l2_ok = False
+            theme_l2_ok = False
+            try:
+                b = launch2_stack.enter_context(launch(exe, profile, lib, title="Restart"))
+
+                if auto_archive_pref_ok:
+                    print("::group::Extended auto_archive (restart)", flush=True)
+                    try:
+                        try:
+                            auto_archive(b, wait, base, restart=True)
+                            b.check("auto_archive restart")
+                            auto_archive_l2_ok = True
+                        except Exception:
+                            _print_diagnostics(b)
+                            raise
+                    except Exception:
+                        launch2_exc = sys.exc_info()
+                        profile_exc = launch2_exc
+                        traceback.print_exc()
+                        failed.append("auto_archive")
+                        run_theme_standalone = True
+                    finally:
+                        print("::endgroup::", flush=True)
+
+                if not run_theme_standalone:
+                    print("::group::Extended theme (restart)", flush=True)
+                    try:
+                        try:
+                            theme(b, wait, base, restart=True)
+                            b.check("theme restart")
+                            theme_l2_ok = True
+                        except Exception:
+                            _print_diagnostics(b)
+                            raise
+                    except Exception:
+                        launch2_exc = sys.exc_info()
+                        profile_exc = launch2_exc
+                        traceback.print_exc()
+                        failed.append("theme")
+                    finally:
+                        print("::endgroup::", flush=True)
+            finally:
+                if launch2_exc is not None:
+                    try:
+                        launch2_stack.__exit__(*launch2_exc)
+                    except Exception:
+                        traceback.print_exc()
+                else:
+                    launch2_stack.close()
+
+            if auto_archive_l2_ok:
+                auto_archive_done = True
+                print("PASS auto_archive", flush=True)
+            if theme_l2_ok:
+                theme_done = True
+                print("PASS theme", flush=True)
+    except Exception:
+        profile_exc = sys.exc_info()
+        traceback.print_exc()
+        if not auto_archive_done and not run_auto_archive_standalone and "auto_archive" not in failed:
+            failed.append("auto_archive")
+        if not theme_done and not run_theme_standalone and "theme" not in failed:
+            failed.append("theme")
+    finally:
+        if profile_exc is not None:
+            try:
+                profile_stack.__exit__(*profile_exc)
+            except Exception:
+                traceback.print_exc()
+        else:
+            try:
+                profile_stack.close()
+            except Exception:
+                traceback.print_exc()
+                failed.append("restart_group_cleanup")
+
+    if run_auto_archive_standalone:
+        _run_standalone_auto_archive(exe, lib, launch, wait, base, failed)
+    if run_theme_standalone:
+        _run_standalone_theme(exe, lib, launch, wait, seed_compact_spaces, base, failed)
+
+
+def _run_system_playback(exe, lib, launch, wait, base, failed):
+    print("::group::Extended system_playback", flush=True)
+    try:
+        with scratch("zan-extended-") as profile:
+            launch_kwargs = {
+                "stderr_path": profile / "browser-stderr.log",
+                "reap_stale_crashpad": True,
+            }
+            with launch(exe, profile, lib, title="Origin", **launch_kwargs) as b:
+                try:
+                    system_playback(b, wait, base)
+                except Exception:
+                    _print_diagnostics(b)
+                    raise
+                b.check("system_playback")
+        print("PASS system_playback", flush=True)
+    except Exception:
+        traceback.print_exc()
+        failed.append("system_playback")
+    finally:
+        print("::endgroup::", flush=True)
+
+
+def run(exe, lib, launch, wait, seed_compact_spaces):
+    failed = []
+    start = time.monotonic()
+    with search_provider() as (base, _, _):
+        _run_shared_group(exe, lib, launch, wait, base, failed)
+        _run_restart_group(exe, lib, launch, wait, seed_compact_spaces, base, failed)
+        _run_system_playback(exe, lib, launch, wait, base, failed)
 
         print("::group::Extended atc_routing", flush=True)
         try:
