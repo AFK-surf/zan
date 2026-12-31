@@ -47,6 +47,7 @@ HARNESS = r'''
 
 #define BUILDFLAG(X) BUILDFLAG_##X
 #define BUILDFLAG_IS_MAC TEST_IS_MAC
+#define BUILDFLAG_IS_WIN 0
 #define FROM_HERE 0
 
 namespace gfx {
@@ -140,6 +141,7 @@ class View {
   void InvalidateLayout() {}
   static void ConvertPointFromScreen(Browser* b, gfx::Point* p) { p->X -= b->origin_x; }
   static void ConvertPointFromWidget(Browser* /*b*/, gfx::Point* /*p*/) {}
+  static void ConvertPointToScreen(Browser* b, gfx::Point* p) { p->X += b->origin_x; }
 };
 }  // namespace views
 
@@ -189,10 +191,14 @@ struct Vts {
   bool has_card = true;
   bool right_side = false;
   int collapsed_w = 0;
+  int width_dip = 240;
+  bool animating_size = false;
   int y_pos = 40;
   int h_pos = 760;
   gfx::Rect bounds_in_screen{100, 0, 240, 800};
   Widget* GetWidget() { return &w; }
+  int width() const { return width_dip; }
+  bool IsZanAnimatingSize() const { return animating_size; }
   int ZanCollapsedWidthDip() const { return collapsed_w; } bool replaces_native_tabs_ = true; bool ReplacesNativeTabs() const { return replaces_native_tabs_; }
   bool IsZanRailInPlaceActive() const { return false; }
   bool IsZanRightSideActive() const { return right_side; }
@@ -292,32 +298,21 @@ struct Harness {
 
 int main() {
   Harness h;
+  const int ox = BUILDFLAG(IS_MAC) ? 0 : 100;
   // 1. Zen 0ms immediate reveal on physical left edge (x=1 inside window at origin_x=100):
   //    Cocoa delivers widget-local (1, 300); Aura delivers screen (101, 300).
-#if TEST_IS_MAC
-  h.OnEvent({{1, 300}, 0});
-#else
-  h.OnEvent({{101, 300}, 0});
-#endif
+  h.OnEvent({{ox + 1, 300}, 0});
   assert(h.expand_calls == 1 && h.expanded);
   assert(!h.edge_hover_timer_.IsRunning());
 
   // Dragging across edge (mouse button held) must NEVER expand:
   h.expanded = false;
-#if TEST_IS_MAC
-  h.OnEvent({{1, 300}, ui::EF_LEFT_MOUSE_BUTTON});
-#else
-  h.OnEvent({{101, 300}, ui::EF_LEFT_MOUSE_BUTTON});
-#endif
+  h.OnEvent({{ox + 1, 300}, ui::EF_LEFT_MOUSE_BUTTON});
   assert(h.expand_calls == 1 && !h.expanded);
 
   // 2. User explicitly disables Expand on hover -> neither OnEvent nor TriggerFlyout expands.
   h.s.expand_on_hover = false;
-#if TEST_IS_MAC
-  h.OnEvent({{1, 300}, 0});
-#else
-  h.OnEvent({{101, 300}, 0});
-#endif
+  h.OnEvent({{ox + 1, 300}, 0});
   assert(h.expand_calls == 1 && !h.expanded);
   display::Screen::Get()->p = {101, 300};
   h.TriggerFlyoutIfStillInEdge();
@@ -371,19 +366,11 @@ int main() {
   h.v.w.maximized = false;
   h.v.w.fullscreen = false;
   const int before_win = h.expand_calls;
-#if TEST_IS_MAC
-  h.OnEvent({{-2, 300}, 0});
-  h.OnEvent({{8, 300}, 0});
-  h.OnEvent({{9, 300}, 0});
+  h.OnEvent({{ox - 2, 300}, 0});
+  h.OnEvent({{ox + 8, 300}, 0});
+  h.OnEvent({{ox + 9, 300}, 0});
   assert(h.expand_calls == before_win && !h.expanded);
-  h.OnEvent({{7, 300}, 0});
-#else
-  h.OnEvent({{98, 300}, 0});
-  h.OnEvent({{108, 300}, 0});
-  h.OnEvent({{109, 300}, 0});
-  assert(h.expand_calls == before_win && !h.expanded);
-  h.OnEvent({{107, 300}, 0});
-#endif
+  h.OnEvent({{ox + 7, 300}, 0});
   assert(h.expand_calls == before_win + 1 && h.expanded);
 
   // Fast flick exiting left edge in windowed mode -> kMouseExited reveals!
@@ -393,24 +380,13 @@ int main() {
   // (including macOS Control+LeftClick logical-right vs physical-left release).
   h.expanded = false;
   h.v.w.mouse_button_down = true;
-#if TEST_IS_MAC
-  h.OnEvent({{-2, 300}, 0, ui::EventType::kMouseExited});  // native flags==0 drag-out!
-  assert(!h.expanded);
-  // Release all buttons (including after macOS Ctrl+Click) -> Widget reports false:
-  h.v.w.mouse_button_down = false;
-  h.OnEvent({{-2, 5}, 0, ui::EventType::kMouseExited});
-  h.OnEvent({{-2, 795}, 0, ui::EventType::kMouseExited});
-  assert(!h.expanded);
-  h.OnEvent({{-2, 300}, 0, ui::EventType::kMouseExited});
-#else
-  h.OnEvent({{98, 300}, 0, ui::EventType::kMouseExited});  // native flags==0 drag-out!
+  h.OnEvent({{ox - 2, 300}, 0, ui::EventType::kMouseExited});  // native flags==0 drag-out!
   assert(!h.expanded);
   h.v.w.mouse_button_down = false;
-  h.OnEvent({{98, 5}, 0, ui::EventType::kMouseExited});
-  h.OnEvent({{98, 795}, 0, ui::EventType::kMouseExited});
+  h.OnEvent({{ox - 2, 5}, 0, ui::EventType::kMouseExited});
+  h.OnEvent({{ox - 2, 795}, 0, ui::EventType::kMouseExited});
   assert(!h.expanded);
-  h.OnEvent({{98, 300}, 0, ui::EventType::kMouseExited});
-#endif
+  h.OnEvent({{ox - 2, 300}, 0, ui::EventType::kMouseExited});
   assert(h.expand_calls == before_win + 2 && h.expanded);
 
   // Windowed outside-left 120 DIP keep-alive keeps flyout open at x=origin_x-80,
@@ -434,19 +410,11 @@ int main() {
   // non-content inset border (zero webpage overlap), rejecting x=8/9 and kMouseExited:
   h.v.w.maximized = true;
   const int before_max = h.expand_calls;
-#if TEST_IS_MAC
-  h.OnEvent({{9, 300}, 0});
-  h.OnEvent({{8, 300}, 0});
-  h.OnEvent({{-2, 300}, 0, ui::EventType::kMouseExited});
+  h.OnEvent({{ox + 9, 300}, 0});
+  h.OnEvent({{ox + 8, 300}, 0});
+  h.OnEvent({{ox - 2, 300}, 0, ui::EventType::kMouseExited});
   assert(h.expand_calls == before_max && !h.expanded);
-  h.OnEvent({{7, 300}, 0});
-#else
-  h.OnEvent({{109, 300}, 0});
-  h.OnEvent({{108, 300}, 0});
-  h.OnEvent({{98, 300}, 0, ui::EventType::kMouseExited});
-  assert(h.expand_calls == before_max && !h.expanded);
-  h.OnEvent({{107, 300}, 0});
-#endif
+  h.OnEvent({{ox + 7, 300}, 0});
   assert(h.expand_calls == before_max + 1 && h.expanded);
 
   // Captured pointer can leave both the VTS and the browser for longer than
@@ -534,17 +502,10 @@ int main() {
   h.b.fullscreen = h.v.w.fullscreen = true;
   h.s.collapsed = false;
   const int before_fs = h.expand_calls;
-#if TEST_IS_MAC
-  h.OnEvent({{5, 300}, 0});
-  h.OnEvent({{4, 300}, 0});
+  h.OnEvent({{ox + 5, 300}, 0});
+  h.OnEvent({{ox + 4, 300}, 0});
   assert(h.expand_calls == before_fs && !h.expanded);
-  h.OnEvent({{3, 300}, 0});
-#else
-  h.OnEvent({{105, 300}, 0});
-  h.OnEvent({{104, 300}, 0});
-  assert(h.expand_calls == before_fs && !h.expanded);
-  h.OnEvent({{103, 300}, 0});
-#endif
+  h.OnEvent({{ox + 3, 300}, 0});
   assert(h.expand_calls == before_fs + 1 && h.expanded);
   h.expanded = false;
   h.b.fullscreen = h.v.w.fullscreen = false;
@@ -556,21 +517,12 @@ int main() {
   h.s.collapsed = true;
   h.s.expand_on_hover = true;
   const int before_rtl = h.expand_calls;
-#if TEST_IS_MAC
-  h.OnEvent({{1, 300}, 0});
+  h.OnEvent({{ox + 1, 300}, 0});
   assert(h.expand_calls == before_rtl && !h.expanded);
-  h.OnEvent({{992, 300}, 0});
+  h.OnEvent({{ox + 992, 300}, 0});
   assert(h.expand_calls == before_rtl + 1 && h.expanded);
   h.expanded = false;
-  h.OnEvent({{1002, 300}, 0, ui::EventType::kMouseExited});
-#else
-  h.OnEvent({{101, 300}, 0});
-  assert(h.expand_calls == before_rtl && !h.expanded);
-  h.OnEvent({{1092, 300}, 0});
-  assert(h.expand_calls == before_rtl + 1 && h.expanded);
-  h.expanded = false;
-  h.OnEvent({{1102, 300}, 0, ui::EventType::kMouseExited});
-#endif
+  h.OnEvent({{ox + 1002, 300}, 0, ui::EventType::kMouseExited});
   assert(h.expand_calls == before_rtl + 2 && h.expanded);
   base::i18n::g_is_rtl = false;
 
@@ -585,17 +537,16 @@ int main() {
   h.s.collapsed = true;
   h.s.expand_on_hover = true;
   const int before_right = h.expand_calls;
-  const int rx = BUILDFLAG(IS_MAC) ? 0 : 100;
-  h.OnEvent({{rx + 1, 300}, 0});
+  h.OnEvent({{ox + 1, 300}, 0});
   assert(h.expand_calls == before_right && !h.expanded);
-  h.OnEvent({{rx + 996, 15}, 0});
-  h.OnEvent({{rx + 996, 39}, 0});
-  h.OnEvent({{rx + 1002, 20}, 0, ui::EventType::kMouseExited});
+  h.OnEvent({{ox + 996, 15}, 0});
+  h.OnEvent({{ox + 996, 39}, 0});
+  h.OnEvent({{ox + 1002, 20}, 0, ui::EventType::kMouseExited});
   assert(h.expand_calls == before_right && !h.expanded);
-  h.OnEvent({{rx + 996, 40}, 0});
+  h.OnEvent({{ox + 996, 40}, 0});
   assert(h.expand_calls == before_right + 1 && h.expanded);
   h.expanded = false;
-  h.OnEvent({{rx + 1002, 40}, 0, ui::EventType::kMouseExited});
+  h.OnEvent({{ox + 1002, 40}, 0, ui::EventType::kMouseExited});
   assert(h.expand_calls == before_right + 2 && h.expanded);
   // N7: dwell re-check (`TriggerFlyoutIfStillInEdge`) also honors the top
   // toolbar exclusion band on right-side.
@@ -623,7 +574,6 @@ int main() {
   h.suppress_rail_hover_until_exit_ = false;
   const int before_rail = h.expand_calls;
   const int top_excl = zan::CollapsedRailTopExclusionDip(BUILDFLAG(IS_MAC));
-  const int ox = BUILDFLAG(IS_MAC) ? 0 : 100;
   // On top toolbar & fixed top buttons -> never arms.
   h.OnEvent({{ox + 26, 20}, 0});
   assert(!h.edge_hover_timer_.IsRunning() && !h.expanded);
@@ -686,6 +636,30 @@ int main() {
   h.v.bounds_in_screen = gfx::Rect{100, 0, 240, 800};
   h.v.right_side = false;
   h.v.card.shadow_room_dip_ = 0;
+
+  // Issue #1854 fail-open: stale is_expanded_on_hover_==true while collapsed,
+  // idle (!IsAnimatingSize()), and visually at 0 DIP must self-heal on edge hover.
+  h.s.collapsed = true;
+  h.s.expand_on_hover = true;
+  h.v.collapsed_w = 0;
+  h.expanded = true;
+  h.v.width_dip = 240;
+  h.v.animating_size = false;
+  const int before_stale = h.expand_calls;
+  h.OnEvent({{ox + 1, 300}, 0});
+  assert(h.expand_calls == before_stale);  // genuinely expanded: no re-trigger
+  h.v.width_dip = 0;
+  h.v.animating_size = true;
+  h.OnEvent({{ox + 1, 300}, 0});
+  assert(h.expand_calls == before_stale);  // mid-animation: no re-trigger
+  h.v.animating_size = false;
+  h.OnEvent({{ox + 1, 300}, 0});
+  assert(h.expand_calls == before_stale + 1 && h.expanded);
+  display::Screen::Get()->p = {101, 300};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == before_stale + 2 && h.expanded);
+  h.v.width_dip = 240;
+  h.expanded = false;
 
   return 0;
 }
@@ -1430,6 +1404,7 @@ class VerticalTabStripRegionView : public views::View {
   bool IsMouseHovered() const { return pointer_in_region; }
   void ResetExpandOnHoverTimers() {}
   bool IsAnimatingSize() const { return BrowserAnimationController::Get().motion != 0; }
+  int width() const { return region_w; }
   Browser* browser_view() { return &browser; }
   const Browser* browser_view() const { return &browser; }
   Widget* GetWidget() { return &widget; }
@@ -1740,6 +1715,31 @@ int main() {
     r.force_collapse_lock_count_ = 1;
     kLeadingEdgeReveal(&r);
     assert(r.reveals == 1 && !r.is_expanded_on_hover_);
+    r.force_collapse_lock_count_ = 0;
+
+    // Issue #1854 (a): RequestCollapse(true) from open 0-DIP flyout must clear
+    // is_expanded_on_hover_ so OnCollapseStateChanged with should_expand==true
+    // does not deadlock at 0 DIP with flyout_exit_timer_ stopped.
+    scene.OpenFlyout();
+    ZanVtsHelpers()[&r]->StartFlyoutExitPoll();
+    assert(r.is_expanded_on_hover_ && ZanVtsHelpers()[&r]->flyout_exit_timer_.IsRunning());
+    r.pointer_on_hidden_collapse_button = false;
+    r.RequestCollapse(/*collapse=*/true);
+    assert(!r.is_expanded_on_hover_ && !ZanVtsHelpers()[&r]->flyout_exit_timer_.IsRunning());
+    r.pointer_in_region = true;
+    const int timers_before = r.native_expand_timer_starts;
+    r.EndMotion();
+    r.region_w = 0;
+    assert(r.state.collapsed && !r.is_expanded_on_hover_ &&
+           r.native_expand_timer_starts == timers_before + 1);
+    r.pointer_in_region = false;
+    // Issue #1854 (b): fail-open self-heal in try_expand_cb_ when stale
+    // is_expanded_on_hover_==true coincides with idle 0-DIP collapsed state.
+    r.is_expanded_on_hover_ = true;
+    r.region_w = 0;
+    const int reveals_before_heal = r.reveals;
+    kLeadingEdgeReveal(&r);
+    assert(r.reveals == reveals_before_heal + 1 && r.is_expanded_on_hover_);
   }
 
   // 2) Docking an open flyout, at 60 Hz and 240 Hz, flyover (Windows/Linux:
