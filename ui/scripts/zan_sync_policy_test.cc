@@ -2001,6 +2001,21 @@ void TestAvatarStatusMetadataAndByteValidation() {
         "avatar exceeding 64 KiB inline limit rejected");
 }
 
+void TestStagedSwitchSubcommands() {
+  for (const char* sub : {"probe-account", "cancel-account-switch",
+                          "confirm-account-switch", "probe-profile",
+                          "confirm-profile-combine"}) {
+    Check(zan::IsAllowedSyncSubcommand(sub),
+          "staged switch / profile combine subcommand allowed");
+  }
+  for (const char* rpc : {"syncCancelAccountSwitch", "syncConfirmAccountSwitch",
+                          "syncRetryAccountProbe", "syncProbeProfileCombine",
+                          "syncCancelProfileCombine", "syncConfirmProfileCombine"}) {
+    Check(!zan::ResolveSyncRpcSubcommand(rpc).has_value(),
+          "unwired staged switch UI RPC is not mapped to direct subcommand");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2022,6 +2037,7 @@ int main() {
   TestImplicitDefaultSpacePinnedTabCodec();
   TestSyncTimeoutPersistenceAndLogFormatting();
   TestAvatarStatusMetadataAndByteValidation();
+  TestStagedSwitchSubcommands();
   std::cout << "ZAN_SYNC_POLICY_PASS checks=" << g_checks << "\n";
   return 0;
 }

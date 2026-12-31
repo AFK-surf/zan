@@ -57,6 +57,15 @@ struct SyncStatusInfo {
   // Populated by `move-space` helper stdout JSON (`owner_updated_at_ms`, `resumed_step3`).
   int64_t move_owner_updated_at_ms = 0;
   bool move_resumed_step3 = false;
+  // Populated in-memory by staged-switch / probe helper stdout JSON; never persisted.
+  bool staged_switch_active = false;
+  std::string staged_switch_error;
+  std::string staged_from_email;
+  std::string staged_to_email;
+  uint64_t staged_expected_generation = 0;
+  std::string probe_state;
+  int probe_device_count = 0;
+  bool probe_has_matching_profile = false;
 };
 
 inline constexpr std::string_view kSyncAvatarFileName = "avatar.img";
@@ -1029,7 +1038,10 @@ inline std::string ResolveSyncVersionFilePath(std::string_view exe_dir_raw, bool
 inline bool IsAllowedSyncSubcommand(std::string_view subcommand) {
   return subcommand == "login" || subcommand == "sync" || subcommand == "logout" ||
          subcommand == "delete-remote" || subcommand == "status" ||
-         subcommand == "unlink-profile" || subcommand == "move-space";
+         subcommand == "unlink-profile" || subcommand == "move-space" ||
+         subcommand == "probe-account" || subcommand == "cancel-account-switch" ||
+         subcommand == "confirm-account-switch" || subcommand == "probe-profile" ||
+         subcommand == "confirm-profile-combine";
 }
 
 // Dedicated exit code emitted by `zan-sync unlink-profile` on `bucket_mismatch`.

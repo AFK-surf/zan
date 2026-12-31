@@ -1206,6 +1206,16 @@ test "staged_switch_codec_flags_keyring_isolation_probe_parsers_and_fail_closed"
   assert(dispatch(w, ["zan-sync", "sync", "--data-dir", root, "--install-dir", root, "--from-email", "a@example.com"]).is_err(), "--from-email rejected outside confirm-account-switch")
   assert(dispatch(w, ["zan-sync", "sync", "--data-dir", root, "--install-dir", root, "--profile-name", "Side"]).is_err(), "--profile-name rejected outside probe-profile")
   assert(dispatch(w, ["zan-sync", "probe-profile", "--data-dir", root, "--install-dir", root, "--profile-name", "   "]).is_err(), "blank --profile-name rejected")
+  assert(dispatch(w, ["zan-sync", "probe-profile", "--data-dir", root, "--install-dir", root, "--profile-name=   "]).is_err(), "blank single-token --profile-name= rejected")
+  for special in ["- Work -", "/dev stuff", "-x --profile default"] {
+    match parse_cli_flags(w, ["zan-sync", "probe-profile", "--data-dir", root, "--install-dir", root, "--profile", "side", "--profile-name=" + special], 2) {
+      Ok(parsed_cfg) => {
+        assert(parsed_cfg.profile == "side", "single-token --profile-name= preserves --profile")
+        assert(parsed_cfg.profile_name == Some(special), "single-token --profile-name= preserves special characters")
+      }
+      Err(e) => assert(false, "single-token --profile-name= failed: " + e)
+    }
+  }
 
   // 2. StagedSwitchDoc JSON roundtrip & missing-field rejection
   let sw = StagedSwitchDoc::{

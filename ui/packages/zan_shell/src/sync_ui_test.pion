@@ -1410,7 +1410,7 @@ test "PDR-014/016: returning signed-out, multi-profile, independent profile comb
     let clean_profiles_json =
       ",\"profiles\":[" +
       "{\"profileId\":\"Default\",\"name\":\"Personal\",\"state\":\"synced\",\"lastSyncMs\":" + (now - 120000L).to_string() + "}," +
-      "{\"profileId\":\"Work\",\"name\":\"Work\",\"state\":\"not_opened\"}," +
+      "{\"profileId\":\"Work\",\"name\":\"Work\",\"state\":\"syncs_when_opened\"}," +
       "{\"profileId\":\"Local\",\"name\":\"Scratch\",\"state\":\"local_only\"}" +
       "]"
     store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(
@@ -1431,10 +1431,13 @@ test "PDR-014/016: returning signed-out, multi-profile, independent profile comb
     let profiles_json =
       ",\"profiles\":[" +
       "{\"profileId\":\"Default\",\"name\":\"Personal\",\"state\":\"synced\",\"lastSyncMs\":" + (now - 120000L).to_string() + "}," +
-      "{\"profileId\":\"Work\",\"name\":\"Work\",\"state\":\"not_opened\"}," +
+      "{\"profileId\":\"Work\",\"name\":\"Work\",\"state\":\"syncs_when_opened\"}," +
       "{\"profileId\":\"Local\",\"name\":\"Scratch\",\"state\":\"local_only\"}," +
       "{\"profileId\":\"Side\",\"name\":\"Side project\",\"state\":\"paused_mismatch\",\"pausedEmail\":\"chen@work.example\"}," +
-      "{\"profileId\":\"Old\",\"name\":\"Archived\",\"state\":\"deleted_remotely\"}" +
+      "{\"profileId\":\"Old\",\"name\":\"Archived\",\"state\":\"deleted_remotely\"}," +
+      "{\"profileId\":\"Dead1\",\"name\":\"DeadAlias1\",\"state\":\"not_opened\"}," +
+      "{\"profileId\":\"Dead2\",\"name\":\"DeadAlias2\",\"state\":\"paused_other_account\",\"previousEmail\":\"dead@work.example\"}," +
+      "{\"profileId\":\"Dead3\",\"name\":\"DeadAlias3\",\"state\":\"remote_deleted\"}" +
       "]"
     store.apply_snapshot(parse_snapshot_json(sync_test_snapshot_json(
       state="synced", email="lin@example.com", last_sync_ms=now - 120000L, extra_sync_json=profiles_json,
@@ -1445,6 +1448,7 @@ test "PDR-014/016: returning signed-out, multi-profile, independent profile comb
     debug_assert(t.rect_of("Not syncing") is Some(_), "exception card heading is Not syncing")
     debug_assert(t.rect_of("Side project") is Some(_) && t.rect_of("Last synced with chen@work.example") is Some(_), "paused mismatch exception row")
     debug_assert(t.rect_of("Archived") is Some(_) && t.rect_of("Removed from sync on another device") is Some(_), "remote deleted exception row")
+    debug_assert(t.rect_of("DeadAlias2") is None && t.rect_of("DeadAlias3") is None && t.rect_of("dead@work.example") is None, "dead profile state aliases & previousEmail are ignored")
     debug_assert(t.rect_of("These profiles and everything in them stay on this device. To delete one, go to Profiles.") is Some(_), "Not syncing footnote")
     debug_assert(t.rect_of("Delete from This Device…") is None, "no Delete Profile button on Sync page")
     sync_assert_no_jargon(t, "multi_profile_exceptions")

@@ -268,6 +268,7 @@ pub fn parse_cli_flags(w : World, args : Array[String], start_idx : Int) -> Resu
     else if f == "--expected-email" && i + 1 < n { cfg.expected_email = Some(validate_expected_email(args[i + 1])?); i = i + 2 }
     else if f == "--from-email" && i + 1 < n { cfg.from_email = Some(validate_expected_email(args[i + 1], flag_name="--from-email")?); i = i + 2 }
     else if f == "--profile-name" && i + 1 < n { cfg.profile_name = Some(validate_profile_name_arg(args[i + 1])?); i = i + 2 }
+    else if f.starts_with("--profile-name=") { cfg.profile_name = Some(validate_profile_name_arg(f.slice(15, f.length()))?); i = i + 1 }
     else if f == "--login-hint" && i + 1 < n { cfg.login_hint = Some(validate_expected_email(args[i + 1], flag_name="--login-hint")?); i = i + 2 }
     else if f == "--space-id" && i + 1 < n { cfg.space_id = Some(zan_sync_core::validate_index_space_id(args[i + 1])?); i = i + 2 }
     else if f == "--from-bucket" && i + 1 < n { cfg.from_bucket = Some(validate_bucket_arg(args[i + 1])?); i = i + 2 }
