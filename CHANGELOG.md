@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.11] - 2026-12-31
+
+### Added & Improved
+- **Smoother sidebar under heavy tab bursts (#1829, #1833)**: Coalesces burst tab-strip updates and skips loading-only metadata churn, and throttles background tab snapshots to 200ms with fast preemption so active-tab switches stay responsive.
+- **Optional multi-profile Sync foundations & safe remote-delete unlink (#1813, #1821, #1826, #1832, #1834, #1839, #1848)**: Shares one set of Sync settings across profiles with one-time migration, a unified `16 MiB` sync-message cap, and startup deferral recovery. Removing a profile on another device stops Sync for that profile and keeps its local data. Sync remains off by default.
+- **Release pipeline & CI reliability (#1824, #1825, #1827, #1830, #1836, #1838, #1842, #1845, #1847, #1849)**: Improved release checks and expanded Sync testing on macOS and Windows.
+
+### Engine
+- Rebuilt `darwin-arm64` (`91cd34a8`, `160.7 MiB` / `168,512,692 B`) and `win32-x64` (`91cd34a8`, `210.9 MiB` / `221,158,050 B`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.11-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads to Sentry).
+
 ## [0.6.10] - 2026-12-30
 
 ### Added & Improved
