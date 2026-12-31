@@ -483,7 +483,7 @@ def _file_identity(path: str | None) -> dict[str, object] | None:
         return None
     real = os.path.realpath(path)
     st = os.stat(real)
-    return {"path": path, "realpath": real, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    return {"path": path, "realpath": real, "size": st.st_size, "sha256": _sha256_file(real)}
 
 
 @lru_cache(maxsize=8)
@@ -1139,6 +1139,8 @@ def _ensure_pch(
     except subprocess.TimeoutExpired as exc:
         if deadline is not None:
             raise _PchTimeoutError(124, _format_timeout_expired(exc)) from exc
+        return None
+    except OSError:
         return None
     key_blob = json.dumps({
         "compiler": compiler_ident,
