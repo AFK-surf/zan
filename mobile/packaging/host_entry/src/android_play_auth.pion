@@ -1,6 +1,7 @@
 ///| Native JNI bridge wrapper for Android Google Play Services `AuthorizationClient`.
 ///| On iOS/macOS/Linux builds, links against `native/zan_android_play_auth_stub.c`.
 
+import "mobile_worker"
 import "ui"
 
 extern "C" fn c_play_auth_start(
@@ -22,28 +23,11 @@ let PLAY_AUTH_KIND_RESOLUTION_REQUIRED : Int = 2
 let PLAY_AUTH_KIND_RESOLUTION_COMPLETED : Int = 3
 let PLAY_AUTH_KIND_FAILED : Int = 4
 
-pub enum PlayAuthEv {
-  DirectAuthorized(Int, String, String, String)
-  ResolutionRequired(Int)
-  ResolutionCompleted(Int, String, String, String)
-  Failed(Int, String)
-}
-
 fn join_scopes_newline(scopes : Array[String]) -> String {
   let mut out = ""
   for s in scopes {
     if s == "" { continue }
     if out == "" { out = s } else { out = out + "\n" + s }
-  }
-  out
-}
-
-pub fn split_scopes_newline(raw : String) -> Array[String] {
-  let out : Array[String] = []
-  if raw == "" { return out }
-  for part in raw.split("\n") {
-    let s = part.to_string()
-    if s != "" { out.push(s) }
   }
   out
 }
@@ -83,7 +67,7 @@ pub fn reset_android_play_auth() -> Unit {
   unsafe { c_play_auth_reset() }
 }
 
-pub fn run_android_play_auth_worker(ctx : ui::WorkerCtx[Unit, PlayAuthEv]) -> Unit {
+pub fn run_android_play_auth_worker(ctx : ui::WorkerCtx[Unit, mobile_worker::PlayAuthEv]) -> Unit {
   let rid_out : FixedArray[Int] = FixedArray::make(1, 0)
   let kind_out : FixedArray[Int] = FixedArray::make(1, 0)
   while (unsafe { c_play_auth_wait_next(array_data_ptr(rid_out), array_data_ptr(kind_out)) }) != 0 {
@@ -95,15 +79,15 @@ pub fn run_android_play_auth_worker(ctx : ui::WorkerCtx[Unit, PlayAuthEv]) -> Un
     let host_error = read_play_auth_field(3)
     unsafe { c_play_auth_release_current() }
     let ev = if kind == PLAY_AUTH_KIND_DIRECT_AUTHORIZED {
-      PlayAuthEv::DirectAuthorized(rid, token, scopes_raw, account_key)
+      mobile_worker::PlayAuthEv::DirectAuthorized(rid, token, scopes_raw, account_key)
     } else if kind == PLAY_AUTH_KIND_RESOLUTION_REQUIRED {
-      PlayAuthEv::ResolutionRequired(rid)
+      mobile_worker::PlayAuthEv::ResolutionRequired(rid)
     } else if kind == PLAY_AUTH_KIND_RESOLUTION_COMPLETED {
-      PlayAuthEv::ResolutionCompleted(rid, token, scopes_raw, account_key)
+      mobile_worker::PlayAuthEv::ResolutionCompleted(rid, token, scopes_raw, account_key)
     } else if kind == PLAY_AUTH_KIND_FAILED {
-      PlayAuthEv::Failed(rid, if host_error == "" { "play_auth_failed" } else { host_error })
+      mobile_worker::PlayAuthEv::Failed(rid, if host_error == "" { "play_auth_failed" } else { host_error })
     } else {
-      PlayAuthEv::Failed(rid, "unknown_play_auth_event")
+      mobile_worker::PlayAuthEv::Failed(rid, "unknown_play_auth_event")
     }
     ctx.emit(ev)
   }

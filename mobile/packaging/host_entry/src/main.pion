@@ -5,7 +5,6 @@
 import "host"
 import "host_gpu3d"
 import "hostapi"
-import "mobile_core"
 import "mobile_worker"
 import "thread"
 import "ui"
@@ -30,139 +29,6 @@ struct SyncWorkerSlot {
   mut schedule_reap : () -> Unit
 }
 
-struct RetiredPlayAuthThread {
-  thread : thread::Thread
-  done : AtomicInt
-}
-
-struct PlayAuthWorkerSlot {
-  mut started : Bool
-  mut want_start : Bool
-  mut worker : Option[ui::Worker[Unit, PlayAuthEv]]
-  mut thread : Option[thread::Thread]
-  mut done : Option[AtomicInt]
-  retired : Array[RetiredPlayAuthThread]
-}
-
-fn PlayAuthWorkerSlot::new() -> PlayAuthWorkerSlot {
-  PlayAuthWorkerSlot::{ started: false, want_start: false, worker: None, thread: None, done: None, retired: [] }
-}
-
-fn PlayAuthWorkerSlot::reap_done(self : PlayAuthWorkerSlot) -> Unit {
-  let kept : Array[RetiredPlayAuthThread] = []
-  for entry in self.retired {
-    if entry.done.load() != 0 {
-      entry.thread.join()
-    } else {
-      kept.push(entry)
-    }
-  }
-  self.retired.clear()
-  for entry in kept { self.retired.push(entry) }
-}
-
-fn PlayAuthWorkerSlot::retire(self : PlayAuthWorkerSlot, cancel_fn : () -> Unit, shutdown_fn : () -> Unit) -> Unit {
-  self.want_start = false
-  let active = self.started || self.worker.is_some() || self.thread.is_some()
-  if active {
-    cancel_fn()
-    shutdown_fn()
-  }
-  if self.worker is Some(aw) { aw.close() }
-  if (self.thread, self.done) is (Some(th), Some(done_flag)) {
-    if done_flag.load() != 0 {
-      th.join()
-    } else {
-      self.retired.push(RetiredPlayAuthThread::{ thread: th, done: done_flag })
-    }
-  } else if self.thread is Some(th) {
-    th.join()
-  }
-  self.started = false
-  self.worker = None
-  self.thread = None
-  self.done = None
-  self.reap_done()
-}
-
-fn PlayAuthWorkerSlot::ensure_started(
-  self : PlayAuthWorkerSlot,
-  reset_fn : () -> Unit,
-  spawn_worker : (ui::WorkerCtx[Unit, PlayAuthEv], AtomicInt) -> Result[thread::Thread, String],
-  bind_worker : (ui::Worker[Unit, PlayAuthEv]) -> Unit,
-) -> Bool {
-  self.reap_done()
-  if self.started { return true }
-  if !self.retired.is_empty() {
-    self.want_start = true
-    return false
-  }
-  self.want_start = false
-  reset_fn()
-  let (aw, actx) : (ui::Worker[Unit, PlayAuthEv], ui::WorkerCtx[Unit, PlayAuthEv]) = ui::Worker::pair()
-  let done_flag = AtomicInt::new(0)
-  match spawn_worker(actx, done_flag) {
-    Ok(th) => {
-      bind_worker(aw)
-      self.started = true
-      self.worker = Some(aw)
-      self.thread = Some(th)
-      self.done = Some(done_flag)
-      true
-    }
-    Err(msg) => {
-      aw.close()
-      hostapi::log("zan_mobile: play_auth thread::start failed: " + msg)
-      false
-    }
-  }
-}
-
-fn PlayAuthWorkerSlot::join_all(self : PlayAuthWorkerSlot, cancel_fn : () -> Unit, shutdown_fn : () -> Unit) -> Unit {
-  self.want_start = false
-  cancel_fn()
-  shutdown_fn()
-  if self.worker is Some(aw) { aw.close() }
-  if self.thread is Some(th) { th.join() }
-  for entry in self.retired { entry.thread.join() }
-  self.retired.clear()
-  self.started = false
-  self.worker = None
-  self.thread = None
-  self.done = None
-}
-
-fn dispatch_play_auth_event(state : zan_mobile_app::MobileAppState, ev : PlayAuthEv) -> Unit {
-  match ev {
-    DirectAuthorized(rid, token, scopes_raw, account_key) => {
-      let acc = if account_key == "" { None } else { Some(account_key) }
-      let _ = state.complete_android_play_result(
-        rid,
-        mobile_core::AndroidPlayResult::DirectAuthorized(token, split_scopes_newline(scopes_raw)),
-        account_key=acc,
-      )
-    }
-    ResolutionRequired(rid) => {
-      let _ = state.complete_android_play_result(rid, mobile_core::AndroidPlayResult::ResolutionRequired)
-    }
-    ResolutionCompleted(rid, token, scopes_raw, account_key) => {
-      let acc = if account_key == "" { None } else { Some(account_key) }
-      let _ = state.complete_android_play_result(
-        rid,
-        mobile_core::AndroidPlayResult::ResolutionCompleted(token, split_scopes_newline(scopes_raw)),
-        account_key=acc,
-      )
-    }
-    Failed(rid, host_error) => {
-      let _ = state.complete_android_play_result(
-        rid,
-        mobile_core::AndroidPlayResult::ResolutionRequired,
-        host_error=host_error,
-      )
-    }
-  }
-}
-
 pub fn main(w : World) -> Int {
   host::install()
   // (only the table of what draws 3D: nothing of the GPU is made before something asks it to draw)
@@ -172,7 +38,7 @@ pub fn main(w : World) -> Int {
     state.set_auth_entropy_provider(fn() { mobile_worker::generate_auth_entropy(w) })
     let data_dir = hostapi::data_root()
     let platform_id = hostapi::platform()
-    let play_auth_slot = PlayAuthWorkerSlot::new()
+    let play_auth_slot = mobile_worker::PlayAuthWorkerSlot::new()
     if platform_id == PLATFORM_ANDROID {
       state.set_android_play_auth_starter(fn(rid, _cid, scopes) {
         if !play_auth_slot.started { return Err("android_play_auth_worker_unavailable") }
@@ -277,7 +143,7 @@ pub fn main(w : World) -> Int {
             Err(e) => Err(e.message)
           }
         },
-        fn(aw) { aw.bind(fn(ev : PlayAuthEv) { dispatch_play_auth_event(state, ev) }) },
+        fn(aw) { aw.bind(fn(ev : mobile_worker::PlayAuthEv) { mobile_worker::dispatch_play_auth_event(state, ev) }) },
       )
     }
     sync_slot.schedule_reap = fn() {

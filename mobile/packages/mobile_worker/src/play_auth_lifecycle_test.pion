@@ -1,8 +1,27 @@
-///| Lifecycle tests for `PlayAuthWorkerSlot`: verifies default-off zero threads,
-///| cancel + shutdown + thread retirement on Sync disable, and reset + clean restart on re-enable.
+///| Lifecycle & event dispatch tests for `PlayAuthWorkerSlot`, `split_scopes_newline`,
+///| and `dispatch_play_auth_event`.
 
 import "signals"
 import "thread"
+
+let TEST_PLATFORM_ANDROID : Int = 2
+
+fn make_android_play_state() -> (zan_mobile_app::MobileAppState, zan_mobile_app::MobileAuthSyncController, AtomicInt) {
+  let state = zan_mobile_app::MobileAppState::new(clock=fn() { 1000L })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(
+    mobile_core::MobileAuthConfig::android_play("android-client-id"),
+    "android-dev-play-auth-1",
+    mobile_core::Platform::Android,
+  )
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  let seen_rid = AtomicInt::new(0)
+  state.set_android_play_auth_starter(fn(rid, _cid, _scopes) {
+    seen_rid.store(rid)
+    Ok(())
+  })
+  (state, ctrl, seen_rid)
+}
 
 test "play_auth_slot: disable calls cancel+shutdown and reaps thread; re-enable resets and restarts cleanly" {
   let slot = PlayAuthWorkerSlot::new()
@@ -183,7 +202,7 @@ test "play_auth_slot: signals::batch On -> Off -> On re-arms want_start and rest
   let react_fires = AtomicInt::new(0)
   let t = ui::Tester::tree(fn(root) {
     root.reacts(fn() { state.sync_feature_enabled() }, fn(_enabled) { let _ = react_fires.fetch_add(1) }, at_start=false)
-  }, w=393.0, h=852.0, platform=PLATFORM_ANDROID)
+  }, w=393.0, h=852.0, platform=TEST_PLATFORM_ANDROID)
   state.set_sync_feature_enabled(true)
   t.frame()
   debug_assert(slot.started && spawn_count.load() == 1 && react_fires.load() == 1, "initially On with Play Auth worker #1")
@@ -212,5 +231,107 @@ test "play_auth_slot: signals::batch On -> Off -> On re-arms want_start and rest
 
   slot.join_all(cancel_fn, fn() { shutdown_flag.store(1); let _ = release_ch.send(1) })
   t.dispose()
+  state.dispose()
+}
+
+test "split_scopes_newline: splits non-empty lines and ignores empty segments" {
+  debug_assert(split_scopes_newline("").is_empty(), "empty input yields empty array")
+  debug_assert(split_scopes_newline("\n\n").is_empty(), "only newlines yields empty array")
+
+  let single = split_scopes_newline("https://www.googleapis.com/auth/drive.appdata")
+  debug_assert(single.length() == 1 && single[0] == "https://www.googleapis.com/auth/drive.appdata", "single scope")
+
+  let multi = split_scopes_newline("\nopenid\n\nhttps://www.googleapis.com/auth/drive.appdata\nemail\n")
+  debug_assert(multi.length() == 3, "three non-empty scopes")
+  debug_assert(
+    multi[0] == "openid" && multi[1] == "https://www.googleapis.com/auth/drive.appdata" && multi[2] == "email",
+    "preserves order and drops blank lines",
+  )
+}
+
+test "dispatch_play_auth_event: DirectAuthorized handles non-empty and empty account_key" {
+  let (state1, ctrl1, rid1) = make_android_play_state()
+  debug_assert(state1.start_sign_in().is_ok() && rid1.load() > 0, "sign-in started")
+  dispatch_play_auth_event(
+    state1,
+    PlayAuthEv::DirectAuthorized(rid1.load(), "tok-direct-1", "openid\n" + zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE, "lin@example.com"),
+  )
+  debug_assert(
+    ctrl1.oauth.phase == mobile_core::MobileAuthPhase::SignedIn(None),
+    "direct auth with account_key enters SignedIn phase",
+  )
+  debug_assert(ctrl1.is_signed_in(), "direct auth with account_key signs in")
+  debug_assert(ctrl1.persistent_account_key() == Some("lin@example.com"), "non-empty account_key propagated")
+  state1.dispose()
+
+  let (state2, ctrl2, rid2) = make_android_play_state()
+  debug_assert(state2.start_sign_in().is_ok() && rid2.load() > 0, "sign-in started for empty account_key")
+  dispatch_play_auth_event(
+    state2,
+    PlayAuthEv::DirectAuthorized(rid2.load(), "tok-direct-2", zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE, ""),
+  )
+  debug_assert(
+    ctrl2.oauth.phase == mobile_core::MobileAuthPhase::SignedIn(None),
+    "direct auth without account_key enters SignedIn(None)",
+  )
+  debug_assert(ctrl2.is_signed_in(), "direct auth without account_key still signs in")
+  debug_assert(ctrl2.persistent_account_key() is None, "empty account_key maps to None")
+  state2.dispose()
+}
+
+test "dispatch_play_auth_event: ResolutionRequired followed by ResolutionCompleted (non-empty and empty account_key)" {
+  let (state1, ctrl1, rid1) = make_android_play_state()
+  debug_assert(state1.start_sign_in().is_ok() && rid1.load() > 0, "sign-in started")
+  dispatch_play_auth_event(state1, PlayAuthEv::ResolutionRequired(rid1.load()))
+  debug_assert(
+    ctrl1.oauth.phase == mobile_core::MobileAuthPhase::AwaitingResolution(rid1.load()),
+    "ResolutionRequired transitions phase to AwaitingResolution(rid)",
+  )
+  debug_assert(ctrl1.oauth.active_request_id() == Some(rid1.load()), "ResolutionRequired keeps active request pending")
+  debug_assert(!ctrl1.is_signed_in(), "ResolutionRequired does not authorize yet")
+
+  dispatch_play_auth_event(
+    state1,
+    PlayAuthEv::ResolutionCompleted(rid1.load(), "tok-resolved-1", zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE, "resolved@example.com"),
+  )
+  debug_assert(
+    ctrl1.oauth.phase == mobile_core::MobileAuthPhase::SignedIn(None),
+    "ResolutionCompleted with account_key enters SignedIn phase",
+  )
+  debug_assert(ctrl1.is_signed_in(), "ResolutionCompleted signs in")
+  debug_assert(ctrl1.persistent_account_key() == Some("resolved@example.com"), "ResolutionCompleted propagates account_key")
+  state1.dispose()
+
+  let (state2, ctrl2, rid2) = make_android_play_state()
+  debug_assert(state2.start_sign_in().is_ok() && rid2.load() > 0, "sign-in started")
+  dispatch_play_auth_event(state2, PlayAuthEv::ResolutionRequired(rid2.load()))
+  debug_assert(
+    ctrl2.oauth.phase == mobile_core::MobileAuthPhase::AwaitingResolution(rid2.load()),
+    "ResolutionRequired #2 enters AwaitingResolution(rid)",
+  )
+  dispatch_play_auth_event(
+    state2,
+    PlayAuthEv::ResolutionCompleted(rid2.load(), "tok-resolved-2", zan_sync_core::GOOGLE_DRIVE_APPDATA_SCOPE, ""),
+  )
+  debug_assert(
+    ctrl2.oauth.phase == mobile_core::MobileAuthPhase::SignedIn(None),
+    "ResolutionCompleted without account_key enters SignedIn(None)",
+  )
+  debug_assert(ctrl2.is_signed_in(), "ResolutionCompleted without account_key signs in")
+  debug_assert(ctrl2.persistent_account_key() is None, "empty account_key maps to None on ResolutionCompleted")
+  state2.dispose()
+}
+
+test "dispatch_play_auth_event: Failed routes cancelled and host_error cleanly" {
+  let (state, ctrl, rid) = make_android_play_state()
+  debug_assert(state.start_sign_in().is_ok() && rid.load() > 0, "sign-in #1 started")
+  dispatch_play_auth_event(state, PlayAuthEv::Failed(rid.load(), "cancelled"))
+  debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "cancelled returns phase to Idle")
+  debug_assert(!ctrl.is_signed_in(), "cancelled does not sign in")
+
+  debug_assert(state.start_sign_in().is_ok() && rid.load() > 0, "sign-in #2 started")
+  dispatch_play_auth_event(state, PlayAuthEv::Failed(rid.load(), "play_services_unavailable"))
+  debug_assert(ctrl.oauth.phase is mobile_core::MobileAuthPhase::Failed(_), "host_error enters Failed phase")
+  debug_assert(!ctrl.is_signed_in(), "host_error does not sign in")
   state.dispose()
 }
