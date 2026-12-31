@@ -160,8 +160,11 @@ struct ExpectedOracle {
   bool has_in_flight_write = false;
   OracleIntent in_flight_write;
   uint64_t in_flight_cand_gen = 0;
+  std::string in_flight_prev_email;
+  std::string in_flight_prev_last_email;
   std::deque<OracleIntent> queue;
   std::vector<zan::ProfileScanObservation> committed_scan_obs;
+  zan::HelperInstallStateSnapshot committed_helper_snap;
   std::vector<std::string> legacy_conflict_slugs;
 
   bool NeedsVerification() const { return verified_epoch < required_epoch; }
@@ -190,13 +193,101 @@ struct ExpectedOracle {
     return false;
   }
 
+  static bool HasBindingBySlug(const zan::InstallSyncConfig& cfg, std::string_view slug) {
+    if (slug.empty()) return false;
+    for (const auto& b : cfg.bucket_bindings) {
+      if (zan::install_sync_detail::BucketIdEqualsIgnoreCase(
+              zan::MapProfileDirToSyncSlug(b.local_profile_dir), slug)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::vector<std::string> CollectAuthorizedUnpausedSlugs(
+      const zan::InstallSyncConfig& cand,
+      const zan::HelperInstallStateSnapshot& snap,
+      uint64_t prev_gen,
+      std::string_view prev_email,
+      std::string_view prev_last_email = {}) const {
+    std::vector<std::string> slugs;
+    const std::string snap_email = zan::ValidateExpectedSyncEmail(snap.account_email);
+    if (!snap.valid || snap.signed_out || snap.has_pending_auth ||
+        snap.has_staged_switch || snap_email.empty()) {
+      return slugs;
+    }
+    const std::string prior_email =
+        !prev_email.empty()
+            ? zan::ValidateExpectedSyncEmail(prev_email)
+            : (!prev_last_email.empty()
+                   ? zan::ValidateExpectedSyncEmail(prev_last_email)
+                   : (committed_helper_snap.valid
+                          ? zan::ValidateExpectedSyncEmail(committed_helper_snap.account_email)
+                          : std::string()));
+    const bool id_or_gen_changed =
+        snap.auth_generation > prev_gen ||
+        (!prev_email.empty() && !zan::SyncEmailsEqualIgnoreCase(prev_email, snap_email)) ||
+        (committed_helper_snap.valid &&
+         (snap.auth_generation > committed_helper_snap.auth_generation ||
+          (!committed_helper_snap.account_email.empty() &&
+           !zan::SyncEmailsEqualIgnoreCase(committed_helper_snap.account_email, snap_email))));
+    for (const auto& obs : committed_scan_obs) {
+      const std::string slug = zan::MapProfileDirToSyncSlug(obs.local_profile_dir);
+      if (slug.empty() || zan::install_sync_detail::ContainsSlug(snap.paused_foreign_dirs, slug)) {
+        continue;
+      }
+      const bool bound_or_primary =
+          HasBindingBySlug(cand, slug) ||
+          (!cand.primary_profile_slug.empty() &&
+           zan::install_sync_detail::BucketIdEqualsIgnoreCase(slug, cand.primary_profile_slug));
+      if (!bound_or_primary) continue;
+      const bool removed_from_paused =
+          committed_helper_snap.valid &&
+          zan::install_sync_detail::ContainsSlug(committed_helper_snap.paused_foreign_dirs, slug);
+      const std::string obs_email = zan::ValidateExpectedSyncEmail(obs.account_email);
+      const bool matches_prior_email =
+          !obs_email.empty() && !prior_email.empty() &&
+          zan::SyncEmailsEqualIgnoreCase(obs_email, prior_email);
+      if (removed_from_paused || (id_or_gen_changed && matches_prior_email)) {
+        slugs.push_back(slug);
+      }
+    }
+    return slugs;
+  }
+
+  void ApplyCommittedHelperSnapToScanObs(const zan::InstallSyncConfig& cand,
+                                         const zan::HelperInstallStateSnapshot& snap,
+                                         uint64_t prev_gen,
+                                         std::string_view prev_email,
+                                         std::string_view prev_last_email = {}) {
+    const auto unpaused = CollectAuthorizedUnpausedSlugs(
+        cand, snap, prev_gen, prev_email, prev_last_email);
+    if (snap.valid && snap.auth_generation >= committed_helper_snap.auth_generation) {
+      committed_helper_snap = snap;
+    }
+    if (!unpaused.empty()) {
+      const std::string snap_email = zan::ValidateExpectedSyncEmail(snap.account_email);
+      for (auto& obs : committed_scan_obs) {
+        const std::string slug = zan::MapProfileDirToSyncSlug(obs.local_profile_dir);
+        if (zan::install_sync_detail::ContainsSlug(unpaused, slug)) {
+          obs.account_email = snap_email;
+        }
+      }
+    }
+  }
+
   bool WouldApplyHelperMutate(const OracleIntent& entry,
                               const zan::InstallSyncConfig& committed) const {
     if (!entry.snap.valid || entry.snap.auth_generation < committed.auth_generation) {
       return false;
     }
+    const uint64_t prev_gen = committed.auth_generation;
+    const std::string prev_email = committed.account_email;
+    const std::string prev_last_email = committed.last_synced_email;
     zan::InstallSyncConfig cand = committed;
     const bool a = zan::ApplyHelperInstallState(cand, entry.snap);
+    const auto skip = CollectAuthorizedUnpausedSlugs(
+        cand, entry.snap, prev_gen, prev_email, prev_last_email);
     bool b = false;
     if (!cand.account_email.empty()) {
       for (const auto& obs : committed_scan_obs) {
@@ -204,8 +295,13 @@ struct ExpectedOracle {
         if (oe.empty() || zan::SyncEmailsEqualIgnoreCase(oe, cand.account_email)) {
           continue;
         }
+        const std::string oslug = zan::MapProfileDirToSyncSlug(obs.local_profile_dir);
+        if (zan::install_sync_detail::ContainsSlug(skip, oslug)) {
+          continue;
+        }
         for (auto& binding : cand.bucket_bindings) {
-          if (binding.local_profile_dir == obs.local_profile_dir) {
+          if (zan::install_sync_detail::BucketIdEqualsIgnoreCase(
+                  zan::MapProfileDirToSyncSlug(binding.local_profile_dir), oslug)) {
             if (!binding.foreign_account_paused ||
                 binding.foreign_account_email != oe) {
               b = true;
@@ -227,6 +323,8 @@ struct ExpectedOracle {
       OracleIntent settled = std::move(queue.front());
       queue.pop_front();
       if (settled.snap.valid && settled.snap.auth_generation >= cfg_gen) {
+        ApplyCommittedHelperSnapToScanObs(committed, settled.snap, committed.auth_generation,
+                                          committed.account_email, committed.last_synced_email);
         if (settled.verify_epoch > verified_epoch) {
           verified_epoch = settled.verify_epoch;
         }
@@ -279,6 +377,8 @@ struct ExpectedOracle {
       queue.pop_front();
       has_in_flight_write = true;
       in_flight_cand_gen = cand.auth_generation;
+      in_flight_prev_email = committed.account_email;
+      in_flight_prev_last_email = committed.last_synced_email;
     }
   }
 
@@ -297,13 +397,24 @@ struct ExpectedOracle {
     OracleIntent finished = std::move(in_flight_write);
     has_in_flight_write = false;
     in_flight_cand_gen = 0;
+    const std::string prev_email = std::move(in_flight_prev_email);
+    const std::string prev_last_email = std::move(in_flight_prev_last_email);
+    in_flight_prev_email.clear();
+    in_flight_prev_last_email.clear();
     if (ok) {
+      const uint64_t prev_gen = cfg_gen;
       cfg_gen = (std::max)(cfg_gen, cand.auth_generation);
       high_water_gen = (std::max)(high_water_gen, cfg_gen);
-      if (finished.kind == OracleIntentKind::kApplyHelper &&
-          finished.verify_epoch > verified_epoch) {
-        verified_epoch = finished.verify_epoch;
+      if (finished.kind == OracleIntentKind::kApplyHelper) {
+        ApplyCommittedHelperSnapToScanObs(cand, finished.snap, prev_gen, prev_email, prev_last_email);
+        if (finished.verify_epoch > verified_epoch) {
+          verified_epoch = finished.verify_epoch;
+        }
       } else if (finished.kind == OracleIntentKind::kScanComplete) {
+        if (finished.snap.valid &&
+            finished.snap.auth_generation >= committed_helper_snap.auth_generation) {
+          committed_helper_snap = finished.snap;
+        }
         committed_scan_obs = finished.scan_obs;
       } else if (finished.kind == OracleIntentKind::kConfirmForeign) {
         ClearConfirmedSlug(finished.dir, cand.account_email);
@@ -340,6 +451,8 @@ struct ExpectedOracle {
         OracleIntent settled = std::move(queue.front());
         queue.pop_front();
         if (settled.snap.valid && settled.snap.auth_generation >= cfg_gen) {
+          ApplyCommittedHelperSnapToScanObs(committed, settled.snap, committed.auth_generation,
+                                            committed.account_email, committed.last_synced_email);
           if (settled.verify_epoch > verified_epoch) {
             verified_epoch = settled.verify_epoch;
           }
@@ -2933,6 +3046,332 @@ bool RunMinimalSwitchGateAndSpaceMoveAdversarialSuite(
     }
     if (prev_delay < 15000) {
       std::cerr << "FAIL: backoff did not escalate over 10 rounds: " << prev_delay << "\n";
+      return false;
+    }
+  }
+
+  // 6. P3-1 + P3-2 unified recovery: post-commit failure/timeout, tombstone-clear failure,
+  //    reconcile retry returning committed:false, and post-commit confirm-profile-combine failure
+  //    must all recover the confirmed profile on the next authoritative helper snapshot while
+  //    keeping unconfirmed Profile 1 strictly paused (0 cross-write).
+  for (int path = 0; path < 3; ++path) {
+    zan::InstallSyncControllerCore ctrl;
+    std::deque<std::pair<zan::InstallSyncConfig, zan::InstallSyncControllerCore::PersistDoneCallback>> writes;
+    ctrl.SetPersistFn([&](const zan::InstallSyncConfig& cand,
+                          zan::InstallSyncControllerCore::PersistDoneCallback done) {
+      writes.emplace_back(cand, std::move(done));
+    });
+    (void)ctrl.HydrateFromGlobal(make_healthy_cfg("alice@example.com", 4), true);
+    const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+    zan::HelperInstallStateSnapshot alice_snap;
+    alice_snap.valid = true; alice_snap.migrated = true;
+    alice_snap.account_email = "alice@example.com"; alice_snap.auth_generation = 4;
+    if (path == 2) alice_snap.has_pending_auth = true;
+    (void)ctrl.CompleteProfileScanWithHelper(*sid, 4, make_scan_obs("alice@example.com"), alice_snap);
+    while (!writes.empty()) { auto d = std::move(writes.front().second); writes.pop_front(); d(true, {}); }
+
+    // Path 0: confirm-account-switch fails/times out after helper committed Bob gen 5.
+    // Path 1: confirm-account-switch helper ok, ClearSyncTombstones fails -> FinishSwitchOp(false).
+    // Path 2: reconcile first output lost; retry reconcile returns committed:false -> FinishSwitchOp(true, "", "").
+    const auto op_kind = (path == 2) ? zan::SwitchOpKind::kReconcile
+                                     : zan::SwitchOpKind::kConfirmAccountSwitch;
+    auto op = ctrl.BeginSwitchOp(op_kind, "alice@example.com", "bob@example.com", "Default", {}, 4);
+    if (!op) { std::cerr << "FAIL: P3 recovery BeginSwitchOp failed (path=" << path << ")\n"; return false; }
+    const bool finish_ok = (path == 2);
+    const auto plan = ctrl.FinishSwitchOp(op->op_id, finish_ok);
+    if (!plan.matched || !plan.should_refresh_now || !ctrl.ShouldBlockUpload("Default")) {
+      std::cerr << "FAIL: P3 recovery FinishSwitchOp barrier failed (path=" << path << ")\n";
+      return false;
+    }
+
+    // Authoritative post-commit snapshot arrives: Bob gen 5, Profile 1 paused, Default unpaused.
+    zan::HelperInstallStateSnapshot bob_snap;
+    bob_snap.valid = true; bob_snap.migrated = true;
+    bob_snap.account_email = "bob@example.com"; bob_snap.auth_generation = 5;
+    bob_snap.paused_foreign_dirs = {"profile-1"};
+    (void)ctrl.BeginHelperRefresh(false);
+    (void)ctrl.FinishHelperRefresh(bob_snap);
+
+    // First inject a persist failure on path 0 to verify transactional rollback (no premature unblock).
+    if (path == 0 && !writes.empty()) {
+      auto d = std::move(writes.front().second); writes.pop_front(); d(false, "disk_full");
+      if (!ctrl.ShouldBlockUpload("Default")) {
+        std::cerr << "FAIL: persist failure must not prematurely unblock Default\n";
+        return false;
+      }
+      (void)ctrl.BeginHelperRefresh(false);
+      (void)ctrl.FinishHelperRefresh(bob_snap);
+    }
+    while (!writes.empty()) { auto d = std::move(writes.front().second); writes.pop_front(); d(true, {}); }
+
+    if (ctrl.config().account_email != "bob@example.com" || ctrl.config().auth_generation != 5 ||
+        ctrl.ShouldBlockUpload("Default") || !ctrl.ShouldBlockUpload("Profile 1")) {
+      std::cerr << "FAIL: P3 recovery path=" << path
+                << " did not unblock Default while keeping Profile 1 paused\n";
+      return false;
+    }
+    const auto* def_b = zan::FindProfileBucketBinding(ctrl.config(), "Default");
+    const auto* p1_b = zan::FindProfileBucketBinding(ctrl.config(), "Profile 1");
+    if (!def_b || def_b->foreign_account_paused || !p1_b || !p1_b->foreign_account_paused) {
+      std::cerr << "FAIL: P3 recovery path=" << path << " binding pause flags mismatch\n";
+      return false;
+    }
+
+    // Now test post-commit confirm-profile-combine failure on Profile 1 (same gen 5, same Bob,
+    // helper removed "profile-1" from paused_foreign_dirs before post-commit error).
+    if (path == 0) {
+      auto cop = ctrl.BeginSwitchOp(zan::SwitchOpKind::kConfirmProfileCombine,
+                                    "alice@example.com", "bob@example.com", "Profile 1", {}, 5);
+      if (!cop) { std::cerr << "FAIL: confirm-profile-combine BeginSwitchOp failed\n"; return false; }
+      (void)ctrl.FinishSwitchOp(cop->op_id, false);
+      zan::HelperInstallStateSnapshot combined_snap = bob_snap;
+      combined_snap.paused_foreign_dirs.clear();
+      (void)ctrl.BeginHelperRefresh(false);
+      (void)ctrl.FinishHelperRefresh(combined_snap);
+      while (!writes.empty()) { auto d = std::move(writes.front().second); writes.pop_front(); d(true, {}); }
+      if (ctrl.ShouldBlockUpload("Profile 1")) {
+        std::cerr << "FAIL: post-commit confirm-profile-combine failure did not recover Profile 1\n";
+        return false;
+      }
+    }
+  }
+
+  // 6b. Production disk-slug naming ("default" / "profile-1") vs Chromium dir bindings ("Default" / "Profile 1"),
+  //     non-primary Profile 1 switch & combine recovery, third-party email fail-closed protection (P2-a),
+  //     and mutation-killing regressions (same-gen/same-account pause retention & unbound non-primary isolation).
+  {
+    auto make_disk_slug_obs = [](const std::string& def_email, const std::string& p1_email) {
+      return std::vector<zan::ProfileScanObservation>{
+          {"default", def_email, false, false, {}},
+          {"profile-1", p1_email, false, false, {}},
+      };
+    };
+
+    // (a) Non-primary "Profile 1" initiates confirm-account-switch -> post-commit failure/timeout ->
+    //     next snapshot has paused_foreign_dirs={"default"} -> Profile 1 recovers, Default stays BLOCKED;
+    //     then confirm-profile-combine on Default fails post-commit -> paused_foreign_dirs={} -> Default recovers.
+    {
+      zan::InstallSyncControllerCore ctrl;
+      (void)ctrl.HydrateFromGlobal(make_healthy_cfg("alice@example.com", 4), true);
+      const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+      zan::HelperInstallStateSnapshot alice_snap;
+      alice_snap.valid = true; alice_snap.migrated = true;
+      alice_snap.account_email = "alice@example.com"; alice_snap.auth_generation = 4;
+      (void)ctrl.CompleteProfileScanWithHelper(*sid, 4, make_disk_slug_obs("alice@example.com", "alice@example.com"), alice_snap);
+
+      auto op = ctrl.BeginSwitchOp(zan::SwitchOpKind::kConfirmAccountSwitch,
+                                   "alice@example.com", "bob@example.com", "Profile 1", {}, 4);
+      if (!op) { std::cerr << "FAIL: non-primary switch BeginSwitchOp failed\n"; return false; }
+      (void)ctrl.FinishSwitchOp(op->op_id, false);
+      zan::HelperInstallStateSnapshot bob_snap;
+      bob_snap.valid = true; bob_snap.migrated = true;
+      bob_snap.account_email = "bob@example.com"; bob_snap.auth_generation = 5;
+      bob_snap.paused_foreign_dirs = {"default"};
+      (void)ctrl.BeginHelperRefresh(false);
+      (void)ctrl.FinishHelperRefresh(bob_snap);
+      const auto* p1_b = zan::FindProfileBucketBinding(ctrl.config(), "Profile 1");
+      const auto* def_b = zan::FindProfileBucketBinding(ctrl.config(), "Default");
+      if (ctrl.ShouldBlockUpload("Profile 1") || !ctrl.ShouldBlockUpload("Default") ||
+          !p1_b || p1_b->foreign_account_paused || !def_b || !def_b->foreign_account_paused) {
+        std::cerr << "FAIL: production-slug non-primary Profile 1 confirm-account-switch did not recover\n";
+        return false;
+      }
+
+      // Now confirm-profile-combine on Profile 1 (starting from paused state under disk slug "profile-1")
+      // after switching from Default.
+      auto op2 = ctrl.BeginSwitchOp(zan::SwitchOpKind::kConfirmAccountSwitch,
+                                    "bob@example.com", "dave@example.com", "Default", {}, 5);
+      if (!op2) { std::cerr << "FAIL: second switch BeginSwitchOp failed\n"; return false; }
+      (void)ctrl.FinishSwitchOp(op2->op_id, false);
+      zan::HelperInstallStateSnapshot dave_snap;
+      dave_snap.valid = true; dave_snap.migrated = true;
+      dave_snap.account_email = "dave@example.com"; dave_snap.auth_generation = 6;
+      dave_snap.paused_foreign_dirs = {"profile-1"};
+      (void)ctrl.BeginHelperRefresh(false);
+      (void)ctrl.FinishHelperRefresh(dave_snap);
+      if (!ctrl.ShouldBlockUpload("Profile 1")) {
+        std::cerr << "FAIL: Profile 1 must be paused under Dave gen 6\n";
+        return false;
+      }
+      auto cop = ctrl.BeginSwitchOp(zan::SwitchOpKind::kConfirmProfileCombine,
+                                    "bob@example.com", "dave@example.com", "Profile 1", {}, 6);
+      if (!cop) { std::cerr << "FAIL: prod-slug confirm-profile-combine BeginSwitchOp failed\n"; return false; }
+      (void)ctrl.FinishSwitchOp(cop->op_id, false);
+      zan::HelperInstallStateSnapshot dave_combined = dave_snap;
+      dave_combined.paused_foreign_dirs.clear();
+      (void)ctrl.BeginHelperRefresh(false);
+      (void)ctrl.FinishHelperRefresh(dave_combined);
+      if (ctrl.ShouldBlockUpload("Profile 1")) {
+        std::cerr << "FAIL: prod-slug confirm-profile-combine post-commit failure did not recover Profile 1\n";
+        return false;
+      }
+    }
+
+    // (b) Third-party email protection (P2-a): profile-1 scanned as carol@example.com,
+    //     same-account re-login advances alice@example.com g4->g5 with paused_foreign_dirs={} ->
+    //     Profile 1 MUST stay strictly BLOCKED (never mis-rewritten to alice@example.com).
+    {
+      zan::InstallSyncControllerCore ctrl;
+      (void)ctrl.HydrateFromGlobal(make_healthy_cfg("alice@example.com", 4), true);
+      const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1"});
+      zan::HelperInstallStateSnapshot alice_g4;
+      alice_g4.valid = true; alice_g4.migrated = true;
+      alice_g4.account_email = "alice@example.com"; alice_g4.auth_generation = 4;
+      (void)ctrl.CompleteProfileScanWithHelper(
+          *sid, 4, make_disk_slug_obs("alice@example.com", "carol@example.com"), alice_g4);
+      if (!ctrl.ShouldBlockUpload("Profile 1")) {
+        std::cerr << "FAIL: third-party carol@example.com on profile-1 must be blocked at g4\n";
+        return false;
+      }
+      // Mutant-killer 1: same-gen g4, same-account alice, not in paused_foreign_dirs -> must stay BLOCKED.
+      (void)ctrl.BeginHelperRefresh(true);
+      (void)ctrl.FinishHelperRefresh(alice_g4);
+      const auto* p1_same = zan::FindProfileBucketBinding(ctrl.config(), "Profile 1");
+      if (!ctrl.ShouldBlockUpload("Profile 1") || !p1_same || !p1_same->foreign_account_paused ||
+          p1_same->foreign_account_email != "carol@example.com") {
+        std::cerr << "FAIL: same-gen/same-account refresh cleared third-party foreign pause\n";
+        return false;
+      }
+      // P2-a: same-account re-login advances g4->g5 with paused_foreign_dirs={} -> still BLOCKED!
+      zan::HelperInstallStateSnapshot alice_g5 = alice_g4;
+      alice_g5.auth_generation = 5;
+      (void)ctrl.BeginHelperRefresh(true);
+      (void)ctrl.FinishHelperRefresh(alice_g5);
+      const auto* p1_g5 = zan::FindProfileBucketBinding(ctrl.config(), "Profile 1");
+      if (ctrl.ShouldBlockUpload("Default") || !ctrl.ShouldBlockUpload("Profile 1") ||
+          !p1_g5 || !p1_g5->foreign_account_paused ||
+          p1_g5->foreign_account_email != "carol@example.com") {
+        std::cerr << "FAIL: P2-a gen bump g4->g5 mis-released third-party carol@example.com on profile-1\n";
+        return false;
+      }
+    }
+
+    // (c) Mutant-killer 2: unbound non-primary profile "profile-2" scanned as alice@example.com ->
+    //     gen bump g4->g5 to bob@example.com with paused_foreign_dirs={} MUST NOT rewrite profile-2's
+    //     scan observation because profile-2 is neither bound nor primary_profile_slug.
+    {
+      zan::InstallSyncControllerCore ctrl;
+      (void)ctrl.HydrateFromGlobal(make_healthy_cfg("alice@example.com", 4), true);
+      const auto sid = ctrl.BeginProfileScan({"Default", "Profile 1", "Profile 2"});
+      zan::HelperInstallStateSnapshot alice_g4;
+      alice_g4.valid = true; alice_g4.migrated = true;
+      alice_g4.account_email = "alice@example.com"; alice_g4.auth_generation = 4;
+      std::vector<zan::ProfileScanObservation> obs = make_disk_slug_obs("alice@example.com", "alice@example.com");
+      obs.push_back({"profile-2", "alice@example.com", false, false, {}});
+      (void)ctrl.CompleteProfileScanWithHelper(*sid, 4, obs, alice_g4);
+
+      zan::HelperInstallStateSnapshot bob_g5;
+      bob_g5.valid = true; bob_g5.migrated = true;
+      bob_g5.account_email = "bob@example.com"; bob_g5.auth_generation = 5;
+      (void)ctrl.BeginHelperRefresh(true);
+      (void)ctrl.FinishHelperRefresh(bob_g5);
+      const auto dec = ctrl.ResolveOrAssignBucketForProfile("Profile 2", "p_2222333344445555");
+      if (!ctrl.ShouldBlockUpload("Profile 2") ||
+          dec.kind != zan::InstallDecisionKind::kPauseForeignAccount) {
+        std::cerr << "FAIL: unbound non-primary profile-2 observation was rewritten on gen bump\n";
+        return false;
+      }
+    }
+  }
+
+  // 7. Lowered controller glue planners + zero spurious `probe-account` after confirm/cancel.
+  {
+    zan::InstallSyncConfig cfg = make_healthy_cfg("alice@example.com", 4);
+    zan::HelperInstallStateSnapshot stale_staged_snap;
+    stale_staged_snap.valid = true; stale_staged_snap.migrated = true;
+    stale_staged_snap.account_email = "alice@example.com"; stale_staged_snap.auth_generation = 4;
+    stale_staged_snap.has_staged_switch = true;
+    stale_staged_snap.staged_from_email = "alice@example.com";
+    stale_staged_snap.staged_to_email = "bob@example.com";
+    stale_staged_snap.staged_expected_generation = 4;
+
+    // Right after confirm clears view and raises needs_helper_verification (or while write is pending),
+    // stale committed snapshot MUST NOT re-show account view or trigger spurious `probe-account`!
+    const auto p_verifying = zan::PlanPendingSwitchViewSync(
+        cfg, stale_staged_snap, std::nullopt, /*needs_helper_verification=*/true, false, false);
+    const auto p_writing = zan::PlanPendingSwitchViewSync(
+        cfg, stale_staged_snap, std::nullopt, false, false, /*has_pending_writes=*/true);
+    const auto p_inflight = zan::PlanPendingSwitchViewSync(
+        cfg, stale_staged_snap, std::nullopt, false, /*has_in_flight_switch_op=*/true, false);
+    if (p_verifying.view_changed || p_verifying.should_start_account_probe ||
+        p_writing.view_changed || p_writing.should_start_account_probe ||
+        p_inflight.view_changed || p_inflight.should_start_account_probe) {
+      std::cerr << "FAIL: stale snapshot triggered spurious probe-account while pending\n";
+      return false;
+    }
+    // Once verification & writes are clear, genuine staged switch DOES show view and start probe.
+    const auto p_show = zan::PlanPendingSwitchViewSync(
+        cfg, stale_staged_snap, std::nullopt, false, false, false);
+    if (!p_show.view_changed || !p_show.should_start_account_probe ||
+        !p_show.next_view.has_value() || p_show.next_view->kind != "account" ||
+        p_show.next_view->to_email != "bob@example.com") {
+      std::cerr << "FAIL: fresh staged snapshot must project account view and start probe\n";
+      return false;
+    }
+
+    // Start & defer planners (confirm/cancel account switch, probe/cancel/confirm profile combine).
+    zan::InFlightSwitchOp probe_acc_op;
+    probe_acc_op.op_id = 1; probe_acc_op.kind = zan::SwitchOpKind::kProbeAccount;
+    probe_acc_op.from_email = "alice@example.com"; probe_acc_op.to_email = "bob@example.com";
+    const auto c_defer = zan::PlanCancelAccountSwitchStart(cfg, probe_acc_op, false);
+    const auto c_busy = zan::PlanCancelAccountSwitchStart(cfg, probe_acc_op, true);
+    const auto a_defer = zan::PlanConfirmAccountSwitchStart(
+        p_show.next_view, probe_acc_op, false, "Default", true, "alice@example.com", "bob@example.com");
+    const auto a_bad = zan::PlanConfirmAccountSwitchStart(
+        p_show.next_view, std::nullopt, false, "Default", false, "alice@example.com", "bob@example.com");
+    if (c_defer.kind != zan::SwitchActionPlanKind::kDeferAfterCancelProbe || !c_defer.cancel_in_flight_probe ||
+        c_busy.kind != zan::SwitchActionPlanKind::kReject || c_busy.error != "switch_action_busy" ||
+        a_defer.kind != zan::SwitchActionPlanKind::kDeferAfterCancelProbe ||
+        a_bad.kind != zan::SwitchActionPlanKind::kReject || a_bad.error != "confirm_account_switch_mismatch") {
+      std::cerr << "FAIL: account switch start/defer planner mismatch\n";
+      return false;
+    }
+
+    cfg.bucket_bindings[1].foreign_account_paused = true;
+    cfg.bucket_bindings[1].foreign_account_email = "carol@example.com";
+    const auto pp_blocked = zan::PlanProbeProfileCombineStart(cfg, p_show.next_view, "Profile 1", "Work");
+    const auto pp_ok = zan::PlanProbeProfileCombineStart(cfg, std::nullopt, "Profile 1", "Work");
+    zan::InFlightSwitchOp probe_prof_op;
+    probe_prof_op.op_id = 2; probe_prof_op.kind = zan::SwitchOpKind::kProbeProfile;
+    probe_prof_op.profile_dir = "Profile 1";
+    const auto cp_defer = zan::PlanConfirmProfileCombineStart(
+        cfg, pp_ok.next_view, probe_prof_op, false, "Profile 1", true, "alice@example.com");
+    const auto cp_cancel = zan::PlanCancelProfileCombine(pp_ok.next_view, probe_prof_op, "Profile 1");
+    zan::InFlightSwitchOp confirm_prof_op;
+    confirm_prof_op.op_id = 3; confirm_prof_op.kind = zan::SwitchOpKind::kConfirmProfileCombine;
+    const auto cp_cancel_rej = zan::PlanCancelProfileCombine(pp_ok.next_view, confirm_prof_op, "Profile 1");
+    if (pp_blocked.error != "account_switch_pending" ||
+        pp_ok.kind != zan::SwitchActionPlanKind::kStartOp || !pp_ok.update_view ||
+        cp_defer.kind != zan::SwitchActionPlanKind::kDeferAfterCancelProbe ||
+        cp_cancel.kind != zan::SwitchActionPlanKind::kCompleteNow || !cp_cancel.cancel_in_flight_probe ||
+        !cp_cancel.update_view || cp_cancel.next_view.has_value() ||
+        cp_cancel_rej.kind != zan::SwitchActionPlanKind::kReject || cp_cancel_rej.error != "confirm_in_flight") {
+      std::cerr << "FAIL: profile combine start/cancel planner mismatch\n";
+      return false;
+    }
+
+    // Outcome planners: reconcile dedicated fields, confirm tombstone gating, probe view updates.
+    zan::InFlightSwitchOp rec_op; rec_op.op_id = 4; rec_op.kind = zan::SwitchOpKind::kReconcile;
+    zan::SyncStatusInfo rec_st;
+    rec_st.state = "ok"; rec_st.reconcile_committed = true;
+    rec_st.reconcile_confirm_profile = "default"; rec_st.reconcile_account_email = "bob@example.com";
+    const auto rec_out = zan::PlanSwitchHelperOpOutcome(rec_op, rec_st, std::nullopt, true);
+    if (!rec_out.finish_op_ok || rec_out.reconcile_confirmed_slug != "default" ||
+        rec_out.reconcile_confirmed_email != "bob@example.com") {
+      std::cerr << "FAIL: reconcile outcome planner did not read dedicated fields\n";
+      return false;
+    }
+    zan::InFlightSwitchOp conf_op; conf_op.op_id = 5; conf_op.kind = zan::SwitchOpKind::kConfirmAccountSwitch;
+    zan::SyncStatusInfo conf_ok; conf_ok.state = "ok";
+    const auto conf_need_tomb = zan::PlanSwitchHelperOpOutcome(conf_op, conf_ok, p_show.next_view, true);
+    const auto conf_no_store = zan::PlanSwitchHelperOpOutcome(conf_op, conf_ok, p_show.next_view, false);
+    const auto tomb_fail = zan::PlanConfirmTombstonesOutcome(conf_op, false, "", true);
+    const auto tomb_enable = zan::PlanConfirmTombstonesOutcome(conf_op, true, "", false);
+    if (!conf_need_tomb.need_clear_tombstones || conf_no_store.need_clear_tombstones ||
+        conf_no_store.rpc_error != "tombstone_clear_failed" ||
+        tomb_fail.finish_op_ok || tomb_fail.rpc_error != "tombstone_clear_failed" ||
+        !tomb_enable.finish_op_ok || !tomb_enable.clear_view || !tomb_enable.enable_sync_after) {
+      std::cerr << "FAIL: confirm/tombstone outcome planner mismatch\n";
       return false;
     }
   }

@@ -17,18 +17,6 @@
 
 namespace zan {
 
-struct PendingSwitchView {
-  std::string kind;  // "account" | "profile"
-  std::string from_email;
-  std::string to_email;
-  std::string profile_id;
-  std::string profile_name;
-  std::string probe = "checking";  // "checking" | "has_data" | "empty" | "failed"
-  int device_count = 0;
-  bool has_matching_profile = false;
-  uint64_t expected_generation = 0;
-};
-
 // Process-wide single-writer coordinator for PDR-014/016 browser-wide single
 // sync account and per-profile bucket bindings (persisted in `global.json`).
 class ZanSyncInstallController {
@@ -166,6 +154,13 @@ class ZanSyncInstallController {
                                   uint64_t version,
                                   std::string error,
                                   base::DictValue applied_patch);
+  void CompleteSwitchOpAndRunDeferred(const SwitchOpFinishPlan& plan,
+                                      bool rpc_ok,
+                                      std::string rpc_error,
+                                      PersistCallback rpc_cb,
+                                      bool enable_sync_after = false,
+                                      uint64_t enable_gen = 0,
+                                      std::string enable_email = {});
   void CreateLocalProfileForSync(const MissingLocalProfilePlanItem& item,
                                  const std::string& account_email,
                                  uint64_t auth_generation,

@@ -554,6 +554,29 @@ void TestStagedSwitchArgvParsersAndProfileProjection() {
       CHECK(r2.has_value() && !r2->committed && r2->confirm_profile.empty() && r2->account_email.empty());
       CHECK(!zan::ParseReconcileOutputJson(R"({"reconciled":true,"committed":true,"confirmProfile":"default"})").has_value());
       CHECK(!zan::ParseReconcileOutputJson(R"({"reconciled":true,"committed":true,"confirmProfile":"../bad","accountEmail":"bob@example.com"})").has_value());
+      // Dedicated reconcile fields in SyncStatusInfo (never borrow staged_switch_active/device_id/account_email).
+      const auto rec_ok = zan::ResolveReconcileCommandResult(
+          0, false, false,
+          R"({"reconciled":true,"committed":true,"confirmProfile":"default","accountEmail":"bob@example.com"})",
+          false);
+      CHECK(rec_ok.state == "ok" && rec_ok.reconcile_committed &&
+            rec_ok.reconcile_confirm_profile == "default" &&
+            rec_ok.reconcile_account_email == "bob@example.com" &&
+            !rec_ok.staged_switch_active && rec_ok.device_id.empty() &&
+            rec_ok.account_email.empty());
+      const auto rec_noop = zan::ResolveReconcileCommandResult(
+          0, false, false, R"({"reconciled":true,"committed":false})", false);
+      CHECK(rec_noop.state == "ok" && !rec_noop.reconcile_committed &&
+            rec_noop.reconcile_confirm_profile.empty() &&
+            rec_noop.reconcile_account_email.empty());
+      const auto rec_to = zan::ResolveReconcileCommandResult(0, true, false, "", false);
+      CHECK(rec_to.state == "error" && rec_to.message == "sync_command_timeout");
+      const auto rec_ca = zan::ResolveReconcileCommandResult(0, false, true, "", false);
+      CHECK(rec_ca.state == "error" && rec_ca.message == "sync_command_cancelled");
+      const auto rec_tr = zan::ResolveReconcileCommandResult(0, false, false, "{}", true);
+      CHECK(rec_tr.state == "error" && rec_tr.message == "sync_output_truncated");
+      const auto rec_bad = zan::ResolveReconcileCommandResult(0, false, false, "bad", false);
+      CHECK(rec_bad.state == "error" && rec_bad.message == "reconcile_invalid_output");
     }
   }
 

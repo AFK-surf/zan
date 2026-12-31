@@ -354,12 +354,216 @@ struct InFlightSwitchOp {
   std::shared_ptr<std::atomic<bool>> cancel_flag;
 };
 
+struct PendingSwitchView {
+  std::string kind, from_email, to_email, profile_id, profile_name;
+  std::string probe = "checking";  // "checking" | "has_data" | "empty" | "failed"
+  int device_count = 0;
+  bool has_matching_profile = false;
+  uint64_t expected_generation = 0;
+};
+
 struct SwitchOpFinishPlan {
   bool matched = false;
   SwitchOpKind kind = SwitchOpKind::kReconcile;
   bool should_refresh_now = false;
   int64_t retry_delay_ms = 0;
 };
+
+struct PendingSwitchViewSyncPlan {
+  bool view_changed = false, should_start_account_probe = false;
+  std::optional<PendingSwitchView> next_view;
+};
+
+// Projects committed state into `pending_switch_view_`; skips stale snapshots
+// while a switch op, helper refresh verification, or config write is pending.
+inline PendingSwitchViewSyncPlan PlanPendingSwitchViewSync(
+    const InstallSyncConfig& cfg, const HelperInstallStateSnapshot& snap,
+    const std::optional<PendingSwitchView>& cur_view,
+    bool needs_helper_verification, bool has_in_flight_switch_op, bool has_pending_writes) {
+  PendingSwitchViewSyncPlan plan{false, false, cur_view};
+  if (needs_helper_verification || has_in_flight_switch_op || has_pending_writes) return plan;
+  const PendingSwitchViewAction act = ResolvePendingSwitchViewAction(
+      cfg.feature_enabled, cfg.enabled, cfg.auth_generation, cfg.account_email, snap,
+      cur_view ? std::string_view(cur_view->kind) : std::string_view(),
+      cur_view ? std::string_view(cur_view->from_email) : std::string_view(),
+      cur_view ? std::string_view(cur_view->to_email) : std::string_view(),
+      cur_view ? cur_view->expected_generation : 0);
+  if (act == PendingSwitchViewAction::kClear) {
+    plan.view_changed = cur_view.has_value();
+    plan.next_view.reset();
+  } else if (act == PendingSwitchViewAction::kShowAccount) {
+    plan.view_changed = plan.should_start_account_probe = true;
+    plan.next_view = PendingSwitchView{
+        "account", snap.staged_from_email, snap.staged_to_email, {}, {},
+        "checking", 0, false, snap.staged_expected_generation};
+  }
+  return plan;
+}
+
+enum class SwitchActionPlanKind { kReject, kDeferAfterCancelProbe, kStartOp, kCompleteNow };
+
+struct SwitchActionStartPlan {
+  SwitchActionPlanKind kind = SwitchActionPlanKind::kReject;
+  std::string error, profile_dir, from_email, to_email, profile_name;
+  uint64_t expected_generation = 0;
+  bool cancel_in_flight_probe = false, update_view = false;
+  std::optional<PendingSwitchView> next_view;
+};
+
+inline SwitchActionStartPlan PlanCancelAccountSwitchStart(
+    const InstallSyncConfig& cfg, const std::optional<InFlightSwitchOp>& cur_op, bool has_deferred) {
+  SwitchActionStartPlan plan;
+  if (cur_op && (cur_op->kind == SwitchOpKind::kProbeAccount || cur_op->kind == SwitchOpKind::kProbeProfile)) {
+    if (has_deferred) { plan.error = "switch_action_busy"; return plan; }
+    plan.kind = SwitchActionPlanKind::kDeferAfterCancelProbe;
+    plan.cancel_in_flight_probe = true;
+    return plan;
+  }
+  plan.kind = SwitchActionPlanKind::kStartOp;
+  plan.profile_dir = cfg.primary_profile_slug.empty() ? std::string(kDefaultChromiumProfileDir) : cfg.primary_profile_slug;
+  return plan;
+}
+
+inline SwitchActionStartPlan PlanConfirmAccountSwitchStart(
+    const std::optional<PendingSwitchView>& cur_view, const std::optional<InFlightSwitchOp>& cur_op,
+    bool has_deferred, std::string_view requesting_profile_dir, bool confirm,
+    std::string_view from_email, std::string_view to_email) {
+  SwitchActionStartPlan plan;
+  const std::string fe = ValidateExpectedSyncEmail(from_email), te = ValidateExpectedSyncEmail(to_email);
+  if (!confirm || fe.empty() || te.empty() || SyncEmailsEqualIgnoreCase(fe, te) ||
+      !cur_view || cur_view->kind != "account" ||
+      !SyncEmailsEqualIgnoreCase(cur_view->from_email, fe) || !SyncEmailsEqualIgnoreCase(cur_view->to_email, te)) {
+    plan.error = "confirm_account_switch_mismatch"; return plan;
+  }
+  plan.from_email = fe; plan.to_email = te; plan.expected_generation = cur_view->expected_generation;
+  if (cur_op && (cur_op->kind == SwitchOpKind::kProbeAccount || cur_op->kind == SwitchOpKind::kProbeProfile)) {
+    if (has_deferred) { plan.error = "switch_action_busy"; return plan; }
+    plan.kind = SwitchActionPlanKind::kDeferAfterCancelProbe;
+    plan.cancel_in_flight_probe = true;
+    return plan;
+  }
+  plan.kind = SwitchActionPlanKind::kStartOp;
+  plan.profile_dir = !MapProfileDirToSyncSlug(requesting_profile_dir).empty()
+                         ? std::string(requesting_profile_dir) : std::string(kDefaultChromiumProfileDir);
+  return plan;
+}
+
+inline SwitchActionStartPlan PlanProbeProfileCombineStart(
+    const InstallSyncConfig& cfg, const std::optional<PendingSwitchView>& cur_view,
+    std::string_view profile_dir, std::string_view profile_name) {
+  SwitchActionStartPlan plan;
+  if (!cfg.enabled || cfg.account_email.empty()) { plan.error = "sync_not_enabled"; return plan; }
+  if (cur_view && cur_view->kind == "account") { plan.error = "account_switch_pending"; return plan; }
+  const ProfileBucketBinding* b = FindProfileBucketBinding(cfg, profile_dir);
+  if (!b || !b->foreign_account_paused || MapProfileDirToSyncSlug(profile_dir).empty()) {
+    plan.error = "profile_not_paused_mismatch"; return plan;
+  }
+  const std::string vn = profile_name.empty() ? std::string() : ValidateSyncProfileNameArg(profile_name);
+  plan.kind = SwitchActionPlanKind::kStartOp;
+  plan.profile_dir = std::string(profile_dir); plan.from_email = b->foreign_account_email;
+  plan.to_email = cfg.account_email; plan.profile_name = vn; plan.expected_generation = cfg.auth_generation;
+  plan.update_view = true;
+  plan.next_view = PendingSwitchView{
+      "profile", b->foreign_account_email, cfg.account_email, std::string(profile_dir),
+      vn.empty() ? std::string(profile_dir) : vn, "checking", 0, false, cfg.auth_generation};
+  return plan;
+}
+
+inline SwitchActionStartPlan PlanCancelProfileCombine(
+    const std::optional<PendingSwitchView>& cur_view, const std::optional<InFlightSwitchOp>& cur_op,
+    std::string_view profile_dir) {
+  SwitchActionStartPlan plan;
+  if (cur_op) {
+    if (cur_op->kind == SwitchOpKind::kConfirmProfileCombine) { plan.error = "confirm_in_flight"; return plan; }
+    if (cur_op->kind == SwitchOpKind::kProbeProfile) plan.cancel_in_flight_probe = true;
+  }
+  plan.kind = SwitchActionPlanKind::kCompleteNow;
+  if (cur_view && cur_view->kind == "profile" &&
+      (profile_dir.empty() || cur_view->profile_id == profile_dir)) {
+    plan.update_view = true;
+    plan.next_view.reset();
+  }
+  return plan;
+}
+
+inline SwitchActionStartPlan PlanConfirmProfileCombineStart(
+    const InstallSyncConfig& cfg, const std::optional<PendingSwitchView>& cur_view,
+    const std::optional<InFlightSwitchOp>& cur_op, bool has_deferred,
+    std::string_view profile_dir, bool confirm, std::string_view expected_email) {
+  SwitchActionStartPlan plan;
+  const std::string ve = ValidateExpectedSyncEmail(expected_email);
+  const ProfileBucketBinding* b = FindProfileBucketBinding(cfg, profile_dir);
+  if (!confirm || MapProfileDirToSyncSlug(profile_dir).empty() || ve.empty() ||
+      cfg.account_email.empty() || !SyncEmailsEqualIgnoreCase(ve, cfg.account_email) ||
+      !cur_view || cur_view->kind != "profile" || cur_view->profile_id != profile_dir ||
+      !b || !b->foreign_account_paused) {
+    plan.error = "confirm_profile_combine_invalid_args"; return plan;
+  }
+  plan.profile_dir = std::string(profile_dir); plan.to_email = ve; plan.expected_generation = cfg.auth_generation;
+  if (cur_op && cur_op->kind == SwitchOpKind::kProbeProfile) {
+    if (has_deferred) { plan.error = "switch_action_busy"; return plan; }
+    plan.kind = SwitchActionPlanKind::kDeferAfterCancelProbe;
+    plan.cancel_in_flight_probe = true;
+    return plan;
+  }
+  plan.kind = SwitchActionPlanKind::kStartOp;
+  return plan;
+}
+
+struct SwitchHelperOpOutcomePlan {
+  bool need_clear_tombstones = false, finish_op_ok = false, update_view = false, rpc_ok = false;
+  std::string reconcile_confirmed_slug, reconcile_confirmed_email, rpc_error;
+  std::optional<PendingSwitchView> next_view;
+};
+
+inline SwitchHelperOpOutcomePlan PlanSwitchHelperOpOutcome(
+    const InFlightSwitchOp& op, const SyncStatusInfo& st,
+    const std::optional<PendingSwitchView>& cur_view, bool can_clear_tombstones) {
+  SwitchHelperOpOutcomePlan plan;
+  const bool ok = (st.state == "ok");
+  if ((op.kind == SwitchOpKind::kConfirmAccountSwitch || op.kind == SwitchOpKind::kConfirmProfileCombine) && ok) {
+    if (can_clear_tombstones) { plan.need_clear_tombstones = true; return plan; }
+    plan.rpc_error = "tombstone_clear_failed"; return plan;
+  }
+  plan.finish_op_ok = plan.rpc_ok = ok;
+  if (!ok) plan.rpc_error = st.message;
+  if (op.kind == SwitchOpKind::kReconcile && ok && st.reconcile_committed) {
+    plan.reconcile_confirmed_slug = st.reconcile_confirm_profile;
+    plan.reconcile_confirmed_email = st.reconcile_account_email;
+  } else if (op.kind == SwitchOpKind::kProbeAccount && cur_view && cur_view->kind == "account" &&
+             SyncEmailsEqualIgnoreCase(cur_view->from_email, op.from_email) &&
+             SyncEmailsEqualIgnoreCase(cur_view->to_email, op.to_email)) {
+    PendingSwitchView next = *cur_view;
+    next.probe = ok ? st.probe_state : "failed"; next.device_count = ok ? st.probe_device_count : 0;
+    plan.update_view = true; plan.next_view = std::move(next);
+  } else if (op.kind == SwitchOpKind::kProbeProfile && cur_view && cur_view->kind == "profile" &&
+             cur_view->profile_id == op.profile_dir) {
+    PendingSwitchView next = *cur_view;
+    next.probe = ok ? st.probe_state : "failed"; next.device_count = ok ? st.probe_device_count : 0;
+    next.has_matching_profile = ok && st.probe_has_matching_profile;
+    plan.update_view = true; plan.next_view = std::move(next);
+  } else if (op.kind == SwitchOpKind::kCancelAccountSwitch && ok) {
+    plan.update_view = true; plan.next_view.reset();
+  }
+  return plan;
+}
+
+struct ConfirmTombstonesOutcomePlan {
+  bool finish_op_ok = false, clear_view = false, enable_sync_after = false, rpc_ok = false;
+  std::string rpc_error;
+};
+
+inline ConfirmTombstonesOutcomePlan PlanConfirmTombstonesOutcome(
+    const InFlightSwitchOp& op, bool tombstones_ok, std::string_view tombstones_error, bool cfg_enabled) {
+  ConfirmTombstonesOutcomePlan plan;
+  if (!tombstones_ok) {
+    plan.rpc_error = tombstones_error.empty() ? "tombstone_clear_failed" : std::string(tombstones_error);
+    return plan;
+  }
+  plan.finish_op_ok = plan.clear_view = plan.rpc_ok = true;
+  plan.enable_sync_after = (op.kind == SwitchOpKind::kConfirmAccountSwitch && !cfg_enabled);
+  return plan;
+}
 
 class InstallSyncControllerCore {
  public:
@@ -1171,8 +1375,21 @@ class InstallSyncControllerCore {
     for (const auto& s : list) if (!install_sync_detail::BucketIdEqualsIgnoreCase(s, slug)) next.push_back(s);
     list = std::move(next);
   }
-  static ProfileBucketBinding* FindMutableBinding(InstallSyncConfig& cfg, std::string_view dir) {
-    for (auto& b : cfg.bucket_bindings) if (b.local_profile_dir == dir) return &b;
+  static const ProfileBucketBinding* FindBindingBySlug(
+      const InstallSyncConfig& cfg, std::string_view dir_or_slug) {
+    const std::string slug = MapProfileDirToSyncSlug(dir_or_slug);
+    if (slug.empty()) return nullptr;
+    for (const auto& b : cfg.bucket_bindings)
+      if (install_sync_detail::BucketIdEqualsIgnoreCase(MapProfileDirToSyncSlug(b.local_profile_dir), slug))
+        return &b;
+    return nullptr;
+  }
+  static ProfileBucketBinding* FindMutableBinding(InstallSyncConfig& cfg, std::string_view dir_or_slug) {
+    const std::string slug = MapProfileDirToSyncSlug(dir_or_slug);
+    if (slug.empty()) return nullptr;
+    for (auto& b : cfg.bucket_bindings)
+      if (install_sync_detail::BucketIdEqualsIgnoreCase(MapProfileDirToSyncSlug(b.local_profile_dir), slug))
+        return &b;
     return nullptr;
   }
   bool HasPendingWrite() const { return write_in_flight_ || !write_queue_.empty(); }
@@ -1309,12 +1526,71 @@ class InstallSyncControllerCore {
       }
     return false;
   }
-  static bool ApplyScannedForeignPauses(InstallSyncConfig& target, const std::vector<ProfileScanObservation>& obs_list) {
+  static bool IsAuthoritativeCommittedHelperSnap(const HelperInstallStateSnapshot& snap) {
+    return snap.valid && !snap.signed_out && !snap.has_pending_auth &&
+           !snap.has_staged_switch && !ValidateExpectedSyncEmail(snap.account_email).empty();
+  }
+  std::vector<std::string> CollectHelperAuthorizedUnpausedSlugs(
+      const InstallSyncConfig& cand,
+      const HelperInstallStateSnapshot& snap,
+      uint64_t prev_gen,
+      std::string_view prev_email,
+      std::string_view prev_last_synced_email = {}) const {
+    std::vector<std::string> slugs;
+    if (!IsAuthoritativeCommittedHelperSnap(snap)) return slugs;
+    const std::string snap_email = ValidateExpectedSyncEmail(snap.account_email);
+    const std::string prior_install_email =
+        !prev_email.empty()
+            ? ValidateExpectedSyncEmail(prev_email)
+            : (!prev_last_synced_email.empty()
+                   ? ValidateExpectedSyncEmail(prev_last_synced_email)
+                   : (committed_helper_snapshot_.valid
+                          ? ValidateExpectedSyncEmail(committed_helper_snapshot_.account_email)
+                          : std::string()));
+    const bool identity_or_gen_changed =
+        snap.auth_generation > prev_gen ||
+        (!prev_email.empty() && !SyncEmailsEqualIgnoreCase(prev_email, snap_email)) ||
+        (committed_helper_snapshot_.valid &&
+         (snap.auth_generation > committed_helper_snapshot_.auth_generation ||
+          (!committed_helper_snapshot_.account_email.empty() &&
+           !SyncEmailsEqualIgnoreCase(committed_helper_snapshot_.account_email, snap_email))));
+    for (const auto& obs : committed_scan_observations_) {
+      const std::string slug = MapProfileDirToSyncSlug(obs.local_profile_dir);
+      if (slug.empty() || install_sync_detail::ContainsSlug(snap.paused_foreign_dirs, slug)) {
+        continue;
+      }
+      const bool bound_or_primary =
+          FindBindingBySlug(cand, slug) != nullptr ||
+          (!cand.primary_profile_slug.empty() &&
+           install_sync_detail::BucketIdEqualsIgnoreCase(slug, cand.primary_profile_slug));
+      if (!bound_or_primary) continue;
+      const bool removed_from_helper_paused =
+          committed_helper_snapshot_.valid &&
+          install_sync_detail::ContainsSlug(committed_helper_snapshot_.paused_foreign_dirs, slug);
+      const std::string obs_email = ValidateExpectedSyncEmail(obs.account_email);
+      const bool matches_prior_install_email =
+          !obs_email.empty() && !prior_install_email.empty() &&
+          SyncEmailsEqualIgnoreCase(obs_email, prior_install_email);
+      if (removed_from_helper_paused ||
+          (identity_or_gen_changed && matches_prior_install_email)) {
+        AddUniqueSlug(slugs, slug);
+      }
+    }
+    return slugs;
+  }
+  static bool ApplyScannedForeignPauses(
+      InstallSyncConfig& target,
+      const std::vector<ProfileScanObservation>& obs_list,
+      const std::vector<std::string>* skip_slugs = nullptr) {
     bool changed = false;
     if (target.account_email.empty()) return false;
     for (const auto& obs : obs_list) {
       const std::string oe = ValidateExpectedSyncEmail(obs.account_email);
       if (oe.empty() || SyncEmailsEqualIgnoreCase(oe, target.account_email)) continue;
+      if (skip_slugs && install_sync_detail::ContainsSlug(
+                            *skip_slugs, MapProfileDirToSyncSlug(obs.local_profile_dir))) {
+        continue;
+      }
       if (ProfileBucketBinding* b = FindMutableBinding(target, obs.local_profile_dir)) {
         if (!b->foreign_account_paused || b->foreign_account_email != oe) {
           b->foreign_account_paused = true; b->foreign_account_email = oe; changed = true;
@@ -1450,8 +1726,13 @@ class InstallSyncControllerCore {
         if (!pi.helper_snap.valid || pi.helper_snap.auth_generation < cand.auth_generation) {
           *err = "stale_generation"; return EvalOutcome::kReject;
         }
+        const uint64_t prev_gen = cand.auth_generation;
+        const std::string prev_email = cand.account_email;
+        const std::string prev_last_email = cand.last_synced_email;
         const bool a = ApplyHelperInstallState(cand, pi.helper_snap);
-        const bool b = ApplyScannedForeignPauses(cand, committed_scan_observations_);
+        pi.batch_buckets = CollectHelperAuthorizedUnpausedSlugs(
+            cand, pi.helper_snap, prev_gen, prev_email, prev_last_email);
+        const bool b = ApplyScannedForeignPauses(cand, committed_scan_observations_, &pi.batch_buckets);
         return (a || b) ? EvalOutcome::kPersist : EvalOutcome::kNoOpOk;
       }
       case IntentKind::kScanComplete: {
@@ -1723,6 +2004,15 @@ class InstallSyncControllerCore {
     } else if (ok && pi.kind == IntentKind::kApplyHelper) {
       if (pi.helper_snap.valid && pi.helper_snap.auth_generation >= committed_helper_snapshot_.auth_generation)
         committed_helper_snapshot_ = pi.helper_snap;
+      if (!pi.batch_buckets.empty() && IsAuthoritativeCommittedHelperSnap(pi.helper_snap)) {
+        const std::string snap_email = ValidateExpectedSyncEmail(pi.helper_snap.account_email);
+        for (auto& obs : committed_scan_observations_) {
+          const std::string slug = MapProfileDirToSyncSlug(obs.local_profile_dir);
+          if (install_sync_detail::ContainsSlug(pi.batch_buckets, slug)) {
+            obs.account_email = snap_email;
+          }
+        }
+      }
       if (pi.verify_epoch > refresh_verified_epoch_) refresh_verified_epoch_ = pi.verify_epoch;
     } else if (ok && pi.kind == IntentKind::kConfirmForeign) {
       ClearConfirmedSlugInMemory(pi.arg);

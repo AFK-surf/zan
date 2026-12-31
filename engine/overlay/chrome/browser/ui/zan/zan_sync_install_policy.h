@@ -590,6 +590,32 @@ inline bool ParseReconcileJson(std::string_view raw_json) {
   return ParseReconcileOutputJson(raw_json).has_value();
 }
 
+inline SyncStatusInfo ResolveReconcileCommandResult(
+    int exit_code, bool timed_out, bool cancelled,
+    std::string_view captured_stdout, bool stdout_truncated) {
+  SyncStatusInfo st;
+  if (timed_out || cancelled || exit_code != 0 || stdout_truncated) {
+    st.state = "error";
+    st.message = timed_out
+                     ? "sync_command_timeout"
+                     : (cancelled
+                            ? "sync_command_cancelled"
+                            : (stdout_truncated ? "sync_output_truncated"
+                                                : "sync_command_failed"));
+    return st;
+  }
+  if (auto r = ParseReconcileOutputJson(captured_stdout)) {
+    st.state = "ok";
+    st.reconcile_committed = r->committed;
+    st.reconcile_confirm_profile = std::move(r->confirm_profile);
+    st.reconcile_account_email = std::move(r->account_email);
+    return st;
+  }
+  st.state = "error";
+  st.message = "reconcile_invalid_output";
+  return st;
+}
+
 inline SyncStatusInfo ResolveStagedLoginCommandResult(
     int exit_code, bool timed_out, bool cancelled, bool aborted,
     const SyncStatusInfo& disk_status, std::string_view captured_stdout,
