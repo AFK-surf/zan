@@ -105,9 +105,14 @@ let family_plus_w : Double = 96.0
 let family_bar_top : Double = 12.0
 let family_fold_h : Double = 24.0
 
+///| How much room the bar leaves under its controls at the screen's foot: clear of a home indicator or Android 3-button nav.
+fn family_bar_under(v : view::View) -> Double {
+  if mobile_tokens::safe_bottom(v) > 0.0 { mobile_tokens::foot_of(v).max(mobile_tokens::sp_24) } else { mobile_tokens::sp_12 }
+}
+
 ///| How tall the bar stands on the screen's foot, whole or `folded`: clear of a home indicator where there is one.
 fn family_bar_tall(v : view::View, folded : Bool) -> Double {
-  let under = if mobile_tokens::safe_bottom(v) > 0.0 { mobile_tokens::sp_24 } else { mobile_tokens::sp_12 }
+  let under = family_bar_under(v)
   if folded { family_fold_h + under } else { family_bar_top + family_plus_h + under }
 }
 
@@ -122,12 +127,34 @@ fn family_browser_bottom_inset(v : view::View, s : FamilyState) -> Double {
 #render_thread
 fn family_bar(foot : view::View, site : () -> String, folded : () -> Bool, open : () -> Unit, keys : (view::View) -> Unit) -> Unit {
   let whole = mobile_tokens::way_on(foot, fn() { !folded() }, spec=mobile_tokens::m_snap, back=mobile_tokens::m_leave)
-  let _ = foot.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::By(fn() { Some(family_bar_tall(foot, folded())) }))
+  let _ = foot
+  .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+  .height(view::Live::By(fn() { Some(family_bar_tall(foot, folded())) }))
+  let min_fold_hit = mobile_tokens::round_btn + mobile_tokens::sp_4
+  let hard_foot = fn() { mobile_tokens::safe_bottom(foot) >= 44.0 }
+  let fold_clear = fn() { mobile_tokens::safe_bottom(foot).max(family_bar_under(foot)) }
   let _ = foot.box(fn(name) {
-    let _ = name.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::By(fn() { Some(family_bar_tall(foot, true)) })).align_items(view::Along::Middle)
+    let _ = name
+    .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+    .height(view::Live::By(fn() { Some(if hard_foot() { min_fold_hit + fold_clear() } else { family_bar_tall(foot, true).max(min_fold_hit) }) }))
+    .padding(view::Live::By(fn() { (mobile_tokens::safe_left(foot), 0.0, mobile_tokens::safe_right(foot), 0.0) }))
+    .align_items(view::Along::Middle)
     .presses(view::Live::By(folded)).hides(view::Live::By(fn() { !folded() })).alpha(view::Live::By(fn() { 1.0 - whole.shown(name) }))
     let _ = mobile_ui::Pressable(name, label=fn() { "Show Toolbar" }, value=site, on_press=open, feel=family_feel(name), children=fn(press) {
-      let _ = press.center().min_width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(mobile_tokens::round_btn + mobile_tokens::sp_4))).padding(view::Live::Is((0.0, 0.0, 0.0, mobile_tokens::sp_16)))
+      let _ = press
+      .center()
+      .min_width(view::Live::Is(Some(120.0)))
+      .height(view::Live::By(fn() { Some(if hard_foot() { min_fold_hit } else { family_bar_tall(foot, true).max(min_fold_hit) }) }))
+      .margin(view::Live::By(fn() { if hard_foot() { (0.0, 0.0, 0.0, fold_clear()) } else { (0.0, 0.0, 0.0, 0.0) } }))
+      .padding(view::Live::By(fn() {
+        if hard_foot() {
+          (0.0, 0.0, 0.0, 0.0)
+        } else if mobile_tokens::safe_bottom(foot) > 0.0 {
+          (0.0, 0.0, 0.0, (family_bar_under(foot) - mobile_tokens::sp_8).max(0.0))
+        } else {
+          (0.0, 0.0, 0.0, mobile_tokens::sp_8)
+        }
+      }))
       let told = fn(pill : view::View) {
         let _ = pill.center().height(view::Live::Is(Some(family_fold_h))).max_width(view::Live::Is(Some(220.0))).pad_xy(mobile_tokens::sp_12, 0.0)
         let _ = mobile_ui::Label(pill, text=site, style=.Caption1, weight=mobile_tokens::w_semibold, lines=.One)
@@ -136,11 +163,14 @@ fn family_bar(foot : view::View, site : () -> String, folded : () -> Bool, open 
     })
   })
   let _ = foot.box(fn(bar) {
-    let _ = bar.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::By(fn() { Some(family_bar_tall(foot, false)) })).padding(view::Live::Is((0.0, family_bar_top, 0.0, 0.0)))
+    let _ = bar
+    .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+    .height(view::Live::By(fn() { Some(family_bar_tall(foot, false)) }))
+    .padding(view::Live::By(fn() { (mobile_tokens::safe_left(foot), family_bar_top, mobile_tokens::safe_right(foot), 0.0) }))
     .presses(view::Live::By(fn() { !folded() })).hides(view::Live::By(folded)).alpha(view::Live::By(fn() { whole.shown(bar) }))
     if family_tactile(foot) { let _ = family_deck(bar) }
     let _ = bar.box(fn(row) {
-      let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_6)).height(view::Live::Is(Some(family_plus_h))).padding(view::Live::By(fn() { let x = family_bar_side(foot); (x, 0.0, x, 0.0) }))
+      let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_6)).height(view::Live::Is(Some(family_plus_h))).padding(view::Live::By(fn() { let x = family_bar_side(row); (x, 0.0, x, 0.0) }))
       keys(row)
     })
   })
@@ -240,7 +270,11 @@ fn family_bar_plus(row : view::View, s : FamilyState) -> Unit {
 #render_thread
 fn family_banner(host : view::View, text : () -> String, action : String, run : () -> Unit) -> Unit {
   let _ = host.shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_12))
-  .padding(view::Live::Is((mobile_tokens::page_x, mobile_tokens::sp_4, mobile_tokens::chrome_x, mobile_tokens::sp_4)))
+  .padding(view::Live::By(fn() {
+    let top = mobile_tokens::sp_8.max(family_top(host) - mobile_tokens::safe_top(host))
+    let side = family_bar_side(host).max(mobile_tokens::page_x)
+    (side, top, side - (mobile_tokens::page_x - mobile_tokens::chrome_x), mobile_tokens::sp_4)
+  }))
   let _ = host.box(fn(msg) {
     let _ = msg.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
     let _ = mobile_ui::Footnote(msg, text~, lines=.One)

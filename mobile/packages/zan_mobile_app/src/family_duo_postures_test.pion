@@ -1,6 +1,7 @@
-///| iPhone Duo posture matrix (466x678 folded cover, 669x951 unfolded portrait,
-///| 951x669 unfolded landscape two-pane) and continuous fold/unfold/rotation
-///| state preservation across iOS & Android, Light & Dark, and 1.0x / 1.3x type scale.
+///| iPhone Duo 5-posture matrix (outer84, outer70, up20, up90, land) using real
+///| `nav_able=true` + `window_corners` + `system_channel` bars/fold fixtures,
+///| 4-step fold/unfold/rotation cycle, Android 3-button landscape regression,
+///| and standard iPhone 393x852 bottom-bar/folded-pill regression.
 
 import "hostapi"
 import "mobile_audit"
@@ -9,6 +10,114 @@ import "mobile_tokens"
 import "signals"
 import "ui"
 import "view"
+
+struct DuoPose {
+  name : String
+  w : Double
+  h : Double
+  top : Double
+  bottom : Double
+  right : Double
+  corners : FixedArray[Double]
+  fold : String
+  expect_split : Bool
+}
+
+fn duo_pose_outer84() -> DuoPose {
+  DuoPose::{ name: "outer84", w: 466.0, h: 678.0, top: 0.0, bottom: 20.0, right: 84.0, corners: [8.0, 59.0, 59.0, 8.0], fold: "", expect_split: false }
+}
+
+fn duo_pose_outer70() -> DuoPose {
+  DuoPose::{ name: "outer70", w: 466.0, h: 678.0, top: 0.0, bottom: 20.0, right: 70.0, corners: [8.0, 59.0, 59.0, 8.0], fold: "", expect_split: false }
+}
+
+fn duo_pose_up20() -> DuoPose {
+  DuoPose::{
+    name: "up20", w: 669.0, h: 951.0, top: 59.0, bottom: 20.0, right: 0.0, corners: [59.0, 59.0, 59.0, 59.0],
+    fold: "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":0,\"y\":470,\"w\":669,\"h\":11}]}}", expect_split: false,
+  }
+}
+
+fn duo_pose_up90() -> DuoPose {
+  DuoPose::{
+    name: "up90", w: 669.0, h: 951.0, top: 59.0, bottom: 90.0, right: 0.0, corners: [59.0, 59.0, 59.0, 59.0],
+    fold: "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":0,\"y\":470,\"w\":669,\"h\":11}]}}", expect_split: false,
+  }
+}
+
+fn duo_pose_land() -> DuoPose {
+  DuoPose::{
+    name: "land", w: 951.0, h: 669.0, top: 0.0, bottom: 20.0, right: 84.0, corners: [59.0, 59.0, 59.0, 59.0],
+    fold: "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}", expect_split: true,
+  }
+}
+
+fn duo_poses() -> Array[DuoPose] {
+  [duo_pose_outer84(), duo_pose_outer70(), duo_pose_up20(), duo_pose_up90(), duo_pose_land()]
+}
+
+fn duo_bars_json(pose : DuoPose) -> String {
+  "{\"bars\":{\"top\":\{pose.top},\"bottom\":\{pose.bottom},\"left\":0,\"right\":\{pose.right}}}"
+}
+
+fn duo_clear_fold_json() -> String {
+  "{\"fold\":{\"hinge\":\"none\",\"divisions\":[]}}"
+}
+
+fn duo_expected_top(pose : DuoPose) -> Double {
+  let r = pose.corners[0]
+  let x = mobile_tokens::page_x
+  let corner = if r > x { r - (r * r - (r - x) * (r - x)).sqrt() + mobile_tokens::sp_8 } else { mobile_tokens::sp_8 }
+  pose.top.max(corner).max(mobile_tokens::page_top_least)
+}
+
+fn duo_expected_under(bottom : Double, android : Bool) -> Double {
+  if bottom <= 0.0 {
+    mobile_tokens::sp_12
+  } else if android && bottom >= 40.0 {
+    bottom.max(mobile_tokens::sp_24)
+  } else {
+    (bottom - 6.0).max(16.0).max(mobile_tokens::sp_24)
+  }
+}
+
+///| Builds a real Duo posture rig using `nav_able=true`, `window_corners`, and `system_channel` bars/fold (no `provide_safe_area`).
+fn duo_rig(
+  pose : DuoPose,
+  dark~ : Bool = false,
+  android~ : Bool = false,
+  scale~ : Double = 1.0,
+  pages~ : Int = 3,
+  at~ : Int = 0,
+  clock~ : () -> Int64 = fn() { 1000L },
+) -> FamilyRig {
+  let state = MobileAppState::new(clock~)
+  let t = ui::Tester::tree(fn(root) {
+    app_root_with_state(root, state, dark=fn() { dark })
+  }, w=pose.w, h=pose.h, platform=if android { 2 } else { 1 }, nav_able=true, window_corners=pose.corners)
+  t.post(hostapi::system_channel, duo_bars_json(pose))
+  if pose.fold != "" {
+    t.post(hostapi::system_channel, pose.fold)
+  }
+  let sites = [
+    ("https://www.example.com/journal", "Autumn light in the old town"),
+    ("https://maps.example.org/harbour", "Harbour walks"),
+    ("https://docs.example.net/guide", "Field guide"),
+  ]
+  for i in 0..<pages { family_open(t, state, sites[i].0, sites[i].1) }
+  state.shell_tab.set(at)
+  t.set_font_scale(scale)
+  t.frame()
+  let _ = mobile_audit::walk_on(t, 60)
+  FamilyRig::{ t, state }
+}
+
+fn duo_apply_pose(r : FamilyRig, pose : DuoPose) -> Unit {
+  r.t.resize(pose.w, pose.h)
+  r.t.post(hostapi::system_channel, duo_bars_json(pose))
+  r.t.post(hostapi::system_channel, if pose.fold != "" { pose.fold } else { duo_clear_fold_json() })
+  r.rest()
+}
 
 fn duo_page_rect(r : FamilyRig) -> (Double, Double, Double, Double) {
   match r.t.view_stands(r.view()) {
@@ -28,163 +137,206 @@ fn duo_expect_two_pane(r : FamilyRig, tag : String) -> Double {
   x0
 }
 
-test "duo: 466x678 folded cover verifies compact bar geometry, touch targets, search, spaces, incognito, tray, find, and settings" {
-  for android in [false, true] {
-    for dark in [false, true] {
-      for scale in [1.0, 1.3] {
-        let tag = "466x678 \{if android { "android" } else { "ios" }} \{if dark { "dark" } else { "light" }} \{scale}x"
-        let r = family_rig(w=466.0, h=678.0, dark~, android~, scale~)
-        let min_hit = if android { 48.0 } else { 44.0 }
-
-        // 1. Reading state + compact floating bottom bar ([tabs], [domain ...], [+])
-        duo_expect_single_pane(r, tag + " reading")
-        let tabs = match r.at("3 tabs") { Some(b) => b; None => panic(tag + ": missing 3 tabs button") }
-        let site = match r.at("docs.example.net") { Some(b) => b; None => panic(tag + ": missing address capsule") }
-        let more = match r.at("More") { Some(b) => b; None => panic(tag + ": missing More button") }
-        let plus = match r.at("New Tab") { Some(b) => b; None => panic(tag + ": missing New Tab button") }
-        let hit_extra = if android { 2.5 } else { 0.5 }
-        debug_assert(tabs.0 >= 0.0 && tabs.0 + tabs.2 <= site.0 + 0.5 && site.0 + site.2 <= plus.0 + 0.5 && plus.0 + plus.2 <= 466.0, tag + ": bar controls overlap or overflow")
-        debug_assert(more.0 >= site.0 && more.0 + more.2 <= site.0 + site.2 + hit_extra && more.0 + more.2 <= plus.0 + 0.5, tag + ": More escapes address capsule or collides with New Tab")
-        debug_assert((tabs.0 - (466.0 - plus.0 - plus.2)).abs() <= 1.0, tag + ": bar not symmetrically centered")
-        debug_assert((tabs.1 - plus.1).abs() <= 0.5 && (site.1 + site.3 / 2.0 - (tabs.1 + tabs.3 / 2.0)).abs() <= 0.5, tag + ": bar controls not on one baseline")
-        debug_assert(tabs.2 >= min_hit - 4.0 && tabs.3 >= 44.0 && plus.2 >= min_hit - 4.0 && plus.3 >= 44.0 && site.3 >= 44.0, tag + ": bar touch targets under minimum")
-        debug_assert(site.1 + site.3 <= 678.0 - mobile_tokens::sp_24 + 0.5, tag + ": bar collides with home indicator")
-        debug_assert(r.lined(mobile_tokens::round_btn) == 3, tag + ": expected 0.5pt border on tabs, address capsule, and New Tab")
-        r.sound(tag + " reading", android~)
-
-        // 2. Page menu tray + Move to Space sub-step
-        r.press("More")
-        debug_assert(r.shows("Share") && r.shows("Refresh") && r.shows("Find in Page") && r.shows("Move to Another Space"), tag + ": Page menu incomplete")
-        debug_assert(!r.state.normal_search_field.focused(), tag + ": tapping More must not focus search")
-        let share = match r.at("Share") { Some(b) => b; None => panic(tag + ": missing Share") }
-        let refresh = match r.at("Refresh") { Some(b) => b; None => panic(tag + ": missing Refresh") }
-        debug_assert((share.1 - refresh.1).abs() <= 0.5 && share.0 + share.2 <= refresh.0 + 0.5, tag + ": Share/Refresh overlap or wrap unexpectedly")
-        r.sound(tag + " page menu", android~)
-        r.press("Move to Another Space")
-        for space_name in ["Work", "Design", "Personal"] {
-          debug_assert(r.shows(space_name) && !mobile_audit::words_cut(r.t, space_name), tag + ": Move to Space cut: " + space_name)
-        }
-        r.sound(tag + " move space", android~)
-        r.press("Close")
-
-        // 3. Find in Page bar above WebView
-        r.press("More")
-        r.press("Find in Page")
-        debug_assert(r.state.find_open() && r.shows("Previous match") && r.shows("Next match") && r.shows("Close find"), tag + ": Find bar missing controls")
-        r.state.set_find_query("guide")
-        r.rest()
-        let (_, vy0, _, _) = duo_page_rect(r)
-        let close_find = match r.at("Close find") { Some(b) => b; None => panic(tag + ": missing Close find") }
-        debug_assert(close_find.1 + close_find.3 <= vy0 + 1.0 && close_find.0 + close_find.2 <= 466.0, tag + ": Find bar overlaps WebView or overflows")
-        r.sound(tag + " find bar", android~)
-        r.press("Close find")
-        debug_assert(!r.state.find_open(), tag + ": Close find did not close bar")
-
-        // 4. Search panel (0.5pt border + sunset cat + hits)
-        r.press("New Tab")
-        debug_assert(r.state.normal_search_field.focused() && r.shows("Cancel"), tag + ": New Tab did not open search")
-        debug_assert(r.lined(mobile_tokens::composer_h) == 1, tag + ": search field missing 0.5pt border")
-        debug_assert(r.cat(), tag + ": sunset cat missing over 466x678 search panel")
-        r.sound(tag + " search empty", android~)
-        r.t.type_text("harbour")
-        r.rest()
-        debug_assert(r.shows("Harbour walks") && !mobile_audit::words_cut(r.t, "Harbour walks"), tag + ": search hit missing or cut")
-        r.sound(tag + " search typing", android~, light_typing=!dark)
-        r.press("Cancel")
-        debug_assert(!r.shows("Cancel") && r.shows("More"), tag + ": Cancel did not return to reading")
-
-        // 5. Spaces horizontal card deck (non-empty) + empty Space sunset cat
-        r.press("3 tabs")
-        let (card_x, card_y, card_w, card_h) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": missing active tab card") }
-        let (cx, cy, cw, ch) = match r.at("Close tab 3") { Some(b) => b; None => panic(tag + ": missing Close tab 3") }
-        debug_assert(card_x >= 0.0 && card_x + card_w <= 466.0 && card_w >= 120.0 && card_h >= 120.0, tag + ": tab card out of bounds")
-        debug_assert(cw >= 44.0 && ch >= 44.0 && cy + ch / 2.0 < card_y, tag + ": close button invalid on 466x678")
-        debug_assert(!r.cat(), tag + ": cat must not show over non-empty Spaces deck")
-        r.sound(tag + " spaces deck", android~)
-
-        r.press("Design")
-        debug_assert(r.shows("No tabs in Design") && r.cat(), tag + ": empty Space on 466x678 must show sunset cat")
-        r.sound(tag + " spaces empty cat", android~)
-
-        // 6. Incognito isolation (zero cat, zero normal-tab leakage)
-        r.go_incognito()
-        debug_assert(r.state.is_incognito() && r.shows("No tabs in Incognito"), tag + ": failed to enter Incognito")
-        debug_assert(!r.cat(), tag + ": Incognito must never render sunset cat")
-        debug_assert(!r.shows("Field guide") && !r.shows("Harbour walks") && !r.shows("Autumn light in the old town"), tag + ": normal tabs leaked into Incognito")
-        r.sound(tag + " incognito empty", android~)
-        r.press("New Tab")
-        debug_assert(r.shows("Private search...") && !r.cat() && r.lined(mobile_tokens::composer_h) == 1, tag + ": Incognito search invalid")
-        r.sound(tag + " incognito search", android~)
-        r.press("Cancel")
-        r.state.set_incognito(false)
-        r.state.select_shell_tab(1)
-        r.rest()
-
-        // 7. Settings page
-        r.press("Settings")
-        for label in ["Search Engine", "Open To", "Archive", "Sync", "About Zan"] {
-          debug_assert(r.shows(label) && !mobile_audit::words_cut(r.t, label), tag + ": Settings label cut or missing: " + label)
-        }
-        r.sound(tag + " settings", android~)
-        r.t.dispose()
-        assert_all_views_closed(r.t, tag)
-      }
+fn duo_assert_chrome_and_right(r : FamilyRig, limit_x : Double, tag : String) -> Unit {
+  let said = r.t.nav_said()
+  debug_assert(said == "" || said.contains("\"groups\":[]"), "\{tag}: expected no nav_bar groups handed to system, got: \{said}")
+  mobile_audit::assert_system_chrome(r.t, label=tag)
+  let (sw, sh) = r.t.size()
+  guard ui::view_tree() is Some(tree) else { return }
+  for n in tree.said_order() {
+    guard n.said is Some(said) && n.allowed && !n.hidden && said.role == view::Role::Button else { continue }
+    let (x0, y0, x1, y1) = tree.seen_bounds(n.id)
+    let (nx, ny, nw, nh) = n.rect
+    let (x, y) = (nx.max(x0), ny.max(y0))
+    let (w, h) = ((nx + nw).min(x1) - x, (ny + nh).min(y1) - y)
+    let over_all = w >= sw - 0.5 && h >= sh - 0.5
+    if w > 0.0 && h > 0.0 && !over_all {
+      debug_assert(x + w <= limit_x + 0.5, "\{tag}: Button \"\{said.label}\" visible right edge \{x + w} exceeds limit \{limit_x}")
     }
   }
 }
 
-test "duo: all three postures (466x678, 669x951, 951x669) pass mobile_audit across platforms, themes, and type scales" {
-  let postures = [(466.0, 678.0, false), (669.0, 951.0, false), (951.0, 669.0, true)]
-  for posture in postures {
-    let (w, h, expect_split) = posture
+fn duo_min_button_y(r : FamilyRig, min_x~ : Double = -1.0) -> Double {
+  let mut best = 100000.0
+  for btn in r.t.all(view::Role::Button) {
+    let (x, y, w, h) = btn.rect
+    if w > 0.0 && h > 0.0 && x >= min_x && y < best {
+      best = y
+    }
+  }
+  best
+}
+
+fn duo_find_folded_pill_rect(r : FamilyRig) -> Option[(Double, Double, Double, Double)] {
+  match r.at("Show Toolbar") {
+    Some((px, py, pw, ph)) => {
+      for d in r.t.drawn() {
+        if d.alpha > 0.0 && (d.h - family_fold_h).abs() <= 0.5 && d.x >= px - 1.0 && d.x + d.w <= px + pw + 1.0 && d.y >= py - 1.0 && d.y + d.h <= py + ph + 1.0 {
+          return Some((d.x, d.y, d.w, d.h))
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+fn duo_find_search_capsule_x(r : FamilyRig) -> Double {
+  for d in r.t.drawn() {
+    if d.alpha > 0.0 && d.h == mobile_tokens::composer_h && d.radius >= d.h / 2.0 && d.edge.0 == family_line_w {
+      return d.x
+    }
+  }
+  -1.0
+}
+
+test "duo: 5 real Duo postures verify SystemChrome, bar centering, folded pill, top corners, two-pane right limit, and 669 search alignment" {
+  for pose in duo_poses() {
+    let frame_w = pose.w - pose.right
+    let expected_top = duo_expected_top(pose)
     for android in [false, true] {
+      let under = duo_expected_under(pose.bottom, android)
       for dark in [false, true] {
         for scale in [1.0, 1.3] {
-          let tag = "\{w}x\{h} \{if android { "android" } else { "ios" }} \{if dark { "dark" } else { "light" }} \{scale}x"
-          let r = family_rig(w~, h~, dark~, android~, scale~)
-          if expect_split {
-            let left = duo_expect_two_pane(r, tag)
+          let tag = "\{pose.name} \{if android { "android" } else { "ios" }} \{if dark { "dark" } else { "light" }} \{scale}x"
+          let r = duo_rig(pose, dark~, android~, scale~)
+          duo_assert_chrome_and_right(r, frame_w, tag + " reading")
+
+          // 1. Reading state: single vs two-pane, bottom bar centered in available width.
+          let (pane_left, pane_w) = if pose.expect_split {
+            let left = duo_expect_two_pane(r, tag + " reading")
             debug_assert(!r.shows("3 tabs"), tag + ": two-pane reading bar must hide tabs button")
             debug_assert(r.lined(mobile_tokens::round_btn) == 2, tag + ": two-pane bar keeps 0.5pt border on address capsule and New Tab")
-            r.sound(tag + " reading", android~)
-            r.press("More")
-            debug_assert(r.at("Copy Link") is Some((x, _, _, _)) && x > left, tag + ": two-pane Page menu must stay in right pane")
-            r.sound(tag + " page menu", android~)
-            r.press("Close")
+            let (_, _, vx1, _) = duo_page_rect(r)
+            debug_assert((vx1 - frame_w).abs() <= 1.0, "\{tag}: right pane browser right \{vx1} != frame_w \{frame_w}")
+            let site = match r.at("docs.example.net") { Some(b) => b; None => panic(tag + ": missing address capsule") }
+            let plus = match r.at("New Tab") {
+              Some(_) => {
+                let mut found : Option[(Double, Double, Double, Double)] = None
+                for b in r.t.all(view::Role::Button, label="New Tab") {
+                  if b.rect.0 >= left - 0.5 { found = Some(b.rect) }
+                }
+                match found { Some(b) => b; None => panic(tag + ": missing right-pane New Tab") }
+              }
+              None => panic(tag + ": missing New Tab")
+            }
+            debug_assert(site.0 >= left - 0.5 && plus.0 + plus.2 <= frame_w + 0.5, tag + ": two-pane reading bar out of right pane")
+            debug_assert(((site.0 - left) - (frame_w - (plus.0 + plus.2))).abs() <= 1.0, tag + ": two-pane reading bar not centered in right pane")
+            (left, frame_w - left)
           } else {
-            duo_expect_single_pane(r, tag)
+            duo_expect_single_pane(r, tag + " reading")
             debug_assert(r.shows("3 tabs"), tag + ": single-pane reading bar must show tabs button")
-            debug_assert(r.lined(mobile_tokens::round_btn) == 3, tag + ": single-pane bar keeps 0.5pt border on all three floating controls")
-            r.sound(tag + " reading", android~)
-            r.press("More")
-            r.sound(tag + " page menu", android~)
-            r.press("Close")
+            debug_assert(r.lined(mobile_tokens::round_btn) == 3, tag + ": single-pane bar keeps 0.5pt border on 3 controls")
+            let tabs = match r.at("3 tabs") { Some(b) => b; None => panic(tag + ": missing 3 tabs") }
+            let site = match r.at("docs.example.net") { Some(b) => b; None => panic(tag + ": missing address capsule") }
+            let plus = match r.at("New Tab") { Some(b) => b; None => panic(tag + ": missing New Tab") }
+            debug_assert(tabs.0 >= 0.0 && tabs.0 + tabs.2 <= site.0 + 0.5 && site.0 + site.2 <= plus.0 + 0.5 && plus.0 + plus.2 <= frame_w + 0.5, tag + ": reading bar overlaps or overflows")
+            debug_assert((tabs.0 - (frame_w - (plus.0 + plus.2))).abs() <= 1.0, "\{tag}: reading bar not centered in frame_w \{frame_w}: left=\{tabs.0}, right_gap=\{frame_w - (plus.0 + plus.2)}")
+            (0.0, frame_w)
           }
-          // Find bar in every posture
+          r.sound(tag + " reading", android~)
+
+          // 2. Folded pill geometry: centered in available width, clear of hard system bars (>= 44pt) or aligned with gesture area.
+          let vh = pose.h - pose.top
+          r.drags(0.0, 140.0, tall=vh)
+          debug_assert(r.folded(), tag + ": failed to fold reading bar")
+          let show_tb = match r.at("Show Toolbar") { Some(b) => b; None => panic(tag + ": missing Show Toolbar") }
+          let expected_cx = pane_left + pane_w / 2.0
+          let actual_cx = show_tb.0 + show_tb.2 / 2.0
+          debug_assert((actual_cx - expected_cx).abs() <= 0.5, "\{tag}: Show Toolbar center x=\{actual_cx} != \{expected_cx}")
+          debug_assert(show_tb.1 + show_tb.3 <= pose.h + 0.5, "\{tag}: Show Toolbar overflows window bottom \{pose.h}: \{show_tb.1 + show_tb.3}")
+          let pill = match duo_find_folded_pill_rect(r) { Some(b) => b; None => panic(tag + ": missing drawn folded pill") }
+          if pose.bottom >= 44.0 {
+            debug_assert(pill.1 + pill.3 <= pose.h - pose.bottom + 0.5, "\{tag}: folded pill bottom \{pill.1 + pill.3} intrudes into hard bottom bar \{pose.h - pose.bottom}")
+            debug_assert(show_tb.1 + 48.0 <= pose.h - pose.bottom + 0.5, "\{tag}: Show Toolbar 48pt hit area \{show_tb.1 + 48.0} intrudes into hard bottom bar \{pose.h - pose.bottom}")
+          } else {
+            let expected_pill_bottom = pose.h - (under - 4.0)
+            debug_assert(((pill.1 + pill.3) - expected_pill_bottom).abs() <= 0.5, "\{tag}: folded pill bottom \{pill.1 + pill.3} != \{expected_pill_bottom} (under=\{under})")
+          }
+          duo_assert_chrome_and_right(r, frame_w, tag + " folded")
+          r.sound(tag + " folded", android~)
+          r.press("Show Toolbar")
+          debug_assert(!r.folded(), tag + ": Show Toolbar did not unfold")
+
+          // 3. Page menu tray + Move to Space (in right pane & <= frame_w for land).
+          r.press("More")
+          debug_assert(r.shows("Share") && r.shows("Refresh") && r.shows("Find in Page") && r.shows("Move to Another Space"), tag + ": Page menu incomplete")
+          if pose.expect_split {
+            let copy = match r.at("Copy Link") { Some(b) => b; None => panic(tag + ": missing Copy Link") }
+            debug_assert(copy.0 >= pane_left && copy.0 + copy.2 <= frame_w + 0.5, "\{tag}: Page menu outside right pane [\{pane_left}, \{frame_w}]")
+          }
+          duo_assert_chrome_and_right(r, frame_w, tag + " page menu")
+          r.sound(tag + " page menu", android~)
+          r.press("Close")
+
+          // 4. Find bar stays above WebView, clear of top corners, and within frame_w.
           r.press("More")
           r.press("Find in Page")
-          r.state.set_find_query("harbour")
+          r.state.set_find_query("guide")
           r.rest()
           let (_, vy0, _, _) = duo_page_rect(r)
           let cf = match r.at("Close find") { Some(b) => b; None => panic(tag + ": missing Close find") }
-          debug_assert(cf.1 + cf.3 <= vy0 + 1.0 && cf.0 + cf.2 <= w + 0.5, tag + ": find bar overlaps WebView or overflows")
+          debug_assert(cf.1 + cf.3 <= vy0 + 1.0 && cf.0 + cf.2 <= frame_w + 0.5, tag + ": Find bar overlaps WebView or exceeds frame_w")
+          duo_assert_chrome_and_right(r, frame_w, tag + " find")
           r.sound(tag + " find", android~)
           r.press("Close find")
 
-          // Search panel in every posture
-          r.press("New Tab")
-          debug_assert(r.lined(mobile_tokens::composer_h) == 1, tag + ": search field missing 0.5pt border")
-          debug_assert(r.cat(), tag + ": sunset cat missing over search panel")
+          // 5. Search page: top clear of corners, 669 portrait head aligned with search capsule, row == sheet_most_w.
+          if pose.expect_split {
+            // In two-pane, tap the right-pane New Tab button.
+            let mut right_plus : Option[(Double, Double, Double, Double)] = None
+            for b in r.t.all(view::Role::Button, label="New Tab") {
+              if b.rect.0 >= pane_left - 0.5 { right_plus = Some(b.rect) }
+            }
+            match right_plus {
+              Some((x, y, w, h)) => { r.t.tap(x + w / 2.0, y + h / 2.0); r.rest() }
+              None => panic(tag + ": missing right-pane New Tab")
+            }
+          } else {
+            r.press("New Tab")
+          }
+          debug_assert(r.shows("Cancel"), tag + ": New Tab did not open search")
+          let search_top = duo_min_button_y(r, min_x=pane_left)
+          debug_assert(search_top >= expected_top - 0.5, "\{tag}: search top control y=\{search_top} < top_start \{expected_top}")
+          if pose.w == 669.0 {
+            let cap_x = duo_find_search_capsule_x(r)
+            debug_assert(cap_x >= 0.0, tag + ": search capsule not drawn")
+            let work_btn = match r.at("Work") { Some(b) => b; None => panic(tag + ": missing Work button in search head") }
+            debug_assert((work_btn.0 - cap_x).abs() <= 1.0, "\{tag}: 669 search head Work x=\{work_btn.0} != capsule x=\{cap_x}")
+            let cancel = match r.at("Cancel") { Some(b) => b; None => panic(tag + ": missing Cancel") }
+            let row_w = cancel.0 + cancel.2 - cap_x
+            debug_assert((row_w - mobile_tokens::sheet_most_w).abs() < 0.5, "\{tag}: search row width \{row_w} != sheet_most_w \{mobile_tokens::sheet_most_w}")
+          }
+          duo_assert_chrome_and_right(r, frame_w, tag + " search")
           r.sound(tag + " search", android~)
           r.press("Cancel")
 
-          // Settings in every posture
+          // 6. Spaces page: top clear of corners, and in land closing a tab shows Undo toast within frame_w.
+          r.state.select_shell_tab(1)
+          r.rest()
+          let spaces_top = duo_min_button_y(r)
+          debug_assert(spaces_top >= expected_top - 0.5, "\{tag}: Spaces top control y=\{spaces_top} < top_start \{expected_top}")
+          duo_assert_chrome_and_right(r, frame_w, tag + " spaces")
+          r.sound(tag + " spaces", android~)
+          if pose.expect_split && !dark && scale == 1.0 {
+            r.press("Close tab 3")
+            let undo = match r.at("Undo") { Some(b) => b; None => panic(tag + ": missing Undo toast button") }
+            debug_assert(undo.0 + undo.2 <= frame_w + 0.5, "\{tag}: Undo toast right edge \{undo.0 + undo.2} exceeds frame_w \{frame_w}")
+            r.press("Undo")
+          }
+
+          // 7. Settings page: top clear of corners, labels uncut, within frame_w.
           r.state.select_shell_tab(2)
           r.rest()
+          let settings_top = duo_min_button_y(r, min_x=pane_left)
+          let android_hit_pad = if android { 2.0 } else { 0.0 }
+          debug_assert(settings_top >= expected_top - 0.5 - android_hit_pad, "\{tag}: Settings top control y=\{settings_top} < top_start \{expected_top}")
           for label in ["Search Engine", "Open To", "Archive", "Sync", "About Zan"] {
-            debug_assert(r.shows(label) && !mobile_audit::words_cut(r.t, label), tag + ": Settings label cut: " + label)
+            debug_assert(r.shows(label) && !mobile_audit::words_cut(r.t, label), tag + ": Settings label cut or missing: " + label)
           }
+          duo_assert_chrome_and_right(r, frame_w, tag + " settings")
           r.sound(tag + " settings", android~)
+
           r.t.dispose()
           assert_all_views_closed(r.t, tag)
         }
@@ -193,15 +345,14 @@ test "duo: all three postures (466x678, 669x951, 951x669) pass mobile_audit acro
   }
 }
 
-test "duo: 4-step posture cycle (466x678 -> 669x951 -> 951x669 -> 466x678) preserves Space, active tab, URL, find query, and bar actions" {
-  let steps = [(669.0, 951.0, false, "unfold-portrait"), (951.0, 669.0, true, "rotate-landscape"), (466.0, 678.0, false, "fold-cover")]
+test "duo: 4-step posture cycle (outer84 -> up20 -> land -> outer84) preserves Space, active tab, URL, find query, and bar actions" {
+  let steps = [duo_pose_up20(), duo_pose_land(), duo_pose_outer84()]
   for android in [false, true] {
     for dark in [false, true] {
       for scale in [1.0, 1.3] {
         let tag = "cycle-reading \{if android { "android" } else { "ios" }} \{if dark { "dark" } else { "light" }} \{scale}x"
-        let r = family_rig(w=466.0, h=678.0, dark~, android~, scale~, pages=1)
+        let r = duo_rig(duo_pose_outer84(), dark~, android~, scale~, pages=1)
         let s = r.state
-        // Switch to Design Space, open two tabs, keep second active with an open Find-in-Page query.
         debug_assert(s.open_space("space-design"), tag + ": open Design")
         family_open(r.t, s, "https://design.example.org/tokens", "Design Tokens")
         family_open(r.t, s, "https://design.example.org/duo-layout", "Duo Layout Guide")
@@ -212,29 +363,29 @@ test "duo: 4-step posture cycle (466x678 -> 669x951 -> 951x669 -> 466x678) prese
         s.set_find_query("posture")
         r.rest()
         duo_expect_single_pane(r, tag + " start")
+        duo_assert_chrome_and_right(r, 466.0 - 84.0, tag + " start")
         r.sound(tag + " start", android~)
 
-        for step in steps {
-          let (w, h, expect_split, name) = step
-          r.t.resize(w, h)
-          r.rest()
-          let st = "\{tag} \{name}"
+        for pose in steps {
+          duo_apply_pose(r, pose)
+          let frame_w = pose.w - pose.right
+          let st = "\{tag} \{pose.name}"
           debug_assert(s.space_store.v.active_space_id == "space-design", st + ": active Space lost")
           debug_assert(s.active_tab_id() == Some(active_id), st + ": active tab ID lost")
           debug_assert(s.manager.v.active_tab() is Some(t) && t.url == active_url, st + ": active URL lost")
           debug_assert(s.find_open() && s.find_query() == "posture" && signals::untracked(fn() { s.find_field.v.text() }) == "posture", st + ": Find-in-Page query lost")
-          if expect_split {
+          if pose.expect_split {
             let _ = duo_expect_two_pane(r, st)
           } else {
             duo_expect_single_pane(r, st)
           }
           let (_, vy0, _, _) = duo_page_rect(r)
           let cf = match r.at("Close find") { Some(b) => b; None => panic(st + ": Close find missing") }
-          debug_assert(cf.1 + cf.3 <= vy0 + 1.0 && cf.0 + cf.2 <= w + 0.5, st + ": Find bar overlaps WebView or overflows")
+          debug_assert(cf.1 + cf.3 <= vy0 + 1.0 && cf.0 + cf.2 <= frame_w + 0.5, st + ": Find bar overlaps WebView or exceeds frame_w")
+          duo_assert_chrome_and_right(r, frame_w, st)
           r.sound(st, android~)
         }
 
-        // After returning to 466x678, close find and verify all compact bottom bar actions still work.
         r.press("Close find")
         debug_assert(!s.find_open(), tag + ": Close find failed after cycle")
         r.press("More")
@@ -250,11 +401,11 @@ test "duo: 4-step posture cycle (466x678 -> 669x951 -> 951x669 -> 466x678) prese
 }
 
 test "duo: 4-step posture cycle preserves uncommitted search draft and focus without overflow" {
-  let steps = [(669.0, 951.0, false, "unfold-portrait"), (951.0, 669.0, true, "rotate-landscape"), (466.0, 678.0, false, "fold-cover")]
+  let steps = [duo_pose_up20(), duo_pose_land(), duo_pose_outer84()]
   for android in [false, true] {
     for dark in [false, true] {
       let tag = "cycle-search \{if android { "android" } else { "ios" }} \{if dark { "dark" } else { "light" }}"
-      let r = family_rig(w=466.0, h=678.0, dark~, android~)
+      let r = duo_rig(duo_pose_outer84(), dark~, android~)
       let s = r.state
       let before_id = s.active_tab_id()
       r.press("New Tab")
@@ -263,15 +414,15 @@ test "duo: 4-step posture cycle preserves uncommitted search draft and focus wit
       debug_assert(s.normal_search_field.text() == "duo draft" && s.normal_search_field.focused(), tag + ": initial search draft not focused")
       r.sound(tag + " start", android~, light_typing=!dark)
 
-      for step in steps {
-        let (w, h, expect_split, name) = step
-        r.t.resize(w, h)
-        r.rest()
-        let st = "\{tag} \{name}"
+      for pose in steps {
+        duo_apply_pose(r, pose)
+        let frame_w = pose.w - pose.right
+        let st = "\{tag} \{pose.name}"
         debug_assert(r.shows("Cancel"), st + ": search panel dismissed on resize")
         debug_assert(s.normal_search_field.text() == "duo draft" && s.normal_search_field.focused(), st + ": search draft or focus lost")
         debug_assert(s.active_tab_id() == before_id, st + ": underlying active tab mutated")
-        debug_assert(r.shows("Archive") == expect_split, st + ": two-pane Spaces visibility mismatch")
+        debug_assert(r.shows("Archive") == pose.expect_split, st + ": two-pane Spaces visibility mismatch")
+        duo_assert_chrome_and_right(r, frame_w, st)
         r.sound(st, android~, light_typing=!dark)
       }
 
@@ -284,10 +435,10 @@ test "duo: 4-step posture cycle preserves uncommitted search draft and focus wit
 }
 
 test "duo: 4-step posture cycle preserves incognito isolation with zero cat and zero normal-tab leakage" {
-  let steps = [(669.0, 951.0, false, "unfold-portrait"), (951.0, 669.0, true, "rotate-landscape"), (466.0, 678.0, false, "fold-cover")]
+  let steps = [duo_pose_up20(), duo_pose_land(), duo_pose_outer84()]
   for android in [false, true] {
     let tag = "cycle-incognito \{if android { "android" } else { "ios" }}"
-    let r = family_rig(w=466.0, h=678.0, android~)
+    let r = duo_rig(duo_pose_outer84(), android~)
     let s = r.state
     s.set_incognito(true)
     family_open(r.t, s, "https://private.example.org/vault", "Private Vault", incognito=true)
@@ -297,22 +448,22 @@ test "duo: 4-step posture cycle preserves incognito isolation with zero cat and 
     s.set_find_query("cipher")
     r.rest()
 
-    for step in steps {
-      let (w, h, expect_split, name) = step
-      r.t.resize(w, h)
-      r.rest()
-      let st = "\{tag} \{name}"
+    for pose in steps {
+      duo_apply_pose(r, pose)
+      let frame_w = pose.w - pose.right
+      let st = "\{tag} \{pose.name}"
       debug_assert(s.is_incognito() && s.active_tab_id() == Some(incog_id), st + ": incognito mode or tab lost")
       debug_assert(s.manager.v.active_tab() is Some(t) && t.url == "https://private.example.org/vault" && t.incognito, st + ": incognito URL lost")
       debug_assert(s.find_open() && s.find_query() == "cipher", st + ": incognito find query lost")
       debug_assert(!r.cat(), st + ": sunset cat leaked into incognito")
       debug_assert(!r.shows("Field guide") && !r.shows("Harbour walks") && !r.shows("Autumn light in the old town"), st + ": normal tabs leaked into incognito")
       debug_assert(!s.snapshot_json().contains("private.example.org") && !s.snapshot_json().contains("cipher"), st + ": incognito data leaked into snapshot")
-      if expect_split {
+      if pose.expect_split {
         let _ = duo_expect_two_pane(r, st)
       } else {
         duo_expect_single_pane(r, st)
       }
+      duo_assert_chrome_and_right(r, frame_w, st)
       r.sound(st, android~)
     }
 
@@ -348,13 +499,7 @@ test "duo: search panel and hits keep sheet_most_w width and alignment under lat
     r.t.type_text("harbour")
     r.rest()
 
-    let mut capsule_x = -1.0
-    for d in r.t.drawn() {
-      if d.alpha > 0.0 && d.h == mobile_tokens::composer_h && d.radius >= d.h / 2.0 && d.edge.0 == family_line_w {
-        capsule_x = d.x
-        break
-      }
-    }
+    let capsule_x = duo_find_search_capsule_x(r)
     debug_assert(capsule_x >= 0.0, tag + ": search capsule not drawn")
     let cancel = match r.at("Cancel") { Some(b) => b; None => panic(tag + ": Cancel button missing") }
     let row_w = cancel.0 + cancel.2 - capsule_x
@@ -370,16 +515,14 @@ test "duo: search panel and hits keep sheet_most_w width and alignment under lat
 }
 
 test "duo: 951x669 vertical hinge + 270pt keyboard keeps active left-pane card centered, clear of hinge, and audit-clean" {
-  let hinge_msg = "{\"fold\":{\"hinge\":\"open\",\"divisions\":[{\"x\":470,\"y\":0,\"w\":11,\"h\":669}]}}"
+  let pose = duo_pose_land()
   for android in [false, true] {
     for dark in [false, true] {
       for scale in [1.0, 1.3] {
         let tag = "duo-hinge-kbd \{if android { "android" } else { "ios" }} \{if dark { "dark" } else { "light" }} \{scale}x"
-        let r = family_rig(w=951.0, h=669.0, dark~, android~, scale~, pages=3)
-        r.t.post(hostapi::system_channel, hinge_msg)
-        r.rest()
+        let r = duo_rig(pose, dark~, android~, scale~, pages=3)
 
-        // Vertical hinge widens left pane (320 -> 475) without drifting away from the active card (Tab 3).
+        // Vertical hinge widens left pane to 475 without drifting away from the active card (Tab 3).
         let right_x = duo_expect_two_pane(r, tag + " hinge")
         let left_w = right_x - mobile_tokens::split_rule_w
         debug_assert((left_w - 475.0).abs() <= 0.5, "\{tag}: expected hinge left pane 475, got \{left_w}")
@@ -387,28 +530,30 @@ test "duo: 951x669 vertical hinge + 270pt keyboard keeps active left-pane card c
         let (x0, _, w0, _) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": missing Tab 3 before kbd") }
         debug_assert(x0 >= 0.0 && x0 + w0 <= 470.0, "\{tag}: Tab 3 crosses hinge before kbd: [\{x0}, \{x0 + w0}]")
         debug_assert(((x0 + w0 / 2.0) - left_w / 2.0).abs() <= 1.0, "\{tag}: Tab 3 not centered before kbd: center=\{x0 + w0 / 2.0} vs \{left_w / 2.0}")
+        duo_assert_chrome_and_right(r, pose.w - pose.right, tag + " hinge no-kbd")
         r.sound(tag + " hinge no-kbd", android~)
 
         // Open Search + 270pt software keyboard: left-pane bottom bar yields room, card stays centered & clear of hinge.
         r.press("New Tab")
-        r.keyboard(951.0, 669.0, 270.0)
+        r.keyboard(pose.w, pose.h, 270.0)
         debug_assert(r.middle() == 3, "\{tag}: keyboard open drifted active card to \{r.middle()}")
         debug_assert(!r.shows("Archive") && !r.shows("Settings"), "\{tag}: Spaces bottom bar should hide while keyboard is up")
         let (xk, yk, wk, hk) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": missing Tab 3 with kbd") }
         debug_assert(xk >= 0.0 && xk + wk <= 470.0, "\{tag}: Tab 3 crosses vertical hinge with kbd: [\{xk}, \{xk + wk}]")
         debug_assert(((xk + wk / 2.0) - left_w / 2.0).abs() <= 1.0, "\{tag}: Tab 3 not centered with kbd: center=\{xk + wk / 2.0} vs \{left_w / 2.0}")
-        debug_assert(yk + hk <= 669.0 - 270.0 + 0.5, "\{tag}: Tab 3 extends under keyboard: bottom=\{yk + hk}")
+        debug_assert(yk + hk <= pose.h - 270.0 + 0.5, "\{tag}: Tab 3 extends under keyboard: bottom=\{yk + hk}")
         debug_assert(wk >= 140.0 && hk >= 180.0, "\{tag}: Tab 3 crushed under keyboard: \{wk}x\{hk}")
         r.sound(tag + " hinge kbd-270", android~)
 
         // Dismiss keyboard: bottom bar returns, card stays on Tab 3, centered and clear of hinge.
-        r.keyboard(951.0, 669.0, 0.0)
+        r.keyboard(pose.w, pose.h, 0.0)
         r.press("Cancel")
         debug_assert(r.middle() == 3, "\{tag}: keyboard dismiss drifted active card to \{r.middle()}")
         debug_assert(r.shows("Archive") && r.shows("Settings"), "\{tag}: Spaces bottom bar did not return after keyboard dismiss")
         let (xd, _, wd, _) = match r.at("Tab 3, Field guide") { Some(b) => b; None => panic(tag + ": missing Tab 3 after kbd") }
         debug_assert(xd >= 0.0 && xd + wd <= 470.0, "\{tag}: Tab 3 crosses hinge after kbd: [\{xd}, \{xd + wd}]")
         debug_assert(((xd + wd / 2.0) - left_w / 2.0).abs() <= 1.0, "\{tag}: Tab 3 not centered after kbd: center=\{xd + wd / 2.0} vs \{left_w / 2.0}")
+        duo_assert_chrome_and_right(r, pose.w - pose.right, tag + " hinge kbd-0")
         r.sound(tag + " hinge kbd-0", android~)
 
         r.t.dispose()
@@ -416,4 +561,159 @@ test "duo: 951x669 vertical hinge + 270pt keyboard keeps active left-pane card c
       }
     }
   }
+}
+
+test "duo: Android 3-button landscape (safe_right=48 / safe_bottom=48) keeps New Tab clear and bar/pill geometry exact" {
+  // Case A: Android landscape with 3-button nav bar on the right (safe_right=48, safe_bottom=0).
+  {
+    let w = 844.0
+    let h = 390.0
+    let right = 48.0
+    let avail = w - right
+    let state = MobileAppState::new(clock=fn() { 1000L })
+    let t = ui::Tester::tree(fn(root) {
+      mobile_tokens::provide_safe_area(root, 0.0, 0.0, left=0.0, right~)
+      app_root_with_state(root, state, dark=fn() { false })
+    }, w~, h~, platform=2)
+    let r = FamilyRig::{ t, state }
+    family_open(t, state, "https://docs.example.net/guide", "Field guide")
+    state.shell_tab.set(0)
+    t.frame()
+    r.rest()
+
+    let tabs = match r.at("1 tab") { Some(b) => b; None => panic("android-land-right: missing 1 tab") }
+    let plus = match r.at("New Tab") { Some(b) => b; None => panic("android-land-right: missing New Tab") }
+    debug_assert(plus.0 + plus.2 <= avail + 0.5, "android-land-right: New Tab right \{plus.0 + plus.2} obscured by right 48dp nav bar (avail=\{avail})")
+    debug_assert((tabs.0 - (avail - (plus.0 + plus.2))).abs() <= 1.0, "android-land-right: bar not centered in avail \{avail}: left=\{tabs.0}, right_gap=\{avail - (plus.0 + plus.2)}")
+
+    r.drags(0.0, 140.0, tall=h)
+    debug_assert(r.folded(), "android-land-right: failed to fold")
+    let show_tb = match r.at("Show Toolbar") { Some(b) => b; None => panic("android-land-right: missing Show Toolbar") }
+    debug_assert(((show_tb.0 + show_tb.2 / 2.0) - avail / 2.0).abs() <= 0.5, "android-land-right: folded pill not centered in avail \{avail}")
+    debug_assert(show_tb.1 + show_tb.3 <= h + 0.5, "android-land-right: Show Toolbar overflows bottom \{h}: \{show_tb.1 + show_tb.3}")
+    let pill = match duo_find_folded_pill_rect(r) { Some(b) => b; None => panic("android-land-right: missing folded pill") }
+    debug_assert(pill.1 + pill.3 <= h - 8.0 + 0.5, "android-land-right: folded pill too close to bottom: \{pill.1 + pill.3}")
+    r.press("Show Toolbar")
+    r.sound("android-land-right", android=true)
+    r.t.dispose()
+    assert_all_views_closed(r.t, "android-land-right")
+  }
+
+  // Case B: Android portrait with 3-button nav bar at the bottom (safe_bottom=48).
+  {
+    let w = 412.0
+    let h = 915.0
+    let bottom = 48.0
+    let state = MobileAppState::new(clock=fn() { 1000L })
+    let t = ui::Tester::tree(fn(root) {
+      mobile_tokens::provide_safe_area(root, 24.0, bottom)
+      app_root_with_state(root, state, dark=fn() { false })
+    }, w~, h~, platform=2)
+    let r = FamilyRig::{ t, state }
+    family_open(t, state, "https://docs.example.net/guide", "Field guide")
+    state.shell_tab.set(0)
+    t.frame()
+    r.rest()
+
+    let plus = match r.at("New Tab") { Some(b) => b; None => panic("android-3btn-bottom: missing New Tab") }
+    debug_assert(plus.1 + plus.3 <= h - bottom + 0.5, "android-3btn-bottom: New Tab bottom \{plus.1 + plus.3} collides with 48dp nav bar (limit \{h - bottom})")
+    debug_assert(r.bottom_inset() == 116.0, "android-3btn-bottom: expected expanded inset 116 (12+56+48), got \{r.bottom_inset()}")
+
+    r.drags(0.0, 140.0, tall=h - 24.0)
+    debug_assert(r.folded(), "android-3btn-bottom: failed to fold")
+    let show_tb = match r.at("Show Toolbar") { Some(b) => b; None => panic("android-3btn-bottom: missing Show Toolbar") }
+    let pill = match duo_find_folded_pill_rect(r) { Some(b) => b; None => panic("android-3btn-bottom: missing folded pill") }
+    debug_assert(pill.1 + pill.3 <= h - bottom + 0.5, "android-3btn-bottom: folded pill bottom \{pill.1 + pill.3} intrudes into 48dp nav bar \{h - bottom}")
+    debug_assert(show_tb.1 + 48.0 <= h - bottom + 0.5, "android-3btn-bottom: Show Toolbar 48dp hit area \{show_tb.1 + 48.0} intrudes into 48dp nav bar \{h - bottom}")
+    r.sound("android-3btn-bottom", android=true)
+    r.t.dispose()
+    assert_all_views_closed(r.t, "android-3btn-bottom")
+  }
+}
+
+test "duo: Tactile deck docks cleanly under Duo outer84/outer70, Android R48/B0 landscape, and symmetric 59pt landscape with zero audit faults" {
+  // 1. Duo outer84 reading bar (light & dark)
+  for dark in [false, true] {
+    let tag = "tactile-outer84-reading \{if dark { "dark" } else { "light" }}"
+    let r = duo_rig(duo_pose_outer84(), dark~, android=false)
+    r.state.set_ui_style(mobile_core::UiStyle::Tactile)
+    r.rest()
+    duo_assert_chrome_and_right(r, 466.0 - 84.0, tag)
+    r.sound(tag)
+    r.t.dispose()
+    assert_all_views_closed(r.t, tag)
+  }
+
+  // 2. Duo outer70 Spaces (dark=true)
+  {
+    let tag = "tactile-outer70-spaces-dark"
+    let r = duo_rig(duo_pose_outer70(), dark=true, android=false, at=1)
+    r.state.set_ui_style(mobile_core::UiStyle::Tactile)
+    r.rest()
+    duo_assert_chrome_and_right(r, 466.0 - 70.0, tag)
+    r.sound(tag)
+    r.t.dispose()
+    assert_all_views_closed(r.t, tag)
+  }
+
+  // 3. Android landscape 844x390 nav_able=false R48/B0 reading bar
+  {
+    let tag = "tactile-android-r48-b0"
+    let state = MobileAppState::new(clock=fn() { 1000L })
+    state.set_ui_style(mobile_core::UiStyle::Tactile)
+    let t = ui::Tester::tree(fn(root) {
+      mobile_tokens::provide_safe_area(root, 0.0, 0.0, left=0.0, right=48.0)
+      app_root_with_state(root, state, dark=fn() { false })
+    }, w=844.0, h=390.0, platform=2)
+    let r = FamilyRig::{ t, state }
+    family_open(t, state, "https://docs.example.net/guide", "Field guide")
+    state.shell_tab.set(0)
+    t.frame()
+    r.rest()
+    r.sound(tag, android=true)
+    r.t.dispose()
+    assert_all_views_closed(r.t, tag)
+  }
+
+  // 4. Standard iPhone landscape 852x393 symmetric 59pt lateral safe areas
+  {
+    let tag = "tactile-iphone-land-sym59"
+    let state = MobileAppState::new(clock=fn() { 1000L })
+    state.set_ui_style(mobile_core::UiStyle::Tactile)
+    let t = ui::Tester::tree(fn(root) {
+      mobile_tokens::provide_safe_area(root, 0.0, 21.0, left=59.0, right=59.0)
+      app_root_with_state(root, state, dark=fn() { false })
+    }, w=852.0, h=393.0, platform=1)
+    let r = FamilyRig::{ t, state }
+    family_open(t, state, "https://docs.example.net/guide", "Field guide")
+    state.shell_tab.set(0)
+    t.frame()
+    r.rest()
+    r.sound(tag)
+    r.t.dispose()
+    assert_all_views_closed(r.t, tag)
+  }
+}
+
+test "duo: standard iPhone 393x852 (safe_top=59, safe_bottom=34) aligns bar and folded pill with foot_of=28" {
+  let r = family_rig(w=393.0, h=852.0, dark=false, android=false)
+  let tabs = match r.at("3 tabs") { Some(b) => b; None => panic("iphone393: missing 3 tabs") }
+  let site = match r.at("docs.example.net") { Some(b) => b; None => panic("iphone393: missing address capsule") }
+  let plus = match r.at("New Tab") { Some(b) => b; None => panic("iphone393: missing New Tab") }
+  debug_assert((tabs.0 - (393.0 - (plus.0 + plus.2))).abs() <= 1.0, "iphone393: reading bar not centered")
+  // Address capsule (44pt tall) centered in 56pt row above under=28 => bottom at 852 - 28 - 6 = 818 (34pt from bottom).
+  debug_assert(((site.1 + site.3) - (852.0 - 34.0)).abs() <= 0.5, "iphone393: address capsule bottom \{site.1 + site.3} != 818")
+  debug_assert(r.bottom_inset() == 96.0, "iphone393: expanded bottom inset expected 96, got \{r.bottom_inset()}")
+  r.sound("iphone393 reading")
+
+  r.drags(0.0, 140.0, tall=852.0 - 59.0)
+  debug_assert(r.folded() && r.bottom_inset() == 52.0, "iphone393: folded bottom inset expected 52, got \{r.bottom_inset()}")
+  let show_tb = match r.at("Show Toolbar") { Some(b) => b; None => panic("iphone393: missing Show Toolbar") }
+  debug_assert(((show_tb.0 + show_tb.2 / 2.0) - 393.0 / 2.0).abs() <= 0.5, "iphone393: folded pill not centered")
+  let pill = match duo_find_folded_pill_rect(r) { Some(b) => b; None => panic("iphone393: missing folded pill") }
+  // under=28 => pill bottom at 852 - (28 - 4) = 828.
+  debug_assert(((pill.1 + pill.3) - (852.0 - 24.0)).abs() <= 0.5, "iphone393: folded pill bottom \{pill.1 + pill.3} != 828")
+  r.sound("iphone393 folded")
+  r.t.dispose()
+  assert_all_views_closed(r.t, "iphone393")
 }

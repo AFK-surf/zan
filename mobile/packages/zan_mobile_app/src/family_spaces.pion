@@ -52,11 +52,14 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
     let foot = fn() { if typing() { 0.0 } else { family_bar_tall(page, false) } }
     root.switch_by(open, fn(at, now) {
       let _ = at.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-      if !now.1 { arc_cards(at, s, ArcDeck::new(lift), fn() { mobile_tokens::safe_top(root) + family_deck_top }, foot, fn() { family_page_shape(root) }) }
+      if !now.1 { arc_cards(at, s, ArcDeck::new(lift), fn() { family_top(root) + family_deck_top }, foot, fn() { family_page_shape(root) }) }
     })
     let scroll = view::Scroll::across()
     let row = mobile_ui::ScrollRow(root, label=fn() { "All Spaces" }, scroll~, children=fn(row) {
-      let _ = row.padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::page_x, 0.0))).gap(view::Live::Is(mobile_tokens::sp_8))
+      let _ = row.padding(view::Live::By(fn() {
+        let side = mobile_tokens::tray_side_in(family_wide(page) - mobile_tokens::safe_left(root) - mobile_tokens::safe_right(root)).max(mobile_tokens::page_x)
+        (side, 0.0, side, 0.0)
+      })).gap(view::Live::Is(mobile_tokens::sp_8))
       // (each made anew once the saved Spaces have come: a pill is of the Space as it was then)
       row.each(fn() {
         let saved = s.app.state_load_phase() == StateLoadPhase::Ready
@@ -71,7 +74,7 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
       })
     })
     // (out of the way of a card carried up over it)
-    let _ = row.margin(view::Live::By(fn() { (mobile_tokens::safe_left(root), mobile_tokens::safe_top(root) + 1.0, mobile_tokens::safe_right(root), 0.0) })).alpha(view::Live::By(fn() { arc_head_seen(lift, row) }))
+    let _ = row.margin(view::Live::By(fn() { (mobile_tokens::safe_left(root), family_top(root) + 1.0, mobile_tokens::safe_right(root), 0.0) })).alpha(view::Live::By(fn() { arc_head_seen(lift, row) }))
     // (Incognito is last, past the edge of a phone: in sight while it is the open one)
     row.reacts(fn() { s.space().is_incognito() && row.laid_size_told() is Some(_) }, fn(last) { scroll.put(if last { scroll.most() } else { 0.0 }) })
     let _ = root.box(fn(room) {
@@ -90,7 +93,7 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
       let _ = bar.shrink(view::Live::Is(0.0)).height(view::Live::By(fn() { Some(family_bar_tall(page, false)) })).padding(view::Live::By(fn() { (mobile_tokens::safe_left(root), family_bar_top, mobile_tokens::safe_right(root), 0.0) }))
       if family_tactile(root) { let _ = family_deck(bar) }
       let _ = bar.box(fn(row) {
-        let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).height(view::Live::Is(Some(family_plus_h))).padding(view::Live::By(fn() { let x = family_bar_side(page) + mobile_tokens::sp_2; (x, 0.0, x, 0.0) }))
+        let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).height(view::Live::Is(Some(family_plus_h))).padding(view::Live::By(fn() { let x = family_bar_side(row) + mobile_tokens::sp_2; (x, 0.0, x, 0.0) }))
         family_bar_key(row, invar_icons::archive(), fn() { "Archive" }, fn() { s.app.select_shell_tab(2); s.stack.push("archive", .Archive) })
         family_bar_plus(row, s)
         family_bar_key(row, invar_icons::settings(), fn() { "Settings" }, fn() { s.app.select_shell_tab(2) })
@@ -174,7 +177,7 @@ let family_plate_room : Double = 156.0
 ///| Whether the room between the Spaces' row and the bar holds the cat over its plate: the cat's own rise and, by the
 ///| size of the page's type, the plate with room about them. On a phone held on its side it does not.
 fn family_cat_fits(page : view::View, root : view::View) -> Bool {
-  let room = page.window_h() - mobile_tokens::safe_top(root) - mobile_tokens::round_btn - family_bar_tall(page, false)
+  let room = page.window_h() - family_top(root) - mobile_tokens::round_btn - family_bar_tall(page, false)
   room >= cat_rise(family_cat_space_w) + family_plate_room * mobile_tokens::type_scale_here(page)
 }
 

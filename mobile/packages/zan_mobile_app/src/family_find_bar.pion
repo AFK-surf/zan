@@ -20,7 +20,8 @@ fn family_find_bar(v : view::View, s : FamilyState) -> Unit {
       .gap(view::Live::Is(mobile_tokens::sp_4))
       .padding(view::Live::By(fn() {
         let x = family_bar_side(bar)
-        (x, mobile_tokens::sp_8, x, mobile_tokens::sp_8)
+        let top = mobile_tokens::sp_8.max(family_top(bar) - mobile_tokens::safe_top(bar))
+        (x, top, x, mobile_tokens::sp_8)
       }))
       .on_focused_key(fn(k : view::Key) -> Bool {
         if k.code == ui::key_escape && k.mods == 0 {

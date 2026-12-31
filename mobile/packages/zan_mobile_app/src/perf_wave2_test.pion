@@ -229,7 +229,7 @@ test "perf_wave2: P2-1 landscape 852x393 empty Work state has natural layout wit
   let rect = t.rect_of("No tabs in Work")
   debug_assert(rect is Some(_), "expected empty Work title in landscape")
   if rect is Some((_, y, _, _)) {
-    debug_assert(y >= 213.5 && y <= 214.5, "P2-1: landscape empty Work title expected at 214.0 +/- 0.5 with 59/34 insets, got y=\{y}")
+    debug_assert(y >= 211.0 && y <= 212.0, "P2-1: landscape empty Work title expected at 211.5 +/- 0.5 with 59/34 insets, got y=\{y}")
   }
   t.dispose()
 }
