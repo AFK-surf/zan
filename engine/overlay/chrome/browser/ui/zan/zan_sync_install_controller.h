@@ -69,6 +69,11 @@ class ZanSyncInstallController {
   std::map<std::string, int64_t> CollectAuthoritativelyOwnedSpaces(
       std::string_view local_profile_dir,
       const InboxProfileIndexDoc* observed_index = nullptr) const;
+  void OnSpaceMovedAcrossProfiles(const base::FilePath& user_data_dir,
+                                  std::string_view space_id,
+                                  std::string_view from_local_profile_dir,
+                                  std::string_view to_local_profile_dir);
+  void PumpDueSpaceMovesIfAny();
   static InstallSyncConfig InstallSyncConfigFromDict(const base::DictValue* install_dict);
   static base::DictValue InstallSyncConfigToDict(const InstallSyncConfig& cfg);
   static HelperInstallStateSnapshot ParseHelperInstallStateJson(std::string_view raw_json);
@@ -100,6 +105,15 @@ class ZanSyncInstallController {
                               const std::string& bucket_id,
                               const std::string& account_email,
                               InstallSyncControllerCore::PersistDoneCallback done);
+  void RunHelperMoveSpace(const std::string& profile_slug,
+                          const SyncMoveSpaceArgs& move_args,
+                          const std::string& account_email,
+                          std::shared_ptr<std::atomic<bool>> cancel_flag,
+                          InstallSyncControllerCore::MoveSpaceDoneCallback done);
+  void ScheduleSpaceMoveRetry(int64_t delay_ms);
+  void OnSpaceMoveRetryTimer();
+  void OnSpaceMoveCompleted(const std::string& from_local_profile_dir,
+                            const std::string& to_local_profile_dir);
   void CreateLocalProfileForSync(const MissingLocalProfilePlanItem& item,
                                  const std::string& account_email,
                                  uint64_t auth_generation,
@@ -117,6 +131,7 @@ class ZanSyncInstallController {
   base::OneShotTimer scan_retry_timer_;
   base::OneShotTimer helper_refresh_retry_timer_;
   base::OneShotTimer profile_provision_retry_timer_;
+  base::OneShotTimer space_move_retry_timer_;
   base::RepeatingClosureList change_callbacks_;
   base::WeakPtrFactory<ZanSyncInstallController> weak_factory_{this};
 };

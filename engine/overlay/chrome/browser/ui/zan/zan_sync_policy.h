@@ -1083,6 +1083,9 @@ inline SyncStatusInfo ResolveMoveSpaceCommandResult(
       st.move_owner_updated_at_ms = owner_ts;
       st.move_resumed_step3 = resumed_step3;
     }
+  } else if (exit_code == kUnlinkProfileBucketMismatchExitCode) {
+    st.state = "error";
+    st.message = "bucket_mismatch";
   } else { st.state = "error"; st.message = err_msg.empty() ? "move_space_failed" : std::string(err_msg); }
   return st;
 }

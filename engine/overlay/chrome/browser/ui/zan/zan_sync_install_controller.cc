@@ -115,6 +115,18 @@ ZanSyncInstallController::ZanSyncInstallController() {
                                  const std::string& email, InstallSyncControllerCore::PersistDoneCallback done) {
     RunHelperUnlinkProfile(slug, bid, email, std::move(done));
   });
+  core_.SetMoveSpaceHelperFn([this](uint64_t /*move_id*/, uint64_t /*auth_gen*/,
+                                    const std::string& slug, const SyncMoveSpaceArgs& move_args,
+                                    const std::string& email, std::shared_ptr<std::atomic<bool>> cancel_flag,
+                                    InstallSyncControllerCore::MoveSpaceDoneCallback done) {
+    RunHelperMoveSpace(slug, move_args, email, std::move(cancel_flag), std::move(done));
+  });
+  core_.SetMoveSpaceRetryCallback([this](int64_t delay_ms) { ScheduleSpaceMoveRetry(delay_ms); });
+  core_.SetMoveSpaceCompletedCallback([this](const std::string& from_dir, const std::string& to_dir) {
+    OnSpaceMoveCompleted(from_dir, to_dir);
+  });
+  core_.SetMoveSpaceStateChangedCallback([this]() { NotifyChanged(); });
+  core_.SetMoveSpaceClearedCallback([this]() { space_move_retry_timer_.Stop(); NotifyChanged(); });
   core_.SetCreateLocalProfileFn([this](const MissingLocalProfilePlanItem& item, const std::string& email, uint64_t gen,
                                        std::function<void(bool, std::string, std::string)> done) {
     CreateLocalProfileForSync(item, email, gen, std::move(done));
@@ -122,7 +134,7 @@ ZanSyncInstallController::ZanSyncInstallController() {
   core_.SetNowMsFn([]() { return (base::TimeTicks::Now() - base::TimeTicks()).InMilliseconds(); });
   core_.SetProfileProvisionRetryCallback([this](int64_t delay_ms) { ScheduleProfileProvisionRetry(delay_ms); });
   core_.SetProvisionedProfileBoundCallback([this](const std::string& dir, const std::string& bid) { OnProvisionedProfileBound(dir, bid); });
-  core_.SetQueueDrainedCallback([this]() { core_.PumpMissingLocalProfiles(); NotifyChanged(); });
+  core_.SetQueueDrainedCallback([this]() { core_.PumpMissingLocalProfiles(); (void)core_.PumpSpaceMoves(); NotifyChanged(); });
   core_.SetRefreshRetryCallback([this](int64_t delay_ms) { ScheduleHelperRefreshRetry(last_user_data_dir_, delay_ms); });
   core_.SetScanRetryCallback([this](int64_t delay_ms) {
     ScheduleDiskScanRetry(last_user_data_dir_, delay_ms);
@@ -611,6 +623,23 @@ std::map<std::string, int64_t> ZanSyncInstallController::CollectAuthoritativelyO
   return core_.CollectAuthoritativelyOwnedSpaces(local_profile_dir, observed_index);
 }
 
+void ZanSyncInstallController::OnSpaceMovedAcrossProfiles(
+    const base::FilePath& user_data_dir,
+    std::string_view space_id,
+    std::string_view from_local_profile_dir,
+    std::string_view to_local_profile_dir) {
+  if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown() || user_data_dir.empty()) return;
+  last_user_data_dir_ = user_data_dir;
+  if (core_.QueueSpaceMove(space_id, from_local_profile_dir, to_local_profile_dir)) {
+    NotifyChanged();
+  }
+}
+
+void ZanSyncInstallController::PumpDueSpaceMovesIfAny() {
+  if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown()) return;
+  if (core_.PumpSpaceMoves()) NotifyChanged();
+}
+
 void ZanSyncInstallController::CreateLocalProfileForSync(
     const MissingLocalProfilePlanItem& item, const std::string& /*account_email*/, uint64_t /*auth_generation*/,
     std::function<void(bool ok, std::string local_profile_dir, std::string error)> done) {
@@ -686,6 +715,72 @@ void ZanSyncInstallController::RunHelperUnlinkProfile(
             if (cb && *cb) (*cb)(ok, ok ? std::string() : st.message);
           },
           weak_factory_.GetWeakPtr(), std::move(shared_done)));
+}
+
+void ZanSyncInstallController::RunHelperMoveSpace(
+    const std::string& profile_slug,
+    const SyncMoveSpaceArgs& move_args,
+    const std::string& account_email,
+    std::shared_ptr<std::atomic<bool>> cancel_flag,
+    InstallSyncControllerCore::MoveSpaceDoneCallback done) {
+  if (IsBrowserShuttingDown()) { core_.MarkShuttingDown(); if (done) done(false, "shutting_down", 0); return; }
+  if (last_user_data_dir_.empty()) { if (done) done(false, "missing_install_dir", 0); return; }
+  SyncInstallArgs install_args{last_user_data_dir_.AsUTF8Unsafe(), {}, core_.config().primary_profile_slug, {}};
+  auto shared_done = std::make_shared<InstallSyncControllerCore::MoveSpaceDoneCallback>(std::move(done));
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE, base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
+      base::BindOnce([](base::FilePath udd, base::FilePath exe, std::string slug, std::string email,
+                        std::shared_ptr<std::atomic<bool>> cancel,
+                        SyncInstallArgs ia, SyncMoveSpaceArgs ma) {
+        return RunSyncCommandBlocking("move-space", udd, exe, slug, {}, false, base::TimeDelta(), false,
+                                      email, std::move(cancel), {}, false, ia, ma);
+      }, last_user_data_dir_, GetZanExecutableDir(), profile_slug, account_email,
+         std::move(cancel_flag), std::move(install_args), move_args),
+      base::BindOnce(
+          [](base::WeakPtr<ZanSyncInstallController> self,
+             std::shared_ptr<InstallSyncControllerCore::MoveSpaceDoneCallback> cb, SyncStatusInfo st) {
+            if (!self || IsBrowserShuttingDown()) {
+              if (self) self->core_.MarkShuttingDown();
+              if (cb && *cb) (*cb)(false, "shutting_down", 0);
+              return;
+            }
+            const bool ok = (st.state == "ok");
+            if (cb && *cb) (*cb)(ok, ok ? std::string() : st.message, ok ? st.move_owner_updated_at_ms : 0);
+          },
+          weak_factory_.GetWeakPtr(), std::move(shared_done)));
+}
+
+void ZanSyncInstallController::ScheduleSpaceMoveRetry(int64_t delay_ms) {
+  if (IsBrowserShuttingDown()) return;
+  const base::TimeDelta d = base::Milliseconds(delay_ms > 0 ? delay_ms : 1000);
+  if (space_move_retry_timer_.IsRunning() &&
+      d >= (space_move_retry_timer_.desired_run_time() - base::TimeTicks::Now())) return;
+  space_move_retry_timer_.Start(
+      FROM_HERE, d,
+      base::BindOnce(&ZanSyncInstallController::OnSpaceMoveRetryTimer, weak_factory_.GetWeakPtr()));
+}
+
+void ZanSyncInstallController::OnSpaceMoveRetryTimer() {
+  if (IsBrowserShuttingDown()) { core_.MarkShuttingDown(); return; }
+  if (core_.PumpSpaceMoves()) NotifyChanged();
+}
+
+void ZanSyncInstallController::OnSpaceMoveCompleted(
+    const std::string& from_local_profile_dir,
+    const std::string& to_local_profile_dir) {
+  NotifyChanged();
+  if (IsBrowserShuttingDown() || last_user_data_dir_.empty()) return;
+  ProfileManager* pm = g_browser_process ? g_browser_process->profile_manager() : nullptr;
+  if (!pm) return;
+  for (const std::string& dir : {from_local_profile_dir, to_local_profile_dir}) {
+    if (dir.empty()) continue;
+    if (Profile* p = pm->GetProfileByPath(
+            last_user_data_dir_.Append(base::FilePath::FromUTF8Unsafe(dir)))) {
+      if (ZanSyncCoordinator* coord = ZanSyncCoordinator::ForProfile(p)) {
+        coord->RequestMoveSpaceRefresh();
+      }
+    }
+  }
 }
 
 void ZanSyncInstallController::PersistInstallConfig(
