@@ -1,0 +1,458 @@
+///| Staged account-switch probing/commit/cancel and foreign-profile combine subcommands
+///| (`probe-account`, `cancel-account-switch`, `confirm-account-switch`, `probe-profile`,
+///| `confirm-profile-combine`). All probe subcommands are strictly read-only on Drive.
+
+import "dal"
+import "json"
+import "proc"
+import "zan_sync_core"
+
+///| Extract device ID from either `v1/devices/<dev>/...` or `v1/profiles/<bucket>/devices/<dev>/...`.
+pub fn extract_device_id_from_sync_path(p : String) -> Option[String] {
+  if p.starts_with("v1/devices/") {
+    let rest = p.slice(11, p.length())
+    let sl = rest.index_of("/")
+    if sl > 0 { return Some(rest.slice(0, sl)) }
+    return None
+  }
+  if p.starts_with("v1/profiles/") {
+    let rest = p.slice(12, p.length())
+    let sl1 = rest.index_of("/")
+    if sl1 <= 0 { return None }
+    let after_bucket = rest.slice(sl1 + 1, rest.length())
+    if !after_bucket.starts_with("devices/") { return None }
+    let after_dev = after_bucket.slice(8, after_bucket.length())
+    let sl2 = after_dev.index_of("/")
+    if sl2 > 0 { return Some(after_dev.slice(0, sl2)) }
+  }
+  None
+}
+
+///| Pure summary of listed Drive `appDataFolder` paths: `(has_data, distinct_remote_device_count)`.
+pub fn summarize_probe_paths(paths : Array[String], exclude_device_id : String) -> (Bool, Int) {
+  let mut has_data = false
+  let devs : Map[String, Bool] = Map::new()
+  for p in paths {
+    if p.starts_with("v1/") { has_data = true }
+    if extract_device_id_from_sync_path(p) is Some(dev) {
+      if dev.length() > 0 && dev != exclude_device_id { devs.set(dev, true) }
+    }
+  }
+  (has_data, devs.length())
+}
+
+///| Normalize a profile display name for case/whitespace-insensitive matching.
+pub fn normalize_profile_match_name(raw : String) -> String {
+  let trimmed = zan_sync_core::trim_ws(raw)
+  let bytes = trimmed.to_bytes()
+  let out : Array[Byte] = []
+  let mut prev_ws = false
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    let is_ws = b == 32 || b == 9 || b == 10 || b == 13
+    if is_ws {
+      if !prev_ws { out.push((32).to_byte()); prev_ws = true }
+    } else {
+      let lo = if b >= 65 && b <= 90 { b + 32 } else { b }
+      out.push(lo.to_byte())
+      prev_ws = false
+    }
+  }
+  let buf = Bytes::new(out.length())
+  for i = 0; i < out.length(); i = i + 1 { buf[i] = out[i] }
+  buf.to_string()
+}
+
+pub fn profile_entries_match_name(entries : Array[zan_sync_core::LwwEntry], target_norm : String) -> Bool {
+  if target_norm.length() == 0 { return false }
+  for e in entries {
+    if e.deleted_at_ms.is_some() { continue }
+    if zan_sync_core::opt_bool(e.raw_fields, "deleted", "profile") is Ok(Some(true)) { continue }
+    let cand = match zan_sync_core::j_get_str(e.raw_fields, "name") {
+      Some(nm) if zan_sync_core::trim_ws(nm).length() > 0 => nm
+      _ => e.id
+    }
+    if normalize_profile_match_name(cand) == target_norm { return true }
+  }
+  false
+}
+
+///| Parse `v1/profiles.json` (either `ProfileIndexDoc` v1 or `{ "profiles": [...] }`) and check
+///| whether any non-deleted profile matches `target_name` after normalization.
+///| Rejects unsupported `schema_version != 1` without falling back.
+pub fn profiles_json_has_matching_profile(raw : String, target_name : String) -> Result[Bool, String] {
+  let target_norm = normalize_profile_match_name(target_name)
+  let fields = zan_sync_core::parse_obj(raw, "v1/profiles.json")?
+  match zan_sync_core::opt_i64(fields, "schema_version", "v1/profiles.json")? {
+    Some(v) if v != 1L => return Err("v1/profiles.json unsupported schema_version: " + v.to_string())
+    _ => ()
+  }
+  if target_norm.length() == 0 { return Ok(false) }
+  if zan_sync_core::opt_str(fields, "primary_profile_id", "v1/profiles.json")?.is_some() {
+    let doc = zan_sync_core::parse_profile_index_doc(raw)?
+    return Ok(profile_entries_match_name(doc.profiles, target_norm))
+  }
+  let items = match zan_sync_core::opt_arr(fields, "profiles", "v1/profiles.json")? {
+    Some(arr) => arr
+    None => return Ok(false)
+  }
+  for it in items {
+    let pf = zan_sync_core::as_obj(it, "v1/profiles.json profile")?
+    let deleted_ts = zan_sync_core::opt_i64(pf, "deleted_at_ms", "v1/profiles.json profile")?
+    let deleted_flag = zan_sync_core::opt_bool(pf, "deleted", "v1/profiles.json profile")?.unwrap_or(false)
+    if deleted_ts.is_some() || deleted_flag { continue }
+    let name_opt = zan_sync_core::opt_null_str(pf, "name", "v1/profiles.json profile")?
+    let id_opt = zan_sync_core::opt_null_str(pf, "id", "v1/profiles.json profile")?
+    let cand = match name_opt {
+      Some(nm) if zan_sync_core::trim_ws(nm).length() > 0 => nm
+      _ => id_opt.unwrap_or("")
+    }
+    if cand.length() > 0 && normalize_profile_match_name(cand) == target_norm { return Ok(true) }
+  }
+  Ok(false)
+}
+
+///| Strictly read-only Drive probe of the staged target account (`0` Drive writes; preserves
+///| `staged_switch` on failure so the UI can retry).
+pub fn run_probe_account(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  if !is_install_mode(cfg) { return Err("probe-account requires --install-dir") }
+  let _ = zan_sync_core::validate_endpoint_url(cfg.api_base)?
+  with_install_lock(w, cfg, fn() {
+    let start_mono = proc::monotonic_ms(w)
+    let ist = match load_install_state(w, cfg)? {
+      Some(d) => d
+      None => return Err("probe-account rejected: installation state missing")
+    }
+    let _ = check_install_data_dir_match(w, ist, cfg)?
+    if ist.pending_auth.is_some() {
+      return Err("probe-account rejected: pending account switch recovery required")
+    }
+    let sw = match ist.staged_switch {
+      Some(s) => s
+      None => return Err("probe-account rejected: no staged account switch")
+    }
+    if sw.expected_generation != ist.auth_generation {
+      return Err("probe-account rejected: staged account switch is stale")
+    }
+    let raw_tok = match read_staged_switch_keyring_tokens(w, cfg)? {
+      Some(s) => s
+      None => return Err("probe-account rejected: staged switch credentials missing")
+    }
+    let mut tokens = zan_sync_core::parse_stored_tokens(raw_tok)?
+    match tokens.account_email {
+      Some(te) if te.length() > 0 && emails_equal_ci(te, sw.to_email) => ()
+      _ => return Err("probe-account rejected: staged token email mismatch")
+    }
+    let mut refreshed = false
+    if tokens.expires_at_ms > 0L && clock_now_ms(w) + 60000L >= tokens.expires_at_ms {
+      refreshed = true
+      tokens = match refresh_staged_switch_token_locked(w, cfg, Some(sw.to_email), tokens.access_token, cmd="probe-account") {
+        Ok(nt) => nt
+        Err(_) => {
+          log_sync_event(w, cfg, "probe-account", "token_refresh", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono))
+          return Err("probe-account failed: staged token refresh failed")
+        }
+      }
+    }
+    let sess = new_sync_session(w, cfg, "probe-account", start_mono, tokens, refreshed, staged_slot=true)
+    let listed = match list_all(sess, "v1") {
+      Ok(es) => es
+      Err(_) => {
+        log_sync_event(w, cfg, "probe-account", "list", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono))
+        return Err("probe-account failed: Drive listing failed")
+      }
+    }
+    let paths : Array[String] = []
+    for it in listed { paths.push(it.0) }
+    let (has_data, dev_count) = summarize_probe_paths(paths, sw.target_device_id)
+    log_sync_event(w, cfg, "probe-account", "done", DiagOutcome::Ok, http=200, count=dev_count, dur_ms=elapsed_dur_ms(w, start_mono))
+    let out = json::JsonValue::JObj([
+      json::JsonField::{ key: "probe", value: json::JsonValue::JStr(if has_data { "has_data" } else { "empty" }) },
+      json::JsonField::{ key: "fromEmail", value: json::JsonValue::JStr(sw.from_email) },
+      json::JsonField::{ key: "toEmail", value: json::JsonValue::JStr(sw.to_email) },
+      json::JsonField::{ key: "deviceCount", value: json::JsonValue::JInt(dev_count.to_int64()) },
+      json::JsonField::{ key: "expectedGeneration", value: json::JsonValue::JInt(sw.expected_generation) },
+    ])
+    Ok(json::stringify(out) + "\n")
+  })
+}
+
+///| Idempotently clear the staged-switch keyring slot and `install_state.staged_switch` without
+///| touching active credentials, `auth_generation`, `status.json`, `state.json`, or Drive.
+pub fn run_cancel_account_switch(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  if !is_install_mode(cfg) { return Err("cancel-account-switch requires --install-dir") }
+  with_install_lock(w, cfg, fn() {
+    let start_mono = proc::monotonic_ms(w)
+    let (acct_val, gen_val) = match load_install_state(w, cfg)? {
+      Some(ist) => {
+        let _ = check_install_data_dir_match(w, ist, cfg)?
+        if ist.pending_auth.is_some() {
+          return Err("cancel-account-switch rejected: pending account switch recovery required")
+        }
+        delete_staged_switch_keyring_checked(w, cfg)?
+        if ist.staged_switch.is_some() {
+          save_install_state(w, cfg, InstallStateDoc::{ ..ist, staged_switch: None })?
+        }
+        let av = match ist.account_email {
+          Some(e) if e.length() > 0 => json::JsonValue::JStr(e)
+          _ => json::JsonValue::JNull
+        }
+        (av, ist.auth_generation)
+      }
+      None => {
+        delete_staged_switch_keyring_checked(w, cfg)?
+        (json::JsonValue::JNull, 0L)
+      }
+    }
+    log_sync_event(w, cfg, "cancel-account-switch", "done", DiagOutcome::Ok, dur_ms=elapsed_dur_ms(w, start_mono))
+    let out = json::JsonValue::JObj([
+      json::JsonField::{ key: "cancelled", value: json::JsonValue::JBool(true) },
+      json::JsonField::{ key: "accountEmail", value: acct_val },
+      json::JsonField::{ key: "authGeneration", value: json::JsonValue::JInt(gen_val) },
+    ])
+    Ok(json::stringify(out) + "\n")
+  })
+}
+
+///| Atomically commit a staged account switch after explicit user confirmation (`--confirm`,
+///| `--from-email`, `--expected-email`), reusing crash-safe `PendingAuthDoc`.
+pub fn run_confirm_account_switch(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  if !is_install_mode(cfg) { return Err("confirm-account-switch requires --install-dir") }
+  if !cfg.confirm { return Err("confirm-account-switch requires --confirm") }
+  let from_email = match cfg.from_email {
+    Some(e) if e.length() > 0 => e
+    _ => return Err("confirm-account-switch requires --from-email")
+  }
+  let expected_email = match cfg.expected_email {
+    Some(e) if e.length() > 0 => e
+    _ => return Err("confirm-account-switch requires --expected-email")
+  }
+  with_sync_lock(w, cfg, fn() {
+    with_install_lock(w, cfg, fn() {
+      let start_mono = proc::monotonic_ms(w)
+      let pre_ist = match load_install_state(w, cfg)? {
+        Some(d) => d
+        None => return Err("confirm-account-switch rejected: installation state missing")
+      }
+      let _ = check_install_data_dir_match(w, pre_ist, cfg)?
+      reconcile_install_pending_auth_locked(w, cfg)?
+      let ist = match load_install_state(w, cfg)? {
+        Some(d) => d
+        None => return Err("confirm-account-switch rejected: installation state missing")
+      }
+      let sw = match ist.staged_switch {
+        Some(s) => s
+        None => return Err("confirm-account-switch rejected: no staged account switch")
+      }
+      if sw.expected_generation != ist.auth_generation {
+        return Err("confirm-account-switch rejected: staged account switch is stale")
+      }
+      if !emails_equal_ci(from_email, sw.from_email) {
+        return Err("confirm-account-switch rejected: from-email mismatch")
+      }
+      if !emails_equal_ci(expected_email, sw.to_email) {
+        return Err("confirm-account-switch rejected: expected-email mismatch")
+      }
+      let raw_tok = match read_staged_switch_keyring_tokens(w, cfg)? {
+        Some(s) => s
+        None => return Err("confirm-account-switch rejected: staged switch credentials missing")
+      }
+      let tokens = zan_sync_core::parse_stored_tokens(raw_tok)?
+      match tokens.account_email {
+        Some(te) if te.length() > 0 && emails_equal_ci(te, sw.to_email) => ()
+        _ => return Err("confirm-account-switch rejected: staged token email mismatch")
+      }
+      let pa = PendingAuthDoc::{
+        target_email: sw.to_email,
+        target_device_id: sw.target_device_id,
+        expected_generation: ist.auth_generation,
+        confirm_profile: Some(cfg.profile),
+      }
+      save_install_state(w, cfg, InstallStateDoc::{ ..ist, pending_auth: Some(pa) })?
+      if save_keyring_tokens(w, cfg, tokens) is Err(e) {
+        let _ = save_install_state(w, cfg, InstallStateDoc::{ ..ist, pending_auth: None })
+        return Err(e)
+      }
+      commit_pending_auth_locked(w, cfg, InstallStateDoc::{ ..ist, pending_auth: Some(pa) }, pa)?
+      delete_staged_switch_keyring_checked(w, cfg)?
+      let final_ist = match load_install_state(w, cfg)? {
+        Some(d) => d
+        None => return Err("install_state.json missing after commit")
+      }
+      let final_st = load_or_init_state(w, cfg, false)?
+      refresh_avatar_swr(w, cfg, "confirm-account-switch", sw.to_email, sw.photo_link)
+      let st_out = write_status(
+        w,
+        cfg,
+        zan_sync_core::SyncStateDoc::{ ..final_st, device_id: final_ist.device_id },
+        zan_sync_core::SyncState::Synced,
+        zan_sync_core::status_message_signed_in(),
+        Some(sw.to_email),
+        0L,
+      )?
+      log_sync_event(w, cfg, "confirm-account-switch", "done", DiagOutcome::Ok, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
+      Ok(zan_sync_core::stringify_status(st_out) + "\n")
+    })
+  })
+}
+
+///| Strictly read-only Drive probe of the active account for a paused foreign profile.
+pub fn run_probe_profile(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  if !is_install_mode(cfg) { return Err("probe-profile requires --install-dir") }
+  let _ = zan_sync_core::validate_endpoint_url(cfg.api_base)?
+  with_install_lock(w, cfg, fn() {
+    let start_mono = proc::monotonic_ms(w)
+    let ist = match load_install_state(w, cfg)? {
+      Some(d) => d
+      None => return Err("probe-profile rejected: installation not signed in")
+    }
+    let _ = check_install_data_dir_match(w, ist, cfg)?
+    if ist.pending_auth.is_some() {
+      return Err("probe-profile rejected: pending account switch recovery required")
+    }
+    if ist.signed_out { return Err("probe-profile rejected: installation is signed out") }
+    let cur_email = match ist.account_email {
+      Some(e) if e.length() > 0 => e
+      _ => return Err("probe-profile rejected: active account email missing")
+    }
+    let raw_tok = match read_keyring_tokens(w, cfg)? {
+      Some(s) => s
+      None => return Err("probe-profile rejected: credentials missing")
+    }
+    let mut tokens = zan_sync_core::parse_stored_tokens(raw_tok)?
+    match tokens.account_email {
+      Some(te) if te.length() > 0 && emails_equal_ci(te, cur_email) => ()
+      _ => return Err("probe-profile rejected: active token email mismatch")
+    }
+    let mut refreshed = false
+    if tokens.expires_at_ms > 0L && clock_now_ms(w) + 60000L >= tokens.expires_at_ms {
+      refreshed = true
+      tokens = match refresh_access_token_locked(w, cfg, Some(cur_email), tokens.access_token, cmd="probe-profile") {
+        Ok(nt) => nt
+        Err(_) => {
+          log_sync_event(w, cfg, "probe-profile", "token_refresh", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono))
+          return Err("probe-profile failed: token refresh failed")
+        }
+      }
+    }
+    let sess = new_sync_session(w, cfg, "probe-profile", start_mono, tokens, refreshed)
+    let listed = match list_all(sess, "v1") {
+      Ok(es) => es
+      Err(_) => {
+        log_sync_event(w, cfg, "probe-profile", "list", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono))
+        return Err("probe-profile failed: Drive listing failed")
+      }
+    }
+    let grouped = group_by_path(listed)
+    let canonical : Map[String, dal::GdrivePathEntry] = Map::new()
+    let paths : Array[String] = []
+    for p in grouped.keys() {
+      if grouped.get(p) is Some(arr) && zan_sync_core::resolve_duplicate_gdrive_entries(arr) is Some((win, _)) {
+        canonical.set(p, win)
+        paths.push(p)
+      }
+    }
+    zan_sync_core::sort_strings(paths)
+    let (has_data, dev_count) = summarize_probe_paths(paths, ist.device_id)
+    let target_name = cfg.profile_name.unwrap_or(cfg.profile)
+    let target_norm = normalize_profile_match_name(target_name)
+    let mut has_matching = false
+    let idx_src : Array[(String, zan_sync_core::ProfileIndexDoc)] = []
+    for p in paths {
+      if split_device_path(p) is Some((dev, rest)) && rest == zan_sync_core::PROFILE_INDEX_FILE_NAME && canonical.get(p) is Some(e) {
+        let raw_idx = match read_bytes(sess, e.file_id, None) {
+          Ok(r) => r.data.to_string()
+          Err(_) => return Err("probe-profile failed: read " + p)
+        }
+        let doc = zan_sync_core::parse_profile_index_doc(raw_idx)?
+        idx_src.push((dev, doc))
+      }
+    }
+    if !idx_src.is_empty() {
+      let merged = zan_sync_core::merge_profile_index_docs(idx_src, persisted_primary_profile_id=ist.primary_profile_id)?
+      if profile_entries_match_name(merged.profiles, target_norm) { has_matching = true }
+    }
+    if !has_matching && canonical.get("v1/profiles.json") is Some(e) {
+      let raw_prof = match read_bytes(sess, e.file_id, None) {
+        Ok(r) => r.data.to_string()
+        Err(_) => return Err("probe-profile failed: read v1/profiles.json")
+      }
+      if profiles_json_has_matching_profile(raw_prof, target_name)? { has_matching = true }
+    }
+    log_sync_event(w, cfg, "probe-profile", "done", DiagOutcome::Ok, http=200, count=dev_count, dur_ms=elapsed_dur_ms(w, start_mono))
+    let out = json::JsonValue::JObj([
+      json::JsonField::{ key: "probe", value: json::JsonValue::JStr(if has_data { "has_data" } else { "empty" }) },
+      json::JsonField::{ key: "email", value: json::JsonValue::JStr(cur_email) },
+      json::JsonField::{ key: "profileId", value: json::JsonValue::JStr(cfg.profile) },
+      json::JsonField::{ key: "hasMatchingProfile", value: json::JsonValue::JBool(has_matching) },
+      json::JsonField::{ key: "deviceCount", value: json::JsonValue::JInt(dev_count.to_int64()) },
+    ])
+    Ok(json::stringify(out) + "\n")
+  })
+}
+
+///| Confirm combining a paused foreign profile into the active installation account.
+pub fn run_confirm_profile_combine(w : World, cfg : SyncCliConfig) -> Result[String, String] {
+  if !is_install_mode(cfg) { return Err("confirm-profile-combine requires --install-dir") }
+  if !cfg.confirm { return Err("confirm-profile-combine requires --confirm") }
+  let expected_email = match cfg.expected_email {
+    Some(e) if e.length() > 0 => e
+    _ => return Err("confirm-profile-combine requires --expected-email")
+  }
+  with_sync_lock(w, cfg, fn() {
+    with_install_lock(w, cfg, fn() {
+      let start_mono = proc::monotonic_ms(w)
+      let pre_ist = match load_install_state(w, cfg)? {
+        Some(d) => d
+        None => return Err("confirm-profile-combine rejected: installation not signed in")
+      }
+      let _ = check_install_data_dir_match(w, pre_ist, cfg)?
+      reconcile_install_pending_auth_locked(w, cfg)?
+      let ist = match load_install_state(w, cfg)? {
+        Some(d) => d
+        None => return Err("confirm-profile-combine rejected: installation not signed in")
+      }
+      if ist.signed_out { return Err("confirm-profile-combine rejected: installation is signed out") }
+      let cur = match ist.account_email {
+        Some(e) if e.length() > 0 => e
+        _ => return Err("confirm-profile-combine rejected: active account email missing")
+      }
+      if !emails_equal_ci(cur, expected_email) {
+        return Err("confirm-profile-combine rejected: account email mismatch")
+      }
+      let cur_st = load_or_init_state(w, cfg, false)?
+      if profile_needs_isolation(w, cfg, cur_st, ist, Some(cur))? {
+        isolate_previous_account_files(w, cfg, cur_st.account_email, cur_st.device_id)?
+        save_state_file(w, cfg, zan_sync_core::SyncStateDoc::{
+          ..zan_sync_core::empty_sync_state_doc(ist.device_id),
+          account_email: Some(cur),
+          managed_bucket_id: next_managed_bucket_on_account_reset(cur_st.managed_bucket_id),
+        })?
+      } else {
+        save_state_file(w, cfg, zan_sync_core::SyncStateDoc::{
+          ..cur_st,
+          device_id: ist.device_id,
+          account_email: Some(cur),
+          consecutive_failures: 0,
+        })?
+      }
+      let next_ist = register_profile_dir(
+        InstallStateDoc::{ ..ist, paused_foreign_dirs: remove_str(ist.paused_foreign_dirs, cfg.profile) },
+        sync_profile_dir(cfg),
+      )
+      save_install_state(w, cfg, next_ist)?
+      let final_st = load_or_init_state(w, cfg, false)?
+      let st_out = write_status(
+        w,
+        cfg,
+        zan_sync_core::SyncStateDoc::{ ..final_st, device_id: next_ist.device_id },
+        zan_sync_core::SyncState::Synced,
+        zan_sync_core::status_message_signed_in(),
+        Some(cur),
+        0L,
+      )?
+      log_sync_event(w, cfg, "confirm-profile-combine", "done", DiagOutcome::Ok, dur_ms=elapsed_dur_ms(w, start_mono), failures=0)
+      Ok(zan_sync_core::stringify_status(st_out) + "\n")
+    })
+  })
+}

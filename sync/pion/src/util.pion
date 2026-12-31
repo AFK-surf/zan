@@ -165,6 +165,9 @@ pub struct SyncCliConfig {
   pub mut space_id : Option[String]
   pub mut from_bucket : Option[String]
   pub mut to_bucket : Option[String]
+  pub mut stage_switch : Bool
+  pub mut from_email : Option[String]
+  pub mut profile_name : Option[String]
 }
 
 pub fn default_cli_config() -> SyncCliConfig {
@@ -191,7 +194,21 @@ pub fn default_cli_config() -> SyncCliConfig {
     space_id: None,
     from_bucket: None,
     to_bucket: None,
+    stage_switch: false,
+    from_email: None,
+    profile_name: None,
   }
+}
+
+pub fn validate_profile_name_arg(raw : String) -> Result[String, String] {
+  let trimmed = zan_sync_core::trim_ws(raw)
+  if trimmed.length() == 0 { return Err("invalid --profile-name: must be non-empty") }
+  let bytes = trimmed.to_bytes()
+  for i = 0; i < bytes.length(); i = i + 1 {
+    let b = bytes[i].to_int() & 0xFF
+    if b < 0x20 || b == 0x7F { return Err("invalid --profile-name: control characters not allowed") }
+  }
+  Ok(trimmed)
 }
 
 pub fn validate_bucket_arg(raw : String) -> Result[String, String] {
@@ -249,10 +266,13 @@ pub fn parse_cli_flags(w : World, args : Array[String], start_idx : Int) -> Resu
     else if f == "--keyring-file" && i + 1 < n { cfg.keyring_file = args[i + 1]; i = i + 2 }
     else if f == "--enabled-scopes" && i + 1 < n { cfg.enabled_scopes = zan_sync_core::parse_scopes(args[i + 1])?; i = i + 2 }
     else if f == "--expected-email" && i + 1 < n { cfg.expected_email = Some(validate_expected_email(args[i + 1])?); i = i + 2 }
+    else if f == "--from-email" && i + 1 < n { cfg.from_email = Some(validate_expected_email(args[i + 1], flag_name="--from-email")?); i = i + 2 }
+    else if f == "--profile-name" && i + 1 < n { cfg.profile_name = Some(validate_profile_name_arg(args[i + 1])?); i = i + 2 }
     else if f == "--login-hint" && i + 1 < n { cfg.login_hint = Some(validate_expected_email(args[i + 1], flag_name="--login-hint")?); i = i + 2 }
     else if f == "--space-id" && i + 1 < n { cfg.space_id = Some(zan_sync_core::validate_index_space_id(args[i + 1])?); i = i + 2 }
     else if f == "--from-bucket" && i + 1 < n { cfg.from_bucket = Some(validate_bucket_arg(args[i + 1])?); i = i + 2 }
     else if f == "--to-bucket" && i + 1 < n { cfg.to_bucket = Some(validate_bucket_arg(args[i + 1])?); i = i + 2 }
+    else if f == "--stage-switch" { cfg.stage_switch = true; i = i + 1 }
     else if f == "--no-browser" { cfg.no_browser = true; i = i + 1 }
     else if f == "--confirm" { cfg.confirm = true; i = i + 1 }
     else if f == "--once" { cfg.once = true; i = i + 1 }
@@ -265,6 +285,9 @@ pub fn parse_cli_flags(w : World, args : Array[String], start_idx : Int) -> Resu
   }
   if (cfg.space_id.is_some() || cfg.from_bucket.is_some() || cfg.to_bucket.is_some()) && cfg.install_dir.length() == 0 {
     return Err("move-space requires --install-dir")
+  }
+  if cfg.stage_switch && cfg.install_dir.length() == 0 {
+    return Err("--stage-switch requires --install-dir")
   }
   cfg.client_id = env_get(w, "ZAN_SYNC_GOOGLE_CLIENT_ID").unwrap_or("")
   cfg.client_secret = env_get(w, "ZAN_SYNC_GOOGLE_CLIENT_SECRET").unwrap_or("")

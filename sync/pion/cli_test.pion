@@ -1192,3 +1192,171 @@ test "cross_bucket_space_move_atomic_order_recovery_and_ownership_filter" (w : W
   let b_pin = find_lww_by_id(merged_iso.pinned_tabs, "x")
   assert(b_pin is Some(e) && e.deleted_at_ms.is_none() && lww_entry_ts(e) == 40L, "cross-collection unmoved sp-B restored pinned_tab ts=40 survives merge")
 }
+
+test "staged_switch_codec_flags_keyring_isolation_probe_parsers_and_fail_closed" (w : World) {
+  let suffix = match rand::random_hex(w, 6) { Ok(h) => h, Err(_) => "fallback" }
+  let root = path_join(fs::temp_dir(w), "zan-sync-staged-switch-" + suffix)
+  let _ = ensure_dir_all(w, root)
+  let kr_file = path_join(root, "kr.json")
+  let cfg = SyncCliConfig::{ ..default_cli_config(), data_dir: root, install_dir: root, profile: "default", keyring_file: kr_file }
+
+  // 1. CLI flag gating
+  assert(dispatch(w, ["zan-sync", "login", "--data-dir", root, "--stage-switch"]).is_err(), "--stage-switch requires --install-dir")
+  assert(dispatch(w, ["zan-sync", "sync", "--data-dir", root, "--install-dir", root, "--stage-switch"]).is_err(), "--stage-switch rejected outside login")
+  assert(dispatch(w, ["zan-sync", "sync", "--data-dir", root, "--install-dir", root, "--from-email", "a@example.com"]).is_err(), "--from-email rejected outside confirm-account-switch")
+  assert(dispatch(w, ["zan-sync", "sync", "--data-dir", root, "--install-dir", root, "--profile-name", "Side"]).is_err(), "--profile-name rejected outside probe-profile")
+  assert(dispatch(w, ["zan-sync", "probe-profile", "--data-dir", root, "--install-dir", root, "--profile-name", "   "]).is_err(), "blank --profile-name rejected")
+
+  // 2. StagedSwitchDoc JSON roundtrip & missing-field rejection
+  let sw = StagedSwitchDoc::{
+    from_email: "lin@example.com",
+    to_email: "chen@example.com",
+    target_device_id: "dev_b_new",
+    expected_generation: 3L,
+    photo_link: Some("https://example.com/p.png"),
+  }
+  let ist_in = InstallStateDoc::{
+    ..empty_install_state_doc("dev_a"),
+    account_email: Some("lin@example.com"),
+    auth_generation: 3L,
+    migrated: true,
+    staged_switch: Some(sw),
+  }
+  let raw_ist = json::stringify(install_state_doc_to_json(ist_in))
+  match parse_install_state_doc(raw_ist) {
+    Ok(parsed) => match parsed.staged_switch {
+      Some(psw) => {
+        assert(psw.from_email == "lin@example.com" && psw.to_email == "chen@example.com", "staged emails roundtrip")
+        assert(psw.target_device_id == "dev_b_new" && psw.expected_generation == 3L, "staged device/gen roundtrip")
+        assert(psw.photo_link == Some("https://example.com/p.png"), "staged photo_link roundtrip")
+      }
+      None => assert(false, "staged_switch must roundtrip")
+    }
+    Err(e) => assert(false, "parse_install_state_doc failed: " + e)
+  }
+  assert(parse_install_state_doc("{\"schema_version\":1,\"device_id\":\"d\",\"staged_switch\":{\"from_email\":\"a@b.com\"}}").is_err(), "incomplete staged_switch rejected")
+
+  // 3. Staged keyring slot isolation from active install slot
+  let active_acct = match install_keyring_account(w, cfg) { Ok(a) => a, Err(_) => { assert(false, "install_keyring_account"); "" } }
+  let staged_acct = match staged_switch_keyring_account(w, cfg) { Ok(a) => a, Err(_) => { assert(false, "staged_switch_keyring_account"); "" } }
+  assert(staged_acct == active_acct + ":staged-switch", "staged keyring suffix")
+  let tok_a = zan_sync_core::OAuthTokens::{ access_token: "acc_a", refresh_token: "ref_a", expires_at_ms: 9999999999000L, account_email: Some("lin@example.com") }
+  let tok_b = zan_sync_core::OAuthTokens::{ access_token: "acc_b", refresh_token: "ref_b", expires_at_ms: 9999999999000L, account_email: Some("chen@example.com") }
+  assert(save_keyring_tokens(w, cfg, tok_a).is_ok(), "save active tok_a")
+  assert(save_staged_switch_keyring_tokens(w, cfg, tok_b).is_ok(), "save staged tok_b")
+  assert(save_install_state(w, cfg, ist_in).is_ok(), "save install_state")
+  // Active keyring still holds tok_a while staged holds tok_b
+  match read_keyring_tokens(w, cfg) {
+    Ok(Some(raw)) => assert(raw.contains("acc_a") && !raw.contains("acc_b"), "active keyring untouched by staged write")
+    _ => assert(false, "active keyring missing")
+  }
+  match read_staged_switch_keyring_tokens(w, cfg) {
+    Ok(Some(raw)) => assert(raw.contains("acc_b") && !raw.contains("acc_a"), "staged keyring holds tok_b")
+    _ => assert(false, "staged keyring missing")
+  }
+
+  // 4. Fail-closed checks on confirm-account-switch (missing --confirm, wrong emails, stale generation)
+  assert(run_confirm_account_switch(w, SyncCliConfig::{ ..cfg, from_email: Some("lin@example.com"), expected_email: Some("chen@example.com") }).is_err(), "missing --confirm rejected")
+  assert(run_confirm_account_switch(w, SyncCliConfig::{ ..cfg, confirm: true, from_email: Some("wrong@example.com"), expected_email: Some("chen@example.com") }).is_err(), "wrong --from-email rejected")
+  assert(run_confirm_account_switch(w, SyncCliConfig::{ ..cfg, confirm: true, from_email: Some("lin@example.com"), expected_email: Some("wrong@example.com") }).is_err(), "wrong --expected-email rejected")
+  // Stale generation rejected by both probe-account and confirm-account-switch
+  assert(save_install_state(w, cfg, InstallStateDoc::{ ..ist_in, auth_generation: 4L }).is_ok(), "bump gen")
+  assert(run_probe_account(w, cfg).is_err(), "stale generation rejected by probe-account")
+  assert(run_confirm_account_switch(w, SyncCliConfig::{ ..cfg, confirm: true, from_email: Some("lin@example.com"), expected_email: Some("chen@example.com") }).is_err(), "stale generation rejected by confirm-account-switch")
+
+  // 5. cancel-account-switch clears staged slot & staged_switch without touching active keyring or auth_generation
+  match run_cancel_account_switch(w, cfg) {
+    Ok(out) => assert(out.contains("\"cancelled\":true") && out.contains("\"authGeneration\":4"), "cancel output: " + out)
+    Err(e) => assert(false, "cancel failed: " + e)
+  }
+  assert(read_staged_switch_keyring_tokens(w, cfg) is Ok(None), "staged slot deleted on cancel")
+  assert(read_keyring_tokens(w, cfg) is Ok(Some(r)) && r.contains("acc_a"), "active slot untouched on cancel")
+  assert(run_cancel_account_switch(w, cfg).is_ok(), "cancel is idempotent")
+
+  // 6. confirm-profile-combine fail-closed checks
+  assert(run_confirm_profile_combine(w, SyncCliConfig::{ ..cfg, expected_email: Some("lin@example.com") }).is_err(), "combine missing --confirm rejected")
+  assert(run_confirm_profile_combine(w, SyncCliConfig::{ ..cfg, confirm: true, expected_email: Some("other@example.com") }).is_err(), "combine wrong email rejected")
+
+  // 7. Pure probe path summary & profile-name matching
+  assert(extract_device_id_from_sync_path("v1/devices/dev1/spaces.json") == Some("dev1"), "v1/devices path")
+  assert(extract_device_id_from_sync_path("v1/profiles/work/devices/dev2/spaces.json") == Some("dev2"), "v1/profiles/<bkt>/devices path")
+  assert(extract_device_id_from_sync_path("v1/profiles.json").is_none(), "non-device path returns None")
+  let (has_d, dev_cnt) = summarize_probe_paths([
+    "v1/devices/dev1/spaces.json",
+    "v1/devices/dev1/meta.json",
+    "v1/profiles/work/devices/dev2/spaces.json",
+    "v1/devices/self_dev/spaces.json",
+  ], "self_dev")
+  assert(has_d && dev_cnt == 2, "deduplicated remote deviceCount excludes self_dev")
+  let (empty_d, empty_cnt) = summarize_probe_paths(["other/file.txt"], "self_dev")
+  assert(!empty_d && empty_cnt == 0, "non-v1 paths report empty")
+  assert(normalize_profile_match_name("  Side   Project \t") == "side project", "normalize_profile_match_name")
+  let prof_json = "{\"profiles\":[{\"id\":\"p_side\",\"name\":\"  Side  Project \"},{\"id\":\"p_del\",\"name\":\"Archived\",\"deleted_at_ms\":123}]}"
+  assert(profiles_json_has_matching_profile(prof_json, "side project") == Ok(true), "live profile matches")
+  assert(profiles_json_has_matching_profile(prof_json, "archived") == Ok(false), "deleted profile ignored")
+  assert(profiles_json_has_matching_profile(prof_json, "work") == Ok(false), "unmatched profile returns false")
+
+  // 8. Crash-window recovery cleans orphaned/stale :staged-switch keyring slot & foreign-profile scan
+  assert(save_staged_switch_keyring_tokens(w, cfg, tok_b).is_ok(), "seed orphaned staged slot")
+  assert(reconcile_install_pending_auth_locked(w, cfg).is_ok(), "reconcile cleans orphaned staged slot when staged_switch is None")
+  assert(read_staged_switch_keyring_tokens(w, cfg) is Ok(None), "orphaned staged slot purged")
+
+  // Crash between writing active keyring (tok_b) and commit_pending_auth_locked: reconcile commits AND purges staged slot
+  let pa_crash = PendingAuthDoc::{ target_email: "chen@example.com", target_device_id: "dev_b_crash", expected_generation: 4L, confirm_profile: Some("default") }
+  assert(save_install_state(w, cfg, InstallStateDoc::{ ..ist_in, auth_generation: 4L, pending_auth: Some(pa_crash), staged_switch: Some(sw) }).is_ok(), "seed crash pending_auth")
+  assert(save_keyring_tokens(w, cfg, tok_b).is_ok(), "write active tok_b before crash")
+  assert(save_staged_switch_keyring_tokens(w, cfg, tok_b).is_ok(), "staged slot still present before crash")
+  assert(reconcile_install_pending_auth_locked(w, cfg).is_ok(), "reconcile recovers crash")
+  assert(read_staged_switch_keyring_tokens(w, cfg) is Ok(None), "crash recovery purges staged slot")
+  assert(load_install_state(w, cfg) is Ok(Some(rec_ist)) && rec_ist.account_email == Some("chen@example.com") && rec_ist.staged_switch.is_none(), "crash recovery commits switch")
+
+  // Signed-out foreign profile scan finds foreign email in secondary profile state.json
+  let side_cfg = SyncCliConfig::{ ..cfg, profile: "side" }
+  assert(save_state_file(w, side_cfg, zan_sync_core::SyncStateDoc::{ ..zan_sync_core::empty_sync_state_doc("dev_side"), account_email: Some("other@example.com") }).is_ok(), "save side state")
+  assert(find_foreign_profile_email_locked(w, cfg, "chen@example.com") == Ok(Some("other@example.com")), "foreign profile scan detects other profile email")
+
+  // 9. P1-2 & P2: probe-profile/probe-account reject pending_auth + token email mismatch;
+  //    profiles.json rejects unsupported schema_version != 1 and excludes deleted:true entries
+  assert(profiles_json_has_matching_profile("{\"schema_version\":2,\"profiles\":[{\"id\":\"p\",\"name\":\"Side\"}]}", "Side").is_err(), "schema_version=2 rejected without fallback")
+  let del_lww = zan_sync_core::LwwEntry::{
+    id: "p_del_flag",
+    updated_at_ms: 100L,
+    deleted_at_ms: None,
+    raw_fields: [
+      json::JsonField::{ key: "id", value: json::JsonValue::JStr("p_del_flag") },
+      json::JsonField::{ key: "name", value: json::JsonValue::JStr("Side") },
+      json::JsonField::{ key: "deleted", value: json::JsonValue::JBool(true) },
+    ],
+  }
+  assert(!profile_entries_match_name([del_lww], "side"), "profile_entries_match_name excludes deleted:true")
+  // Active keyring holds tok_b (chen@example.com), install_state says lin@example.com + pending_auth -> probe-profile, probe-account & cancel-account-switch fail-closed
+  assert(save_install_state(w, cfg, InstallStateDoc::{ ..ist_in, account_email: Some("lin@example.com"), pending_auth: Some(pa_crash), staged_switch: Some(sw) }).is_ok(), "seed pending_auth mismatch")
+  assert(save_staged_switch_keyring_tokens(w, cfg, tok_b).is_ok(), "seed staged slot for pending_auth guard")
+  assert(run_probe_profile(w, cfg).is_err(), "probe-profile rejects pending_auth")
+  assert(run_probe_account(w, cfg).is_err(), "probe-account rejects pending_auth")
+  assert(run_cancel_account_switch(w, cfg).is_err(), "cancel-account-switch rejects pending_auth")
+  assert(read_staged_switch_keyring_tokens(w, cfg) is Ok(Some(_)), "rejected cancel keeps staged slot intact")
+  // P1-4: mismatched --data-dir fails-closed BEFORE reconcile or keyring deletion (0 side effects)
+  let wrong_dd = path_join(root, "wrong-data-dir")
+  let _ = ensure_dir_all(w, wrong_dd)
+  let bound_root = resolve_data_dir_key_readonly(w, root)
+  assert(save_install_state(w, cfg, InstallStateDoc::{ ..ist_in, bound_data_dir: Some(bound_root), pending_auth: Some(pa_crash), staged_switch: Some(sw) }).is_ok(), "seed bound_data_dir")
+  let wrong_cfg = SyncCliConfig::{ ..cfg, data_dir: wrong_dd, confirm: true, from_email: Some("lin@example.com"), expected_email: Some("chen@example.com") }
+  assert(run_cancel_account_switch(w, wrong_cfg).is_err(), "wrong data-dir cancel rejected")
+  assert(run_confirm_account_switch(w, wrong_cfg).is_err(), "wrong data-dir confirm-account-switch rejected")
+  assert(run_confirm_profile_combine(w, SyncCliConfig::{ ..wrong_cfg, expected_email: Some("lin@example.com") }).is_err(), "wrong data-dir confirm-profile-combine rejected")
+  assert(read_staged_switch_keyring_tokens(w, cfg) is Ok(Some(_)), "wrong data-dir leaves staged keyring intact")
+  assert(load_install_state(w, cfg) is Ok(Some(still_ist)) && still_ist.pending_auth.is_some() && still_ist.staged_switch.is_some(), "wrong data-dir performs 0 reconcile/state mutations")
+  // Clear pending_auth, keep active token email mismatch (tok_b vs lin@example.com) -> probe-profile still fails-closed
+  assert(save_install_state(w, cfg, InstallStateDoc::{ ..ist_in, account_email: Some("lin@example.com"), pending_auth: None, staged_switch: None }).is_ok(), "seed token email mismatch")
+  assert(run_probe_profile(w, cfg).is_err(), "probe-profile rejects active token email mismatch")
+
+  // 10. P2-2: reconcile_install_pending_auth_locked(purge_staged=false) defers staged-slot deletion
+  //     so run_logout always writes signed_out=true and deletes active slot even when an orphaned/stale staged slot exists
+  let sw_stale = StagedSwitchDoc::{ ..sw, expected_generation: 1L }
+  assert(save_install_state(w, cfg, InstallStateDoc::{ ..ist_in, auth_generation: 5L, account_email: Some("lin@example.com"), pending_auth: None, staged_switch: Some(sw_stale) }).is_ok(), "seed stale staged_switch")
+  assert(save_staged_switch_keyring_tokens(w, cfg, tok_b).is_ok(), "seed stale staged slot")
+  assert(reconcile_install_pending_auth_locked(w, cfg, purge_staged=false).is_ok(), "reconcile with purge_staged=false clears stale doc without touching staged keyring")
+  assert(read_staged_switch_keyring_tokens(w, cfg) is Ok(Some(_)), "purge_staged=false leaves staged keyring for logout's deferred cleanup")
+  assert(load_install_state(w, cfg) is Ok(Some(cl_ist)) && cl_ist.staged_switch.is_none(), "stale staged_switch doc cleared")
+}
