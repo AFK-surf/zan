@@ -394,6 +394,11 @@ fn family_letter(url : String) -> String {
   host.slice(0, if lead >= 0xF0 { 4 } else if lead >= 0xE0 { 3 } else if lead >= 0xC0 { 2 } else { 1 })
 }
 
+///| Where top-anchored chrome starts: under the status bar or the window's top corners, whichever reaches further down.
+fn family_top(v : view::View) -> Double {
+  mobile_tokens::top_start(v, mobile_tokens::page_x)
+}
+
 fn family_panes(v : view::View) -> Option[(Double, Double)] {
   let h = v.window_h() + v.keyboard_inset()
   if v.window_w() > h && h >= 480.0 { mobile_ui::stack_panes_here(v) } else { None }
@@ -409,82 +414,92 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
   })
   root.reacts(s.dark, hostapi::set_dark)
   let _ = root.fill()
-  let split = root.memo(fn() { family_panes(root) is Some(_) })
-  let maybe_prewarm_after_settle = fn() {
-    match app.state_load_phase.v {
-      StateLoadPhase::Ready | StateLoadPhase::Failed => if !app.has_browser_slot() { let _ = app.maybe_prewarm_normal_browser() }
-      _ => ()
-    }
-  }
-  s.settle(signals::untracked(split))
-  maybe_prewarm_after_settle()
-  let ready = signals::ref_new(app.state_load_phase.v == StateLoadPhase::Ready)
-  let empty = signals::ref_new(app.manager.v.active_tab_id is None)
-  root.reacts(fn() { (app.active_tab_id(), app.state_load_phase() == StateLoadPhase::Ready) }, fn(at) {
-    let came = at.1 && !ready.v
-    // (a tray about the page goes as another takes its place, but not the word that a move is done, till tabs are numbered anew)
-    if came || signals::untracked(fn() { s.tray.step() }) != Some("done") { s.tray.close() }
-    if came { s.loaded(empty.v) } else { s.searching.set(false) }
-    ready.v = at.1
-    empty.v = at.0 is None
-  }, at_start=false)
-  root.reacts(fn() { (app.shell_tab.get(), split(), app.active_tab_id(), app.state_load_phase()) }, fn(at) {
-    if at.0 != 0 { s.kbd_dismissed.set(false) }
-    s.settle(at.1)
-    maybe_prewarm_after_settle()
-  }, at_start=false)
-  root.reacts(fn() { family_ids(s.stack.entries(), fn(e) { e.key }) }, fn(keys) { s.left(keys, signals::untracked(split)) }, at_start=false)
-  // (the bar whole for another page, and under a keyboard, a search, a find bar, a tray, a fault or Spaces; no scroll folds it there)
-  let reads = root.memo(fn() { ui::browser_scroll_supported() && root.keyboard_inset() == 0.0 && app.shell_tab.get() == 0 && !s.on_search() && !app.find_open() && !s.tray.is_open() && app.active_banner_key() == "" })
-  app.page_scrolled.v = fn(id, at) {
-    let reading = signals::untracked(fn() { reads() && app.active_tab_id() == Some(id) })
-    let inset = signals::untracked(fn() { family_browser_bottom_inset(root, s) })
-    s.fold.scrolled(id, at, reading, inset)
-  }
-  root.reacts(reads, fn(_on) { s.fold.open() }, at_start=false)
-  root.reacts(fn() { app.active_stage_key() }, fn(_key) { s.fold.open(anew=true) }, at_start=false)
-  root.owns(fn() { app.page_scrolled.v = fn(_id, _at) { } })
-  root.reacts(fn() { app.undo_token() }, fn(token) { if s.undo.v != 0 && s.undo.v != token { s.toasts.hide() } }, at_start=false)
-  root.switch_by(incognito_blocked, fn(host, blocked) {
-    let _ = host.fill()
-    if blocked {
-      s.tray.close()
-      s.space_sheet.close()
-      app.close_find()
-      app.incognito_search_field.v.let_go()
-      let _ = mobile_ui::EmptyState(
-        mobile_ui::screen(host), icon=invar_icons::shield(), title=fn() { "Enabling privacy protection..." },
-        message=fn() { "Private browsing stays hidden until screen capture protection is active." },
-        action=(fn() { "Back to Spaces" }, fn() {
-          app.set_incognito(false)
-          s.search_left()
-          app.select_shell_tab(1)
-        }),
-      )
-      return
-    }
-    let _ = mobile_ui::NavStack(
-      host, nav=s.stack, panes=fn() { family_panes(root) }, root=fn(v) { family_styled(v, s, family_spaces) }, rest=fn(v) { v.show(fn() { s.beside.get() }, at_once=true, fn(at) { family_styled(at.fill(), s, family_browse) }) },
-      page=fn(v, route) {
-        match route {
-          Browse => v.show(fn() { !s.beside.get() }, at_once=true, fn(at) { family_styled(at.fill(), s, family_browse) })
-          Settings => family_settings(v, s)
-          SearchEngines => family_engines(v, s)
-          OpenTo => family_open_to(v, s)
-          Style => family_style(v, s)
-          Archive => family_archive(v, s)
-          Sync => family_sync(v, s)
-          About => family_about(v, s)
+  let _ = mobile_ui::SystemChrome(
+    root,
+    host=mobile_ui::SystemChromeHost::new(),
+    places=fn() { [] },
+    selected=fn() { -1 },
+    on_select=fn(_i) { () },
+    shown=fn() { false },
+    children=fn(win) {
+      let split = win.memo(fn() { family_panes(win) is Some(_) })
+      let maybe_prewarm_after_settle = fn() {
+        match app.state_load_phase.v {
+          StateLoadPhase::Ready | StateLoadPhase::Failed => if !app.has_browser_slot() { let _ = app.maybe_prewarm_normal_browser() }
+          _ => ()
         }
-      },
-    )
-    family_space_sheet(host, s)
-    // (over the bar at the foot, clear of the deck's heads and near the thumb that closed a tab; over the search's
-    // panel while that stands at the foot instead, never on what it answers)
-    let _ = mobile_ui::ToastOverlay(host, host=s.toasts, place=.Foot, foot_inset=fn() {
-      if s.on_search() && (app.shell_tab.get() == 0 || s.beside.get()) { family_panel_h } else { family_bar_tall(host, false) }
-    })
-  })
+      }
+      s.settle(signals::untracked(split))
+      maybe_prewarm_after_settle()
+      let ready = signals::ref_new(app.state_load_phase.v == StateLoadPhase::Ready)
+      let empty = signals::ref_new(app.manager.v.active_tab_id is None)
+      win.reacts(fn() { (app.active_tab_id(), app.state_load_phase() == StateLoadPhase::Ready) }, fn(at) {
+        let came = at.1 && !ready.v
+        // (a tray about the page goes as another takes its place, but not the word that a move is done, till tabs are numbered anew)
+        if came || signals::untracked(fn() { s.tray.step() }) != Some("done") { s.tray.close() }
+        if came { s.loaded(empty.v) } else { s.searching.set(false) }
+        ready.v = at.1
+        empty.v = at.0 is None
+      }, at_start=false)
+      win.reacts(fn() { (app.shell_tab.get(), split(), app.active_tab_id(), app.state_load_phase()) }, fn(at) {
+        if at.0 != 0 { s.kbd_dismissed.set(false) }
+        s.settle(at.1)
+        maybe_prewarm_after_settle()
+      }, at_start=false)
+      win.reacts(fn() { family_ids(s.stack.entries(), fn(e) { e.key }) }, fn(keys) { s.left(keys, signals::untracked(split)) }, at_start=false)
+      // (the bar whole for another page, and under a keyboard, a search, a find bar, a tray, a fault or Spaces; no scroll folds it there)
+      let reads = win.memo(fn() { ui::browser_scroll_supported() && win.keyboard_inset() == 0.0 && app.shell_tab.get() == 0 && !s.on_search() && !app.find_open() && !s.tray.is_open() && app.active_banner_key() == "" })
+      app.page_scrolled.v = fn(id, at) {
+        let reading = signals::untracked(fn() { reads() && app.active_tab_id() == Some(id) })
+        let inset = signals::untracked(fn() { family_browser_bottom_inset(win, s) })
+        s.fold.scrolled(id, at, reading, inset)
+      }
+      win.reacts(reads, fn(_on) { s.fold.open() }, at_start=false)
+      win.reacts(fn() { app.active_stage_key() }, fn(_key) { s.fold.open(anew=true) }, at_start=false)
+      win.owns(fn() { app.page_scrolled.v = fn(_id, _at) { } })
+      win.reacts(fn() { app.undo_token() }, fn(token) { if s.undo.v != 0 && s.undo.v != token { s.toasts.hide() } }, at_start=false)
+      win.switch_by(incognito_blocked, fn(host, blocked) {
+        let _ = host.fill()
+        if blocked {
+          s.tray.close()
+          s.space_sheet.close()
+          app.close_find()
+          app.incognito_search_field.v.let_go()
+          let _ = mobile_ui::EmptyState(
+            mobile_ui::screen(host), icon=invar_icons::shield(), title=fn() { "Enabling privacy protection..." },
+            message=fn() { "Private browsing stays hidden until screen capture protection is active." },
+            action=(fn() { "Back to Spaces" }, fn() {
+              app.set_incognito(false)
+              s.search_left()
+              app.select_shell_tab(1)
+            }),
+          )
+          return
+        }
+        let _ = mobile_ui::NavStack(
+          host, nav=s.stack, panes=fn() { family_panes(win) }, root=fn(v) { family_styled(v, s, family_spaces) }, rest=fn(v) { v.show(fn() { s.beside.get() }, at_once=true, fn(at) { family_styled(at.fill(), s, family_browse) }) },
+          page=fn(v, route) {
+            match route {
+              Browse => v.show(fn() { !s.beside.get() }, at_once=true, fn(at) { family_styled(at.fill(), s, family_browse) })
+              Settings => family_settings(v, s)
+              SearchEngines => family_engines(v, s)
+              OpenTo => family_open_to(v, s)
+              Style => family_style(v, s)
+              Archive => family_archive(v, s)
+              Sync => family_sync(v, s)
+              About => family_about(v, s)
+            }
+          },
+        )
+        family_space_sheet(host, s)
+        // (over the bar at the foot, clear of the deck's heads and near the thumb that closed a tab; over the search's
+        // panel while that stands at the foot instead, never on what it answers)
+        let _ = mobile_ui::ToastOverlay(host, host=s.toasts, place=.Foot, foot_inset=fn() {
+          if s.on_search() && (app.shell_tab.get() == 0 || s.beside.get()) { family_panel_h } else { family_bar_tall(host, false) }
+        })
+      })
+    },
+  )
 }
 
 #render_thread

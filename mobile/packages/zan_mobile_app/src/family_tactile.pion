@@ -248,13 +248,20 @@ fn family_pane(parent : view::View, radius : mobile_ui::SurfaceRadius, children 
   family_plate(pane, at=.Round).shadows(view::Live::By(fn() { [paint::drop_shadow(color=family_shade(if mobile_tokens::theme(pane).dark { 0.5 } else { 0.12 }), dy=2.0, blur=6.0)] }))
 }
 
+///| Whether the bottom tactile plate is laterally constrained (two-pane split, system chrome sidebar, or lateral safe area)
+///| and should dock square without floating drop-shadow.
+fn family_deck_docked(v : view::View) -> Bool {
+  let (fl, fr) = mobile_ui::frame_sides(v)
+  mobile_ui::stack_paned(v) || fl > 0.0 || fr > 0.0 || mobile_tokens::safe_left(v) > 0.0 || mobile_tokens::safe_right(v) > 0.0
+}
+
 ///| The plate the chrome stands on at the page's foot: the glass from side to side, its head's corners a sheet's. In
-///| one of two panes it is docked to its pane instead: square, casting nothing over the pane beside it.
+///| one of two panes or alongside a system bar / lateral safe area it is docked instead: square, casting no float shadow.
 #render_thread
 fn family_deck(v : view::View) -> view::View {
   let r = mobile_tokens::r_sheet
-  family_plate(v).ground(view::Live::By(fn() { family_plate_glass(mobile_tokens::theme(v)).1 })).corners(view::Live::By(fn() { if mobile_ui::stack_paned(v) { None } else { Some((r, r, 0.0, 0.0)) } }))
-  .shadows(view::Live::By(fn() { if mobile_ui::stack_paned(v) { [] } else { [paint::drop_shadow(color=family_shade(if mobile_tokens::theme(v).dark { 0.5 } else { 0.1 }), dy=-1.0, blur=16.0)] } }))
+  family_plate(v).ground(view::Live::By(fn() { family_plate_glass(mobile_tokens::theme(v)).1 })).corners(view::Live::By(fn() { if family_deck_docked(v) { None } else { Some((r, r, 0.0, 0.0)) } }))
+  .shadows(view::Live::By(fn() { if family_deck_docked(v) { [] } else { [paint::drop_shadow(color=family_shade(if mobile_tokens::theme(v).dark { 0.5 } else { 0.1 }), dy=-1.0, blur=16.0)] } }))
 }
 
 ///| What a well is sunk into the plate with (followed: none of it where the look is not tactile, so what is not made

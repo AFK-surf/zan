@@ -102,7 +102,7 @@ let family_list_fade : Double = 40.0
 ///| match nearest the field.
 #render_thread
 fn family_search(v : view::View, s : FamilyState) -> Unit {
-  let col = v.fill().padding(view::Live::By(fn() { (mobile_tokens::safe_left(v), mobile_tokens::safe_top(v) + mobile_tokens::sp_8, mobile_tokens::safe_right(v), 0.0) }))
+  let col = v.fill().padding(view::Live::By(fn() { (mobile_tokens::safe_left(v), family_top(v) + mobile_tokens::sp_8, mobile_tokens::safe_right(v), 0.0) }))
   family_search_head(col, s)
   family_sync_banner(col, s.app)
   let field = s.app.active_search_field()
@@ -113,7 +113,15 @@ fn family_search(v : view::View, s : FamilyState) -> Unit {
   let tactile = family_tactile(v)
   let panel = mobile_ui::Surface(col, kind=if tactile { .Sheet } else { .Raised }, radius=.R(mobile_tokens::r_sheet), clips=true, children=fn(panel) {
     let _ = panel.height(view::Live::Is(Some(family_panel_h))).shrink(view::Live::Is(1.0)).margin(view::Live::By(fn() {
-      let x = if mobile_ui::stack_paned(v) { mobile_tokens::sheet_inset } else { 0.0 }
+      let (fl, fr) = mobile_ui::frame_sides(v)
+      let wide_x = (family_bar_side(rest) - mobile_tokens::page_x).max(0.0)
+      let x = if wide_x > 0.0 {
+        wide_x.max(mobile_tokens::sheet_inset)
+      } else if mobile_ui::stack_paned(v) || fl > 0.0 || fr > 0.0 {
+        mobile_tokens::sheet_inset
+      } else {
+        0.0
+      }
       (x, 0.0, x, 0.0)
     })).padding(view::Live::By(fn() {
       (0.0, mobile_tokens::sp_16, 0.0, if v.keyboard_inset() > 0.0 { 0.0 } else { mobile_tokens::safe_bottom(v) })
@@ -191,20 +199,21 @@ fn family_keyboard(v : view::View, s : FamilyState, field : ui::Field) -> Unit {
   }, at_start=false)
 }
 
-///| How far over the screen's foot its bar stands: as the tray does, which so covers it edge to edge.
-fn family_foot(v : view::View) -> Double { mobile_tokens::safe_bottom(v).max(mobile_tokens::dialog_side) }
-
 ///| How far in the foot's bar stands: as the tray does, a phone's width and centred on a wider page.
+///| Expects `v` to already be clear of lateral safe-area insets.
 fn family_bar_side(v : view::View) -> Double {
-  let wide = match v.laid_size_told() { Some((w, _)) => w; None => v.window_w() }
-  mobile_tokens::tray_side_in(wide - mobile_tokens::safe_left(v) - mobile_tokens::safe_right(v))
+  let wide = match v.laid_size_told() { Some((w, _)) => w; None => v.window_w() - mobile_tokens::safe_left(v) - mobile_tokens::safe_right(v) }
+  mobile_tokens::tray_side_in(wide)
 }
 
 #render_thread
 fn family_search_head(col : view::View, s : FamilyState) -> Unit {
   let _ = col.box(fn(head) {
     let _ = head.row(view::Live::Is(true)).align_items(view::Along::Middle).shrink(view::Live::Is(0.0)).min_height(view::Live::Is(Some(mobile_tokens::bar_h)))
-    .padding(view::Live::Is((mobile_tokens::page_x, 0.0, mobile_tokens::chrome_x, 0.0)))
+    .padding(view::Live::By(fn() {
+      let side = family_bar_side(head).max(mobile_tokens::page_x)
+      (side, 0.0, side - (mobile_tokens::page_x - mobile_tokens::chrome_x), 0.0)
+    }))
     let _ = head.box(fn(side) {
       let _ = side.grow(view::Live::Is(1.0)).row(view::Live::Is(true))
       let _ = mobile_ui::Pressable(side, label=fn() { s.space().title }, description=fn() { "Shows all Spaces" }, on_press=fn() { s.app.select_shell_tab(1) }, disabled=fn() { mobile_ui::stack_paned(side) }, children=fn(name) {
