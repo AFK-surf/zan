@@ -3136,6 +3136,84 @@ void TestCoordinatorPolicyDecisionsAndGateState() {
       CHECK(p_wake.action == zan::InstallChangeAction::kReconcileAndWake);
       CHECK(p_wake.should_arm_timer && p_wake.should_resume_deferred_sync);
     }
+
+    // 3g. Table-driven guard for EvaluateInstallControllerChange:
+    //     each local_signed_in bit alone, empty install email, case-insensitive
+    //     vs foreign email match, same-gen foreign guard, and cross-profile disconnect.
+    {
+      struct Case {
+        const char* name;
+        bool install_enabled;
+        bool install_explicitly_disabled;
+        bool auth_gen_initialized;
+        uint64_t last_gen;
+        uint64_t install_gen;
+        bool is_login_committing;
+        bool scheduler_signed_in;
+        bool can_export;
+        bool status_enabled;
+        bool defer_retry;
+        std::string_view install_email;
+        std::string_view login_email;
+        std::string_view session_email;
+        zan::InstallChangeAction want_action;
+        bool want_signed_out;
+        bool want_refresh;
+      };
+      constexpr Case kCases[] = {
+          // Each of the 4 local_signed_in flags alone triggers sign-out.
+          {"local_scheduler_only",   false, false, false, 1, 1, false, true,  false, false, false, "", "", "", zan::InstallChangeAction::kSignOutOrRefresh, true,  false},
+          {"local_can_export_only",  false, false, false, 1, 1, false, false, true,  false, false, "", "", "", zan::InstallChangeAction::kSignOutOrRefresh, true,  false},
+          {"local_status_only",      false, false, false, 1, 1, false, false, false, true,  false, "", "", "", zan::InstallChangeAction::kSignOutOrRefresh, true,  false},
+          {"local_defer_retry_only", false, false, false, 1, 1, false, false, false, false, true,  "", "", "", zan::InstallChangeAction::kSignOutOrRefresh, true,  false},
+          // All 4 local flags false without gen advance stays kReconcileAndWake.
+          {"local_none_same_gen",    false, false, false, 1, 1, false, false, false, false, false, "", "", "", zan::InstallChangeAction::kReconcileAndWake, false, false},
+          // Explicitly disabled with install_enabled=true still forces disconnect.
+          {"explicitly_disabled",    true,  true,  false, 1, 1, false, false, true,  false, false, "alice@example.com", "", "alice@example.com", zan::InstallChangeAction::kSignOutOrRefresh, true, false},
+          // Other profile signs out / disables (gen_advanced + install_signed_out) disconnects even when local_signed_in=false.
+          {"other_profile_signout",  false, true,  true,  1, 2, false, false, false, false, false, "", "", "", zan::InstallChangeAction::kSignOutOrRefresh, true,  false},
+          // Empty install_account_email: no mismatch on gen_advanced; login keeps committing.
+          {"empty_install_email_gen",   true, false, true,  1, 2, false, false, false, false, false, "", "", "alice@example.com", zan::InstallChangeAction::kReconcileAndWake, false, true},
+          {"empty_install_email_login", true, false, false, 1, 1, true,  false, false, false, false, "", "bob@example.com", "", zan::InstallChangeAction::kKeepLoginCommitting, false, false},
+          // Case-insensitive match vs foreign mismatch on gen_advanced, and same-gen foreign does not sign out.
+          {"case_insensitive_match",    true, false, true,  1, 2, false, false, false, false, false, "alice@example.com", "", "Alice@Example.com", zan::InstallChangeAction::kReconcileAndWake, false, true},
+          {"foreign_email_gen_adv",     true, false, true,  1, 2, false, false, false, false, false, "alice@example.com", "", "bob@example.com",   zan::InstallChangeAction::kSignOutOrRefresh, false, true},
+          {"foreign_email_same_gen",    true, false, true,  2, 2, false, false, false, false, false, "alice@example.com", "", "bob@example.com",   zan::InstallChangeAction::kReconcileAndWake, false, true},
+          // Login committing with foreign in-flight email does not stay committing.
+          {"foreign_inflight_login",    true, false, true,  1, 2, true,  false, false, false, false, "alice@example.com", "bob@example.com", "bob@example.com", zan::InstallChangeAction::kSignOutOrRefresh, false, true},
+      };
+      size_t idx = 0;
+      for (const auto& tc : kCases) {
+        zan::InstallControllerChangeInput in;
+        in.feature_active = true;
+        in.install_hydrated = true;
+        in.install_enabled = tc.install_enabled;
+        in.install_explicitly_disabled = tc.install_explicitly_disabled;
+        in.effective_enabled = tc.install_enabled && !tc.install_explicitly_disabled;
+        in.auth_gen_initialized = tc.auth_gen_initialized;
+        in.last_observed_auth_gen = tc.last_gen;
+        in.install_auth_gen = tc.install_gen;
+        in.is_login_committing = tc.is_login_committing;
+        in.scheduler_signed_in = tc.scheduler_signed_in;
+        in.can_export = tc.can_export;
+        in.status_enabled = tc.status_enabled;
+        in.install_defer_retry_pending = tc.defer_retry;
+        in.local_state_loaded = true;
+        in.install_account_email = tc.install_email;
+        in.in_flight_login_email = tc.login_email;
+        in.session_account_email = tc.session_email;
+        const auto p = zan::EvaluateInstallControllerChange(in);
+        const int before = g_failures;
+        CHECK(p.action == tc.want_action);
+        CHECK(p.install_signed_out == tc.want_signed_out);
+        CHECK(p.should_refresh_local_state == tc.want_refresh);
+        if (g_failures != before) {
+          std::cerr << "  in EvaluateInstallControllerChange case[" << idx
+                    << "] " << tc.name << "\n";
+        }
+        ++idx;
+      }
+    }
   }
 
   // 4. ArmTimer deferral guard.

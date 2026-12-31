@@ -1183,15 +1183,45 @@ def verify_other_devices_ui_shows_tab(
             )
 
 
-def sign_out_in_settings(browser, profiles_gate, user_data_dir: Path) -> None:
+def sign_out_in_settings(
+    browser,
+    profiles_gate,
+    user_data_dir: Path,
+    *,
+    profile_id: str = PROFILE_ID,
+    profile_slug: str = PROFILE_SLUG,
+    multi_profile: bool = False,
+) -> None:
     """Click genuine `Sign Out` in Settings -> Sync and wait for `signed_out`."""
     from tabs import find_control  # noqa: E402
+
+    def _install_sync_signed_out() -> bool:
+        global_path = user_data_dir / "Zan" / "global.json"
+        if not global_path.is_file():
+            return False
+        try:
+            gdata = json.loads(global_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        isync = gdata.get("installSync") if isinstance(gdata, dict) else None
+        if not isinstance(isync, dict):
+            return False
+        if bool(isync.get("enabled", True)) or not bool(isync.get("explicitlyDisabled", False)):
+            return False
+        inst_path = user_data_dir / "sync" / "install_state.json"
+        if not inst_path.is_file():
+            return False
+        try:
+            idata = json.loads(inst_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return isinstance(idata, dict) and bool(idata.get("signed_out", False))
 
     _open_sync_settings_page(browser, profiles_gate)
     try:
         profiles_gate.until(
             "Sync idle before Sign Out",
-            lambda: read_status_json(user_data_dir).get("state") != "syncing"
+            lambda: read_status_json(user_data_dir, slug=profile_slug).get("state") != "syncing"
             and bool(find_control(browser.desktop, "Sign Out", "Button")),
             browser.proc,
             seconds=25,
@@ -1199,8 +1229,12 @@ def sign_out_in_settings(browser, profiles_gate, user_data_dir: Path) -> None:
         browser.click("Sign Out", control_type="Button", invoke=True)
         profiles_gate.until(
             "Sign Out settled to signed_out",
-            lambda: read_status_json(user_data_dir).get("state") == "signed_out"
-            and not bool(read_profile_store_prefs(user_data_dir, PROFILE_ID).get("enabled", True)),
+            lambda: read_status_json(user_data_dir, slug=profile_slug).get("state") == "signed_out"
+            and (
+                _install_sync_signed_out()
+                if multi_profile
+                else not bool(read_profile_store_prefs(user_data_dir, profile_id).get("enabled", True))
+            ),
             browser.proc,
             seconds=25,
         )
