@@ -165,7 +165,7 @@ void TestCollectAuthoritativelyOwnedSpacesAndMoveHelperArgv() {
              std::find(fwd_argv.begin(), fwd_argv.end(), "p_work") != fwd_argv.end(),
          "SyncMoveSpaceArgs forwards space_id/from_bucket/to_bucket to argv");
 
-  Expect(zan::ResolveMoveSpaceCommandResult(0, false, false).state == "ok", "exit 0 -> ok");
+  Expect(zan::ResolveMoveSpaceCommandResult(0, false, false, {}, R"({"moved":true})").state == "ok", "exit 0 -> ok");
   Expect(zan::ResolveMoveSpaceCommandResult(1, false, false).message == "move_space_failed", "exit 1 -> failed");
   Expect(zan::ResolveMoveSpaceCommandResult(0, true, false).message == "move_space_timeout", "timeout -> timeout");
   Expect(zan::ResolveMoveSpaceCommandResult(0, false, true).message == "move_space_cancelled", "cancel -> cancelled");
@@ -227,12 +227,82 @@ void TestAsyncProvisionAndCrossBucketMoveReplay() {
          "stale observed_index cannot roll back CollectAuthoritativelyOwnedSpaces");
 }
 
+void TestMoveSpaceOutcomeAndLoginHint() {
+  const zan::SyncStatusInfo ok_st = zan::ResolveMoveSpaceCommandResult(
+      0, false, false, {},
+      R"({"moved":true,"owner_updated_at_ms":1700000123456,"resumed_step3":true,"steps_written":1})");
+  Expect(ok_st.state == "ok", "move-space ok state");
+  Expect(ok_st.move_owner_updated_at_ms == 1700000123456LL, "move-space parses owner_updated_at_ms");
+  Expect(ok_st.move_resumed_step3, "move-space parses resumed_step3");
+
+  // String values matching key names must never confuse strict JSON parsing.
+  const zan::SyncStatusInfo trick1 = zan::ResolveMoveSpaceCommandResult(
+      0, false, false, {},
+      R"({"moved":true,"space_id":"owner_updated_at_ms","owner_updated_at_ms":42,"resumed_step3":false})");
+  Expect(trick1.state == "ok" && trick1.move_owner_updated_at_ms == 42 && !trick1.move_resumed_step3,
+         "space_id == owner_updated_at_ms parsed accurately");
+
+  const zan::SyncStatusInfo trick2 = zan::ResolveMoveSpaceCommandResult(
+      0, false, false, {},
+      R"({"moved":true,"space_id":"resumed_step3","owner_updated_at_ms":99,"resumed_step3":true})");
+  Expect(trick2.state == "ok" && trick2.move_owner_updated_at_ms == 99 && trick2.move_resumed_step3,
+         "space_id == resumed_step3 parsed accurately");
+
+  // Truncated, malformed, trailing-garbage, moved=false, or truncated-flag outputs MUST fail closed.
+  for (std::string_view bad_json : {
+           std::string_view(""),
+           std::string_view(R"({"moved":true,"owner_updated_at_ms":42)"),
+           std::string_view(R"({"moved":true,"owner_updated_at_ms":42} trailing)"),
+           std::string_view(R"({"moved":false,"owner_updated_at_ms":42})"),
+       }) {
+    const zan::SyncStatusInfo bad = zan::ResolveMoveSpaceCommandResult(0, false, false, {}, bad_json);
+    Expect(bad.state == "error" && bad.message == "move_space_invalid_output" &&
+               bad.move_owner_updated_at_ms == 0 && !bad.move_resumed_step3,
+           "invalid move-space stdout fails closed");
+  }
+  const zan::SyncStatusInfo trunc = zan::ResolveMoveSpaceCommandResult(
+      0, false, false, {}, R"({"moved":true,"owner_updated_at_ms":42})", /*stdout_truncated=*/true);
+  Expect(trunc.state == "error" && trunc.message == "move_space_invalid_output" &&
+             trunc.move_owner_updated_at_ms == 0,
+         "truncated move-space stdout fails closed");
+
+  const zan::SyncStatusInfo err_st = zan::ResolveMoveSpaceCommandResult(
+      1, false, false, {}, R"({"moved":true,"owner_updated_at_ms":999,"resumed_step3":true})");
+  Expect(err_st.state == "error", "move-space error state");
+  Expect(err_st.move_owner_updated_at_ms == 0, "move-space error clears owner_updated_at_ms");
+  Expect(!err_st.move_resumed_step3, "move-space error clears resumed_step3");
+
+  SyncHelperCommandInput login_in;
+  login_in.subcommand = "login";
+  login_in.user_data_dir = "/tmp/ud";
+  login_in.profile_slug = "default";
+  login_in.install_args.install_dir = "/tmp/ud";
+  login_in.install_args.login_hint = "lin@example.com";
+  const auto login_argv = BuildSyncHelperArgv(login_in);
+  bool found_hint = false;
+  for (size_t i = 0; i + 1 < login_argv.size(); ++i) {
+    if (login_argv[i] == "--login-hint" && login_argv[i + 1] == "lin@example.com") found_hint = true;
+  }
+  Expect(found_hint, "login argv emits --login-hint for valid email");
+
+  login_in.install_args.login_hint = "not-an-email";
+  for (const auto& a : BuildSyncHelperArgv(login_in)) {
+    Expect(a != "--login-hint", "invalid login_hint rejected");
+  }
+  login_in.subcommand = "sync";
+  login_in.install_args.login_hint = "lin@example.com";
+  for (const auto& a : BuildSyncHelperArgv(login_in)) {
+    Expect(a != "--login-hint", "non-login subcommand omits --login-hint");
+  }
+}
+
 }  // namespace
 
 int main() {
   TestShouldAcceptIncomingSpaceAcrossProfiles();
   TestCollectAuthoritativelyOwnedSpacesAndMoveHelperArgv();
   TestAsyncProvisionAndCrossBucketMoveReplay();
+  TestMoveSpaceOutcomeAndLoginHint();
   if (g_failures != 0) {
     std::cerr << "zan_sync_cross_bucket_move_test: " << g_failures << " FAILURE(S)\n";
     return 1;

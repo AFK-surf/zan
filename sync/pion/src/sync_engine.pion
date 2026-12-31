@@ -83,6 +83,7 @@ fn thaw_cli_config(c : SessionCfg) -> SyncCliConfig {
     confirm: c.confirm,
     once: c.once,
     expected_email: c.expected_email,
+    login_hint: None,
     open_tabs: c.open_tabs,
     space_id: c.space_id,
     from_bucket: c.from_bucket,
@@ -922,44 +923,122 @@ pub fn filter_index_for_uploaded_spaces(
   zan_sync_core::ProfileIndexDoc::{ ..doc, space_owners: kept }
 }
 
-fn load_pending_moves(w : World, cfg : SyncCliConfig) -> Map[String, Int64] {
+let PENDING_MOVE_PRUNE_TTL_MS : Int64 = 86_400_000L
+
+fn load_pending_moves(w : World, cfg : SyncCliConfig) -> Result[Map[String, Int64], String] {
   let out : Map[String, Int64] = Map::new()
-  if is_install_mode(cfg) && read_optional_text(w, install_path(cfg, "pending_moves.json")) is Ok(Some(raw)) && json::parse(raw) is Ok(json::JsonValue::JObj(fs)) {
-    for f in fs { if f.value is json::JsonValue::JInt(v) && v > 0L { out.set(f.key, v) } }
-  }
-  out
-}
-fn save_pending_moves(w : World, cfg : SyncCliConfig, m : Map[String, Int64]) -> Unit {
-  if !is_install_mode(cfg) { return }
-  let p = install_path(cfg, "pending_moves.json")
-  if m.length() == 0 { let _ = remove_optional_file(w, p); return }
-  let fs : Array[json::JsonField] = []
-  for k in m.keys() { if m.get(k) is Some(v) { fs.push(json::JsonField::{ key: k, value: json::JsonValue::JInt(v) }) } }
-  let _ = atomic_write_text(w, p, json::stringify(json::JsonValue::JObj(fs)) + "\n")
-}
-fn record_pending_move(w : World, cfg : SyncCliConfig, bpfx : String, sid : String, ts : Int64) -> Unit {
-  if !is_install_mode(cfg) || ts <= 0L { return }
-  let m = load_pending_moves(w, cfg); let k = bpfx + "|" + sid
-  if m.get(k).unwrap_or(0L) < ts { m.set(k, ts); save_pending_moves(w, cfg, m) }
-}
-fn ack_pending_moves(w : World, cfg : SyncCliConfig, bpfx : String, sp_opt : Option[zan_sync_core::SpacesDoc]) -> Unit {
-  let sp = match sp_opt { Some(d) => d, None => return }
-  let m = load_pending_moves(w, cfg); let pfx = bpfx + "|"; let mut dirty = false
-  for k in m.keys() {
-    if k.starts_with(pfx) && m.get(k) is Some(ts) && find_lww_by_id(sp.spaces, k.slice(pfx.length(), k.length())) is Some(e) && lww_entry_ts(e) >= ts {
-      let _ = m.remove(k); dirty = true
+  if !is_install_mode(cfg) { return Ok(out) }
+  let raw = match read_optional_text(w, install_path(cfg, "pending_moves.json"))? { Some(s) => s, None => return Ok(out) }
+  let fs = match json::parse(raw) { Ok(json::JsonValue::JObj(a)) => a, _ => return Err("corrupt pending_moves.json: expected JSON object") }
+  for f in fs {
+    if f.key.length() == 0 { return Err("corrupt pending_moves.json: empty key") }
+    if out.contains(f.key) { return Err("corrupt pending_moves.json: duplicate key") }
+    match f.value {
+      json::JsonValue::JInt(v) if v > 0L => out.set(f.key, v)
+      _ => return Err("corrupt pending_moves.json: expected positive integer")
     }
   }
-  if dirty { save_pending_moves(w, cfg, m) }
+  Ok(out)
 }
-fn extract_scoped_spaces(rem : zan_sync_core::SpacesDoc, loc : zan_sync_core::SpacesDoc, ids : Map[String, Bool]) -> zan_sync_core::SpacesDoc {
-  let cids : Map[String, Bool] = Map::new()
-  for arr in [loc.favorites, loc.folders, loc.pinned_tabs, loc.archived_tabs] { for e in arr { if entry_space_id(e) is Some(s) && ids.get(s).is_some() { cids.set(e.id, true) } } }
-  let sp : Array[zan_sync_core::LwwEntry] = []; for e in rem.spaces { if ids.get(e.id).is_some() { sp.push(e) } }
-  let fc = fn(arr : Array[zan_sync_core::LwwEntry]) {
-    let out : Array[zan_sync_core::LwwEntry] = []; for e in arr { if (entry_space_id(e) is Some(s) && ids.get(s).is_some()) || cids.get(e.id).is_some() { out.push(e) } }; out
+fn save_pending_moves(w : World, cfg : SyncCliConfig, m : Map[String, Int64]) -> Result[Unit, String] {
+  if !is_install_mode(cfg) { return Ok(()) }
+  let p = install_path(cfg, "pending_moves.json")
+  if m.length() == 0 { return remove_optional_file(w, p) }
+  let fs : Array[json::JsonField] = []
+  for k in m.keys() {
+    if m.get(k) is Some(v) { fs.push(json::JsonField::{ key: k, value: json::JsonValue::JInt(v) }) }
   }
-  zan_sync_core::SpacesDoc::{ updated_at_ms: rem.updated_at_ms, spaces: sp, favorites: fc(rem.favorites), folders: fc(rem.folders), pinned_tabs: fc(rem.pinned_tabs), archived_tabs: fc(rem.archived_tabs), boosts: [], extra: [] }
+  atomic_write_text(w, p, json::stringify(json::JsonValue::JObj(fs)) + "\n")
+}
+pub fn clear_pending_moves(w : World, cfg : SyncCliConfig) -> Result[Unit, String] {
+  if !is_install_mode(cfg) { return Ok(()) }
+  remove_optional_file(w, install_path(cfg, "pending_moves.json"))
+}
+fn record_pending_moves_batch(w : World, cfg : SyncCliConfig, items : Array[(String, String, Int64)]) -> Result[Unit, String] {
+  if !is_install_mode(cfg) || items.is_empty() { return Ok(()) }
+  let m = load_pending_moves(w, cfg)?; let mut dirty = false
+  for item in items {
+    let (bpfx, sid, ts) = item
+    if ts <= 0L { continue }
+    let k = bpfx + "|" + sid
+    if match m.get(k) { Some(prev) => prev < ts, None => true } { m.set(k, ts); dirty = true }
+  }
+  if dirty { save_pending_moves(w, cfg, m)? }
+  Ok(())
+}
+fn is_space_moved_out(sid : String, min_ts : Int64, eff_cur : String, idx_opt : Option[zan_sync_core::ProfileIndexDoc], rem_sp_opt : Option[zan_sync_core::SpacesDoc]) -> Bool {
+  let rem_tomb_ts = match rem_sp_opt {
+    Some(rsp) => match find_lww_by_id(rsp.spaces, sid) {
+      Some(re) if re.deleted_at_ms.is_some() => lww_entry_ts(re)
+      _ => 0L
+    }
+    None => 0L
+  }
+  if idx_opt is Some(idx) && eff_cur.length() > 0 && find_lww_by_id(idx.space_owners, sid) is Some(oe) && oe.deleted_at_ms.is_none() {
+    if zan_sync_core::j_get_str(oe.raw_fields, "profile_id") is Some(opid) && opid.length() > 0 {
+      if opid != eff_cur { return true }
+      if lww_entry_ts(oe) > rem_tomb_ts { return false }
+    }
+  }
+  rem_tomb_ts >= min_ts
+}
+fn is_pending_move_acked(min_ts : Int64, moved_out : Bool, loc_e : Option[zan_sync_core::LwwEntry], rem_e : Option[zan_sync_core::LwwEntry], now_ms : Int64) -> Bool {
+  let eff_ts = if moved_out && rem_e is Some(re) && re.deleted_at_ms.is_some() && lww_entry_ts(re) < min_ts { lww_entry_ts(re) } else { min_ts }
+  let ttl_ok = fn(ts : Int64) { now_ms >= ts && (now_ms - ts) >= PENDING_MOVE_PRUNE_TTL_MS }
+  if moved_out {
+    match loc_e {
+      Some(e) => e.deleted_at_ms.is_some() && lww_entry_ts(e) >= eff_ts
+      None => rem_e is Some(re) && re.deleted_at_ms.is_some() && lww_entry_ts(re) >= eff_ts && ttl_ok(eff_ts)
+    }
+  } else {
+    match loc_e {
+      Some(e) => lww_entry_ts(e) >= min_ts
+      None => match rem_e {
+        Some(re) => re.deleted_at_ms.is_some() && lww_entry_ts(re) >= min_ts && ttl_ok(min_ts)
+        None => ttl_ok(min_ts)
+      }
+    }
+  }
+}
+fn ack_pending_moves(w : World, cfg : SyncCliConfig, bpfx : String, eff_cur : String, idx_opt : Option[zan_sync_core::ProfileIndexDoc], sp_opt : Option[zan_sync_core::SpacesDoc], rem_opt : Option[zan_sync_core::SpacesDoc], now_ms : Int64) -> Result[Unit, String] {
+  let sp = match sp_opt { Some(d) => d, None => return Ok(()) }
+  let m = load_pending_moves(w, cfg)?; let pfx = bpfx + "|"; let mut dirty = false
+  for k in m.keys() {
+    if k.starts_with(pfx) && m.get(k) is Some(min_ts) {
+      let sid = k.slice(pfx.length(), k.length())
+      let moved_out = is_space_moved_out(sid, min_ts, eff_cur, idx_opt, rem_opt)
+      let rem_e = match rem_opt { Some(rd) => find_lww_by_id(rd.spaces, sid), None => None }
+      if is_pending_move_acked(min_ts, moved_out, find_lww_by_id(sp.spaces, sid), rem_e, now_ms) { let _ = m.remove(k); dirty = true }
+    }
+  }
+  if dirty { save_pending_moves(w, cfg, m)? }
+  Ok(())
+}
+fn merge_pending_moved_spaces(dev_id : String, rem_sp : zan_sync_core::SpacesDoc, loc_sp : zan_sync_core::SpacesDoc, unacked : Map[String, Int64], moved_out : Map[String, Bool]) -> zan_sync_core::SpacesDoc {
+  let has_moved_out = moved_out.length() > 0
+  let loc_spaces : Array[zan_sync_core::LwwEntry] = []
+  for e in loc_sp.spaces { if !(moved_out.contains(e.id) && e.deleted_at_ms.is_none()) { loc_spaces.push(e) } }
+  let rem_spaces : Array[zan_sync_core::LwwEntry] = []
+  for e in rem_sp.spaces { if unacked.contains(e.id) { rem_spaces.push(e) } }
+  let proc_child = fn(rem_arr : Array[zan_sync_core::LwwEntry], loc_arr : Array[zan_sync_core::LwwEntry]) {
+    let loc_kept : Array[zan_sync_core::LwwEntry] = []; let stripped_ids : Map[String, Bool] = Map::new()
+    for e in loc_arr {
+      if entry_space_id(e) is Some(s) && moved_out.contains(s) && e.deleted_at_ms.is_none() { stripped_ids.set(e.id, true) } else { loc_kept.push(e) }
+    }
+    let rem_kept : Array[zan_sync_core::LwwEntry] = []
+    for e in rem_arr {
+      let rem_sid = entry_space_id(e)
+      if (rem_sid is Some(s) && unacked.contains(s)) || (has_moved_out && e.deleted_at_ms.is_some() && rem_sid.is_none()) || stripped_ids.contains(e.id) { rem_kept.push(e) }
+    }
+    (rem_kept, loc_kept)
+  }
+  let (rfav, lfav) = proc_child(rem_sp.favorites, loc_sp.favorites)
+  let (rfld, lfld) = proc_child(rem_sp.folders, loc_sp.folders)
+  let (rpin, lpin) = proc_child(rem_sp.pinned_tabs, loc_sp.pinned_tabs)
+  let (rarc, larc) = proc_child(rem_sp.archived_tabs, loc_sp.archived_tabs)
+  let rem_scoped = zan_sync_core::SpacesDoc::{ updated_at_ms: rem_sp.updated_at_ms, spaces: rem_spaces, favorites: rfav, folders: rfld, pinned_tabs: rpin, archived_tabs: rarc, boosts: [], extra: [] }
+  let loc_stripped = zan_sync_core::SpacesDoc::{ updated_at_ms: loc_sp.updated_at_ms, spaces: loc_spaces, favorites: lfav, folders: lfld, pinned_tabs: lpin, archived_tabs: larc, boosts: loc_sp.boosts, extra: loc_sp.extra }
+  zan_sync_core::merge_spaces_docs([(dev_id, rem_scoped), (dev_id, loc_stripped)])
 }
 fn entry_space_id(e : zan_sync_core::LwwEntry) -> Option[String] {
   match zan_sync_core::j_get_str(e.raw_fields, "spaceId") {
@@ -1268,7 +1347,10 @@ fn upload_all_outbox(
   remote : Map[String, dal::GdrivePathEntry],
   own_dev_pfx : String,
   bucket_prefix : String,
+  eff_cur : String,
+  pre_step2_index : Option[zan_sync_core::ProfileIndexDoc],
   ob : zan_sync_core::OutboxDoc,
+  pm : Map[String, Int64],
   defer_meta : Bool = false,
 ) -> Result[Step2Cache, DriveCallErr] {
   let sc = cfg.enabled_scopes
@@ -1352,14 +1434,10 @@ fn upload_all_outbox(
   let mut own_spaces_doc : Option[zan_sync_core::SpacesDoc] = None
   if sc.spaces && ob.spaces is Some(sp) {
     let spath = own_pfx + "spaces.json"
-    let unacked : Map[String, Bool] = Map::new()
-    let pm = load_pending_moves(sess.w, cfg); let pm_pfx = bucket_prefix + "|"
+    let unacked : Map[String, Int64] = Map::new()
+    let pm_pfx = bucket_prefix + "|"
     for k in pm.keys() {
-      if k.starts_with(pm_pfx) {
-        let sid = k.slice(pm_pfx.length(), k.length())
-        let acked = match find_lww_by_id(sp.spaces, sid) { Some(e) => lww_entry_ts(e) >= pm.get(k).unwrap_or(0L), None => false }
-        if !acked { unacked.set(sid, true) }
-      }
+      if k.starts_with(pm_pfx) && pm.get(k) is Some(ts) { unacked.set(k.slice(pm_pfx.length(), k.length()), ts) }
     }
     let sbytes0 = zan_sync_core::stringify_spaces_doc(sp).to_bytes()
     if zan_sync_core::check_jsonl_size_limit(sbytes0.length()) is Err(e) { return Err(DriveCallErr::Other("snapshot " + spath + ": " + e)) }
@@ -1370,11 +1448,20 @@ fn upload_all_outbox(
     }
     if !scached {
       let mut pub_sp = sp; let mut rem_digest : Option[String] = None
-      if unacked.length() > 0 && remote.get(spath) is Some(entry) {
-        let rbytes = read_bytes(sess, entry.file_id, None)?.data
-        rem_digest = Some(crypto::sha256_hex(rbytes))
-        let rem_sp = match zan_sync_core::parse_spaces_doc(rbytes.to_string()) { Ok(d) => d; Err(e) => return Err(DriveCallErr::Other("invalid remote " + spath + ": " + e)) }
-        pub_sp = zan_sync_core::merge_spaces_docs([(st.device_id, extract_scoped_spaces(rem_sp, sp, unacked)), (st.device_id, sp)])
+      if unacked.length() > 0 {
+        let rem_sp_opt : Option[zan_sync_core::SpacesDoc] = match remote.get(spath) {
+          Some(entry) => {
+            let rbytes = read_bytes(sess, entry.file_id, None)?.data
+            rem_digest = Some(crypto::sha256_hex(rbytes))
+            match zan_sync_core::parse_spaces_doc(rbytes.to_string()) { Ok(d) => Some(d), Err(e) => return Err(DriveCallErr::Other("invalid remote " + spath + ": " + e)) }
+          }
+          None => None
+        }
+        let moved_out : Map[String, Bool] = Map::new()
+        for sid in unacked.keys() {
+          if unacked.get(sid) is Some(min_ts) && is_space_moved_out(sid, min_ts, eff_cur, pre_step2_index, rem_sp_opt) { moved_out.set(sid, true) }
+        }
+        pub_sp = merge_pending_moved_spaces(st.device_id, rem_sp_opt.unwrap_or(zan_sync_core::empty_spaces_doc()), sp, unacked, moved_out)
       }
       own_spaces_doc = Some(pub_sp)
       let sstr = zan_sync_core::stringify_spaces_doc(pub_sp); let sbytes = sstr.to_bytes()
@@ -2002,6 +2089,11 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     Err(e) => return Err(fail_local(w, cfg, st, tokens.account_email, e, cmd="sync", stage="inbox", start_mono_ms=start_mono))
   }
 
+  let pending_moves = match load_pending_moves(w, cfg) {
+    Ok(m) => m
+    Err(e) => return Err(fail_local(w, cfg, st, tokens.account_email, e, cmd="sync", stage="pending_moves", start_mono_ms=start_mono))
+  }
+
   let mut refreshed = false
   if tokens.expires_at_ms > 0L && clock_now_ms(w) + 60000L >= tokens.expires_at_ms {
     refreshed = true
@@ -2064,7 +2156,9 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   let mut settled_primary : Option[String] = match inst_state_opt { Some(ist) => ist.primary_profile_id, None => None }
   let mut remote_own_index : Option[(dal::GdrivePathEntry, zan_sync_core::ProfileIndexDoc)] = None
   let own_index_obs_fids : Array[String] = []
+  let peer_cache = load_peer_cache(w, cfg, sess_email(sess).unwrap_or(""))
   let own_index_path = own_dev_pfx + zan_sync_core::PROFILE_INDEX_FILE_NAME
+  let mut pre_step2_index : Option[zan_sync_core::ProfileIndexDoc] = None
   if eff_bucket is Some(raw_bucket) {
     let ist = match inst_state_opt { Some(d) => d, None => return Err("--bucket requires --install-dir") }
     let remote_index_sources : Array[(String, zan_sync_core::ProfileIndexDoc)] = []
@@ -2135,7 +2229,38 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     bucket_prefix = resolved.bucket_prefix
     logical_bucket = resolved.logical_bucket
     settled_primary = resolved.primary_profile_id
+    let mut has_bucket_pending_moves = false
+    let pm_pfx = bucket_prefix + "|"
+    for k in pending_moves.keys() { if k.starts_with(pm_pfx) { has_bucket_pending_moves = true; break } }
+    if has_bucket_pending_moves && ist.primary_profile_id.is_some() {
+      for p in remote_paths {
+        if split_device_path(p) is Some((dev, rest)) && dev != st.device_id && rest == zan_sync_core::PROFILE_INDEX_FILE_NAME && remote_canonical.get(p) is Some(entry) {
+          if read_peer_cache_raw(w, cfg, peer_cache, p, entry) is Some(craw) && zan_sync_core::parse_profile_index_doc(craw) is Ok(doc) {
+            remote_index_sources.push((dev, doc))
+          } else {
+            if entry.size is Some(sz) && sz > zan_sync_core::MAX_JSONL_BYTES.to_int64() {
+              return Err(fail_local(w, cfg, st, sess_email(sess), "remote " + p + " exceeds 32 MiB limit", cmd="sync", stage="index", start_mono_ms=start_mono))
+            }
+            let rr = try_drive(sess, cfg, st, read_bytes(sess, entry.file_id, None), stage="index")?
+            let raw_text = rr.data.to_string()
+            let doc = match zan_sync_core::parse_profile_index_doc(raw_text) {
+              Ok(d) => d
+              Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote " + p + ": " + e, cmd="sync", stage="index", start_mono_ms=start_mono))
+            }
+            put_peer_cache_raw(w, cfg, peer_cache, p, entry, raw_text, is_jsonl=false)
+            remote_index_sources.push((dev, doc))
+          }
+        }
+      }
+    }
+    if !remote_index_sources.is_empty() {
+      match zan_sync_core::merge_profile_index_docs(remote_index_sources, persisted_primary_profile_id=settled_primary) {
+        Ok(m) => pre_step2_index = Some(m)
+        Err(e) => return Err(fail_local(w, cfg, st, sess_email(sess), "invalid remote index.json merge: " + e, cmd="sync", stage="index", start_mono_ms=start_mono))
+      }
+    }
   }
+  let eff_cur = if eff_bucket.is_some() { if bucket_prefix.length() == 0 { settled_primary.unwrap_or(logical_bucket) } else { logical_bucket } } else { "" }
 
   // Deduplicate enabled own files in appDataFolder (merge unique JSONL before deleting obs;
   // own duplicate index.json & open_tabs.json copies are NEVER deleted here — validated,
@@ -2180,7 +2305,7 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   //    When `open_tabs_enabled`, defer `meta.json` upload until AFTER Step 3b `open_tabs.json`
   //    reconciliation & publish succeeds so a stale returning device never marks itself active early.
   let step2_cache = match parsed_outbox {
-    Some(ob) => try_drive(sess, cfg, st, upload_all_outbox(sess, cfg, st, remote_canonical, own_dev_pfx, bucket_prefix, ob, defer_meta=open_tabs_enabled))?
+    Some(ob) => try_drive(sess, cfg, st, upload_all_outbox(sess, cfg, st, remote_canonical, own_dev_pfx, bucket_prefix, eff_cur, pre_step2_index, ob, pending_moves, defer_meta=open_tabs_enabled))?
     None => new_step2_cache()
   }
 
@@ -2278,7 +2403,6 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   // Collect remote non-history docs in strict sorted path order so cache hit rate
   // never changes the relative merge order of deletes/spaces/bookmarks/extensions/index.
   // kind: 0=meta, 1=tabs, 2=deletes, 3=spaces, 4=bookmarks, 5=extensions, 6=profile_index
-  let peer_cache = load_peer_cache(w, cfg, sess_email(sess).unwrap_or(""))
   let slot_docs : Array[Option[ParsedDoc]] = []
   let doc_tasks : Array[(Int, String, String, dal::GdrivePathEntry, Int)] = []
   for p in paths {
@@ -2770,7 +2894,12 @@ fn run_sync_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   if save_state_file(w, cfg, committed) is Err(e) {
     return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="commit", start_mono_ms=start_mono))
   }
-  if sc.spaces && parsed_outbox is Some(ob) { ack_pending_moves(w, cfg, bucket_prefix, ob.spaces) }
+  if sc.spaces && parsed_outbox is Some(ob) {
+    let rem_own_sp = match step2_cache.own_spaces { Some((_, _, d)) => Some(d), None => None }
+    if ack_pending_moves(w, cfg, bucket_prefix, eff_cur, merged_profile_index, ob.spaces, rem_own_sp, done_ms) is Err(e) {
+      return Err(fail_local(w, cfg, st, sess_email(sess), e, cmd="sync", stage="commit", start_mono_ms=start_mono))
+    }
+  }
   prune_peer_cache(peer_cache, active, own_dev_pfx)
   save_peer_cache(w, cfg, peer_cache)
   let mut final_st = write_status(w, cfg, committed, zan_sync_core::SyncState::Synced, zan_sync_core::status_message_synced(), sess_email(sess), 0L)?
@@ -2929,6 +3058,10 @@ fn finalize_delete_remote_local_cleanup(
     Ok(_) => None
     Err(e) => Some(e)
   }
+  let pending_moves_err = match clear_pending_moves(w, cfg) {
+    Ok(_) => None
+    Err(e) => Some(e)
+  }
   // Preserve account_email & managed_bucket_id on reset state.json; never backfill/overwrite an unowned or foreign profile.
   let reset = zan_sync_core::SyncStateDoc::{
     ..zan_sync_core::empty_sync_state_doc(st.device_id),
@@ -2958,6 +3091,10 @@ fn finalize_delete_remote_local_cleanup(
     log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
     return Err("remote data deleted and signed out, but failed to clean peer cache: " + pce)
   }
+  if pending_moves_err is Some(pme) {
+    log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
+    return Err("remote data deleted and signed out, but failed to clean pending_moves.json: " + pme)
+  }
   if all_status_err is Some(ase) {
     log_sync_event(w, cfg, "delete-remote", "commit", DiagOutcome::Error, count=deleted_count, dur_ms=elapsed_dur_ms(w, start_mono))
     return Err("remote data deleted and signed out, but failed to update profile statuses: " + ase)
@@ -2976,15 +3113,17 @@ fn stamp_lww_live(e : zan_sync_core::LwwEntry, ts : Int64) -> zan_sync_core::Lww
   rf.push(json::JsonField::{ key: "updated_at_ms", value: json::JsonValue::JInt(ts) })
   zan_sync_core::LwwEntry::{ id: e.id, updated_at_ms: ts, deleted_at_ms: None, raw_fields: rf }
 }
-fn make_lww_tombstone(id : String, ts : Int64) -> zan_sync_core::LwwEntry {
-  zan_sync_core::LwwEntry::{ id, updated_at_ms: ts, deleted_at_ms: Some(ts), raw_fields: [json::JsonField::{ key: "id", value: json::JsonValue::JStr(id) }, json::JsonField::{ key: "updated_at_ms", value: json::JsonValue::JInt(ts) }, json::JsonField::{ key: "deleted_at_ms", value: json::JsonValue::JInt(ts) }] }
+fn make_lww_tombstone(id : String, ts : Int64, space_id : Option[String] = None) -> zan_sync_core::LwwEntry {
+  let rf : Array[json::JsonField] = [json::JsonField::{ key: "id", value: json::JsonValue::JStr(id) }, json::JsonField::{ key: "updated_at_ms", value: json::JsonValue::JInt(ts) }, json::JsonField::{ key: "deleted_at_ms", value: json::JsonValue::JInt(ts) }]
+  if space_id is Some(sid) && sid.length() > 0 { rf.push(json::JsonField::{ key: "space_id", value: json::JsonValue::JStr(sid) }) }
+  zan_sync_core::LwwEntry::{ id, updated_at_ms: ts, deleted_at_ms: Some(ts), raw_fields: rf }
 }
 fn find_lww_by_id(entries : Array[zan_sync_core::LwwEntry], id : String) -> Option[zan_sync_core::LwwEntry] {
   for e in entries { if e.id == id { return Some(e) } }; None
 }
 fn map_space_children(arr : Array[zan_sync_core::LwwEntry], space_id : String, ts : Int64, as_tombstone : Bool) -> Array[zan_sync_core::LwwEntry] {
   let out : Array[zan_sync_core::LwwEntry] = []
-  for e in arr { if e.deleted_at_ms.is_none() && entry_space_id(e) == Some(space_id) { let cts = if e.updated_at_ms > ts { e.updated_at_ms } else { ts }; out.push(if as_tombstone { make_lww_tombstone(e.id, cts) } else { stamp_lww_live(e, cts) }) } }
+  for e in arr { if e.deleted_at_ms.is_none() && entry_space_id(e) == Some(space_id) { let cts = if e.updated_at_ms > ts { e.updated_at_ms } else { ts }; out.push(if as_tombstone { make_lww_tombstone(e.id, cts, space_id=Some(space_id)) } else { stamp_lww_live(e, cts) }) } }
   out
 }
 fn build_space_move_delta(doc : zan_sync_core::SpacesDoc, space_id : String, ts : Int64, as_tombstone : Bool) -> Option[zan_sync_core::SpacesDoc] {
@@ -3013,7 +3152,8 @@ pub fn execute_cross_bucket_space_move(
   merged_index : zan_sync_core::ProfileIndexDoc, own_index_opt : Option[zan_sync_core::ProfileIndexDoc],
   merged_from : zan_sync_core::SpacesDoc, own_from_opt : Option[zan_sync_core::SpacesDoc],
   merged_to : zan_sync_core::SpacesDoc, own_to_opt : Option[zan_sync_core::SpacesDoc], now_ms : Int64,
-  write_target_spaces : (zan_sync_core::SpacesDoc) -> Result[Unit, String], write_owner_index : (zan_sync_core::ProfileIndexDoc) -> Result[Unit, String], write_source_spaces : (zan_sync_core::SpacesDoc) -> Result[Unit, String],
+  write_target_spaces : (zan_sync_core::SpacesDoc, Int64) -> Result[Unit, String], write_owner_index : (zan_sync_core::ProfileIndexDoc) -> Result[Unit, String], write_source_spaces : (zan_sync_core::SpacesDoc, Int64) -> Result[Unit, String],
+  record_intent : (Int64, Bool) -> Result[Unit, String] = fn(_, _) { Ok(()) },
 ) -> Result[MoveSpaceOutcome, String] {
   if from_pid == to_pid { return Err("cross-bucket move requires distinct source and destination profile_id") }
   if find_lww_by_id(merged_index.profiles, from_pid).is_none() && from_pid != merged_index.primary_profile_id { return Err("move-space rejected: source profile not in catalog") }
@@ -3034,7 +3174,8 @@ pub fn execute_cross_bucket_space_move(
       let mut from_stale = false; for spid in r.stale_source_profile_ids { if spid == from_pid { from_stale = true } }
       if !from_stale { return Ok(MoveSpaceOutcome::{ space_id, from_bucket: from_pid, to_bucket: to_pid, owner_updated_at_ms: r.owner_updated_at_ms, already_converged: true, resumed_step3: false, steps_written: 0 }) }
       if src_lww_ts <= r.owner_updated_at_ms && src_child_ts <= r.owner_updated_at_ms {
-        write_source_spaces(merge_own_sp(own_from_opt, build_space_move_delta(merged_from, space_id, r.owner_updated_at_ms, true).unwrap_or(zan_sync_core::empty_spaces_doc())))?
+        record_intent(r.owner_updated_at_ms, true)?
+        write_source_spaces(merge_own_sp(own_from_opt, build_space_move_delta(merged_from, space_id, r.owner_updated_at_ms, true).unwrap_or(zan_sync_core::empty_spaces_doc())), r.owner_updated_at_ms)?
         return Ok(MoveSpaceOutcome::{ space_id, from_bucket: from_pid, to_bucket: to_pid, owner_updated_at_ms: r.owner_updated_at_ms, already_converged: false, resumed_step3: true, steps_written: 1 })
       }
     }
@@ -3044,13 +3185,14 @@ pub fn execute_cross_bucket_space_move(
   if prev_owner_pid == Some(to_pid) && dst_entry is Some(de) && de.deleted_at_ms.is_none() && dst_lww_ts > src_lww_ts { return Err("move-space rejected: destination already has newer live version") }
   let mut src_live_count = 0; for e in merged_from.spaces { if e.deleted_at_ms.is_none() { src_live_count = src_live_count + 1 } }
   let eff_src_ts = if src_child_ts > src_lww_ts { src_child_ts } else { src_lww_ts }; let eff_dst_ts = if dst_child_ts > dst_lww_ts { dst_child_ts } else { dst_lww_ts }
-  let plan = zan_sync_core::plan_cross_bucket_space_move(space_id, from_pid, to_pid, merged_index.profiles, now_ms, prev_owner_ts, src_space_lww_ts=eff_src_ts, dst_space_lww_ts=eff_dst_ts, order=zan_sync_core::opt_null_i64(src_live.raw_fields, "order", "space").unwrap_or(None), src_live_space_count=src_live_count)?
+  let plan = zan_sync_core::plan_cross_bucket_space_move(space_id, from_pid, to_pid, merged_index.profiles, now_ms, prev_owner_ts, src_live_count, src_space_lww_ts=eff_src_ts, dst_space_lww_ts=eff_dst_ts, order=zan_sync_core::opt_null_i64(src_live.raw_fields, "order", "space").unwrap_or(None))?
+  record_intent(plan.owner_updated_at_ms, false)?
   let mut written = 0
   for step in plan.steps {
     match step.kind {
       zan_sync_core::CrossBucketMoveStepKind::WriteTargetBucketContent => {
         let delta = match build_space_move_delta(merged_from, space_id, step.timestamp_ms, false) { Some(d) => d, None => return Err("move-space rejected: space missing during target write") }
-        write_target_spaces(merge_own_sp(own_to_opt, delta))?; written = written + 1
+        write_target_spaces(merge_own_sp(own_to_opt, delta), step.timestamp_ms)?; written = written + 1
       }
       zan_sync_core::CrossBucketMoveStepKind::UpdateSpaceOwnerIndex => {
         let idx_in : Array[(String, zan_sync_core::ProfileIndexDoc)] = []; if own_index_opt is Some(oi) { idx_in.push((own_device_id, oi)) }
@@ -3058,7 +3200,7 @@ pub fn execute_cross_bucket_space_move(
         write_owner_index(zan_sync_core::merge_profile_index_docs(idx_in, persisted_primary_profile_id=Some(merged_index.primary_profile_id))?)?; written = written + 1
       }
       zan_sync_core::CrossBucketMoveStepKind::WriteSourceBucketTombstone => {
-        write_source_spaces(merge_own_sp(own_from_opt, build_space_move_delta(merged_from, space_id, step.timestamp_ms, true).unwrap_or(zan_sync_core::empty_spaces_doc())))?; written = written + 1
+        write_source_spaces(merge_own_sp(own_from_opt, build_space_move_delta(merged_from, space_id, step.timestamp_ms, true).unwrap_or(zan_sync_core::empty_spaces_doc())), step.timestamp_ms)?; written = written + 1
       }
     }
   }
@@ -3118,9 +3260,13 @@ pub fn run_move_space(w : World, cfg : SyncCliConfig, lock_timeout_ms : Int64 = 
     let outcome = match execute_cross_bucket_space_move(
       ist.device_id, space_id, from_pid, to_pid, merged_index, own_index_opt,
       zan_sync_core::merge_spaces_docs(from_src), own_from_opt, zan_sync_core::merge_spaces_docs(to_src), own_to_opt, clock_now_ms(w),
-      fn(d) { write_doc(own_to_path, zan_sync_core::stringify_spaces_doc(d))?; record_pending_move(w, cfg, to_pfx, space_id, d.updated_at_ms); Ok(()) },
+      fn(d, _) { write_doc(own_to_path, zan_sync_core::stringify_spaces_doc(d)) },
       fn(idx) { write_doc(own_idx_path, zan_sync_core::stringify_profile_index_doc(idx)) },
-      fn(d) { write_doc(own_from_path, zan_sync_core::stringify_spaces_doc(d))?; record_pending_move(w, cfg, from_pfx, space_id, d.updated_at_ms); Ok(()) },
+      fn(d, _) { write_doc(own_from_path, zan_sync_core::stringify_spaces_doc(d)) },
+      record_intent=fn(move_ts, step3_only) {
+        let batch = if step3_only { [(from_pfx, space_id, move_ts)] } else { [(to_pfx, space_id, move_ts), (from_pfx, space_id, move_ts)] }
+        record_pending_moves_batch(w, cfg, batch)
+      },
     ) {
       Ok(o) => { log_sync_event(w, cfg, "move-space", "done", DiagOutcome::Ok, count=o.steps_written, dur_ms=elapsed_dur_ms(w, start_mono)); o }
       Err(e) => { log_sync_event(w, cfg, "move-space", "error", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono)); return Err(e) }

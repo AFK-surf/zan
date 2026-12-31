@@ -160,6 +160,7 @@ pub struct SyncCliConfig {
   pub mut confirm : Bool
   pub mut once : Bool
   pub mut expected_email : Option[String]
+  pub mut login_hint : Option[String]
   pub mut open_tabs : Bool
   pub mut space_id : Option[String]
   pub mut from_bucket : Option[String]
@@ -185,6 +186,7 @@ pub fn default_cli_config() -> SyncCliConfig {
     confirm: false,
     once: true,
     expected_email: None,
+    login_hint: None,
     open_tabs: false,
     space_id: None,
     from_bucket: None,
@@ -200,19 +202,19 @@ pub fn validate_bucket_arg(raw : String) -> Result[String, String] {
   Ok(valid)
 }
 
-pub fn validate_expected_email(raw : String) -> Result[String, String] {
+pub fn validate_expected_email(raw : String, flag_name : String = "--expected-email") -> Result[String, String] {
   let trimmed = zan_sync_core::trim_ws(raw)
-  if trimmed.length() == 0 { return Err("invalid --expected-email: must be non-empty") }
+  if trimmed.length() == 0 { return Err("invalid " + flag_name + ": must be non-empty") }
   let bytes = trimmed.to_bytes()
   let mut at_count = 0
   let mut at_pos = -1
   for i = 0; i < bytes.length(); i = i + 1 {
     let b = bytes[i].to_int() & 0xFF
-    if b <= 32 || b == 127 { return Err("invalid --expected-email: whitespace or control characters not allowed") }
+    if b <= 32 || b == 127 { return Err("invalid " + flag_name + ": whitespace or control characters not allowed") }
     if b == 64 { at_count = at_count + 1; at_pos = i }
   }
   if at_count != 1 || at_pos <= 0 || at_pos >= bytes.length() - 1 {
-    return Err("invalid --expected-email: must be a valid email address")
+    return Err("invalid " + flag_name + ": must be a valid email address")
   }
   Ok(trimmed)
 }
@@ -247,6 +249,7 @@ pub fn parse_cli_flags(w : World, args : Array[String], start_idx : Int) -> Resu
     else if f == "--keyring-file" && i + 1 < n { cfg.keyring_file = args[i + 1]; i = i + 2 }
     else if f == "--enabled-scopes" && i + 1 < n { cfg.enabled_scopes = zan_sync_core::parse_scopes(args[i + 1])?; i = i + 2 }
     else if f == "--expected-email" && i + 1 < n { cfg.expected_email = Some(validate_expected_email(args[i + 1])?); i = i + 2 }
+    else if f == "--login-hint" && i + 1 < n { cfg.login_hint = Some(validate_expected_email(args[i + 1], flag_name="--login-hint")?); i = i + 2 }
     else if f == "--space-id" && i + 1 < n { cfg.space_id = Some(zan_sync_core::validate_index_space_id(args[i + 1])?); i = i + 2 }
     else if f == "--from-bucket" && i + 1 < n { cfg.from_bucket = Some(validate_bucket_arg(args[i + 1])?); i = i + 2 }
     else if f == "--to-bucket" && i + 1 < n { cfg.to_bucket = Some(validate_bucket_arg(args[i + 1])?); i = i + 2 }

@@ -1489,6 +1489,10 @@ void ZanSyncCoordinator::LaunchOperationTask(LoginSessionOperation op,
     const InstallDecision decision = install_ctrl->ResolveInstallArgsForCommand(
         user_data_dir, subcommand, profile_id_, status_.account_email,
         &install_args);
+    if (subcommand == "login" && install_ctrl->config().account_email.empty() &&
+        !install_ctrl->config().last_synced_email.empty()) {
+      install_args.login_hint = install_ctrl->config().last_synced_email;
+    }
     if (subcommand == "sync" &&
         (decision.kind != InstallDecisionKind::kAccept ||
          !decision.allow_upload || install_args.install_dir.empty() ||

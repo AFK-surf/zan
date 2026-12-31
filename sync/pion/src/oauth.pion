@@ -148,7 +148,7 @@ fn run_login_locked(w : World, cfg : SyncCliConfig) -> Result[String, String] {
   }
 
   let redirect_uri = "http://127.0.0.1:" + port.to_string() + "/callback"
-  let auth_url = zan_sync_core::build_google_auth_url(cfg.auth_url, cfg.client_id, redirect_uri, expected_state, challenge)
+  let auth_url = zan_sync_core::build_google_auth_url(cfg.auth_url, cfg.client_id, redirect_uri, expected_state, challenge, login_hint=cfg.login_hint)
   let _ = os::stdout_write_str(w, "AUTH_URL=" + auth_url + "\n")
   let mut launcher : Option[proc::Child] = None
   if !cfg.no_browser {
@@ -499,6 +499,10 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
       Ok(_) => None
       Err(e) => Some(e)
     }
+    let pending_moves_err = match clear_pending_moves(w, cfg) {
+      Ok(_) => None
+      Err(e) => Some(e)
+    }
     let state_res = load_or_init_state(w, cfg, false)
     let mut state_save_err : Option[String] = None
     let st_doc = match state_res {
@@ -524,6 +528,10 @@ pub fn run_logout(w : World, cfg : SyncCliConfig) -> Result[String, String] {
     if peer_cache_err is Some(pce) {
       log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
       return Err("signed out, but failed to clean peer cache: " + pce)
+    }
+    if pending_moves_err is Some(pme) {
+      log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)
+      return Err("signed out, but failed to clean pending_moves.json: " + pme)
     }
     if all_status_err is Some(ase) {
       log_sync_event(w, cfg, "logout", "commit", DiagOutcome::Error, dur_ms=elapsed_dur_ms(w, start_mono), failures=st_doc.consecutive_failures)

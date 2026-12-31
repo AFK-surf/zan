@@ -316,7 +316,7 @@ void TestLoopbackKeyringPathResolution() {
 
   // 2. Multi-profile mode (install_dir non-empty): shared install keyring.
   {
-    zan::SyncInstallArgs mp{"/tmp/udd", "p_1111222233334444", "default"};
+    zan::SyncInstallArgs mp{"/tmp/udd", "p_1111222233334444", "default", ""};
     // login always uses install keyring even when legacy keyring exists.
     CHECK(zan::ResolveLoopbackKeyringFileName(
               "login", "default", mp, /*install_exists=*/false,
@@ -345,14 +345,14 @@ void TestLoopbackKeyringPathResolution() {
           "loopback-keyring-install.json");
     // Invalid primary_profile_slug (path traversal) is ignored safely.
     zan::SyncInstallArgs bad_primary{"/tmp/udd", "p_1111222233334444",
-                                     "../evil"};
+                                     "../evil", ""};
     CHECK(zan::ResolveLoopbackKeyringFileName(
               "sync", "profile-1", bad_primary, /*install_exists=*/false,
               /*primary_exists=*/true, /*profile_exists=*/false) ==
           "loopback-keyring-install.json");
     // Empty primary_profile_slug must NOT default to "default" via
     // ValidateSyncProfileId("").
-    zan::SyncInstallArgs empty_primary{"/tmp/udd", "p_1111222233334444", ""};
+    zan::SyncInstallArgs empty_primary{"/tmp/udd", "p_1111222233334444", "", ""};
     CHECK(zan::ResolveLoopbackKeyringFileName(
               "sync", "profile-1", empty_primary, /*install_exists=*/false,
               /*primary_exists=*/true, /*profile_exists=*/false) ==

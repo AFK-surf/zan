@@ -516,13 +516,15 @@ pub fn url_encode_component(s : String) -> String {
 
 pub fn build_google_auth_url(
   auth_base : String, client_id : String, redirect_uri : String, state : String, code_challenge : String,
+  login_hint : Option[String] = None,
 ) -> String {
   let sep = if auth_base.contains("?") { "&" } else { "?" }
+  let hint_q = match login_hint { Some(h) if h.length() > 0 => "&login_hint=" + url_encode_component(h), _ => "" }
   auth_base + sep + "client_id=" + url_encode_component(client_id) +
   "&redirect_uri=" + url_encode_component(redirect_uri) +
   "&response_type=code&scope=" + url_encode_component(GOOGLE_DRIVE_APPDATA_SCOPE) +
   "&access_type=offline&prompt=consent&state=" + url_encode_component(state) +
-  "&code_challenge=" + url_encode_component(code_challenge) + "&code_challenge_method=S256"
+  "&code_challenge=" + url_encode_component(code_challenge) + "&code_challenge_method=S256" + hint_q
 }
 
 pub fn build_token_exchange_body(

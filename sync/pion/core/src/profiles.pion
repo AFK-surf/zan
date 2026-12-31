@@ -477,8 +477,9 @@ fn max_i64_4(a : Int64, b : Int64, c : Int64, d : Int64) -> Int64 {
 pub fn plan_cross_bucket_space_move(
   space_id : String, from_profile_id : String, to_profile_id : String,
   profiles : Array[LwwEntry], now_ms : Int64, prev_owner_ts : Int64,
+  src_live_space_count : Int,
   src_space_lww_ts : Int64 = 0L, dst_space_lww_ts : Int64 = 0L,
-  order : Option[Int64] = None, src_live_space_count : Int = 2,
+  order : Option[Int64] = None,
 ) -> Result[CrossBucketMovePlan, String] {
   let sid = validate_index_space_id(space_id)?
   let from_pid = validate_profile_id(from_profile_id)?

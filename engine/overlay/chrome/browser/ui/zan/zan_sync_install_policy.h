@@ -56,7 +56,7 @@ struct LegacyRootScanResult {
 };
 
 struct SyncInstallArgs {
-  std::string install_dir, bucket_id, primary_profile_slug;
+  std::string install_dir, bucket_id, primary_profile_slug, login_hint;
 };
 struct SyncMoveSpaceArgs {
   std::string space_id, from_bucket, to_bucket;
@@ -355,6 +355,11 @@ inline std::vector<std::string> BuildSyncHelperArgv(const SyncHelperCommandInput
       !in.install_args.install_dir.empty() &&
       IsValidSyncBucketArg(in.install_args.bucket_id)) kv("--bucket", in.install_args.bucket_id);
   if (in.no_browser && in.subcommand == "login") argv.emplace_back("--no-browser");
+  if (in.subcommand == "login" && !in.install_args.login_hint.empty()) {
+    if (const std::string lh = ValidateExpectedSyncEmail(in.install_args.login_hint); !lh.empty()) {
+      kv("--login-hint", lh);
+    }
+  }
   if (!in.loopback_base.empty()) {
     const std::string lb(in.loopback_base);
     kv("--auth-url", lb + "/oauth2/auth"); kv("--token-url", lb + "/oauth2/token");

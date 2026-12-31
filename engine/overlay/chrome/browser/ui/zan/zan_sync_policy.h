@@ -54,6 +54,9 @@ struct SyncStatusInfo {
   std::string avatar_sha256;
   // In-memory transport only; never persisted to `status.json`.
   std::string avatar_data_base64;
+  // Populated by `move-space` helper stdout JSON (`owner_updated_at_ms`, `resumed_step3`).
+  int64_t move_owner_updated_at_ms = 0;
+  bool move_resumed_step3 = false;
 };
 
 inline constexpr std::string_view kSyncAvatarFileName = "avatar.img";
@@ -1045,14 +1048,42 @@ inline SyncStatusInfo ResolveUnlinkProfileCommandResult(
   return st;
 }
 
-// Pure exit-code mapper for `move-space` (never reads/writes `status.json`).
+// Pure exit-code + strict stdout JSON mapper for `move-space` (never reads/writes `status.json`).
 inline SyncStatusInfo ResolveMoveSpaceCommandResult(
-    int exit_code, bool timed_out, bool cancelled, std::string_view err_msg = {}) {
+    int exit_code, bool timed_out, bool cancelled, std::string_view err_msg = {},
+    std::string_view stdout_json = {}, bool stdout_truncated = false) {
   SyncStatusInfo st;
   if (timed_out) { st.state = "error"; st.message = "move_space_timeout"; }
   else if (cancelled) { st.state = "error"; st.message = "move_space_cancelled"; }
-  else if (exit_code == 0) { st.state = "ok"; st.message.clear(); }
-  else { st.state = "error"; st.message = err_msg.empty() ? "move_space_failed" : std::string(err_msg); }
+  else if (exit_code == 0) {
+    bool moved = false;
+    int64_t owner_ts = 0;
+    bool resumed_step3 = false;
+    bool ok = !stdout_truncated && !stdout_json.empty();
+    if (ok) {
+      sync_policy_detail::JsonScanner sc(stdout_json);
+      ok = sync_policy_detail::ForEachObjectField(sc, [&](const std::string& key) {
+        if (key == "moved") return sc.ParseBool(&moved);
+        if (key == "owner_updated_at_ms") {
+          int64_t v = 0;
+          if (!sc.ParseInt64(&v) || v < 0) return false;
+          owner_ts = v;
+          return true;
+        }
+        if (key == "resumed_step3") return sc.ParseBool(&resumed_step3);
+        return sc.SkipValue(1);
+      }) && sc.AtEnd() && moved;
+    }
+    if (!ok) {
+      st.state = "error";
+      st.message = "move_space_invalid_output";
+    } else {
+      st.state = "ok";
+      st.message.clear();
+      st.move_owner_updated_at_ms = owner_ts;
+      st.move_resumed_step3 = resumed_step3;
+    }
+  } else { st.state = "error"; st.message = err_msg.empty() ? "move_space_failed" : std::string(err_msg); }
   return st;
 }
 
