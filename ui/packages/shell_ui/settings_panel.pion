@@ -139,26 +139,31 @@ struct SpCategory {
   group : Int
   icon : String
   name : String
+  zh_name : String
+}
+
+fn sp_cat_label(cat : SpCategory) -> String {
+  tr(cat.name, cat.zh_name)
 }
 
 ///| The pages, Profiles, Spaces, Boosts and Sync among them where the panel is given one (`extra_profiles`, `extra_spaces`,
 ///| `extra_boosts`, `extra_sync`).
 fn sp_categories(profiles : Bool, spaces : Bool, boosts : Bool, sync : Bool) -> Array[SpCategory] {
-  let cats = [SpCategory::{ idx: SETTINGS_TAB_GENERAL, group: 0, icon: "settings", name: "General" }]
+  let cats = [SpCategory::{ idx: SETTINGS_TAB_GENERAL, group: 0, icon: "settings", name: "General", zh_name: "通用" }]
   if profiles {
-    cats.push(SpCategory::{ idx: SETTINGS_TAB_PROFILES, group: 0, icon: ICON_PROFILE, name: "Profiles" })
+    cats.push(SpCategory::{ idx: SETTINGS_TAB_PROFILES, group: 0, icon: ICON_PROFILE, name: "Profiles", zh_name: "个人资料" })
   }
   if spaces {
-    cats.push(SpCategory::{ idx: SETTINGS_TAB_SPACES, group: 0, icon: "layers", name: "Spaces" })
+    cats.push(SpCategory::{ idx: SETTINGS_TAB_SPACES, group: 0, icon: "layers", name: "Spaces", zh_name: "空间" })
   }
   if boosts {
-    cats.push(SpCategory::{ idx: SETTINGS_TAB_BOOSTS, group: 0, icon: "palette", name: "Boosts" })
+    cats.push(SpCategory::{ idx: SETTINGS_TAB_BOOSTS, group: 0, icon: "palette", name: "Boosts", zh_name: "增强" })
   }
   if sync {
-    cats.push(SpCategory::{ idx: SETTINGS_TAB_SYNC, group: 0, icon: "cloud", name: "Sync" })
+    cats.push(SpCategory::{ idx: SETTINGS_TAB_SYNC, group: 0, icon: "cloud", name: "Sync", zh_name: "同步" })
   }
-  cats.push(SpCategory::{ idx: SETTINGS_TAB_SHORTCUTS, group: 2, icon: "command", name: "Shortcuts" })
-  cats.push(SpCategory::{ idx: SETTINGS_TAB_ABOUT, group: 0, icon: "info", name: "About" })
+  cats.push(SpCategory::{ idx: SETTINGS_TAB_SHORTCUTS, group: 2, icon: "command", name: "Shortcuts", zh_name: "快捷键" })
+  cats.push(SpCategory::{ idx: SETTINGS_TAB_ABOUT, group: 0, icon: "info", name: "About", zh_name: "关于" })
   cats
 }
 
@@ -198,18 +203,22 @@ fn sp_ascii_lower(s : String) -> String {
   sb.to_string()
 }
 
-let sp_kw_general : String = "general appearance theme light dark system chrome sidebar top address toolbar hover little zan external links profiles rename delete spaces folders favorites chromium settings privacy search downloads"
-let sp_kw_about : String = "local diagnostics; preview export; diagnostics diagnostic export slow frames about zan browser chromium version license mit source github open-source notices credits report an issue bug feedback pion invar gpu software update updates check restart delta incremental changelog release notes what's new whats new"
+let sp_kw_general : String = "general appearance language theme light dark system chrome sidebar top address toolbar hover little zan external links profiles rename delete spaces folders favorites chromium settings privacy search downloads 通用 外观 语言 简体中文 英文 跟随系统 主题 浅色 深色 侧边栏 工具栏 悬停 外部链接 个人资料 空间 文件夹 收藏 隐私 搜索 下载 扩展 导入"
+let sp_kw_about : String = "local diagnostics; preview export; diagnostics diagnostic export slow frames about zan browser chromium version license mit source github open-source notices credits report an issue bug feedback pion invar gpu software update updates check restart delta incremental changelog release notes what's new whats new 关于 诊断 导出 版本 许可证 源代码 开源声明 反馈问题 软件更新 检查更新 更新日志"
 
 fn sp_kw_shortcuts() -> String {
   let sb = StringBuilder::new()
-  sb.write_string("shortcuts keyboard keys")
+  sb.write_string("shortcuts keyboard keys 快捷键 键盘")
   for g in sp_zan_shortcut_groups() {
     sb.write_string(" ")
     sb.write_string(sp_sentence_case(g.title))
+    sb.write_string(" ")
+    sb.write_string(g.zh_title)
     for it in g.items {
       sb.write_string(" ")
       sb.write_string(it.action)
+      sb.write_string(" ")
+      sb.write_string(it.zh_action)
     }
   }
   sb.to_string()
@@ -321,7 +330,10 @@ fn sp_row(
   group~ : Int = 0,
   whole~ : Bool = false,
   stack_by? : () -> Bool,
+  stack_indent~ : Bool = true,
+  label_by? : () -> String,
 ) -> Unit {
+  let lbl_by = match label_by { Some(f) => f; None => fn() { label } }
   match stack_by {
     Some(stacked) => {
       let _ = parent.box(fn(row : view::View) -> Unit {
@@ -349,14 +361,14 @@ fn sp_row(
               let _ = sp_filled_tile(head, icon_name, group, size=SP_24)
             }
           }
-          sp_row_label(head, fn() { label }, whole=whole)
+          sp_row_label(head, lbl_by, whole=whole)
         })
         let _ = row.box(fn(tr_wrap : view::View) -> Unit {
           let _ = tr_wrap
             .row(view::Live::Is(true))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .padding(view::Live::By(fn() {
-              if stacked() && icon_name != "" { (SP_24 + SP_12, SP_0, SP_0, SP_2) } else { (SP_0, SP_0, SP_0, SP_0) }
+              if stacked() && stack_indent && icon_name != "" { (SP_24 + SP_12, SP_0, SP_0, SP_2) } else { (SP_0, SP_0, SP_0, SP_0) }
             }))
             .shrink(view::Live::Is(0.0))
           trailing(tr_wrap)
@@ -373,7 +385,7 @@ fn sp_row(
             let _ = sp_filled_tile(row, icon_name, group, size=SP_24)
           }
         }
-        sp_row_label(row, fn() { label }, whole=whole)
+        sp_row_label(row, lbl_by, whole=whole)
         trailing(row)
       })
     }
@@ -385,10 +397,11 @@ fn sp_press_row(
   a11y : String,
   on_press : () -> Unit,
   body : (view::View) -> Unit,
+  a11y_by? : () -> String,
 ) -> Unit {
   let _ = headless::button(
     parent,
-    fn() { a11y },
+    match a11y_by { Some(f) => f; None => fn() { a11y } },
     fn(_v : view::View) -> Unit { on_press() },
     fn(b : view::View, btn : headless::Button) -> Unit {
       let wash_t = sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() }, sink=0.0)
@@ -412,15 +425,18 @@ fn sp_group_dyn(
   rows : (view::View) -> Unit,
   single_line~ : Bool = false,
   aside_by? : () -> String,
+  caption_by? : () -> String,
 ) -> Unit {
+  let cap_by = match caption_by { Some(f) => f; None => fn() { caption } }
+  let has_cap = caption != "" || caption_by is Some(_)
   parent.show(shown, at_once=true, fn(sec : view::View) -> Unit {
     let _ = sec.gap(view::Live::Is(SP_6))
-    if caption != "" {
+    if has_cap {
       let _ = sec.box(fn(cap : view::View) -> Unit {
         let _ = cap.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid().row(true).gap(SP_8)
         let _ = cap.box(fn(w : view::View) -> Unit {
           let _ = w.grow(1.0).basis(SP_0).min_width(SP_0)
-          <ui::Text in={w} size={TX_FOOTNOTE} weight={500} lines={1} color_by=>{lg::surface_in(w).ink_secondary} text={caption} />.allow_ellipsis(true)
+          <ui::Text in={w} size={TX_FOOTNOTE} weight={500} lines={1} color_by=>{lg::surface_in(w).ink_secondary} text_by=>{cap_by()} />.allow_ellipsis(true)
         })
         // (beside the caption, its count: what the card holds, said before it)
         if aside_by is Some(aside) {
@@ -428,7 +444,7 @@ fn sp_group_dyn(
         }
       })
     }
-    let card = shell_card_rim(lg::surface_card_node(sec, rows, radius=SP_12, pad=SP_0, label=fn() { caption }))
+    let card = shell_card_rim(lg::surface_card_node(sec, rows, radius=SP_12, pad=SP_0, label=cap_by))
     let _ = card.clips(view::Live::Is(true))
     sec.show(fn() { footnote_by() != "" }, at_once=true, fn(fn_box : view::View) -> Unit {
       let _ = fn_box.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
@@ -447,21 +463,27 @@ fn sp_group(
   footnote : String,
   shown : () -> Bool,
   rows : (view::View) -> Unit,
+  caption_by? : () -> String,
+  footnote_by? : () -> String,
 ) -> Unit {
+  let cap_by = match caption_by { Some(f) => f; None => fn() { caption } }
+  let note_by = match footnote_by { Some(f) => f; None => fn() { footnote } }
+  let has_cap = caption != "" || caption_by is Some(_)
+  let has_note = footnote != "" || footnote_by is Some(_)
   parent.show(shown, at_once=true, fn(sec : view::View) -> Unit {
     let _ = sec.gap(view::Live::Is(SP_6))
-    if caption != "" {
+    if has_cap {
       let _ = sec.box(fn(cap : view::View) -> Unit {
         let _ = cap.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
-        <ui::Text in={cap} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface_in(cap).ink_secondary} text={caption} />
+        <ui::Text in={cap} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface_in(cap).ink_secondary} text_by=>{cap_by()} />
       })
     }
-    let card = shell_card_rim(lg::surface_card_node(sec, rows, radius=SP_12, pad=SP_0, label=fn() { caption }))
+    let card = shell_card_rim(lg::surface_card_node(sec, rows, radius=SP_12, pad=SP_0, label=cap_by))
     let _ = card.clips(view::Live::Is(true))
-    if footnote != "" {
+    if has_note {
       let _ = sec.box(fn(fn_box : view::View) -> Unit {
         let _ = fn_box.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
-        <ui::Text in={fn_box} size={TX_FOOTNOTE} wrap color_by=>{lg::surface_in(fn_box).ink_secondary} text={footnote} />
+        <ui::Text in={fn_box} size={TX_FOOTNOTE} wrap color_by=>{lg::surface_in(fn_box).ink_secondary} text_by=>{note_by()} />
       })
     }
   })
@@ -490,15 +512,15 @@ fn sp_sentence_case(title : String) -> String {
 }
 
 ///| A row that opens a page in a new tab (its value, then the external-link glyph).
-fn sp_link_row(parent : view::View, icon_name : String, label : String, value : String, url : String, open_url : (String) -> Unit) -> Unit {
-  sp_press_row(parent, label, fn() { open_url(url) }, fn(b : view::View) -> Unit {
+fn sp_link_row(parent : view::View, icon_name : String, label : () -> String, value : String, url : String, open_url : (String) -> Unit) -> Unit {
+  sp_press_row(parent, "", fn() { open_url(url) }, fn(b : view::View) -> Unit {
     let _ = sp_filled_tile(b, icon_name, 0, size=SP_24)
-    sp_row_label(b, fn() { label }, whole=true)
+    sp_row_label(b, label, whole=true)
     if value != "" {
       sp_row_value(b, fn() { value })
     }
     let _ = shell_icon(b, ICON_EXTERNAL, size=IC_SM, color_by=fn() { lg::surface_in(b).ink_tertiary })
-  })
+  }, a11y_by=label)
 }
 
 fn sp_build_about(
@@ -512,13 +534,13 @@ fn sp_build_about(
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .padding(view::Live::Is((SP_0, SP_8, SP_0, SP_8)))
     .gap(view::Live::Is(SP_4))
-    <ui::Text in={hero} size={TX_TITLE3} weight={600} color_by=>{lg::surface_in(hero).ink} text="Zan Browser" />
+    <ui::Text in={hero} size={TX_TITLE3} weight={600} color_by=>{lg::surface_in(hero).ink} text_by=>{tr("Zan Browser", "Zan 浏览器")} />
     <ui::Text
       in={hero}
       size={TX_FOOTNOTE}
       wrap
       color_by=>{lg::surface_in(hero).ink_secondary}
-      text="A fast, native browser built on Chromium."
+      text_by=>{tr("A fast, native browser built on Chromium.", "基于 Chromium 构建的快速原生浏览器。")}
     />
   })
   match extra_about {
@@ -526,20 +548,20 @@ fn sp_build_about(
     None => ()
   }
   sp_group(parent, "", "", fn() { sp_matches_filter(q(), sp_kw_about) }, fn(g : view::View) -> Unit {
-    sp_row(g, "file-text", "License", fn(tr : view::View) -> Unit { sp_row_value(tr, fn() { "MIT" }) }, group=0)
+    sp_row(g, "file-text", "", fn(tr_v : view::View) -> Unit { sp_row_value(tr_v, fn() { "MIT" }) }, group=0, label_by=fn() { tr("License", "许可证") })
     sp_rule(g)
     match open_url {
       Some(open) => {
-        sp_link_row(g, "code", "Source", "github.com/AFK-surf/zan", "https://github.com/AFK-surf/zan", open)
+        sp_link_row(g, "code", fn() { tr("Source", "源代码") }, "github.com/AFK-surf/zan", "https://github.com/AFK-surf/zan", open)
         sp_rule(g)
-        sp_link_row(g, "list", "Open-Source Notices", "", "chrome://credits", open)
+        sp_link_row(g, "list", fn() { tr("Open-Source Notices", "开源声明") }, "", "chrome://credits", open)
         sp_rule(g)
-        sp_link_row(g, "bug", "Report an Issue", "", "https://github.com/AFK-surf/zan/issues/new", open)
+        sp_link_row(g, "bug", fn() { tr("Report an Issue", "反馈问题") }, "", "https://github.com/AFK-surf/zan/issues/new", open)
       }
       None =>
-        sp_row(g, "code", "Source", fn(tr : view::View) -> Unit {
-          sp_row_value(tr, fn() { "github.com/AFK-surf/zan" })
-        }, group=0)
+        sp_row(g, "code", "", fn(tr_v : view::View) -> Unit {
+          sp_row_value(tr_v, fn() { "github.com/AFK-surf/zan" })
+        }, group=0, label_by=fn() { tr("Source", "源代码") })
     }
   })
 }
@@ -561,7 +583,7 @@ fn sp_nav_item(
   }
   let _ = headless::button(
     parent,
-    fn() { cat.name },
+    fn() { sp_cat_label(cat) },
     fn(_v : view::View) -> Unit { pick(cat.idx) },
     disabled=disabled_by,
     fn(b : view::View, btn : headless::Button) -> Unit {
@@ -589,7 +611,7 @@ fn sp_nav_item(
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
         // (a page with no match reads in a quieter ink that keeps 4.5:1 over the active veil material)
-        <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{if dimmed() { settings_nav_dimmed_ink(material(), lg::is_dark_in(tw)) } else { lg::surface_in(tw).ink }} text={cat.name} />
+        <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{if dimmed() { settings_nav_dimmed_ink(material(), lg::is_dark_in(tw)) } else { lg::surface_in(tw).ink }} text_by=>{sp_cat_label(cat)} />
       })
     },
   )
@@ -646,7 +668,7 @@ fn sp_strip_item(
   }
   let _ = headless::button(
     parent,
-    fn() { cat.name },
+    fn() { sp_cat_label(cat) },
     fn(_v : view::View) -> Unit { pick(cat.idx) },
     disabled=disabled_by,
     fn(b : view::View, btn : headless::Button) -> Unit {
@@ -672,7 +694,7 @@ fn sp_strip_item(
       }))
       .shadow(view::Live::By(fn() { if is_act() { shell_row_lift(lg::is_dark_in(b)) } else { (0.0, 0.0, 0x00000000L) } }))
       .shadow_outside(view::Live::Is(true))
-      let _ = <ui::Text in={b} size={TX_BODY} weight={500} lines={1} color_by=>{if dimmed() { settings_nav_dimmed_ink(material(), lg::is_dark_in(b)) } else { lg::surface_in(b).ink }} text={cat.name} />.allow_ellipsis(
+      let _ = <ui::Text in={b} size={TX_BODY} weight={500} lines={1} color_by=>{if dimmed() { settings_nav_dimmed_ink(material(), lg::is_dark_in(b)) } else { lg::surface_in(b).ink }} text_by=>{sp_cat_label(cat)} />.allow_ellipsis(
         view::Live::Is(true),
       )
     },
@@ -683,8 +705,9 @@ fn sp_filter_bar(parent : view::View, ff : ui::Field, material : () -> SettingsM
   shell_search_bar(
     parent,
     ff,
-    fn() { "Find a setting" },
+    fn() { tr("Find a setting", "搜索设置") },
     "Filter Settings",
+    label_by=fn() { tr("Filter Settings", "筛选设置") },
     grounds_by=sp_filter_grounds_for,
     muted_ink_by=fn(dark) { settings_nav_muted_ink(material(), dark) },
     clear_fills_by=fn(dark) { settings_filter_clear_fills(material(), dark) },
@@ -695,7 +718,7 @@ fn sp_filter_bar(parent : view::View, ff : ui::Field, material : () -> SettingsM
 ///| full focus ring only when the keyboard brought it there (Tab), as every other control here. `on_field`
 ///| takes the field's own node as it is made (the keys that move along the list it searches). `grounds_by` gives
 ///| its ground at rest, its ground focused and its hairline at rest (by dark), where the frame's wash is too heavy.
-pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : () -> String, label : String, on_field? : (view::View) -> Unit, grounds_by? : (Bool) -> (Int64, Int64, Int64), muted_ink_by? : (Bool) -> Int64, clear_fills_by? : (Bool) -> (Int64, Int64)) -> Unit {
+pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : () -> String, label : String, label_by? : () -> String, on_field? : (view::View) -> Unit, grounds_by? : (Bool) -> (Int64, Int64, Int64), muted_ink_by? : (Bool) -> Int64, clear_fills_by? : (Bool) -> (Int64, Int64)) -> Unit {
   let h = SK_CTRL_H + SP_2
   let muted_ink = fn(v : view::View) -> Int64 {
     let d = lg::is_dark_in(v)
@@ -743,7 +766,7 @@ pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : ()
         font_size=TX_BODY,
         max_lines=1,
         enter_sends=true,
-        label=label,
+        label_by=match label_by { Some(f) => f; None => fn() { label } },
         colors_by=fn() {
           let s = lg::surface_in(fwrap)
           (s.ink, muted_ink(fwrap), s.accent)
@@ -764,7 +787,7 @@ pub fn shell_search_bar(parent : view::View, ff : ui::Field, placeholder_by : ()
     host.show(fn() { ff.text() != "" }, at_once=true, fn(cl : view::View) -> Unit {
       let _ = headless::button(
         cl,
-        fn() { "Clear" },
+        fn() { tr("Clear", "清除") },
         fn(_e) -> Unit {
           ff.set("")
           ff.focus()
@@ -802,8 +825,10 @@ pub fn shell_settings_group(
   footnote : String,
   shown : () -> Bool,
   rows : (view::View) -> Unit,
+  caption_by? : () -> String,
+  footnote_by? : () -> String,
 ) -> Unit {
-  sp_group(parent, caption, footnote, shown, rows)
+  sp_group(parent, caption, footnote, shown, rows, caption_by?=caption_by, footnote_by?=footnote_by)
 }
 
 pub fn shell_settings_group_dyn(
@@ -814,8 +839,9 @@ pub fn shell_settings_group_dyn(
   rows : (view::View) -> Unit,
   single_line~ : Bool = false,
   aside_by? : () -> String,
+  caption_by? : () -> String,
 ) -> Unit {
-  sp_group_dyn(parent, caption, footnote, shown, rows, single_line=single_line, aside_by?=aside_by)
+  sp_group_dyn(parent, caption, footnote, shown, rows, single_line=single_line, aside_by?=aside_by, caption_by?=caption_by)
 }
 
 pub fn shell_settings_row(
@@ -826,7 +852,9 @@ pub fn shell_settings_row(
   group~ : Int = 0,
   whole~ : Bool = false,
   stack_by? : () -> Bool,
+  stack_indent~ : Bool = true,
   icon_by? : () -> String,
+  label_by? : () -> String,
 ) -> Unit {
   // (`icon_by`: a glyph that follows the row's value, in place of `icon_name`)
   let lead = match icon_by {
@@ -837,7 +865,7 @@ pub fn shell_settings_row(
     })
     None => None
   }
-  sp_row(parent, icon_name, label, trailing, lead?=lead, group=group, whole=whole, stack_by?=stack_by)
+  sp_row(parent, icon_name, label, trailing, lead?=lead, group=group, whole=whole, stack_by?=stack_by, stack_indent=stack_indent, label_by?=label_by)
 }
 
 pub fn shell_settings_press_row(
@@ -848,15 +876,17 @@ pub fn shell_settings_press_row(
   value : () -> String,
   on_press : () -> Unit,
   group~ : Int = 0,
+  a11y_by? : () -> String,
+  label_by? : () -> String,
 ) -> Unit {
   sp_press_row(parent, a11y, on_press, fn(b : view::View) -> Unit {
     if icon_name != "" {
       let _ = sp_filled_tile(b, icon_name, group, size=SP_24)
     }
-    sp_row_label(b, fn() { label })
+    sp_row_label(b, match label_by { Some(f) => f; None => fn() { label } })
     sp_row_value(b, value)
     let _ = shell_icon(b, ICON_CHEVRON_RIGHT, size=IC_SM, color_by=fn() { lg::surface_in(b).ink_tertiary })
-  })
+  }, a11y_by?=a11y_by)
 }
 
 pub fn shell_settings_rule(parent : view::View) -> Unit {
@@ -930,10 +960,10 @@ pub fn build_settings_panel(
   let cats_all = sp_categories(extra_profiles is Some(_), extra_spaces is Some(_), extra_boosts is Some(_), extra_sync is Some(_))
   let cats_now = fn() -> Array[SpCategory] { sp_categories(extra_profiles is Some(_), extra_spaces is Some(_), extra_boosts is Some(_), sync_visible()) }
   let given = [
-    (SETTINGS_TAB_PROFILES, "profiles", profiles_has_match),
-    (SETTINGS_TAB_SPACES, "spaces", spaces_has_match),
-    (SETTINGS_TAB_BOOSTS, "boosts", boosts_has_match),
-    (SETTINGS_TAB_SYNC, "sync", sync_has_match),
+    (SETTINGS_TAB_PROFILES, "profiles 个人资料", profiles_has_match),
+    (SETTINGS_TAB_SPACES, "spaces 空间", spaces_has_match),
+    (SETTINGS_TAB_BOOSTS, "boosts 增强", boosts_has_match),
+    (SETTINGS_TAB_SYNC, "sync 同步", sync_has_match),
   ]
   let has_match = fn(tab : Int, q : String) -> Bool {
     if tab == SETTINGS_TAB_SYNC && !sync_visible() {
@@ -1173,7 +1203,7 @@ pub fn build_settings_panel(
     })
     let _ = headless::dialog(
       body,
-      fn() { "Settings" },
+      fn() { tr("Settings", "设置") },
       props.open,
       close_now,
       fn(dlg_box : view::View, _d : headless::Dialog) -> Unit {
@@ -1412,9 +1442,9 @@ pub fn build_settings_panel(
                 .margin(view::Live::Is((SP_0, SP_8, SP_0, SP_0)))
                 // (the close button as far from the pane's side as from its top: the 8pt margin and the band's 8pt)
                 .padding(view::Live::Is((SP_20, SP_0, SP_16, SP_0)))
-                let _ = shell_panel_header(hdr, fn() { sp_category(cats_now(), props.active_tab.get()).name }, "Close Settings", close_now, trailing=fn(tr : view::View) -> Unit {
+                let _ = shell_panel_header(hdr, fn() { sp_cat_label(sp_category(cats_now(), props.active_tab.get())) }, "Close Settings", close_now, close_label_by=fn() { tr("Close Settings", "关闭设置") }, trailing=fn(tr_v : view::View) -> Unit {
                   match shortcuts {
-                    Some(h) => sp_shortcuts_reset(tr, fn() { props.active_tab.get() == SETTINGS_TAB_SHORTCUTS }, h)
+                    Some(h) => sp_shortcuts_reset(tr_v, fn() { props.active_tab.get() == SETTINGS_TAB_SHORTCUTS }, h)
                     None => ()
                   }
                 })
@@ -1478,7 +1508,7 @@ pub fn build_settings_panel(
                   fn(emp : view::View) -> Unit {
                     let _ = emp.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_6)).padding(view::Live::Is((SP_0, SP_96, SP_0, SP_0)))
                     let _ = shell_icon(emp, ICON_SEARCH, size=IC_LG, color_by=fn() { lg::surface_in(emp).ink_secondary })
-                    <ui::Text in={emp} size={TX_BODY} weight={500} color_by=>{lg::surface_in(emp).ink} text="No matching settings in this section" />
+                    <ui::Text in={emp} size={TX_BODY} weight={500} color_by=>{lg::surface_in(emp).ink} text_by=>{tr("No matching settings in this section", "当前分类下没有匹配的设置")} />
                     <ui::Text
                       in={emp}
                       size={TX_FOOTNOTE}
@@ -1493,7 +1523,7 @@ pub fn build_settings_panel(
                             any = true
                           }
                         }
-                        if any { "Found in another section:" } else { "Try another word, like theme, sidebar, profiles, or shortcuts." }
+                        if any { tr("Found in another section:", "在其他分类中找到：") } else { tr("Try another word, like theme, sidebar, profiles, or shortcuts.", "试试其他关键词，例如主题、语言、侧边栏、个人资料或快捷键。") }
                       }
                     />
                     let _ = emp.box(fn(acts : view::View) -> Unit {
@@ -1507,7 +1537,7 @@ pub fn build_settings_panel(
                           },
                           at_once=true,
                           fn(slot : view::View) -> Unit {
-                            let _ = sk_button(slot, fn() { "Found in " + c.name }, fn() { pick(c.idx) }, text_by=fn() { c.name })
+                            let _ = sk_button(slot, fn() { tr1("Found in {0}", "在{0}中找到", sp_cat_label(c)) }, fn() { pick(c.idx) }, text_by=fn() { sp_cat_label(c) })
                           },
                         )
                       }
@@ -1633,12 +1663,14 @@ pub fn shell_settings_add_press_bar(
   words : String,
   on_press : () -> Unit,
   disabled~ : () -> Bool = fn() { false },
+  a11y_by? : () -> String,
+  words_by? : () -> String,
 ) -> Unit {
   let _ = parent.box(fn(bar : view::View) -> Unit {
     let _ = bar.ground(view::Live::By(fn() { lg::surface_in(bar).card_secondary }))
     let _ = headless::button(
       bar,
-      fn() { a11y },
+      match a11y_by { Some(f) => f; None => fn() { a11y } },
       fn(_v : view::View) -> Unit { on_press() },
       fn(b : view::View, btn : headless::Button) -> Unit {
         let wash_t = sk_face(b, fn() { btn.hovered() && !btn.disabled() }, fn() { btn.pressed() && !btn.disabled() }, sink=0.0)
@@ -1658,7 +1690,8 @@ pub fn shell_settings_add_press_bar(
         })
         let _ = b.box(fn(lbl : view::View) -> Unit {
           let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(SP_24 + SP_4))).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).row(view::Live::Is(true))
-          let _ = <ui::Text in={lbl} size={13.0} lines={1} color_by=>{ink()} text={words} />.allow_ellipsis(view::Live::Is(true))
+          let w_by = match words_by { Some(f) => f; None => fn() { words } }
+          let _ = <ui::Text in={lbl} size={13.0} lines={1} color_by=>{ink()} text_by=>{w_by()} />.allow_ellipsis(view::Live::Is(true))
         })
       },
       disabled=disabled,
@@ -1675,8 +1708,9 @@ pub fn shell_settings_icon_action(
   icon : String,
   tip : String,
   danger~ : Bool = false,
+  tip_by? : () -> String,
 ) -> view::View {
-  sk_icon_button(parent, label, tip, icon, on_press, tips=sp_tips.untracked(parent), danger=danger)
+  sk_icon_button(parent, label, tip, icon, on_press, tips=sp_tips.untracked(parent), danger=danger, tip_by?=tip_by)
 }
 
 ///| A row's leading glyph in the avatar's column (a folder's).

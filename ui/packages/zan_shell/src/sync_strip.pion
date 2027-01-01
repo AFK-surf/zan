@@ -87,20 +87,20 @@ pub fn sync_strip_tier(content_w : Double, prev : Int) -> Int {
 
 fn sync_strip_text(k : SyncStripKind) -> String {
   match k {
-    SyncStripKind::Reauth => "Sync paused"
-    _ => "Couldn't sync"
+    SyncStripKind::Reauth => shell_ui::tr("Sync paused", "同步已暂停")
+    _ => shell_ui::tr("Couldn't sync", "无法同步")
   }
 }
 
 fn sync_strip_action_text(k : SyncStripKind) -> String {
   match k {
-    SyncStripKind::Reauth => "Sign in again"
-    _ => "Retry"
+    SyncStripKind::Reauth => shell_ui::tr("Sign in again", "重新登录")
+    _ => shell_ui::tr("Retry", "重试")
   }
 }
 
 fn sync_strip_lead_a11y(k : SyncStripKind) -> String {
-  sync_strip_text(k) + ". Open Sync settings"
+  shell_ui::tr1("{0}. Open Sync settings", "{0}。打开同步设置", sync_strip_text(k))
 }
 
 fn sync_strip_run_action(store : SidebarStore, k : SyncStripKind) -> Unit {
@@ -182,7 +182,7 @@ fn build_sync_strip(
         _ => g
       }
     }))
-    .says(view::Live::Is(Some(view::said(view::Role::Group, label="Sync"))))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=shell_ui::tr("Sync", "同步"))) }))
     if rail_place is Some(at) && at.moves.v is Some(m) {
       m.moves_with(bar)
     }
@@ -307,7 +307,7 @@ fn build_sync_strip(
         if t == 1 {
           tips.add(
             lead_v,
-            fn() { shell_ui::SidebarTipSpec::{ title: sync_strip_text(cur()), subtitle: "Open Sync settings", caps: [] } },
+            fn() { shell_ui::SidebarTipSpec::{ title: sync_strip_text(cur()), subtitle: shell_ui::tr("Open Sync settings", "打开同步设置"), caps: [] } },
             side=view::Side::Top,
             along=view::Along::Start,
           )

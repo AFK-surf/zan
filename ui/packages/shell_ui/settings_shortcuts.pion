@@ -189,12 +189,18 @@ pub struct SettingsShortcuts {
 struct SpShortcutItem {
   id : String
   action : String
+  zh_action : String
   keys : String
 }
 
 struct SpShortcutGroup {
   title : String
+  zh_title : String
   items : Array[SpShortcutItem]
+}
+
+fn sp_shortcut_item_label(it : SpShortcutItem) -> String {
+  tr(it.action, it.zh_action)
 }
 
 pub fn sp_zan_shortcut_groups_for(mac : Bool) -> Array[SpShortcutGroup] {
@@ -202,34 +208,37 @@ pub fn sp_zan_shortcut_groups_for(mac : Bool) -> Array[SpShortcutGroup] {
   let smod_k = fn(k : String) -> String { proto::shortcut_shift_mod_label(mac, k) }
   let amod_k = fn(k : String) -> String { proto::shortcut_alt_mod_label(mac, k) }
   let cmd_items : Array[SpShortcutItem] = [
-    SpShortcutItem::{ id: "searchTabs", action: "Search Open Tabs", keys: smod_k("A") },
-    SpShortcutItem::{ id: "toggleSidebar", action: "Toggle Sidebar", keys: proto::shortcut_toggle_sidebar(mac) },
-    SpShortcutItem::{ id: "savePage", action: "Save Page", keys: proto::shortcut_save_page(mac) },
-    SpShortcutItem::{ id: "findInPage", action: "Find in Page", keys: mod_k("F") },
+    SpShortcutItem::{ id: "searchTabs", action: "Search Open Tabs", zh_action: "搜索已打开的标签页", keys: smod_k("A") },
+    SpShortcutItem::{ id: "toggleSidebar", action: "Toggle Sidebar", zh_action: "切换侧边栏", keys: proto::shortcut_toggle_sidebar(mac) },
+    SpShortcutItem::{ id: "savePage", action: "Save Page", zh_action: "保存页面", keys: proto::shortcut_save_page(mac) },
+    SpShortcutItem::{ id: "findInPage", action: "Find in Page", zh_action: "在页面中查找", keys: mod_k("F") },
   ]
   if mac {
-    cmd_items.push(SpShortcutItem::{ id: "settings", action: "Settings", keys: mod_k(",") })
+    cmd_items.push(SpShortcutItem::{ id: "settings", action: "Settings", zh_action: "设置", keys: mod_k(",") })
   }
   cmd_items.push(SpShortcutItem::{
     id: "devTools",
     action: "Developer Tools",
+    zh_action: "开发者工具",
     keys: if mac { amod_k("I") } else { smod_k("I") },
   })
   [
     SpShortcutGroup::{
       title: "NAVIGATION & TABS",
+      zh_title: "导航与标签页",
       items: [
-        SpShortcutItem::{ id: "focusAddressBar", action: "Focus Address Bar", keys: mod_k("L") },
-        SpShortcutItem::{ id: "newTab", action: "New Tab", keys: mod_k("T") },
-        SpShortcutItem::{ id: "closeTab", action: "Close Tab", keys: mod_k("W") },
-        SpShortcutItem::{ id: "reopenClosedTab", action: "Reopen Closed Tab", keys: smod_k("T") },
-        SpShortcutItem::{ id: "reload", action: "Reload Page", keys: mod_k("R") },
-        SpShortcutItem::{ id: "back", action: "Back", keys: if mac { mod_k("[") } else { "Alt+←" } },
-        SpShortcutItem::{ id: "forward", action: "Forward", keys: if mac { mod_k("]") } else { "Alt+→" } },
+        SpShortcutItem::{ id: "focusAddressBar", action: "Focus Address Bar", zh_action: "聚焦地址栏", keys: mod_k("L") },
+        SpShortcutItem::{ id: "newTab", action: "New Tab", zh_action: "新建标签页", keys: mod_k("T") },
+        SpShortcutItem::{ id: "closeTab", action: "Close Tab", zh_action: "关闭标签页", keys: mod_k("W") },
+        SpShortcutItem::{ id: "reopenClosedTab", action: "Reopen Closed Tab", zh_action: "重新打开已关闭的标签页", keys: smod_k("T") },
+        SpShortcutItem::{ id: "reload", action: "Reload Page", zh_action: "重新加载页面", keys: mod_k("R") },
+        SpShortcutItem::{ id: "back", action: "Back", zh_action: "后退", keys: if mac { mod_k("[") } else { "Alt+←" } },
+        SpShortcutItem::{ id: "forward", action: "Forward", zh_action: "前进", keys: if mac { mod_k("]") } else { "Alt+→" } },
       ],
     },
     SpShortcutGroup::{
       title: "COMMANDS & WORKSPACE",
+      zh_title: "命令与工作区",
       items: cmd_items,
     },
   ]
@@ -322,7 +331,7 @@ fn SpKeys::keep(self : SpKeys, row : SpRow, chord : SkChord) -> Unit {
       if o.it.id != it.id && self.chord(o.it) == chord {
         self.busy.v = it.id
         row.chord.set(chord)
-        row.taken_by.set(o.it.action)
+        row.taken_by.set(o.it.id)
         row.state.set(SK_CAP_REFUSED)
         return
       }
@@ -373,11 +382,11 @@ fn sp_shortcut_control(parent : view::View, st : SpKeys, row : SpRow) -> Unit {
       let _ = headless::button(
         ctl,
         fn() {
-          let said = if waits() { "Press shortcut" } else {
+          let said = if waits() { tr("Press shortcut", "请按下快捷键") } else {
             let c = st.chord(it)
-            if c.key == "" { "Not set" } else { sk_chord_caps(c, st.mac).join(" ") }
+            if c.key == "" { tr("Not set", "未设置") } else { sk_chord_caps(c, st.mac).join(" ") }
           }
-          it.action + ": " + said
+          tr2("{0}: {1}", "{0}：{1}", sp_shortcut_item_label(it), said)
         },
         fn(v : view::View) -> Unit {
           if !waits() {
@@ -446,7 +455,7 @@ fn sp_shortcut_control(parent : view::View, st : SpKeys, row : SpRow) -> Unit {
         .center()
         .ground(view::Live::By(fn() { lg::surface_in(c).ink }))
         .edge(view::Live::By(fn() { (1.5, lg::surface_in(c).card) }))
-        .says(view::Live::Is(Some(view::said(view::Role::Button, label="Clear shortcut"))))
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=tr("Clear shortcut", "清除快捷键"))) }))
         .on_press(fn() { st.keep(row, sk_chord_none()) })
         let _ = c.box(fn(bar : view::View) -> Unit {
           let _ = bar
@@ -459,7 +468,14 @@ fn sp_shortcut_control(parent : view::View, st : SpKeys, row : SpRow) -> Unit {
       })
     })
     field.show(fn() { state() == SK_CAP_REFUSED }, at_once=true, fn(e : view::View) -> Unit {
-      <ui::Text in={e} size={TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(e).danger} text_by=>{"Already used by " + row.taken_by.get() + "."} />
+      <ui::Text in={e} size={TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(e).danger} text_by=>{
+        let tid = row.taken_by.get()
+        let mut owner = tid
+        for o in st.rows {
+          if o.it.id == tid { owner = sp_shortcut_item_label(o.it); break }
+        }
+        tr1("Already used by {0}.", "已被“{0}”占用。", owner)
+      } />
     })
   })
 }
@@ -473,7 +489,7 @@ fn sp_shortcut_caps(row : view::View, mac : Bool, it : SpShortcutItem) -> Unit {
     .gap(view::Live::Is(SP_4))
     .shrink(view::Live::Is(0.0))
     .padding(view::Live::Is((SP_0, SP_0, SP_0, SK_CAP_RIDGE)))
-    .says(view::Live::Is(Some(view::said(view::Role::Text, label=it.action + ": " + caps.join(" ")))))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Text, label=tr2("{0}: {1}", "{0}：{1}", sp_shortcut_item_label(it), caps.join(" ")))) }))
     for cap in caps {
       sk_keycap(kc, cap)
     }
@@ -503,14 +519,14 @@ fn sp_build_shortcuts(parent : view::View, q : () -> String, host : Option[Setti
     let first = at
     at += grp.items.length()
     let last = gi == groups.length() - 1
-    let kw = "shortcuts keyboard " + grp.title + " " + sp_sentence_case(grp.title)
+    let kw = "shortcuts keyboard 快捷键 键盘 " + grp.title + " " + sp_sentence_case(grp.title) + " " + grp.zh_title
     sp_group_dyn(
       parent,
       sp_sentence_case(grp.title),
       fn() {
         if !last { "" }
-        else if st.editable() { "Click a shortcut, then press the new keys. Esc cancels, Delete clears." }
-        else { "Shortcuts can't be customized yet." }
+        else if st.editable() { tr("Click a shortcut, then press the new keys. Esc cancels, Delete clears.", "点击快捷键后按下新按键组合。Esc 取消，Delete 清除。") }
+        else { tr("Shortcuts can't be customized yet.", "暂不支持自定义快捷键。") }
       },
       fn() -> Bool {
         let qq = q()
@@ -518,7 +534,7 @@ fn sp_build_shortcuts(parent : view::View, q : () -> String, host : Option[Setti
           return true
         }
         for it in grp.items {
-          if sp_matches_filter(qq, it.action) {
+          if sp_matches_filter(qq, it.action + " " + it.zh_action) {
             return true
           }
         }
@@ -534,7 +550,7 @@ fn sp_build_shortcuts(parent : view::View, q : () -> String, host : Option[Setti
           }
           let _ = g.box(fn(row : view::View) -> Unit {
             sp_row_layout(row)
-            sp_row_label(row, fn() { it.action })
+            sp_row_label(row, fn() { sp_shortcut_item_label(it) })
             row.pick(fn() { st.editable() }, at_once=true, fn(v : view::View, editable : Bool) -> Unit {
               let _ = v.shrink(view::Live::Is(0.0))
               if editable { sp_shortcut_control(v, st, r) } else { sp_shortcut_caps(v, st.mac, it) }
@@ -543,6 +559,7 @@ fn sp_build_shortcuts(parent : view::View, q : () -> String, host : Option[Setti
           i += 1
         }
       },
+      caption_by=fn() { tr(sp_sentence_case(grp.title), grp.zh_title) },
     )
     gi += 1
   }
@@ -553,6 +570,6 @@ fn sp_build_shortcuts(parent : view::View, q : () -> String, host : Option[Setti
 fn sp_shortcuts_reset(hdr : view::View, shown : () -> Bool, host : SettingsShortcuts) -> Unit {
   hdr.show(fn() { shown() && (host.editable)() }, at_once=true, fn(v : view::View) -> Unit {
     let _ = v.height(view::Live::Is(Some(SP_32))).center().shrink(view::Live::Is(0.0))
-    let _ = sk_button(v, fn() { "Reset All to Defaults" }, host.on_reset, disabled=fn() { (host.custom)().length() == 0 })
+    let _ = sk_button(v, fn() { tr("Reset All to Defaults", "全部恢复默认") }, host.on_reset, disabled=fn() { (host.custom)().length() == 0 })
   })
 }

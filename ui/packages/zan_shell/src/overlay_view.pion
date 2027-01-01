@@ -1285,8 +1285,16 @@ fn ov_activate_tab_search_item(store : SidebarStore, it : proto::TabSearchItem) 
 
 /// Flat non-glass text input pill inside Settings (solid `card_secondary`, hairline edge).
 /// The field of an add bar: the flat input without its own ground (the bar is its ground).
-fn ov_add_settings_input(parent : view::View, field : ui::Field, placeholder : String, label : String, submitted : (String) -> Unit) -> Unit {
-  ov_flat_settings_input(parent, field, placeholder, label, submitted, bare=true)
+fn ov_add_settings_input(
+  parent : view::View,
+  field : ui::Field,
+  placeholder : String,
+  label : String,
+  submitted : (String) -> Unit,
+  placeholder_by? : () -> String,
+  label_by? : () -> String,
+) -> Unit {
+  ov_flat_settings_input(parent, field, placeholder, label, submitted, bare=true, placeholder_by?=placeholder_by, label_by?=label_by)
 }
 
 fn ov_flat_settings_input(
@@ -1296,6 +1304,8 @@ fn ov_flat_settings_input(
   label : String,
   submitted : (String) -> Unit,
   bare~ : Bool = false,
+  placeholder_by? : () -> String,
+  label_by? : () -> String,
 ) -> Unit {
   let _ = parent.box(fn(box : view::View) -> Unit {
     let _ = box
@@ -1312,11 +1322,11 @@ fn ov_flat_settings_input(
     let _ = ui::field(
       box,
       field,
-      placeholder=placeholder,
+      placeholder_by=match placeholder_by { Some(f) => f; None => fn() { placeholder } },
       font_size=13.0,
       max_lines=1,
       enter_sends=true,
-      label=label,
+      label_by=match label_by { Some(f) => f; None => fn() { label } },
       colors_by=fn() { (lg::surface_in(box).ink, lg::surface_in(box).ink_secondary, lg::surface_in(box).accent) },
       submitted=submitted,
     )
@@ -1340,11 +1350,11 @@ fn ov_space_icon_btn(parent : view::View, label : () -> String, act : () -> Unit
 
 // Single source of truth for General Settings group filter keywords (shared by group visibility
 // AND `build_settings_panel(general_has_match=...)` so empty-state never disagrees with groups).
-let ov_kw_appearance : String = "general appearance theme light dark system color mode"
-let ov_kw_default_browser : String = "general default browser; default web browser; make default; set zan as default browser; open links; http https"
-let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address toolbar; expand sidebar on hover"
-let ov_kw_chrome_side : String = "sidebar position; left; right"
-let ov_kw_chrome_rail : String = "keep tab icons when collapsed; tab icons; collapsed; icon rail"
+let ov_kw_appearance : String = "general appearance language locale theme light dark system color mode follow system english chinese 通用 外观 语言 简体中文 英文 跟随系统 主题 浅色 深色"
+let ov_kw_default_browser : String = "general default browser; default web browser; make default; set zan as default browser; open links; http https 默认浏览器 默认网页浏览器 设为默认"
+let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address toolbar; expand sidebar on hover 侧边栏与工具栏 侧边栏 工具栏 顶部地址栏 悬停展开侧边栏"
+let ov_kw_chrome_side : String = "sidebar position; left; right 侧边栏位置 左侧 右侧"
+let ov_kw_chrome_rail : String = "keep tab icons when collapsed; tab icons; collapsed; icon rail 折叠时保留标签图标 图标栏"
 
 fn ov_chrome_rail_visible(store : SidebarStore) -> Bool {
   store.top_toolbar_preferred_visible.get() || store.right_holds_toolbar()
@@ -1355,8 +1365,8 @@ fn ov_chrome_matches(store : SidebarStore, query : String) -> Bool {
   (ov_chrome_rail_visible(store) && shell_ui::shell_settings_matches_filter(query, ov_kw_chrome_rail)) ||
   (store.snapshot.get().sidebar_side_capable && shell_ui::shell_settings_matches_filter(query, ov_kw_chrome_side))
 }
-let ov_kw_little_zan : String = "general little zan; open external links in little zan; external links quick window"
-let ov_kw_atc : String = "general air traffic control atc; link routing external links space rule rules"
+let ov_kw_little_zan : String = "general little zan; open external links in little zan; external links quick window 外部链接 小窗"
+let ov_kw_atc : String = "general air traffic control atc; link routing external links space rule rules 链接路由 外部链接 空间 规则"
 
 fn ov_atc_rule_matches_query(store : SidebarStore, r : AtcRuleItem, query : String) -> Bool {
   let sp_name = if r.target_space_id != "" {
@@ -1377,10 +1387,10 @@ fn ov_atc_has_match(store : SidebarStore, query : String) -> Bool {
   }
   false
 }
-let ov_kw_pip : String = "general media; picture in picture pip automatic picture-in-picture video floating mini player"
-let ov_kw_crash : String = "general crash reports; send crash reports; crashes crashed crash reporting quits unexpectedly bug diagnostics privacy"
-let ov_kw_window_close : String = "general window close; closing the last window; keep tabs & pinned tabs; keep pinned tabs only; clear tabs & pinned tabs; reopen close last window"
-let ov_kw_auto_archive : String = "general auto-archive auto archive inactive tabs; off; after 12 hours; after 24 hours; after 7 days; after 30 days"
+let ov_kw_pip : String = "general media; picture in picture pip automatic picture-in-picture video floating mini player 媒体 画中画 自动画中画 视频"
+let ov_kw_crash : String = "general crash reports; send crash reports; crashes crashed crash reporting quits unexpectedly bug diagnostics privacy 崩溃报告 诊断 隐私"
+let ov_kw_window_close : String = "general window close; closing the last window; keep tabs & pinned tabs; keep pinned tabs only; clear tabs & pinned tabs; reopen close last window 关闭最后一个窗口时 关闭最后一个窗口 保留标签页 固定标签页"
+let ov_kw_auto_archive : String = "general auto-archive auto archive inactive tabs; off; after 12 hours; after 24 hours; after 7 days; after 30 days 自动归档标签页 自动归档 归档非活动标签页 非活动标签页 归档"
 
 let ov_auto_archive_options : Array[(String, String)] = [
   ("off", "Off"),
@@ -1391,19 +1401,18 @@ let ov_auto_archive_options : Array[(String, String)] = [
 ]
 
 fn ov_auto_archive_label(key : String) -> String {
-  for opt in ov_auto_archive_options {
-    if opt.0 == key {
-      return opt.1
-    }
-  }
-  "Off"
+  if key == "12h" { shell_ui::tr("After 12 hours", "12 小时后") }
+  else if key == "24h" { shell_ui::tr("After 24 hours", "24 小时后") }
+  else if key == "7d" { shell_ui::tr("After 7 days", "7 天后") }
+  else if key == "30d" { shell_ui::tr("After 30 days", "30 天后") }
+  else { shell_ui::tr("Off", "关闭") }
 }
-let ov_kw_profiles : String = "profiles profile switch rename delete add account"
-let ov_kw_spaces : String = "spaces space workspace switch create add delete"
-let ov_kw_folders : String = "general folders folder create add delete move tab"
-let ov_kw_favorites : String = "general favorites favorite star pin remove add current tab"
-let ov_kw_chromium : String = "general browsing data & privacy; history; downloads; bookmarks; passwords & privacy; chromium settings; search engine; cookies; site permissions; clear browsing data; extensions"
-let ov_kw_extensions : String = "general extensions extension add-ons addons pin sidebar; manage extensions"
+let ov_kw_profiles : String = "profiles profile switch rename delete add account 个人资料 切换 重命名 删除 添加 账号"
+let ov_kw_spaces : String = "spaces space workspace switch create add delete 空间 工作区 切换 创建 添加 删除"
+let ov_kw_folders : String = "general folders folder create add delete move tab 文件夹 创建 添加 删除"
+let ov_kw_favorites : String = "general favorites favorite star pin remove add current tab 收藏 置顶 移除 添加当前标签页"
+let ov_kw_chromium : String = "general browsing data & privacy; history; downloads; bookmarks; passwords & privacy; chromium settings; search engine; cookies; site permissions; clear browsing data; extensions 浏览数据与隐私 历史记录 下载 书签 密码 搜索引擎 站点权限 清除浏览数据"
+let ov_kw_extensions : String = "general extensions extension add-ons addons pin sidebar; manage extensions 扩展 插件 固定 管理扩展"
 
 fn ov_default_browser_visible(store : SidebarStore) -> Bool {
   !store.is_off_the_record.get() && store.default_browser_state.get() != Some("unavailable")
@@ -1497,7 +1506,19 @@ fn build_zan_settings_extra_general(
 ) -> Unit {
   let matches = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(filter_q(), kw) }
 
-  // 1. Appearance group (live light / dark / system override).
+  // 1. Appearance group (live light / dark / system override + live UI language switcher).
+  // Stack Language below its label whenever the Settings content card cannot fit the label + 3-segment
+  // control side-by-side (accounting for the 192pt category sidebar restored at >= 640pt).
+  let lang_stacked = fn() -> Bool {
+    let _ = parent.laid_size_told()
+    let ww = parent.window_w()
+    if ww <= 96.0 { return false }
+    let room = ww - 32.0
+    let dlg_w = if room < 736.0 { if room > 320.0 { room } else { 320.0 } } else { 736.0 }
+    let pane_w = if ww < 640.0 { dlg_w - 16.0 } else { dlg_w - 216.0 }
+    let pad_h = if ww < 420.0 { 24.0 } else { 40.0 }
+    pane_w - pad_h < 468.0
+  }
   shell_ui::shell_settings_group(
     parent,
     "Appearance",
@@ -1508,19 +1529,66 @@ fn build_zan_settings_extra_general(
         g,
         "sun",
         "Theme",
-        fn(tr : view::View) -> Unit {
-          let _ = shell_ui::sk_segmented(
-            tr,
-            [("system", "System"), ("light", "Light"), ("dark", "Dark")],
+        fn(tr_v : view::View) -> Unit {
+          let _ = shell_ui::sk_segmented_by(
+            tr_v,
+            [
+              ("system", fn() { shell_ui::tr("System", "自动") }),
+              ("light", fn() { shell_ui::tr("Light", "浅色") }),
+              ("dark", fn() { shell_ui::tr("Dark", "深色") }),
+            ],
             fn() { store.theme_override.get() },
             fn(key : String) -> Unit { zan_apply_theme_override(store, key) },
-            "Theme",
+            fn() { shell_ui::tr("Theme", "主题") },
+            option_w=64.0,
           )
         },
         group=0,
         whole=true,
+        label_by=fn() { shell_ui::tr("Theme", "主题") },
+      )
+      shell_ui::shell_settings_rule(g)
+      shell_ui::shell_settings_row(
+        g,
+        shell_ui::ICON_GLOBE,
+        "Language",
+        fn(tr_v : view::View) -> Unit {
+          let _ = shell_ui::sk_segmented_by(
+            tr_v,
+            [
+              ("auto", fn() { shell_ui::tr("Follow System", "跟随系统") }),
+              ("en", fn() { "English" }),
+              ("zh-Hans", fn() { "简体中文" }),
+            ],
+            fn() {
+              match shell_ui::language_pref() {
+                shell_ui::LanguagePref::Auto => "auto"
+                shell_ui::LanguagePref::En => "en"
+                shell_ui::LanguagePref::ZhHans => "zh-Hans"
+              }
+            },
+            fn(key : String) -> Unit {
+              let next = if key == "en" {
+                shell_ui::LanguagePref::En
+              } else if key == "zh-Hans" {
+                shell_ui::LanguagePref::ZhHans
+              } else {
+                shell_ui::LanguagePref::Auto
+              }
+              shell_ui::set_language_pref(next)
+            },
+            fn() { shell_ui::tr("Language", "语言") },
+            option_w=105.0,
+          )
+        },
+        group=0,
+        whole=true,
+        stack_by=lang_stacked,
+        stack_indent=false,
+        label_by=fn() { shell_ui::tr("Language", "语言") },
       )
     },
+    caption_by=fn() { shell_ui::tr("Appearance", "外观") },
   )
 
   // 1b. Default Browser (OS-backed via Chromium shell_integration::DefaultBrowserWorker).
@@ -1529,23 +1597,23 @@ fn build_zan_settings_extra_general(
     "Default Browser",
     fn() {
       if ov_default_browser_is_default(store) {
-        "Zan is your default web browser."
+        shell_ui::tr("Zan is your default web browser.", "Zan 已是你的默认网页浏览器。")
       } else if store.default_browser_busy.get() {
-        "Waiting for system confirmation…"
+        shell_ui::tr("Waiting for system confirmation…", "正在等待系统确认…")
       } else {
         let out = store.default_browser_outcome.get()
         if out == "windows_settings" {
-          "Opened Default Apps settings — choose Zan there to finish."
+          shell_ui::tr("Opened Default Apps settings — choose Zan there to finish.", "已打开“默认应用”设置，请在其中选择 Zan 完成设置。")
         } else if out == "mac_prompt" {
-          "Confirm in the system prompt to make Zan your default browser."
+          shell_ui::tr("Confirm in the system prompt to make Zan your default browser.", "请在系统弹窗中确认将 Zan 设为默认浏览器。")
         } else if out == "error" {
           if ui::platform() == 3 {
-            "Couldn’t change your default browser right now. You can set it in Windows Settings."
+            shell_ui::tr("Couldn’t change your default browser right now. You can set it in Windows Settings.", "暂时无法更改默认浏览器，你可以在 Windows 设置中手动更改。")
           } else {
-            "Couldn’t change your default browser right now. You can set it in System Settings."
+            shell_ui::tr("Couldn’t change your default browser right now. You can set it in System Settings.", "暂时无法更改默认浏览器，你可以在系统设置中手动更改。")
           }
         } else {
-          "Open links from other apps in Zan."
+          shell_ui::tr("Open links from other apps in Zan.", "使用 Zan 打开来自其他应用的链接。")
         }
       }
     },
@@ -1555,8 +1623,8 @@ fn build_zan_settings_extra_general(
         g,
         shell_ui::ICON_GLOBE,
         "Default Web Browser",
-        fn(tr : view::View) -> Unit {
-          tr.show(fn() { ov_default_browser_is_default(store) }, at_once=true, fn(ok_row : view::View) -> Unit {
+        fn(tr_v : view::View) -> Unit {
+          tr_v.show(fn() { ov_default_browser_is_default(store) }, at_once=true, fn(ok_row : view::View) -> Unit {
             let _ = ok_row
             .row(view::Live::Is(true))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -1574,14 +1642,14 @@ fn build_zan_settings_extra_general(
               size={13.0}
               lines={1}
               color_by=>{lg::surface_in(ok_row).ink_secondary}
-              text={"Default"}
+              text_by=>{shell_ui::tr("Default", "已设为默认")}
             />
           })
-          tr.show(fn() { !ov_default_browser_is_default(store) }, at_once=true, fn(btn_wrap : view::View) -> Unit {
+          tr_v.show(fn() { !ov_default_browser_is_default(store) }, at_once=true, fn(btn_wrap : view::View) -> Unit {
             let _ = btn_wrap.rigid()
             let _ = shell_ui::sk_button(
               btn_wrap,
-              fn() { "Make Zan Your Default Browser" },
+              fn() { shell_ui::tr("Make Zan Your Default Browser", "将 Zan 设为默认浏览器") },
               fn() {
                 if store.default_browser_busy.untracked() {
                   return
@@ -1595,7 +1663,7 @@ fn build_zan_settings_extra_general(
               },
               kind=shell_ui::SkButton::Primary,
               text_by=fn() {
-                if store.default_browser_busy.get() { "Setting…" } else { "Make Default" }
+                if store.default_browser_busy.get() { shell_ui::tr("Setting…", "正在设置…") } else { shell_ui::tr("Make Default", "设为默认") }
               },
               disabled=fn() { store.default_browser_busy.get() },
               min_w=96.0,
@@ -1604,8 +1672,10 @@ fn build_zan_settings_extra_general(
         },
         group=0,
         whole=true,
+        label_by=fn() { shell_ui::tr("Default Web Browser", "默认网页浏览器") },
       )
     },
+    caption_by=fn() { shell_ui::tr("Default Browser", "默认浏览器") },
   )
 
   // 2. Chrome & Sidebar group.
@@ -1614,9 +1684,9 @@ fn build_zan_settings_extra_general(
     "Sidebar & Toolbar",
     fn() {
       if store.top_toolbar_requires_own_window.get() {
-        "The toolbar appears in this profile’s own window."
+        shell_ui::tr("The toolbar appears in this profile’s own window.", "工具栏将显示在此个人资料的独立窗口中。")
       } else {
-        "A hidden sidebar slides out when the pointer reaches the window's edge."
+        shell_ui::tr("A hidden sidebar slides out when the pointer reaches the window's edge.", "隐藏侧边栏后，将指针移至窗口边缘即可滑出显示。")
       }
     },
     fn() { ov_chrome_matches(store, filter_q()) },
@@ -1625,45 +1695,49 @@ fn build_zan_settings_extra_general(
         g,
         "layout-grid",
         "Top Address Toolbar",
-        fn(tr : view::View) -> Unit {
-          tr.show(fn() { store.right_holds_toolbar() }, at_once=true, fn(why : view::View) -> Unit {
+        fn(tr_v : view::View) -> Unit {
+          tr_v.show(fn() { store.right_holds_toolbar() }, at_once=true, fn(why : view::View) -> Unit {
             let _ = why.padding((0.0, 0.0, 10.0, 0.0))
             let _ = <ui::Text in={why} size={shell_ui::TX_BODY} lines={1}
-              color_by=>{lg::surface_in(why).ink_secondary} text="Required for right sidebar" />
+              color_by=>{lg::surface_in(why).ink_secondary} text_by=>{shell_ui::tr("Required for right sidebar", "右侧边栏需开启此项")} />
           })
           let _ = shell_ui::sk_switch(
-            tr,
+            tr_v,
             fn() { store.top_toolbar_preferred_visible.get() || store.right_holds_toolbar() },
             fn(next : Bool) -> Unit {
               (store.invoke)("setTopToolbarVisible", json_obj_bool("visible", next))
             },
             fn() {
               if store.top_toolbar_preferred_visible.get() || store.right_holds_toolbar() {
-                "Top Address Toolbar: Shown"
+                shell_ui::tr("Top Address Toolbar: Shown", "顶部地址栏：已显示")
               } else {
-                "Top Address Toolbar: Hidden"
+                shell_ui::tr("Top Address Toolbar: Hidden", "顶部地址栏：已隐藏")
               }
             },
             disabled=fn() { store.right_holds_toolbar() },
           )
         },
         group=0,
+        label_by=fn() { shell_ui::tr("Top Address Toolbar", "顶部地址栏") },
       )
       // (above what it brings, so choosing a side never moves it from under the pointer)
       g.show(fn() { store.snapshot.get().sidebar_side_capable }, at_once=true, fn(slot : view::View) -> Unit {
         shell_ui::shell_settings_rule(slot)
-        shell_ui::shell_settings_row(slot, "panel-right", "Sidebar Position", fn(tr : view::View) -> Unit {
+        shell_ui::shell_settings_row(slot, "panel-right", "Sidebar Position", fn(tr_v : view::View) -> Unit {
           let side_by = fn() {
             if store.sidebar_side_pref_right.get() { "right" } else { "left" }
           }
-          let _ = shell_ui::sk_segmented(
-            tr,
-            [("left", "Left"), ("right", "Right")],
+          let _ = shell_ui::sk_segmented_by(
+            tr_v,
+            [
+              ("left", fn() { shell_ui::tr("Left", "左侧") }),
+              ("right", fn() { shell_ui::tr("Right", "右侧") }),
+            ],
             side_by,
             fn(side : String) -> Unit { (store.invoke)("setSidebarSide", json_obj_str("side", side)) },
-            "Sidebar Position",
+            fn() { shell_ui::tr("Sidebar Position", "侧边栏位置") },
           )
-        }, group=0, whole=true)
+        }, group=0, whole=true, label_by=fn() { shell_ui::tr("Sidebar Position", "侧边栏位置") })
       })
       g.show(
         fn() { ov_chrome_rail_visible(store) },
@@ -1675,23 +1749,24 @@ fn build_zan_settings_extra_general(
             slot,
             shell_ui::ICON_SIDEBAR,
             "Keep Tab Icons When Collapsed",
-            fn(tr : view::View) -> Unit {
+            fn(tr_v : view::View) -> Unit {
               let _ = shell_ui::shell_settings_toggle(
-                tr,
+                tr_v,
                 fn() { store.collapsed_icon_rail_pref.get() },
                 fn(next : Bool) -> Unit {
                   (store.invoke)("setCollapsedIconRail", json_obj_bool("enabled", next))
                 },
                 fn() {
                   if store.collapsed_icon_rail_pref.get() {
-                    "Keep Tab Icons When Collapsed: On"
+                    shell_ui::tr("Keep Tab Icons When Collapsed: On", "折叠时保留标签图标：开")
                   } else {
-                    "Keep Tab Icons When Collapsed: Off"
+                    shell_ui::tr("Keep Tab Icons When Collapsed: Off", "折叠时保留标签图标：关")
                   }
                 },
               )
             },
             group=0,
+            label_by=fn() { shell_ui::tr("Keep Tab Icons When Collapsed", "折叠时保留标签图标") },
           )
         },
       )
@@ -1700,25 +1775,27 @@ fn build_zan_settings_extra_general(
         g,
         "sidebar",
         "Expand Sidebar on Hover",
-        fn(tr : view::View) -> Unit {
+        fn(tr_v : view::View) -> Unit {
           let _ = shell_ui::shell_settings_toggle(
-            tr,
+            tr_v,
             fn() { store.sidebar_expand_on_hover.get() },
             fn(next : Bool) -> Unit {
               (store.invoke)("setSidebarExpandOnHover", json_obj_bool("enabled", next))
             },
             fn() {
               if store.sidebar_expand_on_hover.get() {
-                "Expand Sidebar on Hover: On"
+                shell_ui::tr("Expand Sidebar on Hover: On", "悬停展开侧边栏：开")
               } else {
-                "Expand Sidebar on Hover: Off"
+                shell_ui::tr("Expand Sidebar on Hover: Off", "悬停展开侧边栏：关")
               }
             },
           )
         },
         group=0,
+        label_by=fn() { shell_ui::tr("Expand Sidebar on Hover", "悬停展开侧边栏") },
       )
     },
+    caption_by=fn() { shell_ui::tr("Sidebar & Toolbar", "侧边栏与工具栏") },
   )
 
   // 2b. Little Zan external links routing (off by default, backed by `zan.little_zan_external_links`).
@@ -1732,35 +1809,37 @@ fn build_zan_settings_extra_general(
         g,
         shell_ui::ICON_ZAP,
         "Open external links in Little Zan",
-        fn(tr : view::View) -> Unit {
+        fn(tr_v : view::View) -> Unit {
           let _ = shell_ui::shell_settings_toggle(
-            tr,
+            tr_v,
             fn() { store.little_zan_external_links.get() },
             fn(next : Bool) -> Unit {
               (store.invoke)("setPref", json_obj_set_pref_bool("zan.little_zan_external_links", next))
             },
             fn() {
               if store.little_zan_external_links.get() {
-                "Open external links in Little Zan: On"
+                shell_ui::tr("Open external links in Little Zan: On", "使用 Little Zan 打开外部链接：开")
               } else {
-                "Open external links in Little Zan: Off"
+                shell_ui::tr("Open external links in Little Zan: Off", "使用 Little Zan 打开外部链接：关")
               }
             },
           )
         },
         group=0,
+        label_by=fn() { shell_ui::tr("Open external links in Little Zan", "使用 Little Zan 打开外部链接") },
       )
     },
+    footnote_by=fn() { shell_ui::tr("Open links clicked in other apps in a lightweight Little Zan window instead of your main browser.", "在其他应用中点击链接时，在轻量级 Little Zan 窗口而非主浏览器中打开。") },
   )
 
   // 2b2. Air Traffic Control (hidden on older hosts lacking `atcRules` in snapshot, and hidden in OTR/Guest).
   let atc_kinds : Array[String] = ["contains", "domain", "prefix", "equals", "wildcard"]
   let atc_match_label = fn(kind : String) -> String {
-    if kind == "contains" { "Contains" }
-    else if kind == "domain" { "Domain" }
-    else if kind == "prefix" { "Prefix" }
-    else if kind == "equals" { "Equals" }
-    else if kind == "wildcard" { "Wildcard" }
+    if kind == "contains" { shell_ui::tr("Contains", "包含") }
+    else if kind == "domain" { shell_ui::tr("Domain", "域名") }
+    else if kind == "prefix" { shell_ui::tr("Prefix", "前缀") }
+    else if kind == "equals" { shell_ui::tr("Equals", "完全匹配") }
+    else if kind == "wildcard" { shell_ui::tr("Wildcard", "通配符") }
     else { kind }
   }
   let atc_next_kind = fn(cur : String) -> String {
@@ -1903,11 +1982,11 @@ fn build_zan_settings_extra_general(
     "Air Traffic Control",
     fn() {
       if store.atc_rules.get().length() >= 500 {
-        "Route links clicked in other apps to a matching Space automatically. Limit reached (500 rules)."
+        shell_ui::tr("Route links clicked in other apps to a matching Space automatically. Limit reached (500 rules).", "自动将在其他应用中点击的链接路由到匹配的空间。已达上限（500 条规则）。")
       } else if store.space_ids.get().length() == 0 {
-        "Create a Space first to route external links automatically."
+        shell_ui::tr("Create a Space first to route external links automatically.", "请先创建一个空间以自动路由外部链接。")
       } else {
-        "Route links clicked in other apps to a matching Space automatically."
+        shell_ui::tr("Route links clicked in other apps to a matching Space automatically.", "自动将在其他应用中点击的链接路由到匹配的空间。")
       }
     },
     fn() { ov_atc_has_match(store, filter_q()) },
@@ -1933,9 +2012,9 @@ fn build_zan_settings_extra_general(
                 color_by=>{lg::surface_in(lbl).ink_secondary}
                 text_by=>{
                   if store.space_ids.get().length() == 0 {
-                    "Create a Space to start adding routing rules."
+                    shell_ui::tr("Create a Space to start adding routing rules.", "创建空间后即可添加路由规则。")
                   } else {
-                    "No routing rules yet — add a URL pattern below."
+                    shell_ui::tr("No routing rules yet — add a URL pattern below.", "尚无路由规则，请在下方添加网址模式。")
                   }
                 }
               />
@@ -2054,7 +2133,7 @@ fn build_zan_settings_extra_general(
                     ed_slot.show(fn() { r_now().pattern_count <= 1 }, at_once=true, fn(ed : view::View) -> Unit {
                       let _ = shell_ui::shell_settings_icon_action(
                         ed,
-                        fn() { "Edit rule " + r_now().pattern },
+                        fn() { shell_ui::tr1("Edit rule {0}", "编辑规则 {0}", r_now().pattern) },
                         fn() {
                           let cur = signals::untracked(r_now)
                           if cur.pattern_count > 1 { return }
@@ -2068,12 +2147,13 @@ fn build_zan_settings_extra_general(
                         },
                         "pencil",
                         "Edit",
+                        tip_by=fn() { shell_ui::tr("Edit", "编辑") },
                       )
                     })
                   })
                   let _ = shell_ui::shell_settings_icon_action(
                     acts,
-                    fn() { "Delete rule " + r_now().pattern },
+                    fn() { shell_ui::tr1("Delete rule {0}", "删除规则 {0}", r_now().pattern) },
                     fn() {
                       let rid = signals::untracked(rid_now)
                       if store.atc_editing_id.untracked() == rid { store.atc_clear_edit() }
@@ -2082,6 +2162,7 @@ fn build_zan_settings_extra_general(
                     "trash",
                     "Delete",
                     danger=true,
+                    tip_by=fn() { shell_ui::tr("Delete", "删除") },
                   )
                 })
               })
@@ -2098,7 +2179,7 @@ fn build_zan_settings_extra_general(
                   store.atc_begin_toggle(rid, target_en)
                   (store.invoke)("toggleAtcRule", "{\"id\":" + json::to_string(rid) + ",\"enabled\":" + (if target_en { "true" } else { "false" }) + "}")
                 },
-                fn() { "Rule " + r_now().pattern },
+                fn() { shell_ui::tr1("Rule {0}", "规则 {0}", r_now().pattern) },
               )
             })
           })
@@ -2127,7 +2208,15 @@ fn build_zan_settings_extra_general(
           input_row.show(fn() { store.atc_editing_id.get() != "" }, at_once=true, fn(ic : view::View) -> Unit {
             shell_ui::shell_settings_row_glyph(ic, "pen")
           })
-          ov_add_settings_input(input_row, store.atc_pattern_field, "URL pattern (e.g. github.com/org)", "Air Traffic Control pattern", atc_submit)
+          ov_add_settings_input(
+            input_row,
+            store.atc_pattern_field,
+            "URL pattern (e.g. github.com/org)",
+            "Air Traffic Control pattern",
+            atc_submit,
+            placeholder_by=fn() { shell_ui::tr("URL pattern (e.g. github.com/org)", "网址模式（如 github.com/org）") },
+            label_by=fn() { shell_ui::tr("Air Traffic Control pattern", "链接路由匹配模式") },
+          )
         })
         let _ = footer.box(fn(ctrl_row : view::View) -> Unit {
           let _ = ctrl_row
@@ -2143,7 +2232,7 @@ fn build_zan_settings_extra_general(
             .gap(view::Live::Is(6.0))
             atc_picker_button(
               left,
-              fn() { "Match type" },
+              fn() { shell_ui::tr("Match type", "匹配方式") },
               fn() { atc_match_label(store.atc_draft_kind.get()) },
               fn() {
                 store.atc_draft_kind.set(atc_next_kind(store.atc_draft_kind.untracked()))
@@ -2154,11 +2243,11 @@ fn build_zan_settings_extra_general(
             )
             atc_picker_button(
               left,
-              fn() { "Target Space" },
+              fn() { shell_ui::tr("Target Space", "目标空间") },
               fn() {
                 match atc_valid_space_id() {
                   Some(sid) => atc_space_name(sid)
-                  None => "Select Space"
+                  None => shell_ui::tr("Select Space", "选择空间")
                 }
               },
               fn() {
@@ -2190,18 +2279,18 @@ fn build_zan_settings_extra_general(
             right.show(fn() { store.atc_editing_id.get() != "" }, at_once=true, fn(cancel_slot : view::View) -> Unit {
               let _ = shell_ui::sk_button(
                 cancel_slot,
-                fn() { "Cancel edit" },
+                fn() { shell_ui::tr("Cancel edit", "取消编辑") },
                 fn() { store.atc_clear_edit() },
-                text_by=fn() { "Cancel" },
+                text_by=fn() { shell_ui::tr("Cancel", "取消") },
                 small=true,
               )
             })
             let _ = shell_ui::sk_button(
               right,
-              fn() { if store.atc_editing_id.get() != "" { "Save Rule" } else { "Add Rule" } },
+              fn() { if store.atc_editing_id.get() != "" { shell_ui::tr("Save Rule", "保存规则") } else { shell_ui::tr("Add Rule", "添加规则") } },
               fn() { atc_submit(store.atc_pattern_field.text()) },
               kind=shell_ui::SkButton::Primary,
-              text_by=fn() { if store.atc_editing_id.get() != "" { "Save" } else { "Add" } },
+              text_by=fn() { if store.atc_editing_id.get() != "" { shell_ui::tr("Save", "保存") } else { shell_ui::tr("Add", "添加") } },
               disabled=fn() { !atc_can_submit() },
               small=true,
             )
@@ -2209,6 +2298,7 @@ fn build_zan_settings_extra_general(
         })
       })
     },
+    caption_by=fn() { shell_ui::tr("Air Traffic Control", "链接路由") },
   )
 
   // 2c. Automatic Picture-in-Picture (Zan's default Allow; the profile's Chromium content-setting default, so
@@ -2223,25 +2313,28 @@ fn build_zan_settings_extra_general(
         g,
         shell_ui::ICON_PIP,
         "Automatic Picture-in-Picture",
-        fn(tr : view::View) -> Unit {
+        fn(tr_v : view::View) -> Unit {
           let _ = shell_ui::shell_settings_toggle(
-            tr,
+            tr_v,
             fn() { store.auto_pip_enabled.get() },
             fn(next : Bool) -> Unit {
               (store.invoke)("setAutoPipEnabled", json_obj_bool("enabled", next))
             },
             fn() {
               if store.auto_pip_enabled.get() {
-                "Automatic Picture-in-Picture: On"
+                shell_ui::tr("Automatic Picture-in-Picture: On", "自动画中画：开")
               } else {
-                "Automatic Picture-in-Picture: Off"
+                shell_ui::tr("Automatic Picture-in-Picture: Off", "自动画中画：关")
               }
             },
           )
         },
         group=0,
+        label_by=fn() { shell_ui::tr("Automatic Picture-in-Picture", "自动画中画") },
       )
     },
+    caption_by=fn() { shell_ui::tr("Media", "媒体") },
+    footnote_by=fn() { shell_ui::tr("Float playing videos automatically when switching tabs.", "切换标签页时自动将正在播放的视频浮窗显示。") },
   )
 
   build_zan_settings_general_lists(parent, store, filter_q)
@@ -2772,7 +2865,7 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
               let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).rigid()
               let _ = shell_ui::shell_settings_icon_action(
                 acts,
-                fn() { "Add Active Tab to Folder " + fl_now().name },
+                fn() { shell_ui::tr1("Add Active Tab to Folder {0}", "将当前标签页添加到文件夹 {0}", fl_now().name) },
                 fn() {
                   let tid = store.active_tab_id.untracked()
                   if tid >= 0 {
@@ -2782,10 +2875,11 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
                 },
                 "folder-plus",
                 "Add the current tab",
+                tip_by=fn() { shell_ui::tr("Add the current tab", "添加当前标签页") },
               )
               let _ = shell_ui::shell_settings_icon_action(
                 acts,
-                fn() { "Delete Folder " + fl_now().name },
+                fn() { shell_ui::tr1("Delete Folder {0}", "删除文件夹 {0}", fl_now().name) },
                 fn() {
                   ov_clear_settings_submodes(store)
                   store.confirm_delete_folder_id.set(signals::untracked(fid_now))
@@ -2793,25 +2887,26 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
                 "trash",
                 "Delete",
                 danger=true,
+                tip_by=fn() { shell_ui::tr("Delete", "删除") },
               )
             })
             row.show(is_confirming_folder, at_once=true, fn(cf : view::View) -> Unit {
               let _ = cf.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).rigid()
               let _ = shell_ui::shell_settings_danger(
                 cf,
-                fn() { "Confirm Delete Folder " + fl_now().name },
+                fn() { shell_ui::tr1("Confirm Delete Folder {0}", "确认删除文件夹 {0}", fl_now().name) },
                 fn() {
                   let target = signals::untracked(fid_now)
                   store.confirm_delete_folder_id.set("")
                   (store.invoke)("deleteFolder", json_obj_str("id", target))
                 },
-                text_by=fn() { "Delete" },
+                text_by=fn() { shell_ui::tr("Delete", "删除") },
               )
               let _ = shell_ui::shell_settings_action(
                 cf,
-                fn() { "Cancel Delete Folder" },
+                fn() { shell_ui::tr("Cancel Delete Folder", "取消删除文件夹") },
                 fn() { store.confirm_delete_folder_id.set("") },
-                text_by=fn() { "Cancel" },
+                text_by=fn() { shell_ui::tr("Cancel", "取消") },
               )
             })
           })
@@ -2825,9 +2920,12 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
           "Add a folder",
           "New Folder Name",
           fn(v : String) -> Unit { zan_submit_new_folder(store, v) },
+          placeholder_by=fn() { shell_ui::tr("Add a folder", "添加文件夹") },
+          label_by=fn() { shell_ui::tr("New Folder Name", "新文件夹名称") },
         )
       })
     },
+    caption_by=fn() { shell_ui::tr("Folders", "文件夹") },
   )
 
   // 5. Favorites group (live Remove / Add Current Tab).
@@ -2871,11 +2969,12 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
             })
             let _ = shell_ui::shell_settings_icon_action(
               row,
-              fn() { "Remove Favorite " + fav_now().title },
+              fn() { shell_ui::tr1("Remove Favorite {0}", "移除收藏 {0}", fav_now().title) },
               fn() { (store.invoke)("removeFavorite", json_obj_str("id", fid_sig.untracked())) },
               "close",
               "Remove from Favorites",
               danger=true,
+              tip_by=fn() { shell_ui::tr("Remove from Favorites", "从收藏中移除") },
             )
           })
           shell_ui::shell_settings_rule(slot)
@@ -2893,8 +2992,12 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
           zan_site_of(store.active_url.get()) is None || zan_active_favorite_id(store) != "" ||
           store.favorite_ids.get().length() >= 12
         },
+        a11y_by=fn() { shell_ui::tr("Favorite Current Tab", "收藏当前标签页") },
+        words_by=fn() { shell_ui::tr("The current tab", "添加当前标签页") },
       )
     },
+    caption_by=fn() { shell_ui::tr("Favorites", "收藏") },
+    footnote_by=fn() { shell_ui::tr("Up to 12 per profile, at the top of the sidebar.", "每个个人资料最多可置顶 12 个收藏，显示在侧边栏顶部。") },
   )
 
   // 6. Extensions: each installed extension, shown in the sidebar's extension bar or not (`setExtensionPinned`), and
@@ -2903,7 +3006,7 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
     parent,
     "Extensions",
     fn() {
-      if store.extensions.get().length() == 0 { "No extensions are installed." } else { "Pinned extensions show in the sidebar." }
+      if store.extensions.get().length() == 0 { shell_ui::tr("No extensions are installed.", "尚未安装任何扩展。") } else { shell_ui::tr("Pinned extensions show in the sidebar.", "已固定的扩展会显示在侧边栏中。") }
     },
     fn() { matches(ov_kw_extensions) },
     fn(g : view::View) -> Unit {
@@ -2974,7 +3077,13 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
                 sw,
                 pinned,
                 fn(next : Bool) -> Unit { (store.invoke)("setExtensionPinned", json_obj_extension_pin(signals::untracked(eid), next)) },
-                fn() { "Pin " + name() + " in the sidebar: " + (if pinned() { "On" } else { "Off" }) },
+                fn() {
+                  if pinned() {
+                    shell_ui::tr1("Pin {0} in the sidebar: On", "在侧边栏固定 {0}：开", name())
+                  } else {
+                    shell_ui::tr1("Pin {0} in the sidebar: Off", "在侧边栏固定 {0}：关", name())
+                  }
+                },
               )
             })
           })
@@ -2991,8 +3100,11 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
           (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
           ov_close(store)
         },
+        a11y_by=fn() { shell_ui::tr("Manage Extensions", "管理扩展") },
+        label_by=fn() { shell_ui::tr("Manage Extensions", "管理扩展") },
       )
     },
+    caption_by=fn() { shell_ui::tr("Extensions", "扩展") },
   )
 
   // 6. What Chromium keeps for Zan, each on Chromium's own page (opened in a tab).
@@ -3002,20 +3114,22 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
     "Passwords, search engine, cookies, site permissions and clearing browsing data are in Chromium Settings.",
     fn() { matches(ov_kw_chromium) },
     fn(g : view::View) -> Unit {
-      let page_row = fn(a11y : String, icon : String, label : String, command : String) -> Unit {
-        shell_ui::shell_settings_press_row(g, a11y, icon, label, fn() { "" }, fn() {
+      let page_row = fn(a11y_by : () -> String, icon : String, label_by : () -> String, command : String) -> Unit {
+        shell_ui::shell_settings_press_row(g, "", icon, "", fn() { "" }, fn() {
           (store.invoke)("executeCommand", json_obj_str("command", command))
           ov_close(store)
-        })
+        }, a11y_by=a11y_by, label_by=label_by)
       }
-      page_row("Open History", shell_ui::ICON_CLOCK, "History", "openHistory")
+      page_row(fn() { shell_ui::tr("Open History", "打开历史记录") }, shell_ui::ICON_CLOCK, fn() { shell_ui::tr("History", "历史记录") }, "openHistory")
       shell_ui::shell_settings_rule(g)
-      page_row("Open Downloads", shell_ui::ICON_DOWNLOAD, "Downloads", "openDownloads")
+      page_row(fn() { shell_ui::tr("Open Downloads", "打开下载内容") }, shell_ui::ICON_DOWNLOAD, fn() { shell_ui::tr("Downloads", "下载内容") }, "openDownloads")
       shell_ui::shell_settings_rule(g)
-      page_row("Open Bookmarks", shell_ui::ICON_BOOKMARK, "Bookmarks", "openBookmarks")
+      page_row(fn() { shell_ui::tr("Open Bookmarks", "打开书签") }, shell_ui::ICON_BOOKMARK, fn() { shell_ui::tr("Bookmarks", "书签") }, "openBookmarks")
       shell_ui::shell_settings_rule(g)
-      page_row("Open Chromium Settings", shell_ui::ICON_SETTINGS, "Chromium Settings", "openSettings")
+      page_row(fn() { shell_ui::tr("Open Chromium Settings", "打开 Chromium 设置") }, shell_ui::ICON_SETTINGS, fn() { shell_ui::tr("Chromium Settings", "Chromium 设置") }, "openSettings")
     },
+    caption_by=fn() { shell_ui::tr("Browsing Data & Privacy", "浏览数据与隐私") },
+    footnote_by=fn() { shell_ui::tr("Passwords, search engine, cookies, site permissions and clearing browsing data are in Chromium Settings.", "密码、搜索引擎、Cookie、站点权限和清除浏览数据均在 Chromium 设置中管理。") },
   )
 
   // 6a. Window Close policy (`zan.window_close_tab_policy`). Older hosts that do not send
@@ -3026,11 +3140,11 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
     "Controls whether closing the last window keeps your open tabs and pinned tabs when you reopen Zan.",
     fn() { store.window_close_tab_policy.get() is Some(_) && matches(ov_kw_window_close) },
     fn(g : view::View) -> Unit {
-      let choice_row = fn(policy_key : String, title : String) -> Unit {
+      let choice_row = fn(policy_key : String, title_by : () -> String) -> Unit {
         let active = fn() { store.window_close_tab_policy.get() == Some(policy_key) }
         let _ = headless::button(
           g,
-          fn() { if active() { title + ": Selected" } else { title } },
+          fn() { if active() { shell_ui::tr1("{0}: Selected", "{0}：已选择", title_by()) } else { title_by() } },
           fn(_v : view::View) -> Unit {
             (store.invoke)("setPref", json_obj_set_pref_str("zan.window_close_tab_policy", policy_key))
           },
@@ -3050,7 +3164,7 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
                 size={13.0}
                 lines={1}
                 color_by=>{lg::surface_in(lbl).ink}
-                text={title}
+                text_by=>{title_by()}
               />.allow_ellipsis(view::Live::Is(true))
             })
             b.show(active, at_once=true, fn(chk : view::View) -> Unit {
@@ -3066,12 +3180,14 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
           },
         )
       }
-      choice_row("keep_all", "Keep tabs & pinned tabs")
+      choice_row("keep_all", fn() { shell_ui::tr("Keep tabs & pinned tabs", "保留所有标签页与固定标签页") })
       shell_ui::shell_settings_rule(g)
-      choice_row("keep_pinned", "Keep pinned tabs only")
+      choice_row("keep_pinned", fn() { shell_ui::tr("Keep pinned tabs only", "仅保留固定标签页") })
       shell_ui::shell_settings_rule(g)
-      choice_row("clear_all", "Clear tabs & pinned tabs")
+      choice_row("clear_all", fn() { shell_ui::tr("Clear tabs & pinned tabs", "清空所有标签页与固定标签页") })
     },
+    caption_by=fn() { shell_ui::tr("Closing the Last Window", "关闭最后一个窗口时") },
+    footnote_by=fn() { shell_ui::tr("Controls whether closing the last window keeps your open tabs and pinned tabs when you reopen Zan.", "控制关闭最后一个窗口后，重新打开 Zan 时是否保留已打开和已固定的标签页。") },
   )
 
   // 6a-2. Auto-Archive Tabs (`zan.auto_archive_tabs_after`). Older hosts that do not send
@@ -3086,14 +3202,14 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
         g,
         shell_ui::ICON_ARCHIVE,
         "Archive Inactive Tabs",
-        fn(tr : view::View) -> Unit {
+        fn(tr_v : view::View) -> Unit {
           let cur_label = fn() -> String {
             ov_auto_archive_label(store.auto_archive_tabs_after.get().unwrap_or("off"))
           }
           let btn_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
           let trigger = lg::liquid_button_node(
-            tr,
-            fn() { "Archive Inactive Tabs: " + cur_label() },
+            tr_v,
+            fn() { shell_ui::tr1("Archive Inactive Tabs: {0}", "归档非活动标签页：{0}", cur_label()) },
             fn() -> Unit {
               if store.auto_archive_menu_open.untracked() {
                 store.auto_archive_menu_open.set(false)
@@ -3136,8 +3252,11 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
         },
         group=0,
         whole=true,
+        label_by=fn() { shell_ui::tr("Archive Inactive Tabs", "归档非活动标签页") },
       )
     },
+    caption_by=fn() { shell_ui::tr("Auto-Archive Tabs", "自动归档标签页") },
+    footnote_by=fn() { shell_ui::tr("Automatically archives inactive unpinned tabs. Pinned tabs, favorites, folders, active tabs, split panes, and playing media are never archived.", "自动归档长时间未使用的非固定标签页。固定标签页、收藏、文件夹、当前标签页、分屏与正在播放媒体的标签页不会被归档。") },
   )
 
   // 6b. Crash reports (on by default, backed by `zan.crash_reporting_enabled`). A host without crash reporting sends
@@ -3153,19 +3272,22 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
         g,
         shell_ui::ICON_ACTIVITY,
         "Send Crash Reports",
-        fn(tr : view::View) -> Unit {
+        fn(tr_v : view::View) -> Unit {
           let _ = shell_ui::shell_settings_toggle(
-            tr,
+            tr_v,
             on,
             fn(next : Bool) -> Unit {
               (store.invoke)("setPref", json_obj_set_pref_bool("zan.crash_reporting_enabled", next))
             },
-            fn() { if on() { "Send Crash Reports: On" } else { "Send Crash Reports: Off" } },
+            fn() { if on() { shell_ui::tr("Send Crash Reports: On", "发送崩溃报告：开") } else { shell_ui::tr("Send Crash Reports: Off", "发送崩溃报告：关") } },
           )
         },
         group=0,
+        label_by=fn() { shell_ui::tr("Send Crash Reports", "发送崩溃报告") },
       )
     },
+    caption_by=fn() { shell_ui::tr("Crash Reports", "崩溃报告") },
+    footnote_by=fn() { shell_ui::tr("When Zan quits unexpectedly, a report of the crash with the Zan version and system details helps fix the problem. Browsing history and page addresses aren’t added to reports.", "当 Zan 意外退出时，发送包含 Zan 版本和系统信息的崩溃报告有助于修复问题。报告中不会包含浏览历史或网页地址。") },
   )
 
   // 7. Import from Arc (arc_import.pion).
@@ -4604,14 +4726,14 @@ fn build_zan_auto_archive_menu(root : view::View, store : SidebarStore, dark : (
         .ground(view::Live::By(fn() { zan_menu_glass_veil(dark()) }))
       })
       let inner = card.box(fn(b : view::View) -> Unit {
-        let _ = b.gap(row_gap).says(Some(view::said(view::Role::Menu, label="Auto-Archive Tabs")))
+        let _ = b.gap(row_gap).says(view::Live::By(fn() { Some(view::said(view::Role::Menu, label=shell_ui::tr("Auto-Archive Tabs", "自动归档标签页"))) }))
         for opt in ov_auto_archive_options {
           let policy_key = opt.0
-          let title = opt.1
+          let title_by = fn() { ov_auto_archive_label(policy_key) }
           let active = fn() { store.auto_archive_tabs_after.get() == Some(policy_key) }
           let _ = headless::button(
             b,
-            fn() { if active() { title + ": Selected" } else { title } },
+            fn() { if active() { shell_ui::tr1("{0}: Selected", "{0}：已选择", title_by()) } else { title_by() } },
             fn(_v : view::View) -> Unit {
               (store.invoke)("setPref", json_obj_set_pref_str("zan.auto_archive_tabs_after", policy_key))
               view::transition(close)
@@ -4646,7 +4768,7 @@ fn build_zan_auto_archive_menu(root : view::View, store : SidebarStore, dark : (
                   weight={500}
                   lines={1}
                   color_by=>{lg::surface_for(dark()).ink}
-                  text={title}
+                  text_by=>{title_by()}
                 />.allow_ellipsis(view::Live::Is(true))
               })
             },

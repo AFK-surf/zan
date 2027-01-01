@@ -22,8 +22,8 @@ pub enum LanguagePref {
 
 // Default to `Locale::En` until the host bridge reports the OS locale via `init_system_locale`,
 // keeping all existing English unit tests and `en-US` CI browser runs 100% deterministic.
-let system_locale_sig : signals::Signal[Locale] = signals::signal(Locale::En)
-let language_pref_sig : signals::Signal[LanguagePref] = signals::signal(LanguagePref::Auto)
+let system_locale_sig : signals::Signal[Locale] = signals::broadcast_signal(Locale::En)
+let language_pref_sig : signals::Signal[LanguagePref] = signals::broadcast_signal(LanguagePref::Auto)
 
 let i18n_ascii_lower : String = "abcdefghijklmnopqrstuvwxyz"
 

@@ -207,7 +207,25 @@ pub fn arc_import_idle() -> ArcImport {
   }
 }
 
-let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia firefox safari; import…; browser migrate move switch pinned tabs bookmarks favorites history passwords addresses autofill form history search engines cookies site data localstorage indexeddb site permissions extensions archive preferences"
+let arc_kw : String = "general import from another browser arc chrome edge brave vivaldi opera dia firefox safari; import…; browser migrate move switch pinned tabs bookmarks favorites history passwords addresses autofill form history search engines cookies site data localstorage indexeddb site permissions extensions archive preferences 导入 从其他浏览器导入 书签 历史记录 密码 自动填充 站点数据 站点权限 扩展 空间 标签页 收藏"
+
+fn arc_kind_label(key : String, fallback : String) -> String {
+  if key == "spaces" { shell_ui::tr("Spaces & Tabs", "空间与标签页") }
+  else if key == "bookmarks" { shell_ui::tr("Bookmarks", "书签") }
+  else if key == "history" { shell_ui::tr("History", "历史记录") }
+  else if key == "openTabs" { shell_ui::tr("Open Tabs", "打开的标签页") }
+  else if key == "passwords" { shell_ui::tr("Passwords", "密码") }
+  else if key == "addresses" { shell_ui::tr("Addresses", "地址") }
+  else if key == "formHistory" { shell_ui::tr("Form History", "表单历史") }
+  else if key == "cookies" { shell_ui::tr("Site Data", "站点数据") }
+  else if key == "sitePermissions" { shell_ui::tr("Site Permissions", "站点权限") }
+  else if key == "favorites" { shell_ui::tr("Favorites", "收藏") }
+  else if key == "archive" {
+    if fallback == "Settings" { shell_ui::tr("Settings", "设置") } else { shell_ui::tr("Archive & Settings", "归档与设置") }
+  } else if key == "extras" {
+    if fallback == "Search Engines" { shell_ui::tr("Search Engines", "搜索引擎") } else { shell_ui::tr("Boosts & Rules", "增强与规则") }
+  } else { fallback }
+}
 
 pub fn arc_import_matches(store : SidebarStore, query : String) -> Bool {
   !store.is_off_the_record.get() && shell_ui::shell_settings_matches_filter(query, arc_kw)
@@ -355,38 +373,38 @@ fn arc_kind_count(c : ArcCounts, key : String) -> Int {
 }
 
 fn arc_cookie_reason(code : String) -> String {
-  if code == "cookies_permission_denied" { "Permission denied" }
-  else if code == "cookies_unsupported_version" { "Unsupported version" }
-  else if code == "cookies_keychain_denied" { "Skipped (Keychain denied)" }
-  else if code == "cookies_key_not_found" || code == "cookies_key_unavailable" { "Key unavailable" }
-  else if code == "cookies_v20_locked" { "Locked by browser" }
-  else if code == "cookies_decrypt_failed" { "Could not decrypt" }
-  else { "Not brought over" }
+  if code == "cookies_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "cookies_unsupported_version" { shell_ui::tr("Unsupported version", "不支持的版本") }
+  else if code == "cookies_keychain_denied" { shell_ui::tr("Skipped (Keychain denied)", "已跳过（钥匙串被拒绝）") }
+  else if code == "cookies_key_not_found" || code == "cookies_key_unavailable" { shell_ui::tr("Key unavailable", "密钥不可用") }
+  else if code == "cookies_v20_locked" { shell_ui::tr("Locked by browser", "已被浏览器锁定") }
+  else if code == "cookies_decrypt_failed" { shell_ui::tr("Could not decrypt", "无法解密") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_ls_reason(code : String) -> String {
-  if code == "local_storage_permission_denied" { "Permission denied" }
-  else if code == "local_storage_unsupported_version" { "Unsupported version" }
-  else if code == "local_storage_read_failed" { "Site data unreadable" }
-  else if code == "local_storage_write_failed" { "Site data not saved" }
-  else { "Not brought over" }
+  if code == "local_storage_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "local_storage_unsupported_version" { shell_ui::tr("Unsupported version", "不支持的版本") }
+  else if code == "local_storage_read_failed" { shell_ui::tr("Site data unreadable", "站点数据无法读取") }
+  else if code == "local_storage_write_failed" { shell_ui::tr("Site data not saved", "站点数据未保存") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_cookie_short_reason(code : String) -> String {
-  if code == "cookies_permission_denied" { "cookies denied" }
-  else if code == "cookies_unsupported_version" { "cookies unsupported" }
-  else if code == "cookies_v20_locked" { "cookies locked" }
-  else if code == "cookies_key_not_found" || code == "cookies_key_unavailable" { "cookies key unavailable" }
-  else if code == "cookies_decrypt_failed" { "cookies unreadable" }
-  else { "cookies failed" }
+  if code == "cookies_permission_denied" { shell_ui::tr("cookies denied", "Cookie 被拒绝") }
+  else if code == "cookies_unsupported_version" { shell_ui::tr("cookies unsupported", "Cookie 版本不支持") }
+  else if code == "cookies_v20_locked" { shell_ui::tr("cookies locked", "Cookie 已锁定") }
+  else if code == "cookies_key_not_found" || code == "cookies_key_unavailable" { shell_ui::tr("cookies key unavailable", "Cookie 密钥不可用") }
+  else if code == "cookies_decrypt_failed" { shell_ui::tr("cookies unreadable", "Cookie 无法读取") }
+  else { shell_ui::tr("cookies failed", "Cookie 导入失败") }
 }
 
 fn arc_ls_short_reason(code : String) -> String {
-  if code == "local_storage_permission_denied" { "site data denied" }
-  else if code == "local_storage_unsupported_version" { "site data unsupported" }
-  else if code == "local_storage_read_failed" { "site data unreadable" }
-  else if code == "local_storage_write_failed" { "site data not saved" }
-  else { "site data failed" }
+  if code == "local_storage_permission_denied" { shell_ui::tr("site data denied", "站点数据被拒绝") }
+  else if code == "local_storage_unsupported_version" { shell_ui::tr("site data unsupported", "站点数据版本不支持") }
+  else if code == "local_storage_read_failed" { shell_ui::tr("site data unreadable", "站点数据无法读取") }
+  else if code == "local_storage_write_failed" { shell_ui::tr("site data not saved", "站点数据未保存") }
+  else { shell_ui::tr("site data failed", "站点数据导入失败") }
 }
 
 fn arc_is_idb_skipped(code : String) -> Bool {
@@ -452,163 +470,168 @@ fn arc_skip(store : SidebarStore, close : () -> Unit) -> Unit {
 }
 
 fn arc_passwords_reason(code : String) -> String {
-  if code == "passwords_primary_password" { "Primary Password set" }
-  else if code == "passwords_permission_denied" { "Permission denied" }
-  else if code == "passwords_unsupported_version" { "Unsupported version" }
-  else if code == "passwords_key_not_found" || code == "passwords_key_unavailable" { "Key unavailable" }
-  else if code == "passwords_decrypt_failed" { "Could not decrypt" }
-  else if code == "passwords_read_failed" { "Passwords unreadable" }
-  else { "Not brought over" }
+  if code == "passwords_primary_password" { shell_ui::tr("Primary Password set", "已设置主密码") }
+  else if code == "passwords_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "passwords_unsupported_version" { shell_ui::tr("Unsupported version", "不支持的版本") }
+  else if code == "passwords_key_not_found" || code == "passwords_key_unavailable" { shell_ui::tr("Key unavailable", "密钥不可用") }
+  else if code == "passwords_decrypt_failed" { shell_ui::tr("Could not decrypt", "无法解密") }
+  else if code == "passwords_read_failed" { shell_ui::tr("Passwords unreadable", "密码无法读取") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_site_perms_reason(code : String) -> String {
-  if code == "site_permissions_permission_denied" { "Permission denied" }
-  else if code == "site_permissions_read_failed" { "Permissions unreadable" }
-  else if code == "site_permissions_unavailable" { "Permissions not saved" }
-  else { "Not brought over" }
+  if code == "site_permissions_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "site_permissions_read_failed" { shell_ui::tr("Permissions unreadable", "权限无法读取") }
+  else if code == "site_permissions_unavailable" { shell_ui::tr("Permissions not saved", "权限未保存") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_site_perms_sentence(code : String) -> String {
-  if code == "site_permissions_permission_denied" { "Site permissions were skipped because permission was denied." }
-  else { "Site permissions could not be imported." }
+  if code == "site_permissions_permission_denied" { shell_ui::tr("Site permissions were skipped because permission was denied.", "由于权限被拒绝，已跳过站点权限。") }
+  else { shell_ui::tr("Site permissions could not be imported.", "无法导入站点权限。") }
 }
 
 fn arc_spaces_reason(code : String) -> String {
-  if code == "spaces_permission_denied" { "Permission denied" }
-  else if code == "spaces_unsupported_format" { "Unrecognized format" }
-  else if code == "spaces_read_failed" { "Spaces unreadable" }
-  else { "Not brought over" }
+  if code == "spaces_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "spaces_unsupported_format" { shell_ui::tr("Unrecognized format", "无法识别的格式") }
+  else if code == "spaces_read_failed" { shell_ui::tr("Spaces unreadable", "空间无法读取") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_spaces_sentence(code : String) -> String {
-  if code == "spaces_permission_denied" { "Spaces were skipped because permission was denied." }
-  else if code == "spaces_unsupported_format" { "Spaces were skipped because Zan doesn’t recognize this Zen data format." }
-  else { "Spaces could not be imported." }
+  if code == "spaces_permission_denied" { shell_ui::tr("Spaces were skipped because permission was denied.", "由于权限被拒绝，已跳过空间。") }
+  else if code == "spaces_unsupported_format" { shell_ui::tr("Spaces were skipped because Zan doesn’t recognize this Zen data format.", "由于 Zan 无法识别此 Zen 数据格式，已跳过空间。") }
+  else { shell_ui::tr("Spaces could not be imported.", "无法导入空间。") }
 }
 
 fn arc_addresses_reason(code : String) -> String {
-  if code == "addresses_permission_denied" { "Permission denied" }
-  else if code == "addresses_unsupported_version" { "Unsupported version" }
-  else if code == "addresses_read_failed" { "Addresses unreadable" }
-  else if code == "addresses_disabled" { "Addresses turned off in Zan" }
-  else if code == "addresses_unavailable" { "Not ready yet" }
-  else { "Not brought over" }
+  if code == "addresses_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "addresses_unsupported_version" { shell_ui::tr("Unsupported version", "不支持的版本") }
+  else if code == "addresses_read_failed" { shell_ui::tr("Addresses unreadable", "地址无法读取") }
+  else if code == "addresses_disabled" { shell_ui::tr("Addresses turned off in Zan", "Zan 中已关闭地址自动填充") }
+  else if code == "addresses_unavailable" { shell_ui::tr("Not ready yet", "尚未就绪") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_search_engines_reason(code : String) -> String {
-  if code == "search_engines_permission_denied" { "Permission denied" }
-  else if code == "search_engines_unsupported_version" { "Unsupported version" }
-  else if code == "search_engines_read_failed" { "Search engines unreadable" }
-  else if code == "search_not_ready" { "Not ready yet" }
-  else { "Not brought over" }
+  if code == "search_engines_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "search_engines_unsupported_version" { shell_ui::tr("Unsupported version", "不支持的版本") }
+  else if code == "search_engines_read_failed" { shell_ui::tr("Search engines unreadable", "搜索引擎无法读取") }
+  else if code == "search_not_ready" { shell_ui::tr("Not ready yet", "尚未就绪") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_addresses_sentence(code : String) -> String {
-  if code == "addresses_permission_denied" { "Addresses were skipped because permission was denied." }
-  else if code == "addresses_unsupported_version" { "Addresses were skipped because Zan doesn’t recognize this browser’s data format." }
-  else if code == "addresses_disabled" { "Addresses were skipped because autofill is turned off in Zan." }
-  else { "Addresses could not be imported." }
+  if code == "addresses_permission_denied" { shell_ui::tr("Addresses were skipped because permission was denied.", "由于权限被拒绝，已跳过地址。") }
+  else if code == "addresses_unsupported_version" { shell_ui::tr("Addresses were skipped because Zan doesn’t recognize this browser’s data format.", "由于 Zan 无法识别此浏览器的数据格式，已跳过地址。") }
+  else if code == "addresses_disabled" { shell_ui::tr("Addresses were skipped because autofill is turned off in Zan.", "由于 Zan 中已关闭自动填充，已跳过地址。") }
+  else { shell_ui::tr("Addresses could not be imported.", "无法导入地址。") }
 }
 
 fn arc_form_history_reason(code : String) -> String {
-  if code == "form_history_permission_denied" { "Permission denied" }
-  else if code == "form_history_unsupported_version" { "Unsupported version" }
-  else if code == "form_history_read_failed" { "Form history unreadable" }
-  else if code == "form_history_unavailable" { "Not ready yet" }
-  else { "Not brought over" }
+  if code == "form_history_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "form_history_unsupported_version" { shell_ui::tr("Unsupported version", "不支持的版本") }
+  else if code == "form_history_read_failed" { shell_ui::tr("Form history unreadable", "表单历史无法读取") }
+  else if code == "form_history_unavailable" { shell_ui::tr("Not ready yet", "尚未就绪") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_form_history_sentence(code : String) -> String {
-  if code == "form_history_permission_denied" { "Form history was skipped because permission was denied." }
-  else if code == "form_history_unsupported_version" { "Form history was skipped because Zan doesn’t recognize this browser’s data format." }
-  else { "Form history could not be imported." }
+  if code == "form_history_permission_denied" { shell_ui::tr("Form history was skipped because permission was denied.", "由于权限被拒绝，已跳过表单历史。") }
+  else if code == "form_history_unsupported_version" { shell_ui::tr("Form history was skipped because Zan doesn’t recognize this browser’s data format.", "由于 Zan 无法识别此浏览器的数据格式，已跳过表单历史。") }
+  else { shell_ui::tr("Form history could not be imported.", "无法导入表单历史。") }
 }
 
 fn arc_search_engines_sentence(code : String) -> String {
-  if code == "search_engines_permission_denied" { "Search engines were skipped because permission was denied." }
-  else if code == "search_engines_unsupported_version" { "Search engines were skipped because Zan doesn’t recognize this browser’s data format." }
-  else { "Search engines could not be imported." }
+  if code == "search_engines_permission_denied" { shell_ui::tr("Search engines were skipped because permission was denied.", "由于权限被拒绝，已跳过搜索引擎。") }
+  else if code == "search_engines_unsupported_version" { shell_ui::tr("Search engines were skipped because Zan doesn’t recognize this browser’s data format.", "由于 Zan 无法识别此浏览器的数据格式，已跳过搜索引擎。") }
+  else { shell_ui::tr("Search engines could not be imported.", "无法导入搜索引擎。") }
 }
 
 fn arc_bookmarks_reason(code : String) -> String {
-  if code == "bookmarks_permission_denied" { "Permission denied" }
-  else if code == "bookmarks_unsupported_version" { "Unsupported version" }
-  else if code == "bookmarks_read_failed" { "Bookmarks unreadable" }
-  else if code == "bookmarks_not_ready" { "Not ready yet" }
-  else { "Not brought over" }
+  if code == "bookmarks_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "bookmarks_unsupported_version" { shell_ui::tr("Unsupported version", "不支持的版本") }
+  else if code == "bookmarks_read_failed" { shell_ui::tr("Bookmarks unreadable", "书签无法读取") }
+  else if code == "bookmarks_not_ready" { shell_ui::tr("Not ready yet", "尚未就绪") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_history_reason(code : String) -> String {
-  if code == "history_permission_denied" { "Permission denied" }
-  else if code == "history_unsupported_version" { "Unsupported version" }
-  else if code == "history_read_failed" { "History unreadable" }
-  else if code == "history_unavailable" || code == "history_lookup_failed" || code == "history_write_failed" { "History not saved" }
-  else { "Not brought over" }
+  if code == "history_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "history_unsupported_version" { shell_ui::tr("Unsupported version", "不支持的版本") }
+  else if code == "history_read_failed" { shell_ui::tr("History unreadable", "历史记录无法读取") }
+  else if code == "history_unavailable" || code == "history_lookup_failed" || code == "history_write_failed" { shell_ui::tr("History not saved", "历史记录未保存") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_bookmarks_sentence(code : String) -> String {
-  if code == "bookmarks_permission_denied" { "Bookmarks were skipped because permission was denied." }
-  else if code == "bookmarks_unsupported_version" { "Bookmarks skipped (unsupported format)." }
-  else { "Bookmarks could not be imported." }
+  if code == "bookmarks_permission_denied" { shell_ui::tr("Bookmarks were skipped because permission was denied.", "由于权限被拒绝，已跳过书签。") }
+  else if code == "bookmarks_unsupported_version" { shell_ui::tr("Bookmarks skipped (unsupported format).", "已跳过书签（不支持的格式）。") }
+  else { shell_ui::tr("Bookmarks could not be imported.", "无法导入书签。") }
 }
 
 fn arc_history_sentence(code : String) -> String {
-  if code == "history_permission_denied" { "History was skipped because permission was denied." }
-  else if code == "history_unsupported_version" { "History skipped (unsupported format)." }
-  else { "History could not be imported." }
+  if code == "history_permission_denied" { shell_ui::tr("History was skipped because permission was denied.", "由于权限被拒绝，已跳过历史记录。") }
+  else if code == "history_unsupported_version" { shell_ui::tr("History skipped (unsupported format).", "已跳过历史记录（不支持的格式）。") }
+  else { shell_ui::tr("History could not be imported.", "无法导入历史记录。") }
 }
 
 fn arc_open_tabs_reason(code : String) -> String {
-  if code == "open_tabs_permission_denied" { "Permission denied" }
-  else if code == "open_tabs_encrypted" { "Encrypted by browser" }
-  else if code == "open_tabs_unsupported_version" { "Unsupported version" }
-  else if code == "open_tabs_source_running" { "Close browser and retry" }
-  else if code == "open_tabs_read_failed" { "Tabs unreadable" }
-  else if code == "open_tabs_unavailable" { "Not ready yet" }
-  else { "Not brought over" }
+  if code == "open_tabs_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "open_tabs_encrypted" { shell_ui::tr("Encrypted by browser", "已被浏览器加密") }
+  else if code == "open_tabs_unsupported_version" { shell_ui::tr("Unsupported version", "不支持的版本") }
+  else if code == "open_tabs_source_running" { shell_ui::tr("Close browser and retry", "请关闭浏览器后重试") }
+  else if code == "open_tabs_read_failed" { shell_ui::tr("Tabs unreadable", "标签页无法读取") }
+  else if code == "open_tabs_unavailable" { shell_ui::tr("Not ready yet", "尚未就绪") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_open_tabs_sentence(code : String, source_name : String) -> String {
-  if code == "open_tabs_permission_denied" { "Open tabs were skipped because permission was denied." }
-  else if code == "open_tabs_encrypted" { "Open tabs were skipped because " + source_name + " encrypts its session file." }
-  else if code == "open_tabs_unsupported_version" { "Open tabs skipped (unsupported format)." }
-  else if code == "open_tabs_source_running" { "Close " + source_name + " and try again to import open tabs." }
-  else { "Open tabs could not be imported." }
+  if code == "open_tabs_permission_denied" { shell_ui::tr("Open tabs were skipped because permission was denied.", "由于权限被拒绝，已跳过已打开的标签页。") }
+  else if code == "open_tabs_encrypted" { shell_ui::tr1("Open tabs were skipped because {0} encrypts its session file.", "由于 {0} 加密了会话文件，已跳过已打开的标签页。", source_name) }
+  else if code == "open_tabs_unsupported_version" { shell_ui::tr("Open tabs skipped (unsupported format).", "已跳过已打开的标签页（不支持的格式）。") }
+  else if code == "open_tabs_source_running" { shell_ui::tr1("Close {0} and try again to import open tabs.", "请关闭 {0} 后重试以导入已打开的标签页。", source_name) }
+  else { shell_ui::tr("Open tabs could not be imported.", "无法导入已打开的标签页。") }
 }
 
 fn arc_idb_sentence(code : String, source_name : String) -> String {
-  if code == "indexed_db_source_newer" { "Site databases were skipped because " + source_name + " is newer than Zan." }
-  else if code == "indexed_db_source_version_unknown" { "Site databases were skipped because Zan can’t tell which version of " + source_name + " saved them." }
-  else if code == "indexed_db_permission_denied" { "Site databases skipped (permission denied)." }
-  else { "Site databases could not be imported." }
+  if code == "indexed_db_source_newer" { shell_ui::tr1("Site databases were skipped because {0} is newer than Zan.", "由于 {0} 的版本高于 Zan，已跳过站点数据库。", source_name) }
+  else if code == "indexed_db_source_version_unknown" { shell_ui::tr1("Site databases were skipped because Zan can’t tell which version of {0} saved them.", "由于 Zan 无法识别保存这些数据的 {0} 版本，已跳过站点数据库。", source_name) }
+  else if code == "indexed_db_permission_denied" { shell_ui::tr("Site databases skipped (permission denied).", "已跳过站点数据库（权限被拒绝）。") }
+  else { shell_ui::tr("Site databases could not be imported.", "无法导入站点数据库。") }
 }
 
 fn arc_idb_reason(code : String) -> String {
-  if code == "indexed_db_permission_denied" { "Permission denied" }
-  else if code == "indexed_db_source_newer" { "Skipped (newer browser)" }
-  else if code == "indexed_db_source_version_unknown" { "Skipped (unknown version)" }
-  else if code == "indexed_db_read_failed" { "Databases unreadable" }
-  else if code == "indexed_db_copy_failed" { "Databases not copied" }
-  else { "Not brought over" }
+  if code == "indexed_db_permission_denied" { shell_ui::tr("Permission denied", "权限被拒绝") }
+  else if code == "indexed_db_source_newer" { shell_ui::tr("Skipped (newer browser)", "已跳过（浏览器版本较新）") }
+  else if code == "indexed_db_source_version_unknown" { shell_ui::tr("Skipped (unknown version)", "已跳过（未知版本）") }
+  else if code == "indexed_db_read_failed" { shell_ui::tr("Databases unreadable", "数据库无法读取") }
+  else if code == "indexed_db_copy_failed" { shell_ui::tr("Databases not copied", "数据库未复制") }
+  else { shell_ui::tr("Not brought over", "未能导入") }
 }
 
 fn arc_idb_short_reason(code : String) -> String {
-  if code == "indexed_db_permission_denied" { "databases denied" }
-  else if code == "indexed_db_source_newer" { "databases skipped (newer)" }
-  else if code == "indexed_db_source_version_unknown" { "databases skipped" }
-  else if code == "indexed_db_read_failed" { "databases unreadable" }
-  else if code == "indexed_db_copy_failed" { "databases not copied" }
-  else { "databases failed" }
+  if code == "indexed_db_permission_denied" { shell_ui::tr("databases denied", "数据库被拒绝") }
+  else if code == "indexed_db_source_newer" { shell_ui::tr("databases skipped (newer)", "已跳过数据库（版本较新）") }
+  else if code == "indexed_db_source_version_unknown" { shell_ui::tr("databases skipped", "已跳过数据库") }
+  else if code == "indexed_db_read_failed" { shell_ui::tr("databases unreadable", "数据库无法读取") }
+  else if code == "indexed_db_copy_failed" { shell_ui::tr("databases not copied", "数据库未复制") }
+  else { shell_ui::tr("databases failed", "数据库导入失败") }
 }
 
 fn arc_ext_data_partial(a : ArcImport) -> Bool {
   a.ext_data_error != "" || a.ext_data_idb_error != "" || a.ext_data_failed > 0 || a.ext_data_limit_reached
 }
 
+fn arc_count_unit(n : Int, en : String, zh : String) -> String {
+  if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(n) + " " + zh } else { arc_plural(n, en) }
+}
+
 fn arc_ext_done_sentence(a : ArcImport) -> String {
+  let ext_n = fn(n : Int) { arc_count_unit(n, "extension", "个扩展") }
   if !a.ext_replied {
     if a.ext_pending_count > 0 && a.ext_data_available {
-      return " Installing " + arc_plural(a.ext_pending_count, "extension") + "…"
+      return shell_ui::tr1(" Installing {0}…", " 正在安装 {0}…", ext_n(a.ext_pending_count))
     }
     return ""
   }
@@ -617,59 +640,67 @@ fn arc_ext_done_sentence(a : ArcImport) -> String {
   let poss_cap = fn(n : Int) { if n == 1 { "Its" } else { "Their" } }
   if a.ext_queued > 0 && a.ext_data_imported > 0 {
     let base = if a.ext_data_imported >= a.ext_queued {
-      " Installing " + arc_plural(a.ext_queued, "extension") + " with " + poss(a.ext_queued) + " saved data."
+      shell_ui::tr2(" Installing {0} with {1} saved data.", " 正在安装 {0} 并恢复已保存的数据。", ext_n(a.ext_queued), poss(a.ext_queued))
     } else {
-      " Installing " + arc_plural(a.ext_queued, "extension") + ", " + arc_num(a.ext_data_imported) + " with " + poss(a.ext_data_imported) + " saved data."
+      shell_ui::tr2(" Installing {0}, {1} with " + poss(a.ext_data_imported) + " saved data.", " 正在安装 {0}，其中 {1} 个将恢复已保存的数据。", ext_n(a.ext_queued), arc_num(a.ext_data_imported))
     }
-    if partial { base + " Some extension data couldn’t be copied." } else { base }
+    if partial { base + shell_ui::tr(" Some extension data couldn’t be copied.", " 部分扩展数据未能复制。") } else { base }
   } else if a.ext_queued > 0 && a.ext_data_error == "extension_data_permission_denied" {
-    " Installing " + arc_plural(a.ext_queued, "extension") + ". " + poss_cap(a.ext_queued) + " saved data was skipped because permission was denied."
+    shell_ui::tr2(" Installing {0}. {1} saved data was skipped because permission was denied.", " 正在安装 {0}。由于权限被拒绝，已跳过其已保存的数据。", ext_n(a.ext_queued), poss_cap(a.ext_queued))
   } else if a.ext_queued > 0 && (a.ext_data_error == "extension_data_source_newer" || a.ext_data_idb_error == "indexed_db_source_newer") {
-    " Installing " + arc_plural(a.ext_queued, "extension") + ". " + poss_cap(a.ext_queued) + " databases were skipped because " + a.source_name + " is newer than Zan."
+    shell_ui::tr2(" Installing {0}. " + poss_cap(a.ext_queued) + " databases were skipped because {1} is newer than Zan.", " 正在安装 {0}。由于 {1} 的版本高于 Zan，已跳过扩展数据库。", ext_n(a.ext_queued), a.source_name)
   } else if a.ext_queued > 0 && partial {
-    " Installing " + arc_plural(a.ext_queued, "extension") + ". Some extension data couldn’t be imported."
+    shell_ui::tr1(" Installing {0}. Some extension data couldn’t be imported.", " 正在安装 {0}。部分扩展数据未能导入。", ext_n(a.ext_queued))
   } else if a.ext_queued > 0 {
-    " Installing " + arc_plural(a.ext_queued, "extension") + "."
+    shell_ui::tr1(" Installing {0}.", " 正在安装 {0}。", ext_n(a.ext_queued))
   } else if a.ext_data_skipped_installed > 0 {
-    " Selected extensions are already installed in Zan."
+    shell_ui::tr(" Selected extensions are already installed in Zan.", " 所选扩展均已在 Zan 中安装。")
   } else if a.ext_data_error != "" {
-    " Extensions could not be installed."
+    shell_ui::tr(" Extensions could not be installed.", " 无法安装扩展。")
   } else {
     ""
   }
 }
 
 fn arc_kind_value(c : ArcCounts, key : String) -> String {
-  if key == "spaces" { arc_plural(c.spaces, "Space") + " · " + arc_plural(c.pinned, "tab") }
+  if key == "spaces" { arc_count_unit(c.spaces, "Space", "个空间") + " · " + arc_count_unit(c.pinned, "tab", "个标签页") }
   else if key == "cookies" {
     let sites = arc_site_count(c)
     if c.cookies > 0 && sites > 0 {
-      arc_plural(c.cookies, "cookie") + " · " + arc_plural(sites, "site")
-    } else if sites > 0 { arc_plural(sites, "site") }
+      arc_count_unit(c.cookies, "cookie", "个 Cookie") + " · " + arc_count_unit(sites, "site", "个站点")
+    } else if sites > 0 { arc_count_unit(sites, "site", "个站点") }
     else if c.cookies > 0 { arc_num(c.cookies) }
     else { "" }
   } else if key == "archive" {
-    if c.archived > 0 && c.settings > 0 { arc_plural(c.archived, "tab") + " · " + arc_plural(c.settings, "setting") }
-    else if c.archived > 0 { arc_plural(c.archived, "archived tab") } else { arc_plural(c.settings, "setting") }
+    if c.archived > 0 && c.settings > 0 { arc_count_unit(c.archived, "tab", "个标签页") + " · " + arc_count_unit(c.settings, "setting", "项设置") }
+    else if c.archived > 0 { arc_count_unit(c.archived, "archived tab", "个归档标签页") } else { arc_count_unit(c.settings, "setting", "项设置") }
   } else if key == "extras" {
     let parts : Array[String] = []
-    for p in [(c.boosts, "Boost"), (c.atc, "rule"), (c.engines, "search engine")] { if p.0 > 0 { parts.push(arc_plural(p.0, p.1)) } }
+    for p in [(c.boosts, "Boost", "项增强"), (c.atc, "rule", "条规则"), (c.engines, "search engine", "个搜索引擎")] { if p.0 > 0 { parts.push(arc_count_unit(p.0, p.1, p.2)) } }
     parts.join(" · ")
   } else { arc_num(arc_kind_count(c, key)) }
 }
 
 ///| Counts in a line: "4 Spaces · 37 tabs · 8 Favorites" (what comes to none left out; past `most`, "and more").
 pub fn arc_summary(c : ArcCounts, most~ : Int = 9) -> String {
+  let zh = shell_ui::current_locale() == shell_ui::Locale::ZhHans
   let parts : Array[String] = []
   let mut more = false
-  for p in [(c.spaces, "Space"), (c.pinned, "tab"), (c.favorites, "Favorite"), (c.bookmarks, "bookmark"), (c.history, "history item"),
-      (c.open_tabs, "open tab"),
-      (c.passwords, "password"), (c.addresses, "address"), (c.form_history, "form item"), (c.cookies, "cookie"), (arc_site_count(c), "site"), (c.site_permissions, "site permission"), (c.archived, "archived tab"), (c.settings, "setting"), (c.boosts, "Boost"), (c.atc, "Air Traffic Control rule"),
-      (c.engines, "search engine")] {
+  let items : Array[(Int, String, String)] = [
+    (c.spaces, "Space", "个空间"), (c.pinned, "tab", "个标签页"), (c.favorites, "Favorite", "个收藏"),
+    (c.bookmarks, "bookmark", "条书签"), (c.history, "history item", "条历史记录"), (c.open_tabs, "open tab", "个已打开标签页"),
+    (c.passwords, "password", "条密码"), (c.addresses, "address", "条地址"), (c.form_history, "form item", "条表单记录"),
+    (c.cookies, "cookie", "个 Cookie"), (arc_site_count(c), "site", "个站点"), (c.site_permissions, "site permission", "项站点权限"),
+    (c.archived, "archived tab", "个归档标签页"), (c.settings, "setting", "项设置"), (c.boosts, "Boost", "项增强"),
+    (c.atc, "Air Traffic Control rule", "条链接路由规则"), (c.engines, "search engine", "个搜索引擎"),
+  ]
+  for p in items {
     if p.0 > 0 && parts.length() == most { more = true }
-    if p.0 > 0 && parts.length() < most { parts.push(arc_plural(p.0, p.1)) }
+    if p.0 > 0 && parts.length() < most {
+      parts.push(if zh { arc_num(p.0) + " " + p.2 } else { arc_plural(p.0, p.1) })
+    }
   }
-  parts.join(" · ") + (if more { " and more" } else { "" })
+  parts.join(" · ") + (if more { shell_ui::tr(" and more", " 等") } else { "" })
 }
 
 ///| Whether a kind has data available to import from the scanned source.
@@ -698,9 +729,23 @@ fn arc_asks_keychain(store : SidebarStore, a : ArcImport) -> Bool {
 fn arc_keychain_copy(store : SidebarStore, a : ArcImport) -> (String, String, String) {
   let pw = arc_on(store, a, "passwords")
   let ck = arc_on(store, a, "cookies") && a.held.cookies > 0
-  if pw && ck { ("logins", "Passwords and cookies", "Skip both") }
-  else if ck { ("cookies", "Cookies", "Skip cookies") }
-  else { ("passwords", "Passwords", "Skip passwords") }
+  if pw && ck {
+    (shell_ui::tr("logins", "登录凭据"), shell_ui::tr("Passwords and cookies", "密码和 Cookie"), shell_ui::tr("Skip both", "跳过两项"))
+  } else if ck {
+    (shell_ui::tr("cookies", "Cookie"), shell_ui::tr("Cookies", "Cookie"), shell_ui::tr("Skip cookies", "跳过 Cookie"))
+  } else {
+    (shell_ui::tr("passwords", "密码"), shell_ui::tr("Passwords", "密码"), shell_ui::tr("Skip passwords", "跳过密码"))
+  }
+}
+
+fn arc_status_label(status : String) -> String {
+  if status == "" { shell_ui::tr("waiting", "等待中") }
+  else if status == "running" { shell_ui::tr("running", "正在导入") }
+  else if status == "done" { shell_ui::tr("done", "已完成") }
+  else if status == "error" { shell_ui::tr("error", "失败") }
+  else if status == "skipped" { shell_ui::tr("skipped", "已跳过") }
+  else if status == "denied" { shell_ui::tr("denied", "已拒绝") }
+  else { status }
 }
 
 ///| How an import ended: 0 all of it, 1 some of it (a kind refused or denied), 2 none of it.
@@ -1544,14 +1589,15 @@ fn arc_choice_pill(g : view::View, icon : String, label : String, under : () -> 
 }
 
 ///| A pill that is a checkbox: what it is (an icon, its name, how much) and the box.
-fn arc_check_pill(g : view::View, icon : String, label : String, under : () -> String, on : () -> Bool, turn : (Bool) -> Unit, disabled~ : () -> Bool = fn() { false }, h~ : Double = 54.0) -> Unit {
-  let _ = headless::toggle(g, headless::ToggleKind::Checkbox, fn() { label }, on, turn, disabled=disabled, fn(p : view::View, tg : headless::Toggle) -> Unit {
+fn arc_check_pill(g : view::View, icon : String, label : String, under : () -> String, on : () -> Bool, turn : (Bool) -> Unit, disabled~ : () -> Bool = fn() { false }, h~ : Double = 54.0, label_by? : () -> String) -> Unit {
+  let lbl = match label_by { Some(f) => f; None => fn() { label } }
+  let _ = headless::toggle(g, headless::ToggleKind::Checkbox, lbl, on, turn, disabled=disabled, fn(p : view::View, tg : headless::Toggle) -> Unit {
     let _ = p.focus_ring(view::Live::By(fn() { let t = ui::tree_theme(); Some((t.focus_w, t.focus_gap, lg::surface_in(p).accent)) }))
     arc_pill_look(p, on, fn() { tg.hovered() && !disabled() }, h, fn(i : view::View) -> Unit {
       if icon == "" { arc_check(i, on) } else {
         let _ = shell_ui::shell_icon(i, icon, size=shell_ui::IC_MD, color_by=fn() { if disabled() { lg::surface_in(i).ink_tertiary } else { lg::surface_in(i).ink } })
       }
-      arc_two_lines(i, fn() { label }, under, fn(s) { s.ink_secondary }, disabled)
+      arc_two_lines(i, lbl, under, fn(s) { s.ink_secondary }, disabled)
       if icon != "" { arc_check(i, on) }
     }, down=fn() { tg.pressed() && !disabled() })
   })
@@ -1714,22 +1760,22 @@ fn arc_float(art : view::View, x_by : () -> Double, y_by : () -> Double, w : Dou
 ///| The keychain's question as the Mac asks it, its Always Allow marked.
 fn arc_keychain_sketch(c : view::View, service : () -> String) -> Unit {
   let _ = c.padding((18.0, 16.0, 18.0, 16.0)).gap(8.0)
-  arc_text(c, 11.5, fn() { "Zan wants to use your confidential information stored in “" + service() + "” in your keychain." }, fn(s) { s.ink }, weight=600, lines=3)
-  arc_text(c, 10.5, fn() { "To allow this, enter the “login” keychain password." }, fn(s) { s.ink_secondary }, lines=2)
+  arc_text(c, 11.5, fn() { shell_ui::tr1("Zan wants to use your confidential information stored in “{0}” in your keychain.", "Zan 想要使用你钥匙串中存储在“{0}”里的机密信息。", service()) }, fn(s) { s.ink }, weight=600, lines=3)
+  arc_text(c, 10.5, fn() { shell_ui::tr("To allow this, enter the “login” keychain password.", "若要允许此操作，请输入“登录”钥匙串密码。") }, fn(s) { s.ink_secondary }, lines=2)
   let _ = c.box(fn(f : view::View) -> Unit {
     let _ = f.height(22.0).radius(5.0).ground(view::Live::By(fn() { lg::surface_in(f).card }))
     .edge(view::Live::By(fn() { (2.0, lg::alpha(lg::surface_in(f).accent, 0.55)) }))
   })
   let _ = c.box(fn(row : view::View) -> Unit {
     let _ = row.row(true).gap(6.0).padding((0.0, 6.0, 0.0, 0.0))
-    for k in [("Always Allow", true), ("Deny", false), ("Allow", false)] {
+    for k in [("Always Allow", "始终允许", true), ("Deny", "拒绝", false), ("Allow", "允许", false)] {
       let _ = row.box(fn(b : view::View) -> Unit {
         let _ = b.padding((10.0, 4.0, 10.0, 4.0)).radius(6.0)
         .ground(view::Live::By(fn() { lg::surface_in(b).card_secondary }))
-        .edge(view::Live::By(fn() { if k.1 { (2.0, lg::surface_in(b).accent) } else { (0.0, 0L) } }))
-        arc_text(b, 10.5, fn() { k.0 }, fn(s) { s.ink }, weight=500)
+        .edge(view::Live::By(fn() { if k.2 { (2.0, lg::surface_in(b).accent) } else { (0.0, 0L) } }))
+        arc_text(b, 10.5, fn() { shell_ui::tr(k.0, k.1) }, fn(s) { s.ink }, weight=500)
       })
-      if k.1 { let _ = row.box(fn(gap : view::View) -> Unit { let _ = gap.fill() }) }
+      if k.2 { let _ = row.box(fn(gap : view::View) -> Unit { let _ = gap.fill() }) }
     }
   })
 }
@@ -1874,7 +1920,7 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
     let busy = fn() { st().phase == ARC_IMPORTING }
     let dlg_label = fn() {
       let a = st()
-      if a.step == ARC_STEP_SOURCE { "Import from another browser" } else { arc_from_title(a) }
+      if a.step == ARC_STEP_SOURCE { shell_ui::tr("Import from another browser", "从其他浏览器导入") } else { arc_from_title(a) }
     }
     let _ = headless::dialog(body, dlg_label, open, fn() { if !signals::untracked(busy) { close_now() } }, fn(dlg : view::View, _d : headless::Dialog) -> Unit {
       rev.grows(dlg)
@@ -1894,7 +1940,7 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
           lg::provide_dark_by(x, fn() { Some(wide() || dark()) })
           let _ = x.over(true, edges=(None, Some(20.0), Some(20.0), None)).radius(shell_ui::SP_8)
           .ground(fn() { if wide() { 0xFFFFFF1FL } else { 0L } })
-          let _ = shell_ui::sk_icon_button(x, fn() { "Close " + dlg_label() }, "", shell_ui::ICON_CLOSE, close_now)
+          let _ = shell_ui::sk_icon_button(x, fn() { shell_ui::tr1("Close {0}", "关闭{0}", dlg_label()) }, "", shell_ui::ICON_CLOSE, close_now)
         })
       }, radius=20.0, pad=0.0, elevated=true, label=dlg_label)
       let _ = shell_ui::shell_card_rim(card).fill().row(true).clips(true)
@@ -1902,10 +1948,12 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
   })
 }
 
-let arc_choose_line : String = "Choose the browsers to bring your data from. Your files stay untouched."
+fn arc_choose_line() -> String {
+  shell_ui::tr("Choose the browsers to bring your data from. Your files stay untouched.", "选择要导入数据的浏览器，原浏览器文件不会被修改。")
+}
 
 fn arc_from_title(a : ArcImport) -> String {
-  if a.source_id == "" { "Import from another browser" } else { "Import from " + a.source_name }
+  if a.source_id == "" { shell_ui::tr("Import from another browser", "从其他浏览器导入") } else { shell_ui::tr1("Import from {0}", "从 {0} 导入", a.source_name) }
 }
 
 ///| The steps (each shown only when it has something to say).
@@ -1916,8 +1964,8 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
   let step = fn() { st().step }
   let next = fn() { arc_import_next(store, close) }
   // 0. Choose browser and profile (skipped when only one browser with one profile is detected).
-  arc_page(left, fn() { step() == ARC_STEP_SOURCE }, fn() { "Import from another browser" },
-    fn() { arc_choose_line }, fn(b : view::View) -> Unit {
+  arc_page(left, fn() { step() == ARC_STEP_SOURCE }, fn() { shell_ui::tr("Import from another browser", "从其他浏览器导入") },
+    arc_choose_line, fn(b : view::View) -> Unit {
     let sources = signals::untracked(fn() { st().sources })
     let is_mac = signals::untracked(fn() { st().platform }) == "macos"
     // Isolate per-pill selection reads via Keyed so clicking a browser/profile does not fan out on `store.arc_import`.
@@ -1927,14 +1975,15 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
       if edge > 0.0 { let _ = sc.padding((arc_rim_room, arc_rim_room, edge, arc_rim_room)) }
       let _ = sc.grid(fn() { sources.length() }, min_col_w=150.0, gap=8.0, max_cols=1, fn(cell : view::View, i : Int) -> Unit {
         let s = sources[i]
-        let under = if s.has_arc_data { "All profiles" }
-          else if s.profiles.length() > 1 { arc_plural(s.profiles.length(), "profile") }
-          // (macOS lists a browser by its folder until it is looked through: that is no name to show)
+        let under_by = fn() {
+          if s.has_arc_data { shell_ui::tr("All profiles", "全部个人资料") }
+          else if s.profiles.length() > 1 { shell_ui::tr1("{0} profiles", "{0} 个个人资料", s.profiles.length().to_string()) }
           else if is_mac && (s.profiles.length() == 0 || s.profiles[0].name == "Default" || s.profiles[0].name == s.profiles[0].id) { "" }
           else if s.profiles.length() == 1 && s.profiles[0].name != "" { s.profiles[0].name }
-          else { "Default" }
+          else { shell_ui::tr("Default", "默认") }
+        }
         // (any number of them: each ticked one gets its own steps, in the order listed)
-        arc_choice_pill(cell, "", s.name, fn() { under }, fn() { picked_s.has(s.id) }, fn() {
+        arc_choice_pill(cell, "", s.name, under_by, fn() { picked_s.has(s.id) }, fn() {
           let a = store.arc_import.get()
           let was = arc_picked_sources(a)
           let now : Array[String] = []
@@ -1949,25 +1998,25 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     // (first run: with none ticked there is nothing to bring, and the same button leaves without importing)
     let skips = arc_on_glass.v
     let none = fn() { st().picked_source_id == "" }
-    arc_button(f, fn() { if skips && none() { "Skip" } else { "Continue" } }, fn() { if skips && none() { close() } else { next() } }, keeps=Some(left), disabled=fn() { !skips && none() })
+    arc_button(f, fn() { if skips && none() { shell_ui::tr("Skip", "跳过") } else { shell_ui::tr("Continue", "继续") } }, fn() { if skips && none() { close() } else { next() } }, keeps=Some(left), disabled=fn() { !skips && none() })
   })
   // 1. What to bring over.
   arc_page(left, fn() { step() == ARC_STEP_PICK }, fn() { arc_from_title(st()) }, fn() {
     let a = st()
     let src = a.source_name
     if a.phase == ARC_MISSING {
-      if a.access_status == "source_locked" { "Close " + src + " and try again." }
-      else if a.access_status == "permission_denied" { "Zan can’t read " + src + "’s data right now." }
-      else if arc_has_any_scan_error(a) { "Zan couldn’t read some " + src + " data." }
-      else if a.error == "nothing to import" && !a.has_arc_data { "There’s nothing to bring over from " + src + "." }
-      else if a.has_arc_data { "Arc’s data wasn’t found here. Choose its StorableSidebar.json, in Arc’s User Data folder." }
-      else { src + "’s data wasn’t found here." }
+      if a.access_status == "source_locked" { shell_ui::tr1("Close {0} and try again.", "请关闭 {0} 后重试。", src) }
+      else if a.access_status == "permission_denied" { shell_ui::tr1("Zan can’t read {0}’s data right now.", "Zan 暂时无法读取 {0} 的数据。", src) }
+      else if arc_has_any_scan_error(a) { shell_ui::tr1("Zan couldn’t read some {0} data.", "Zan 无法读取部分 {0} 数据。", src) }
+      else if a.error == "nothing to import" && !a.has_arc_data { shell_ui::tr1("There’s nothing to bring over from {0}.", "{0} 中没有可导入的数据。", src) }
+      else if a.has_arc_data { shell_ui::tr("Arc’s data wasn’t found here. Choose its StorableSidebar.json, in Arc’s User Data folder.", "未在此处找到 Arc 数据，请在 Arc 的 User Data 文件夹中选择 StorableSidebar.json。") }
+      else { shell_ui::tr1("{0}’s data wasn’t found here.", "未在此处找到 {0} 的数据。", src) }
     } else if a.phase == ARC_IDLE && a.error != "" {
-      if arc_has_category_reason_copy(a.error) { "Zan can’t read " + src + "’s data right now." }
-      else { src + "’s data could not be read (" + a.error + ")." }
+      if arc_has_category_reason_copy(a.error) { shell_ui::tr1("Zan can’t read {0}’s data right now.", "Zan 暂时无法读取 {0} 的数据。", src) }
+      else { shell_ui::tr2("{0}’s data could not be read ({1}).", "无法读取 {0} 的数据（{1}）。", src, a.error) }
     }
-    else if a.source_id == "" { arc_choose_line }
-    else { "Pick what to bring over. Your files in " + src + " stay untouched." }
+    else if a.source_id == "" { arc_choose_line() }
+    else { shell_ui::tr1("Pick what to bring over. Your files in {0} stay untouched.", "选择要导入的内容，你在 {0} 中的文件不会被修改。", src) }
   }, key=fn() { st().source_id }, fn(b : view::View) -> Unit {
     // Which of its profiles (reactive so newly unlocked multi-profile sources rebuild the picker automatically).
     let active_profs = fn() -> Array[ImportSourceProfile] {
@@ -1980,7 +2029,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     }
     b.show(fn() { active_profs().length() > 1 }, at_once=true, fn(sec : view::View) -> Unit {
       let _ = sec.padding((0.0, 0.0, 0.0, 14.0)).gap(6.0).shrink(0.0)
-      arc_text(sec, 12.0, fn() { "Profile" }, fn(p) { p.ink_secondary }, weight=500)
+      arc_text(sec, 12.0, fn() { shell_ui::tr("Profile", "个人资料") }, fn(p) { p.ink_secondary }, weight=500)
       let _ = sec.grid(fn() { active_profs().length() }, min_col_w=96.0, gap=8.0, max_cols=3, fn(cell : view::View, j : Int) -> Unit {
         let prof_at = fn() -> ImportSourceProfile {
           let ps = active_profs()
@@ -2007,7 +2056,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     b.show(fn() { st().phase == ARC_SCANNING }, at_once=true, fn(r : view::View) -> Unit {
       let _ = r.row(true).gap(8.0).lines_up(Some(view::Along::Middle))
       arc_spinner(r)
-      arc_text(r, 13.0, fn() { let a = st(); if a.source_id == "" { "Looking for your browsers…" } else { "Looking for " + a.source_name + "’s data…" } }, fn(s) { s.ink_secondary })
+      arc_text(r, 13.0, fn() { let a = st(); if a.source_id == "" { shell_ui::tr("Looking for your browsers…", "正在查找你的浏览器…") } else { shell_ui::tr1("Looking for {0}’s data…", "正在查找 {0} 的数据…", a.source_name) } }, fn(s) { s.ink_secondary })
     })
     b.show(fn() { st().phase == ARC_FOUND }, at_once=true, fn(g0 : view::View) -> Unit {
       let _ = g0.fill()
@@ -2031,26 +2080,28 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
         let fh_scan_err = if k.0 == "formHistory" { signals::untracked(fn() { st().form_history_error }) } else { "" }
         let se_scan_err = if k.0 == "extras" { signals::untracked(fn() { st().search_engines_error }) } else { "" }
         let ot_scan_err = if k.0 == "openTabs" { signals::untracked(fn() { st().open_tabs_error }) } else { "" }
-        let under = if none {
-          if scan_err != "" { arc_cookie_reason(scan_err) }
-          else if ls_scan_err != "" { arc_ls_reason(ls_scan_err) }
-          else if idb_scan_err != "" { arc_idb_reason(idb_scan_err) }
-          else if bm_scan_err != "" { arc_bookmarks_reason(bm_scan_err) }
-          else if hist_scan_err != "" { arc_history_reason(hist_scan_err) }
-          else if pw_scan_err != "" { arc_passwords_reason(pw_scan_err) }
-          else if sp_scan_err != "" { arc_site_perms_reason(sp_scan_err) }
-          else if spaces_scan_err != "" { arc_spaces_reason(spaces_scan_err) }
-          else if addr_scan_err != "" { arc_addresses_reason(addr_scan_err) }
-          else if fh_scan_err != "" { arc_form_history_reason(fh_scan_err) }
-          else if se_scan_err != "" { arc_search_engines_reason(se_scan_err) }
-          else if ot_scan_err != "" { arc_open_tabs_reason(ot_scan_err) }
-          else { "None found" }
-        } else if k.0 == "cookies" { "Stay signed in" }
-        else if k.0 == "openTabs" { "From last session" }
-        else { arc_kind_value(c, k.0) }
-        arc_check_pill(cell, k.2, k.1, fn() { under }, fn() { !none && !store.arc_off.has(k.0) }, fn(on : Bool) -> Unit {
+        let under_by = fn() {
+          if none {
+            if scan_err != "" { arc_cookie_reason(scan_err) }
+            else if ls_scan_err != "" { arc_ls_reason(ls_scan_err) }
+            else if idb_scan_err != "" { arc_idb_reason(idb_scan_err) }
+            else if bm_scan_err != "" { arc_bookmarks_reason(bm_scan_err) }
+            else if hist_scan_err != "" { arc_history_reason(hist_scan_err) }
+            else if pw_scan_err != "" { arc_passwords_reason(pw_scan_err) }
+            else if sp_scan_err != "" { arc_site_perms_reason(sp_scan_err) }
+            else if spaces_scan_err != "" { arc_spaces_reason(spaces_scan_err) }
+            else if addr_scan_err != "" { arc_addresses_reason(addr_scan_err) }
+            else if fh_scan_err != "" { arc_form_history_reason(fh_scan_err) }
+            else if se_scan_err != "" { arc_search_engines_reason(se_scan_err) }
+            else if ot_scan_err != "" { arc_open_tabs_reason(ot_scan_err) }
+            else { shell_ui::tr("None found", "未找到") }
+          } else if k.0 == "cookies" { shell_ui::tr("Stay signed in", "保持登录状态") }
+          else if k.0 == "openTabs" { shell_ui::tr("From last session", "来自上次会话") }
+          else { arc_kind_value(c, k.0) }
+        }
+        arc_check_pill(cell, k.2, k.1, under_by, fn() { !none && !store.arc_off.has(k.0) }, fn(on : Bool) -> Unit {
             if on { store.arc_off.remove(k.0) } else { store.arc_off.add(k.0) }
-          }, disabled=fn() { none }, h=50.0)
+          }, disabled=fn() { none }, h=50.0, label_by=fn() { arc_kind_label(k.0, k.1) })
       })
       })
       if edge > 0.0 { let _ = viewport_2.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
@@ -2058,12 +2109,12 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
   }, fn(f : view::View) -> Unit {
     arc_button(f, fn() {
       let a = st()
-      if a.phase == ARC_MISSING && a.has_arc_data && a.access_status == "" && !arc_has_any_scan_error(a) { "Choose StorableSidebar.json…" }
+      if a.phase == ARC_MISSING && a.has_arc_data && a.access_status == "" && !arc_has_any_scan_error(a) { shell_ui::tr("Choose StorableSidebar.json…", "选择 StorableSidebar.json…") }
       else if !a.has_arc_data && arc_found_empty(a) {
-        if arc_leaves(a) { "Done" } else { "Skip " + a.source_name }
+        if arc_leaves(a) { shell_ui::tr("Done", "完成") } else { shell_ui::tr1("Skip {0}", "跳过 {0}", a.source_name) }
       }
-      else if a.phase == ARC_MISSING || a.phase == ARC_IDLE { "Try Again" }
-      else if a.phase == ARC_SCANNING { "Looking…" } else if arc_asks_keychain(store, a) { "Continue" } else { "Import" }
+      else if a.phase == ARC_MISSING || a.phase == ARC_IDLE { shell_ui::tr("Try Again", "重试") }
+      else if a.phase == ARC_SCANNING { shell_ui::tr("Looking…", "正在查找…") } else if arc_asks_keychain(store, a) { shell_ui::tr("Continue", "继续") } else { shell_ui::tr("Import", "导入") }
     }, next, keeps=Some(left), disabled=fn() { st().phase == ARC_SCANNING || (st().phase == ARC_FOUND && !arc_any_on(store, st())) })
   })
   // Empty non-Arc profile: primary button advances, Try Again stays available below as a quiet link.
@@ -2072,7 +2123,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     a.step == ARC_STEP_PICK && !a.has_arc_data && arc_found_empty(a)
   }, at_once=true, fn(l : view::View) -> Unit {
     let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
-    arc_link(l, fn() { "Try Again" }, fn() { arc_rescan(store, store.arc_import.get()) })
+    arc_link(l, fn() { shell_ui::tr("Try Again", "重试") }, fn() { arc_rescan(store, store.arc_import.get()) })
   })
   // (more ticked sources wait their turn: this one can be passed by. So can the last of them where nothing was found
   // of it: on to what the others brought, or out, where none brought anything. First run has no other way out)
@@ -2081,11 +2132,11 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     a.step == ARC_STEP_PICK && a.phase != ARC_SCANNING && (a.has_arc_data || !arc_found_empty(a)) && (a.queue.length() > 0 || (a.phase != ARC_FOUND && (a.plan.length() > 0 || arc_on_glass.v)))
   }, at_once=true, fn(l : view::View) -> Unit {
     let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
-    arc_link(l, fn() { "Skip " + st().source_name }, fn() { arc_skip(store, close) })
+    arc_link(l, fn() { shell_ui::tr1("Skip {0}", "跳过 {0}", st().source_name) }, fn() { arc_skip(store, close) })
   })
   left.show(fn() { step() == ARC_STEP_PICK && st().phase == ARC_FOUND && st().queue.length() == 0 && (st().has_arc_data || arc_has_multiple_choices(st().sources)) }, at_once=true, fn(l : view::View) -> Unit {
     let _ = l.row(true).padding((0.0, 8.0, 0.0, 0.0)).center()
-    arc_link(l, fn() { if arc_has_multiple_choices(st().sources) { "Choose another browser" } else { "Choose another folder…" } }, fn() {
+    arc_link(l, fn() { if arc_has_multiple_choices(st().sources) { shell_ui::tr("Choose another browser", "选择其他浏览器") } else { shell_ui::tr("Choose another folder…", "选择其他文件夹…") } }, fn() {
       let a = store.arc_import.get()
       if arc_has_multiple_choices(a.sources) {
         store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: a.profile_id, picked_sources: [a.source_id], queue: [], plan: [], brought: [], passed: [] })
@@ -2097,45 +2148,48 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
   // 2. The Mac's keychain (covers passwords, cookies, or both — macOS prompts at most once).
   arc_page(left, fn() { step() == ARC_STEP_KEYCHAIN }, fn() {
     let a = st()
-    "Allow access to " + a.source_name + " " + arc_keychain_copy(store, a).0
+    shell_ui::tr2("Allow access to {0} {1}", "允许访问 {0} 的{1}", a.source_name, arc_keychain_copy(store, a).0)
   }, fn() {
-    "Your Mac asks next for the password you log in with. Enter it, then click Always Allow. " +
-      arc_keychain_copy(store, st()).1 + " stay on this Mac."
+    shell_ui::tr1(
+      "Your Mac asks next for the password you log in with. Enter it, then click Always Allow. {0} stay on this Mac.",
+      "接下来你的 Mac 会请求输入登录密码。输入后请点击“始终允许”。{0} 仅保存在这台 Mac 本地。",
+      arc_keychain_copy(store, st()).1,
+    )
   }, fn(_b) { () }, fn(f : view::View) -> Unit {
     arc_button(f, fn() { arc_keychain_copy(store, st()).2 }, fn() { arc_run(store, true) }, main=false, w=150.0)
-    arc_button(f, fn() { "Continue" }, next, keeps=Some(left))
+    arc_button(f, fn() { shell_ui::tr("Continue", "继续") }, next, keeps=Some(left))
   })
   // 2b. macOS System Settings guidance: Files & Folders for non-Safari App Data, Full Disk Access for Safari.
   // Uses a single full-width primary button (fits 324pt onboarding glass) that flips to Check Again after opening Settings.
   arc_page(left, fn() { step() == ARC_STEP_FDA }, fn() {
     let a = st()
-    if a.access_status == "app_data_denied" { "Import from " + a.source_name } else { "Let Zan read Safari data" }
+    if a.access_status == "app_data_denied" { shell_ui::tr1("Import from {0}", "从 {0} 导入", a.source_name) } else { shell_ui::tr("Let Zan read Safari data", "允许 Zan 读取 Safari 数据") }
   }, fn() {
     let a = st()
     if a.access_status == "app_data_denied" {
       // (its name kept on one line; an arrow with what it leads to)
       let folder = a.access_folder.replace(" ", "\u{a0}")
       if a.access_settings_open_failed {
-        "Couldn’t open System Settings. Go to Privacy & Security →\u{a0}Files & Folders →\u{a0}Zan →\u{a0}" + folder + "."
+        shell_ui::tr1("Couldn’t open System Settings. Go to Privacy & Security →\u{a0}Files & Folders →\u{a0}Zan →\u{a0}{0}.", "无法打开系统设置，请前往“隐私与安全性”→\u{a0}“文件和文件夹”→\u{a0}Zan\u{a0}→\u{a0}{0}。", folder)
       } else if a.access_rechecked_blocked {
-        "Still blocked. In Files & Folders, click (i) next to Zan and turn on " + folder + ". If it’s already on, quit and reopen Zan."
+        shell_ui::tr1("Still blocked. In Files & Folders, click (i) next to Zan and turn on {0}. If it’s already on, quit and reopen Zan.", "仍被阻止。请在“文件和文件夹”中点击 Zan 旁的 (i) 并开启 {0}；若已开启，请退出后重新打开 Zan。", folder)
       } else {
-        "In Files & Folders, click (i) next to Zan and turn on " + folder + "."
+        shell_ui::tr1("In Files & Folders, click (i) next to Zan and turn on {0}.", "在“文件和文件夹”中点击 Zan 旁的 (i) 并开启 {0}。", folder)
       }
     } else if a.access_settings_open_failed {
-      "Couldn’t open System Settings. Go to Privacy & Security →\u{a0}Full Disk Access and turn on Zan."
+      shell_ui::tr("Couldn’t open System Settings. Go to Privacy & Security →\u{a0}Full Disk Access and turn on Zan.", "无法打开系统设置，请前往“隐私与安全性”→\u{a0}“完全磁盘访问权限”并开启 Zan。")
     } else if a.access_rechecked_blocked {
-      "Still blocked. Turn on Zan in Full Disk Access, then check again."
+      shell_ui::tr("Still blocked. Turn on Zan in Full Disk Access, then check again.", "仍被阻止。请在“完全磁盘访问权限”中开启 Zan 后重试。")
     } else {
-      "macOS protects Safari’s data. Turn on Zan in Full Disk Access. If macOS asks, reopen Zan and import again."
+      shell_ui::tr("macOS protects Safari’s data. Turn on Zan in Full Disk Access. If macOS asks, reopen Zan and import again.", "macOS 保护 Safari 数据，请在“完全磁盘访问权限”中开启 Zan；如系统提示，请重新打开 Zan 再试。")
     }
   }, fn(_b) { () }, fn(f : view::View) -> Unit {
     arc_button(f, fn() {
       let a = st()
       if a.access_settings_opened {
-        if a.phase == ARC_SCANNING { "Checking…" } else { "Check Again" }
+        if a.phase == ARC_SCANNING { shell_ui::tr("Checking…", "正在检查…") } else { shell_ui::tr("Check Again", "重新检查") }
       } else {
-        "Open System Settings"
+        shell_ui::tr("Open System Settings", "打开系统设置")
       }
     }, next, keeps=Some(left), disabled=fn() { st().phase == ARC_SCANNING })
   })
@@ -2145,9 +2199,9 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     let checking = fn() { st().phase == ARC_SCANNING }
     arc_link(l, fn() {
       let a = st()
-      if a.access_settings_opened { "Open System Settings" }
-      else if a.phase == ARC_SCANNING { "Checking…" }
-      else { "Check Again" }
+      if a.access_settings_opened { shell_ui::tr("Open System Settings", "打开系统设置") }
+      else if a.phase == ARC_SCANNING { shell_ui::tr("Checking…", "正在检查…") }
+      else { shell_ui::tr("Check Again", "重新检查") }
     }, fn() {
       let a = store.arc_import.get()
       if a.access_settings_opened { arc_open_access_settings(store, a) } else { arc_recheck_access(store) }
@@ -2155,10 +2209,10 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     // (one way on beside it, never both: with three links the row outgrows the page at a longer browser's name)
     let skips = fn() { let a = st(); arc_on_glass.v || a.queue.length() > 0 || a.plan.length() > 1 }
     l.show(skips, at_once=true, fn(s : view::View) -> Unit {
-      arc_link(s, fn() { "Skip " + st().source_name }, fn() { arc_skip(store, close) }, disabled=checking)
+      arc_link(s, fn() { shell_ui::tr1("Skip {0}", "跳过 {0}", st().source_name) }, fn() { arc_skip(store, close) }, disabled=checking)
     })
     l.show(fn() { !skips() && arc_has_multiple_choices(st().sources) }, at_once=true, fn(c : view::View) -> Unit {
-      arc_link(c, fn() { "Choose another browser" }, fn() {
+      arc_link(c, fn() { shell_ui::tr("Choose another browser", "选择其他浏览器") }, fn() {
         let a = store.arc_import.get()
         store.arc_import.set(ArcImport::{ ..a, step: ARC_STEP_SOURCE, picked_source_id: a.source_id, picked_profile_id: "", picked_sources: [a.source_id], queue: [], plan: [], brought: [], passed: [] })
       }, disabled=checking)
@@ -2169,20 +2223,24 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
   let ended = fn() { if st().phase == ARC_DONE { arc_outcome(store, st()) } else { -1 } }
   arc_page(left, fn() { step() == ARC_STEP_IMPORT }, fn() {
     let e = ended()
-    if e < 0 { "Importing from " + st().source_name } else if e == 0 { "Import complete" } else if e == 1 { "Some of it didn’t come over" } else { "Nothing came over" }
+    if e < 0 { shell_ui::tr1("Importing from {0}", "正在从 {0} 导入", st().source_name) }
+    else if e == 0 { shell_ui::tr("Import complete", "导入完成") }
+    else if e == 1 { shell_ui::tr("Some of it didn’t come over", "部分内容未能导入") }
+    else { shell_ui::tr("Nothing came over", "未能导入任何内容") }
   }, fn() {
     let e = ended()
     let a = st()
     let why = if a.error != "" && !arc_has_category_reason_copy(a.error) { " (" + a.error + ")" } else { "" }
-    if e < 0 { "Hold on while your data comes over." } else if e == 0 { "Everything you picked is in Zan now." }
+    if e < 0 { shell_ui::tr("Hold on while your data comes over.", "请稍候，正在导入你的数据。") }
+    else if e == 0 { shell_ui::tr("Everything you picked is in Zan now.", "你选择的所有内容均已导入 Zan。") }
     else if e == 1 && a.pw_primary_password && a.error == "" && !a.cookies_denied && a.cookies_error == "" && a.local_storage_error == "" && a.indexed_db_error == "" && a.bookmarks_error == "" && a.history_error == "" {
-      "Passwords skipped because " + a.source_name + " has a Primary Password. Export a CSV from " + a.source_name + " to import them."
+      shell_ui::tr1("Passwords skipped because {0} has a Primary Password. Export a CSV from {0} to import them.", "因 {0} 设置了主密码，已跳过密码导入。你可以从 {0} 导出 CSV 后导入。", a.source_name)
     } else if e == 1 && a.pw_legacy && a.error == "" && !a.cookies_denied && a.cookies_error == "" && a.local_storage_error == "" && a.indexed_db_error == "" && a.bookmarks_error == "" && a.history_error == "" {
-      "Older " + a.source_name + " password format could not be imported."
+      shell_ui::tr1("Older {0} password format could not be imported.", "无法导入旧版 {0} 密码格式。", a.source_name)
     } else if e == 1 && arc_is_idb_skipped(a.indexed_db_error) && a.error == "" && !a.cookies_denied && a.cookies_error == "" && a.local_storage_error == "" {
       arc_idb_sentence(a.indexed_db_error, a.source_name)
-    } else if e == 1 { "What came over is in Zan; the kinds marked were not brought over" + why + ". Importing again adds no copies." }
-    else { a.source_name + "’s data could not be brought over" + why + ". Nothing in Zan was changed." }
+    } else if e == 1 { shell_ui::tr1("What came over is in Zan; the kinds marked were not brought over{0}. Importing again adds no copies.", "已导入的内容已在 Zan 中；标记的项目未能导入{0}。重复导入不会产生重复项。", why) }
+    else { shell_ui::tr2("{0}’s data could not be brought over{1}. Nothing in Zan was changed.", "无法导入 {0} 的数据{1}，Zan 中的内容未被更改。", a.source_name, why) }
   }, fn(b : view::View) -> Unit {
     let picked : Array[(String, String, String)] = []
     for k in signals::untracked(fn() { arc_kinds_for_source(st()) }) {
@@ -2195,7 +2253,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
       let status = fn() { arc_word(store, k.0) }
       let value = fn() { arc_kind_value(st().counts, k.0) }
       let _ = cell.box(fn(p : view::View) -> Unit {
-        let _ = p.says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=k.1 + ": " + (if status() == "" { "waiting" } else { status() }))) }))
+        let _ = p.says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=shell_ui::tr2("{0}: {1}", "{0}：{1}", arc_kind_label(k.0, k.1), arc_status_label(status())))) }))
         arc_pill_look(p, fn() { status() == "running" }, fn() { false }, 54.0, fn(p : view::View) -> Unit {
         let _ = shell_ui::shell_icon(p, k.2, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(p).ink })
         let under_by = fn() {
@@ -2210,17 +2268,17 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
               arc_kind_value(a.counts, "cookies")
             } else if has_some {
               let parts : Array[String] = []
-              if a.counts.cookies > 0 { parts.push(arc_plural(a.counts.cookies, "cookie")) }
-              if sites > 0 { parts.push(arc_plural(sites, "site")) }
-              if a.cookies_denied { parts.push("cookies denied") }
-              else if a.cookies_skipped_keychain { parts.push("cookies skipped") }
+              if a.counts.cookies > 0 { parts.push(shell_ui::tr1("{0}", "{0} 个 Cookie", if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(a.counts.cookies) } else { arc_plural(a.counts.cookies, "cookie") })) }
+              if sites > 0 { parts.push(shell_ui::tr1("{0}", "{0} 个站点", if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(sites) } else { arc_plural(sites, "site") })) }
+              if a.cookies_denied { parts.push(shell_ui::tr("cookies denied", "Cookie 被拒绝")) }
+              else if a.cookies_skipped_keychain { parts.push(shell_ui::tr("cookies skipped", "已跳过 Cookie")) }
               else if a.cookies_error != "" { parts.push(arc_cookie_short_reason(a.cookies_error)) }
               if a.local_storage_error != "" { parts.push(arc_ls_short_reason(a.local_storage_error)) }
               if a.indexed_db_error != "" && !idb_skipped { parts.push(arc_idb_short_reason(a.indexed_db_error)) }
               parts.join(" · ")
             } else if s == "denied" && idb_skipped && !a.cookies_denied && !a.cookies_skipped_keychain {
               arc_idb_reason(a.indexed_db_error)
-            } else if s == "denied" { "Skipped (Keychain denied)" }
+            } else if s == "denied" { shell_ui::tr("Skipped (Keychain denied)", "已跳过（钥匙串被拒绝）") }
             else {
               let errs : Array[String] = []
               if a.cookies_error != "" { errs.push(a.cookies_error) }
@@ -2235,11 +2293,11 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
               } else if a.cookies_error != "" { arc_cookie_reason(a.cookies_error) }
               else if a.local_storage_error != "" { arc_ls_reason(a.local_storage_error) }
               else if a.indexed_db_error != "" { arc_idb_reason(a.indexed_db_error) }
-              else { "Not brought over" }
+              else { shell_ui::tr("Not brought over", "未能导入") }
             }
-          } else if s == "denied" && k.0 == "passwords" && a.pw_primary_password { "Primary Password set" }
-          else if s == "denied" && k.0 == "passwords" && a.pw_legacy { "Old format" }
-          else if s == "denied" { "Skipped (Keychain denied)" } else if s == "skipped" { "Skipped" }
+          } else if s == "denied" && k.0 == "passwords" && a.pw_primary_password { shell_ui::tr("Primary Password set", "已设置主密码") }
+          else if s == "denied" && k.0 == "passwords" && a.pw_legacy { shell_ui::tr("Old format", "旧格式") }
+          else if s == "denied" { shell_ui::tr("Skipped (Keychain denied)", "已跳过（钥匙串被拒绝）") } else if s == "skipped" { shell_ui::tr("Skipped", "已跳过") }
           else if s == "error" && (k.0 == "spaces" || k.0 == "favorites") && a.spaces_error != "" { arc_spaces_reason(a.spaces_error) }
           else if s == "error" && k.0 == "passwords" && a.pw_error != "" { arc_passwords_reason(a.pw_error) }
           else if s == "error" && k.0 == "bookmarks" && a.bookmarks_error != "" { arc_bookmarks_reason(a.bookmarks_error) }
@@ -2249,16 +2307,20 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
           else if s == "error" && k.0 == "formHistory" && a.form_history_error != "" { arc_form_history_reason(a.form_history_error) }
           else if s == "error" && k.0 == "extras" && a.search_engines_error != "" { arc_search_engines_reason(a.search_engines_error) }
           else if s == "error" && k.0 == "openTabs" && a.open_tabs_error != "" { arc_open_tabs_reason(a.open_tabs_error) }
-          else if s == "error" { "Not brought over" }
+          else if s == "error" { shell_ui::tr("Not brought over", "未能导入") }
           else if s == "done" && k.0 == "passwords" && a.pw_skipped > 0 {
-            value() + " · " + arc_num(a.pw_skipped) + (if a.source_family == "firefox" { " could not be read" } else { " skipped" })
+            value() + " · " + arc_num(a.pw_skipped) + (if a.source_family == "firefox" { shell_ui::tr(" could not be read", " 项无法读取") } else { shell_ui::tr(" skipped", " 项已跳过") })
           }
-          else if s == "done" && k.0 == "cookies" && a.cookies_skipped_app_bound > 0 { value() + " · " + arc_num(a.cookies_skipped_app_bound) + " locked" }
-          else if s == "done" && k.0 == "cookies" && a.cookies_skipped > 0 { value() + " · " + arc_num(a.cookies_skipped) + " skipped" }
-          else if s == "done" && k.0 == "cookies" && value() == "" && a.cookies_skipped_container > 0 { "None found" }
-          else if s == "done" && k.0 == "openTabs" && a.open_tabs_truncated > 0 { arc_plural(a.counts.open_tabs, "tab") + " · " + arc_num(a.open_tabs_truncated) + " skipped" }
-          else if s == "done" && k.0 == "openTabs" { arc_plural(a.counts.open_tabs, "tab") }
-          else if s == "done" && k.0 == "formHistory" && a.form_history_skipped > 0 { value() + " · " + arc_num(a.form_history_skipped) + " skipped" }
+          else if s == "done" && k.0 == "cookies" && a.cookies_skipped_app_bound > 0 { value() + " · " + arc_num(a.cookies_skipped_app_bound) + shell_ui::tr(" locked", " 项已锁定") }
+          else if s == "done" && k.0 == "cookies" && a.cookies_skipped > 0 { value() + " · " + arc_num(a.cookies_skipped) + shell_ui::tr(" skipped", " 项已跳过") }
+          else if s == "done" && k.0 == "cookies" && value() == "" && a.cookies_skipped_container > 0 { shell_ui::tr("None found", "未找到") }
+          else if s == "done" && k.0 == "openTabs" && a.open_tabs_truncated > 0 {
+            (if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(a.counts.open_tabs) + " 个标签页" } else { arc_plural(a.counts.open_tabs, "tab") }) + " · " + arc_num(a.open_tabs_truncated) + shell_ui::tr(" skipped", " 项已跳过")
+          }
+          else if s == "done" && k.0 == "openTabs" {
+            if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(a.counts.open_tabs) + " 个标签页" } else { arc_plural(a.counts.open_tabs, "tab") }
+          }
+          else if s == "done" && k.0 == "formHistory" && a.form_history_skipped > 0 { value() + " · " + arc_num(a.form_history_skipped) + shell_ui::tr(" skipped", " 项已跳过") }
           else if s == "done" { value() } else { "" }
         }
         let under_ink = fn(s : lg::SurfacePalette) { if status() == "denied" { s.warning } else if status() == "error" { s.danger } else { s.ink_secondary } }
@@ -2268,7 +2330,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
             let _ = top.row(true).lines_up(Some(view::Along::Middle)).gap(6.0)
             let _ = top.box(fn(lbl : view::View) -> Unit {
               let _ = lbl.fill()
-              arc_text(lbl, 13.0, fn() { k.1 }, fn(s) { s.ink }, weight=500)
+              arc_text(lbl, 13.0, fn() { arc_kind_label(k.0, k.1) }, fn(s) { s.ink }, weight=500)
             })
             top.show(fn() { status() == "running" }, at_once=true, fn(r : view::View) -> Unit { arc_spinner(r) })
             top.show(fn() { status() == "done" }, at_once=true, fn(r : view::View) -> Unit {
@@ -2286,23 +2348,23 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     // (none of it: back to the pick, or again; never on to the last word, the card kept)
     f.show(fn() { ended() == 2 }, at_once=true, fn(r : view::View) -> Unit {
       let _ = r.fill().row(true).gap(10.0)
-      arc_button(r, fn() { "Back" }, fn() { arc_import_open(store) }, main=false, w=110.0)
-      arc_button(r, fn() { "Try Again" }, next, keeps=Some(left))
+      arc_button(r, fn() { shell_ui::tr("Back", "返回") }, fn() { arc_import_open(store) }, main=false, w=110.0)
+      arc_button(r, fn() { shell_ui::tr("Try Again", "重试") }, next, keeps=Some(left))
     })
     f.show(fn() { ended() == 0 || ended() == 1 }, at_once=true, fn(r : view::View) -> Unit {
       let _ = r.fill().row(true)
-      arc_button(r, fn() { "Continue" }, next, keeps=Some(left))
+      arc_button(r, fn() { shell_ui::tr("Continue", "继续") }, next, keeps=Some(left))
     })
   })
   // 4. Arc's extensions.
-  arc_page(left, fn() { step() == ARC_STEP_EXTENSIONS }, fn() { "Bring your extensions with you" },
-    fn() { "Pick your essentials. You can always add more extensions later." }, fn(b : view::View) -> Unit {
+  arc_page(left, fn() { step() == ARC_STEP_EXTENSIONS }, fn() { shell_ui::tr("Bring your extensions with you", "同步导入你的扩展") },
+    fn() { shell_ui::tr("Pick your essentials. You can always add more extensions later.", "挑选常用扩展，你随时可以在之后添加更多扩展。") }, fn(b : view::View) -> Unit {
     let exts = signals::untracked(fn() { st().extensions })
     let all_on = fn() { store.arc_ext_off.count() == 0 }
     let _ = b.box(fn(top : view::View) -> Unit {
       let _ = top.row(true).padding((0.0, 0.0, 0.0, 6.0))
       let _ = top.box(fn(sp : view::View) -> Unit { let _ = sp.fill() })
-      arc_link(top, fn() { if all_on() { "Clear" } else { "Select all" } }, fn() {
+      arc_link(top, fn() { if all_on() { shell_ui::tr("Clear", "清除") } else { shell_ui::tr("Select all", "全选") } }, fn() {
         if st().ext_advancing { return }
         let off : Array[String] = []
         if all_on() { for e in exts { off.push(e.0) } }
@@ -2321,11 +2383,11 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     })
     if edge > 0.0 { let _ = viewport_4.margin((-arc_rim_room, -arc_rim_room, -edge, -arc_rim_room)) }
   }, fn(f : view::View) -> Unit {
-    arc_button(f, fn() { "Skip" }, fn() { let a = st(); if !a.ext_advancing { arc_after_source(store, a) } }, main=false, w=110.0, disabled=fn() { st().ext_advancing })
-    arc_button(f, fn() { "Install extensions" }, next, keeps=Some(left), disabled=fn() { st().ext_advancing || store.arc_ext_off.count() >= st().extensions.length() })
+    arc_button(f, fn() { shell_ui::tr("Skip", "跳过") }, fn() { let a = st(); if !a.ext_advancing { arc_after_source(store, a) } }, main=false, w=110.0, disabled=fn() { st().ext_advancing })
+    arc_button(f, fn() { shell_ui::tr("Install extensions", "安装扩展") }, next, keeps=Some(left), disabled=fn() { st().ext_advancing || store.arc_ext_off.count() >= st().extensions.length() })
   })
   // 5. The last word.
-  arc_page(left, fn() { step() == ARC_STEP_DONE }, fn() { "You’re all set" }, fn() {
+  arc_page(left, fn() { step() == ARC_STEP_DONE }, fn() { shell_ui::tr("You’re all set", "一切就绪") }, fn() {
     let a = st()
     let denied = arc_word(store, "passwords") == "denied" && !a.pw_primary_password && !a.pw_legacy
     let pw_err = a.pw_error != "" && !a.pw_primary_password && !a.pw_legacy && !denied
@@ -2347,41 +2409,47 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     }
     let s = arc_summary(sum_counts, most=5)
     let pw = if a.pw_primary_password {
-        " Passwords skipped (" + a.source_name + " Primary Password). Export a CSV from " + a.source_name + " to import them into Zan."
-      } else if denied { " Passwords skipped (Keychain denied)." }
+        shell_ui::tr1(" Passwords skipped ({0} Primary Password). Export a CSV from {0} to import them into Zan.", " 已跳过密码（{0} 设置了主密码）。请从 {0} 导出 CSV 后导入 Zan。", a.source_name)
+      } else if denied { shell_ui::tr(" Passwords skipped (Keychain denied).", " 已跳过密码（钥匙串被拒绝）。") }
       else if pw_err {
-        if a.pw_error == "passwords_permission_denied" { " Passwords were skipped because permission was denied." }
-        else if a.pw_error == "passwords_unsupported_version" { " Passwords skipped (unsupported format)." }
-        else { " Passwords could not be imported." }
-      } else if a.pw_legacy { " Older " + a.source_name + " password format could not be imported." }
+        if a.pw_error == "passwords_permission_denied" { shell_ui::tr(" Passwords were skipped because permission was denied.", " 由于权限被拒绝，已跳过密码。") }
+        else if a.pw_error == "passwords_unsupported_version" { shell_ui::tr(" Passwords skipped (unsupported format).", " 已跳过密码（不支持的格式）。") }
+        else { shell_ui::tr(" Passwords could not be imported.", " 无法导入密码。") }
+      } else if a.pw_legacy { shell_ui::tr1(" Older {0} password format could not be imported.", " 无法导入旧版 {0} 密码格式。", a.source_name) }
       else if a.pw_skipped > 0 {
-        " " + arc_plural(a.counts.passwords, "password") + " imported · " + arc_num(a.pw_skipped) +
-          (if a.source_family == "firefox" { " could not be read." } else { " skipped (system-protected)." })
+        let imported_pw = if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(a.counts.passwords) + " 条密码" } else { arc_plural(a.counts.passwords, "password") }
+        if a.source_family == "firefox" {
+          shell_ui::tr2(" {0} imported · {1} could not be read.", " 已导入 {0} · {1} 条无法读取。", imported_pw, arc_num(a.pw_skipped))
+        } else {
+          shell_ui::tr2(" {0} imported · {1} skipped (system-protected).", " 已导入 {0} · {1} 条已跳过（受系统保护）。", imported_pw, arc_num(a.pw_skipped))
+        }
       } else { "" }
-    let ck = if ck_denied { " Cookies skipped (Keychain denied)." }
-      else if a.cookies_skipped_keychain { " Cookies skipped." }
+    let ck = if ck_denied { shell_ui::tr(" Cookies skipped (Keychain denied).", " 已跳过 Cookie（钥匙串被拒绝）。") }
+      else if a.cookies_skipped_keychain { shell_ui::tr(" Cookies skipped.", " 已跳过 Cookie。") }
       else if ck_locked {
-        if a.counts.cookies > 0 { " " + arc_plural(a.counts.cookies, "cookie") + " imported. This browser locks some cookies on Windows, so they couldn’t be imported." }
-        else { " This browser locks cookies on Windows, so they couldn’t be imported." }
+        if a.counts.cookies > 0 {
+          let imported_ck = if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(a.counts.cookies) + " 个 Cookie" } else { arc_plural(a.counts.cookies, "cookie") }
+          shell_ui::tr1(" {0} imported. This browser locks some cookies on Windows, so they couldn’t be imported.", " 已导入 {0}。此浏览器在 Windows 上锁定了部分 Cookie，因此无法导入。", imported_ck)
+        } else { shell_ui::tr(" This browser locks cookies on Windows, so they couldn’t be imported.", " 此浏览器在 Windows 上锁定了 Cookie，因此无法导入。") }
       } else if ck_err {
-        if a.cookies_error == "cookies_permission_denied" { " Cookies skipped (permission denied)." }
-        else if a.cookies_error == "cookies_unsupported_version" { " Cookies skipped (unsupported format)." }
-        else if a.cookies_error == "cookies_key_not_found" || a.cookies_error == "cookies_key_unavailable" { " Cookies skipped (encryption key unavailable)." }
-        else { " Cookies could not be imported." }
+        if a.cookies_error == "cookies_permission_denied" { shell_ui::tr(" Cookies skipped (permission denied).", " 已跳过 Cookie（权限被拒绝）。") }
+        else if a.cookies_error == "cookies_unsupported_version" { shell_ui::tr(" Cookies skipped (unsupported format).", " 已跳过 Cookie（不支持的格式）。") }
+        else if a.cookies_error == "cookies_key_not_found" || a.cookies_error == "cookies_key_unavailable" { shell_ui::tr(" Cookies skipped (encryption key unavailable).", " 已跳过 Cookie（加密密钥不可用）。") }
+        else { shell_ui::tr(" Cookies could not be imported.", " 无法导入 Cookie。") }
       } else { "" }
     let ck_container = if a.cookies_skipped_container > 0 && !ck_denied && !a.cookies_skipped_keychain {
-        " Cookies in " + a.source_name + " containers were not imported."
+        shell_ui::tr1(" Cookies in {0} containers were not imported.", " 未导入 {0} 容器中的 Cookie。", a.source_name)
       } else { "" }
     let ls = if ls_err {
-        if a.local_storage_error == "local_storage_permission_denied" { " Site data skipped (permission denied)." }
-        else if a.local_storage_error == "local_storage_unsupported_version" { " Site data skipped (unsupported format)." }
-        else { " Site data could not be imported." }
-      } else if a.local_storage_legacy { " Older " + a.source_name + " site data format could not be imported." }
-      else if a.local_storage_limit_reached { " Some site data was skipped (size limit reached)." }
+        if a.local_storage_error == "local_storage_permission_denied" { shell_ui::tr(" Site data skipped (permission denied).", " 已跳过站点数据（权限被拒绝）。") }
+        else if a.local_storage_error == "local_storage_unsupported_version" { shell_ui::tr(" Site data skipped (unsupported format).", " 已跳过站点数据（不支持的格式）。") }
+        else { shell_ui::tr(" Site data could not be imported.", " 无法导入站点数据。") }
+      } else if a.local_storage_legacy { shell_ui::tr1(" Older {0} site data format could not be imported.", " 无法导入旧版 {0} 站点数据格式。", a.source_name) }
+      else if a.local_storage_limit_reached { shell_ui::tr(" Some site data was skipped (size limit reached).", " 部分站点数据已跳过（达到大小上限）。") }
       else { "" }
     let idb = if idb_err {
         " " + arc_idb_sentence(a.indexed_db_error, a.source_name)
-      } else if a.indexed_db_limit_reached { " Some site databases were skipped (size limit reached)." }
+      } else if a.indexed_db_limit_reached { shell_ui::tr(" Some site databases were skipped (size limit reached).", " 部分站点数据库已跳过（达到大小上限）。") }
       else { "" }
     let bm = if a.bookmarks_error != "" { " " + arc_bookmarks_sentence(a.bookmarks_error) } else { "" }
     let hist = if a.history_error != "" { " " + arc_history_sentence(a.history_error) } else { "" }
@@ -2392,9 +2460,9 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
     let se = if a.search_engines_error != "" { " " + arc_search_engines_sentence(a.search_engines_error) } else { "" }
     let ext = arc_ext_done_sentence(a)
     let ot = if a.open_tabs_error != "" { " " + arc_open_tabs_sentence(a.open_tabs_error, a.source_name) }
-      else if a.open_tabs_truncated > 0 { " Only the first " + arc_num(a.counts.open_tabs) + " open tabs were imported (" + arc_num(a.open_tabs_truncated) + " skipped)." }
+      else if a.open_tabs_truncated > 0 { shell_ui::tr2(" Only the first {0} open tabs were imported ({1} skipped).", " 仅导入了前 {0} 个已打开的标签页（跳过 {1} 个）。", arc_num(a.counts.open_tabs), arc_num(a.open_tabs_truncated)) }
       else { "" }
-    let head = if s != "" { "Imported " + s + "." } else if spaces_msg == "" && pw == "" && ck == "" && ck_container == "" && ls == "" && idb == "" && bm == "" && hist == "" && sp == "" && addr == "" && fh == "" && se == "" && ext == "" && ot == "" { "Zan is ready when you are." } else { "" }
+    let head = if s != "" { shell_ui::tr1("Imported {0}.", "已导入 {0}。", s) } else if spaces_msg == "" && pw == "" && ck == "" && ck_container == "" && ls == "" && idb == "" && bm == "" && hist == "" && sp == "" && addr == "" && fh == "" && se == "" && ext == "" && ot == "" { shell_ui::tr("Zan is ready when you are.", "Zan 已准备就绪。") } else { "" }
     (head + spaces_msg + pw + addr + fh + ck + ls + idb + sp + bm + hist + se + ot + ck_container + ext).trim()
   }, fn(b : view::View) -> Unit {
     b.show(fn() { !st().is_default }, at_once=true, fn(r : view::View) -> Unit {
@@ -2403,7 +2471,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
         let a = st()
         (a.ext_pending_count > 0 && !a.ext_replied) || store.arc_host_busy_req.v != 0
       }
-      let _ = headless::button(r, fn() { if set() { "Zan is your default browser" } else { "Set Zan as default browser" } }, fn(_) {
+      let _ = headless::button(r, fn() { if set() { shell_ui::tr("Zan is your default browser", "Zan 已是你的默认浏览器") } else { shell_ui::tr("Set Zan as default browser", "将 Zan 设为默认浏览器") } }, fn(_) {
         let a = st()
         if (a.made_default == 0 || a.made_default == 4) && !(a.ext_pending_count > 0 && !a.ext_replied) && store.arc_host_busy_req.v == 0 {
           arc_set(store, ArcImport::{ ..a, made_default: 1 }, "setDefaultBrowser", "{}")
@@ -2413,8 +2481,13 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
         let free = fn() { (st().made_default == 0 || st().made_default == 4) && !ext_busy() }
         arc_pill_look(p, free, fn() { btn.hovered() && free() }, 60.0, fn(p : view::View) -> Unit {
         let _ = shell_ui::shell_icon(p, shell_ui::ICON_GLOBE, size=shell_ui::IC_MD, color_by=fn() { if st().made_default == 3 { lg::surface_in(p).ink_tertiary } else { lg::surface_in(p).ink } })
-        arc_two_lines(p, fn() { if set() { "Zan is your default browser" } else { "Set Zan as default browser" } },
-          fn() { let m = st().made_default; if m == 3 { "Opened System Settings: choose Zan there" } else if m == 4 { "Zan isn’t your default browser yet" } else { "Open links and web pages in Zan by default" } },
+        arc_two_lines(p, fn() { if set() { shell_ui::tr("Zan is your default browser", "Zan 已是你的默认浏览器") } else { shell_ui::tr("Set Zan as default browser", "将 Zan 设为默认浏览器") } },
+          fn() {
+            let m = st().made_default
+            if m == 3 { shell_ui::tr("Opened System Settings: choose Zan there", "已打开系统设置，请在其中选择 Zan") }
+            else if m == 4 { shell_ui::tr("Zan isn’t your default browser yet", "Zan 尚未设为你的默认浏览器") }
+            else { shell_ui::tr("Open links and web pages in Zan by default", "默认使用 Zan 打开链接和网页") }
+          },
           fn(s) { s.ink_secondary }, fn() { st().made_default == 3 })
         p.show(set, at_once=true, fn(k : view::View) -> Unit {
           let _ = shell_ui::shell_icon(k, shell_ui::ICON_CHECK, size=shell_ui::IC_MD, color_by=fn() { lg::surface_in(k).positive }, weight=icons::IconWeight::Semibold)
@@ -2426,20 +2499,23 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
       })
     })
   }, fn(f : view::View) -> Unit {
-    arc_button(f, fn() { "Get started" }, next, keeps=Some(left))
+    arc_button(f, fn() { shell_ui::tr("Get started", "开始使用") }, next, keeps=Some(left))
   })
 }
 
 ///| Settings > General: one row; its button opens the window in Settings' place.
 pub fn build_arc_import(parent : view::View, store : SidebarStore, matches : (String) -> Bool) -> Unit {
   shell_ui::shell_settings_group_dyn(parent, "Import", fn() {
-    "Spaces, tabs, bookmarks, history, passwords, site data and extensions. The other browser’s files are not changed, and importing again adds no copies."
+    shell_ui::tr(
+      "Spaces, tabs, bookmarks, history, passwords, site data and extensions. The other browser’s files are not changed, and importing again adds no copies.",
+      "导入空间、标签页、书签、历史记录、密码、站点数据和扩展。原浏览器文件不会被修改，重复导入也不会产生重复项。",
+    )
   }, fn() { matches(arc_kw) && !store.is_off_the_record.get() }, fn(g : view::View) -> Unit {
-    shell_ui::shell_settings_row(g, shell_ui::ICON_DOWNLOAD, "Import from Another Browser", fn(tr : view::View) -> Unit {
-      let _ = shell_ui::sk_button(tr, fn() { "Import from Another Browser…" }, fn() { arc_import_open(store) }, kind=shell_ui::SkButton::Primary,
-        min_w=72.0, text_by=fn() { "Import…" })
-    })
-  })
+    shell_ui::shell_settings_row(g, shell_ui::ICON_DOWNLOAD, "Import from Another Browser", fn(tr_v : view::View) -> Unit {
+      let _ = shell_ui::sk_button(tr_v, fn() { shell_ui::tr("Import from Another Browser…", "从其他浏览器导入…") }, fn() { arc_import_open(store) }, kind=shell_ui::SkButton::Primary,
+        min_w=72.0, text_by=fn() { shell_ui::tr("Import…", "导入…") })
+    }, label_by=fn() { shell_ui::tr("Import from Another Browser", "从其他浏览器导入") })
+  }, caption_by=fn() { shell_ui::tr("Import", "导入") })
 }
 
 ///| At the empty tab's bottom right once a quiet look found a browser's data, until used or put away: its Import opens
@@ -2482,14 +2558,14 @@ pub fn build_arc_import_card(
     if on_card_rect is Some(report) {
       let _ = slot.on_layout(fn(x, y, w, h) { report((x, y, w, h)) })
     }
-    let card_title = fn() { "Import from " + st().source_name }
+    let card_title = fn() { shell_ui::tr1("Import from {0}", "从 {0} 导入", st().source_name) }
     let _ = slot.over(true, edges=(None, None, Some(24.0), Some(24.0))).width(arc_card_w).moves_window(false)
     let _ = shell_ui::shell_card_rim(lg::surface_card_node(slot, fn(c : view::View) -> Unit {
       let _ = c.box(fn(art : view::View) -> Unit {
         arc_blueprint_for(art, fn() { st().source_id })
         let _ = art.box(fn(x : view::View) -> Unit {
           let _ = x.over(true, edges=(None, Some(14.0), Some(14.0), None))
-          let _ = shell_ui::sk_icon_button(x, fn() { "Close " + card_title() }, "", shell_ui::ICON_CLOSE, fn() { arc_put_away(store) })
+          let _ = shell_ui::sk_icon_button(x, fn() { shell_ui::tr1("Close {0}", "关闭{0}", card_title()) }, "", shell_ui::ICON_CLOSE, fn() { arc_put_away(store) })
         })
       })
       let _ = c.box(fn(body : view::View) -> Unit {
@@ -2497,12 +2573,12 @@ pub fn build_arc_import_card(
         arc_text(body, 13.0, card_title, fn(s) { s.ink }, weight=600)
         arc_text(body, 12.0, fn() {
           let summary = arc_summary(st().held, most=2)
-          if summary != "" { "Bring over " + summary + "." } else { "Bring over your bookmarks, history, and more." }
+          if summary != "" { shell_ui::tr1("Bring over {0}.", "导入 {0}。", summary) } else { shell_ui::tr("Bring over your bookmarks, history, and more.", "导入你的书签、历史记录等内容。") }
         }, fn(s) { s.ink_secondary }, lines=2)
         let _ = body.box(fn(bar : view::View) -> Unit {
           let _ = bar.padding((0.0, 8.0, 0.0, 0.0)).row(true)
-          let _ = shell_ui::sk_button(bar, fn() { card_title() + " Now" }, fn() { (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "import")) },
-            kind=shell_ui::SkButton::Primary, small=true, min_w=72.0, text_by=fn() { "Import" })
+          let _ = shell_ui::sk_button(bar, fn() { shell_ui::tr1("{0} Now", "立即{0}", card_title()) }, fn() { (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "import")) },
+            kind=shell_ui::SkButton::Primary, small=true, min_w=72.0, text_by=fn() { shell_ui::tr("Import", "导入") })
         })
       })
     }, radius=14.0, pad=0.0, elevated=true, label=card_title)).clips(true)

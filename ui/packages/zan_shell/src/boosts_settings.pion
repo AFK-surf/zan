@@ -39,7 +39,7 @@ fn settings_page_ask_take(store : SidebarStore) -> Int {
 }
 
 /// What the Settings page's search finds it by, beside each Boost's own words.
-let boosts_kw : String = "boosts boost sites restyle colors color tint type font text size case zap zapped elements custom css code smart dark"
+let boosts_kw : String = "boosts boost sites restyle colors color tint saturation brightness contrast type font text size case zap zapped elements custom css code smart dark 增强 站点 样式 颜色 色调 饱和度 亮度 对比度 字体 字号 大小写 移除元素 自定义 智能深色"
 
 fn boost_css_lines(css : String) -> Int {
   let t = css.trim()
@@ -50,24 +50,32 @@ fn boost_css_lines(css : String) -> Int {
 }
 
 /// What a Boost changes, in short words: its tint, smart dark, face, size and case, its zaps and its CSS.
-fn boost_tags(b : BoostItem) -> Array[String] {
+fn boost_tags_for(loc : shell_ui::Locale, b : BoostItem) -> Array[String] {
   let out : Array[String] = []
-  if b.color_hex != "" { out.push("Tint") }
-  if b.color_saturation != 100 { out.push("Saturation " + b.color_saturation.to_string() + "%") }
-  if b.invert { out.push("Smart Dark") }
+  if b.color_hex != "" { out.push(shell_ui::tr_for(loc, "Tint", "色调")) }
+  if b.color_saturation != 100 { out.push(shell_ui::tr1_for(loc, "Saturation {0}%", "饱和度 {0}%", b.color_saturation.to_string())) }
+  if b.invert { out.push(shell_ui::tr_for(loc, "Smart Dark", "智能深色")) }
   if b.font_family != "" { out.push(boost_font_label(b.font_family)) }
   if b.font_size_pct != 100 { out.push(b.font_size_pct.to_string() + "%") }
-  if b.text_case != "" { out.push(if b.text_case == "uppercase" { "Uppercase" } else { "Lowercase" }) }
+  if b.text_case != "" { out.push(if b.text_case == "uppercase" { shell_ui::tr_for(loc, "Uppercase", "全大写") } else { shell_ui::tr_for(loc, "Lowercase", "全小写") }) }
   let z = b.zapped_selectors.length()
-  if z > 0 { out.push(z.to_string() + (if z == 1 { " Zap" } else { " Zaps" })) }
+  if z > 0 { out.push(if z == 1 { shell_ui::tr1_for(loc, "{0} Zap", "已移除 {0} 项", z.to_string()) } else { shell_ui::tr1_for(loc, "{0} Zaps", "已移除 {0} 项", z.to_string()) }) }
   let l = if b.custom_css_omitted { b.custom_css_lines } else { boost_css_lines(b.custom_css) }
-  if l > 0 { out.push("CSS\u{a0}" + l.to_string() + (if l == 1 { "\u{a0}line" } else { "\u{a0}lines" })) }
+  if l > 0 { out.push(if l == 1 { shell_ui::tr1_for(loc, "CSS\u{a0}{0}\u{a0}line", "CSS\u{a0}{0}\u{a0}行", l.to_string()) } else { shell_ui::tr1_for(loc, "CSS\u{a0}{0}\u{a0}lines", "CSS\u{a0}{0}\u{a0}行", l.to_string()) }) }
   out
 }
 
+fn boost_tags(b : BoostItem) -> Array[String] {
+  boost_tags_for(shell_ui::current_locale(), b)
+}
+
+fn boost_summary_for(loc : shell_ui::Locale, b : BoostItem) -> String {
+  let tags = boost_tags_for(loc, b)
+  if tags.length() == 0 { shell_ui::tr_for(loc, "No changes yet", "尚无修改") } else { tags.join(" · ") }
+}
+
 fn boost_summary(b : BoostItem) -> String {
-  let tags = boost_tags(b)
-  if tags.length() == 0 { "No changes yet" } else { tags.join(" · ") }
+  boost_summary_for(shell_ui::current_locale(), b)
 }
 
 #derive(Json)
@@ -110,7 +118,7 @@ fn boost_css_matches(store : SidebarStore, q : String) -> Array[String] {
 /// Whether the Boost is one the search asks for: by its site, what it changes, its zapped elements or its CSS.
 fn boost_found(b : BoostItem, q : String, css_matches : Array[String]) -> Bool {
   let m = fn(s : String) { shell_ui::shell_settings_matches_filter(q, s) }
-  if m(b.host) || m(b.name) || m(boost_summary(b)) { return true }
+  if m(b.host) || m(b.name) || m(boost_summary_for(shell_ui::Locale::En, b)) || m(boost_summary_for(shell_ui::Locale::ZhHans, b)) { return true }
   if b.custom_css_omitted { if css_matches.contains(b.host) { return true } }
   else if m(b.custom_css) { return true }
   for z in b.zapped_selectors { if m(z) { return true } }
@@ -190,12 +198,12 @@ fn boosts_delete(store : SidebarStore, host : String) -> Unit {
   boost_delete(store, host)
 }
 
-fn bs_caption(parent : view::View, words : String, aside : () -> String) -> Unit {
+fn bs_caption(parent : view::View, words : () -> String, aside : () -> String) -> Unit {
   let _ = parent.box(fn(cap : view::View) -> Unit {
     let _ = cap.row(true).gap(8.0).rigid().lines_up(Some(view::Along::Middle))
     let _ = cap.box(fn(w : view::View) -> Unit {
       let _ = w.grow(1.0).basis(0.0).min_width(0.0)
-      <ui::Text in={w} size={shell_ui::TX_FOOTNOTE} weight={600} lines={1} color_by=>{lg::surface_in(w).ink} text={words} />
+      <ui::Text in={w} size={shell_ui::TX_FOOTNOTE} weight={600} lines={1} color_by=>{lg::surface_in(w).ink} text_by=>{words()} />
     })
     <ui::Text in={cap} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(cap).ink_secondary} text_by=>{aside()} />
   })
@@ -239,40 +247,48 @@ fn bs_editor(parent : view::View, store : SidebarStore, host : String, is_asking
     let _ = ed.padding((16.0, 14.0, 16.0, 16.0)).gap(10.0).rigid()
     .ground(fn() { lg::surface_in(ed).card_secondary })
     // 1. Custom CSS, as wide as Settings is.
-    bs_caption(ed, "Custom CSS", fn() {
-      if dirty() { "Unsaved changes" } else {
+    bs_caption(ed, fn() { shell_ui::tr("Custom CSS", "自定义 CSS") }, fn() {
+      if dirty() { shell_ui::tr("Unsaved changes", "有未保存的更改") } else {
         let b = cur()
         let n = if b.custom_css_omitted { b.custom_css_lines } else { boost_css_lines(b.custom_css) }
-        if n == 0 { "None yet" } else if n == 1 { "1 line applied" } else { n.to_string() + " lines applied" }
+        if n == 0 { shell_ui::tr("None yet", "暂无") }
+        else if n == 1 { shell_ui::tr("1 line applied", "已应用 1 行") }
+        else { shell_ui::tr1("{0} lines applied", "已应用 {0} 行", n.to_string()) }
       }
     })
     let _ = ed.box(fn(fw : view::View) -> Unit {
       let _ = fw.padding((10.0, 8.0, 10.0, 8.0)).radius(8.0).rigid().clips(true)
       .ground(fn() { lg::surface_in(fw).card })
       .edge(fn() { (lg::hairline_w, lg::surface_in(fw).separator) })
-      let _ = ui::field(fw, css, font_size=12.0, min_lines=12, max_lines=20, mono=true, command_sends=true, label="Custom CSS for " + host,
+      let _ = ui::field(fw, css, font_size=12.0, min_lines=12, max_lines=20, mono=true, command_sends=true,
+        label_by=fn() { shell_ui::tr1("Custom CSS for {0}", "{0} 的自定义 CSS", host) },
         placeholder_by=fn() { boost_css_placeholder(store, cur()) },
         colors_by=fn() { let s = lg::surface_in(fw); (s.ink, s.ink_secondary, s.accent) },
         submitted=fn(_) { apply() })
     })
     bs_line(ed, fn(row) {
       let mac = proto::keys_are_macos(ui::platform())
-      <ui::Text in={row} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(row).ink_secondary} text={if mac { "⌘Return to apply" } else { "Ctrl+Enter to apply" }} />
+      <ui::Text in={row} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(row).ink_secondary} text_by=>{if mac { shell_ui::tr("⌘Return to apply", "按 ⌘Return 应用") } else { shell_ui::tr("Ctrl+Enter to apply", "按 Ctrl+Enter 应用") }} />
       bs_grow(row)
-      let _ = shell_ui::sk_button(row, fn() { "Revert CSS for " + host }, fn() { if saved() is Some(text) { css.set(text) } }, text_by=fn() { "Revert" }, small=true, min_w=64.0, disabled=fn() { !dirty() })
-      let _ = shell_ui::sk_button(row, fn() { "Apply CSS for " + host }, apply, kind=shell_ui::SkButton::Primary, text_by=fn() { "Apply" }, small=true, min_w=64.0, disabled=fn() { !dirty() })
+      let _ = shell_ui::sk_button(row, fn() { shell_ui::tr1("Revert CSS for {0}", "还原 {0} 的 CSS", host) }, fn() { if saved() is Some(text) { css.set(text) } }, text_by=fn() { shell_ui::tr("Revert", "还原") }, small=true, min_w=64.0, disabled=fn() { !dirty() })
+      let _ = shell_ui::sk_button(row, fn() { shell_ui::tr1("Apply CSS for {0}", "应用 {0} 的 CSS", host) }, apply, kind=shell_ui::SkButton::Primary, text_by=fn() { shell_ui::tr("Apply", "应用") }, small=true, min_w=64.0, disabled=fn() { !dirty() })
     })
     // 2. The elements zapped off its pages, every one, latest last.
     let zaps = fn() { cur().zapped_selectors }
     let _ = ed.box(fn(gap : view::View) -> Unit { let _ = gap.height(4.0).rigid() })
-    bs_caption(ed, "Zapped Elements", fn() { let n = zaps().length(); if n == 0 { "None" } else if n == 1 { "1 hidden" } else { n.to_string() + " hidden" } })
+    bs_caption(ed, fn() { shell_ui::tr("Zapped Elements", "已移除元素") }, fn() {
+      let n = zaps().length()
+      if n == 0 { shell_ui::tr("None", "无") }
+      else if n == 1 { shell_ui::tr("1 hidden", "已隐藏 1 项") }
+      else { shell_ui::tr1("{0} hidden", "已隐藏 {0} 项", n.to_string()) }
+    })
     let _ = ed.box(fn(list : view::View) -> Unit {
       let _ = list.radius(8.0).rigid().clips(true)
       .ground(fn() { lg::surface_in(list).card })
       .edge(fn() { (lg::hairline_w, lg::surface_in(list).separator) })
       list.show(fn() { zaps().length() == 0 }, at_once=true, fn(none : view::View) -> Unit {
         let _ = none.height(36.0).padding((12.0, 0.0, 12.0, 0.0)).rigid().lies_along(view::Lies::Middle)
-        <ui::Text in={none} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(none).ink_secondary} text="Nothing zapped on this site. Use Zap in the sidebar's Boost card to hide an element." />.allow_ellipsis(true)
+        <ui::Text in={none} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(none).ink_secondary} text_by=>{shell_ui::tr("Nothing zapped on this site. Use Zap in the sidebar's Boost card to hide an element.", "此站点尚未移除任何元素。在侧边栏增强卡片中使用“移除元素”来隐藏页面元素。")} />.allow_ellipsis(true)
       })
       list.each(fn() {
         let out : Array[(Int, String)] = []
@@ -298,8 +314,8 @@ fn bs_editor(parent : view::View, store : SidebarStore, host : String, is_asking
     bs_line(ed, fn(row) {
       bs_grow(row)
       let none = fn() { zaps().length() == 0 }
-      let _ = shell_ui::sk_button(row, fn() { "Undo Last Zap on " + host }, fn() { boost_zaps(store, host, true) }, text_by=fn() { "Undo Last" }, small=true, min_w=64.0, disabled=none)
-      let _ = shell_ui::sk_button(row, fn() { "Reset Zapped Elements on " + host }, fn() { boost_zaps(store, host, false) }, text_by=fn() { "Reset All" }, small=true, min_w=64.0, disabled=none)
+      let _ = shell_ui::sk_button(row, fn() { shell_ui::tr1("Undo Last Zap on {0}", "撤销 {0} 上一次移除", host) }, fn() { boost_zaps(store, host, true) }, text_by=fn() { shell_ui::tr("Undo Last", "撤销上次") }, small=true, min_w=64.0, disabled=none)
+      let _ = shell_ui::sk_button(row, fn() { shell_ui::tr1("Reset Zapped Elements on {0}", "重置 {0} 所有已移除元素", host) }, fn() { boost_zaps(store, host, false) }, text_by=fn() { shell_ui::tr("Reset All", "全部重置") }, small=true, min_w=64.0, disabled=none)
     })
     // 3. Its colors and type, as the card set them, put back in one press.
     let style = fn() {
@@ -308,36 +324,38 @@ fn bs_editor(parent : view::View, store : SidebarStore, host : String, is_asking
       }
     }
     let _ = ed.box(fn(gap : view::View) -> Unit { let _ = gap.height(4.0).rigid() })
-    bs_caption(ed, "Colors & Type", fn() {
+    bs_caption(ed, fn() { shell_ui::tr("Colors & Type", "颜色与字体") }, fn() {
       let b = style()
       let parts : Array[String] = []
-      if b.color_hex != "" { parts.push("Tint " + b.color_hex) }
-      if b.color_contrast != 50 || b.color_lightness != 50 { parts.push("Brightness \{b.color_lightness} · Contrast \{b.color_contrast}") }
+      if b.color_hex != "" { parts.push(shell_ui::tr1("Tint {0}", "色调 {0}", b.color_hex)) }
+      if b.color_contrast != 50 || b.color_lightness != 50 {
+        parts.push(shell_ui::tr2("Brightness {0} · Contrast {1}", "亮度 {0} · 对比度 {1}", b.color_lightness.to_string(), b.color_contrast.to_string()))
+      }
       for t in boost_tags(BoostItem::{ ..b, color_hex: "" }) { parts.push(t) }
-      if parts.length() == 0 { "The site's own" } else { parts.join(" · ") }
+      if parts.length() == 0 { shell_ui::tr("The site's own", "保持站点原样") } else { parts.join(" · ") }
     })
     // (Delete asks here, where it was pressed, as well as on the row's head far above)
     bs_line(ed, fn(row) {
       let _ = row.box(fn(w : view::View) -> Unit {
         let _ = w.grow(1.0).basis(0.0).min_width(0.0)
         <ui::Text in={w} size={shell_ui::TX_FOOTNOTE} lines={1} color_by=>{let s = lg::surface_in(w); if is_asking() { s.ink } else { s.ink_secondary }}
-          text_by=>{if is_asking() { "Delete this Boost and everything it changes?" } else { "Set them in the sidebar's Boost card." }} />.allow_ellipsis(true)
+          text_by=>{if is_asking() { shell_ui::tr("Delete this Boost and everything it changes?", "删除此增强及其全部更改？") } else { shell_ui::tr("Set them in the sidebar's Boost card.", "在侧边栏的增强卡片中设置。") }} />.allow_ellipsis(true)
       })
       row.show(fn() { !is_asking() }, at_once=true, fn(acts : view::View) -> Unit {
         let _ = acts.row(true).lines_up(Some(view::Along::Middle)).gap(8.0).rigid()
-        let _ = shell_ui::sk_button(acts, fn() { "Reset Style of " + host }, fn() {
+        let _ = shell_ui::sk_button(acts, fn() { shell_ui::tr1("Reset Style of {0}", "重置 {0} 的样式", host) }, fn() {
           let b = cur()
           boost_put(store, BoostItem::{ ..BoostItem::blank(host), name: b.name, enabled: b.enabled, zapped_selectors: b.zapped_selectors,
             custom_css: b.custom_css, custom_css_omitted: b.custom_css_omitted,
             custom_css_lines: b.custom_css_lines, custom_css_revision: b.custom_css_revision,
           })
-        }, text_by=fn() { "Reset Style" }, small=true, min_w=64.0, disabled=fn() { style().is_plain() })
-        let _ = shell_ui::sk_button(acts, fn() { "Delete This Boost " + host }, fn() { store.boost_confirm_host.set(host) }, kind=shell_ui::SkButton::Danger, text_by=fn() { "Delete Boost" }, small=true, min_w=64.0)
+        }, text_by=fn() { shell_ui::tr("Reset Style", "重置样式") }, small=true, min_w=64.0, disabled=fn() { style().is_plain() })
+        let _ = shell_ui::sk_button(acts, fn() { shell_ui::tr1("Delete This Boost {0}", "删除增强 {0}", host) }, fn() { store.boost_confirm_host.set(host) }, kind=shell_ui::SkButton::Danger, text_by=fn() { shell_ui::tr("Delete Boost", "删除增强") }, small=true, min_w=64.0)
       })
       row.show(is_asking, at_once=true, fn(cf : view::View) -> Unit {
         let _ = cf.row(true).lines_up(Some(view::Along::Middle)).gap(8.0).rigid()
-        let _ = shell_ui::sk_button(cf, fn() { "Cancel Delete This Boost " + host }, fn() { store.boost_confirm_host.set("") }, text_by=fn() { "Cancel" }, small=true, min_w=64.0)
-        let _ = shell_ui::sk_button(cf, fn() { "Confirm Delete This Boost " + host }, fn() { boosts_delete(store, host) }, kind=shell_ui::SkButton::Danger, text_by=fn() { "Delete" }, small=true, min_w=64.0)
+        let _ = shell_ui::sk_button(cf, fn() { shell_ui::tr1("Cancel Delete This Boost {0}", "取消删除增强 {0}", host) }, fn() { store.boost_confirm_host.set("") }, text_by=fn() { shell_ui::tr("Cancel", "取消") }, small=true, min_w=64.0)
+        let _ = shell_ui::sk_button(cf, fn() { shell_ui::tr1("Confirm Delete This Boost {0}", "确认删除增强 {0}", host) }, fn() { boosts_delete(store, host) }, kind=shell_ui::SkButton::Danger, text_by=fn() { shell_ui::tr("Delete", "删除") }, small=true, min_w=64.0)
       })
     })
   })
@@ -367,7 +385,7 @@ fn bs_row(slot : view::View, store : SidebarStore, it : signals::Signal[(Int, Bo
       <ui::Text in={words} size={shell_ui::TX_BODY} weight={500} wrap={true} color_by=>{let s = lg::surface_in(words); if b().enabled { s.ink } else { s.ink_secondary }} text_by=>{boost_display_name(b())} />
       <ui::Text in={words} size={shell_ui::TX_FOOTNOTE} lines={2} color_by=>{lg::surface_in(words).ink_secondary} text_by=>{
         let cur_b = b()
-        let prefix = if cur_b.enabled { "" } else { "Off · " }
+        let prefix = if cur_b.enabled { "" } else { shell_ui::tr("Off · ", "已关闭 · ") }
         let named = cur_b.name.trim()
         let site_part = if named != "" && named != host { host + " · " } else { "" }
         prefix + site_part + boost_summary(cur_b)
@@ -376,16 +394,16 @@ fn bs_row(slot : view::View, store : SidebarStore, it : signals::Signal[(Int, Bo
     })
     row.show(fn() { !is_asking() }, at_once=true, fn(acts : view::View) -> Unit {
       let _ = acts.row(true).gap(8.0).rigid().lines_up(Some(view::Along::Middle))
-      let _ = shell_ui::sk_switch(acts, fn() { b().enabled }, fn(on) { boost_turn(store, host, on) }, fn() { "Boost " + host })
-      let _ = shell_ui::shell_settings_action(acts, fn() { (if is_open() { "Done Editing " } else { "Edit Boost " }) + host }, fn() {
+      let _ = shell_ui::sk_switch(acts, fn() { b().enabled }, fn(on) { boost_turn(store, host, on) }, fn() { shell_ui::tr1("Boost {0}", "增强 {0}", host) })
+      let _ = shell_ui::shell_settings_action(acts, fn() { if is_open() { shell_ui::tr1("Done Editing {0}", "完成编辑 {0}", host) } else { shell_ui::tr1("Edit Boost {0}", "编辑增强 {0}", host) } }, fn() {
         boosts_edit(store, if store.boost_edit_host.untracked() == host { "" } else { host })
-      }, text_by=fn() { if is_open() { "Done" } else { "Edit" } })
-      let _ = shell_ui::shell_settings_icon_action(acts, fn() { "Delete Boost " + host }, fn() { store.boost_confirm_host.set(host) }, "trash", "Delete", danger=true)
+      }, text_by=fn() { if is_open() { shell_ui::tr("Done", "完成") } else { shell_ui::tr("Edit", "编辑") } })
+      let _ = shell_ui::shell_settings_icon_action(acts, fn() { shell_ui::tr1("Delete Boost {0}", "删除增强 {0}", host) }, fn() { store.boost_confirm_host.set(host) }, "trash", "Delete", tip_by=fn() { shell_ui::tr("Delete", "删除") }, danger=true)
     })
     row.show(is_asking, at_once=true, fn(cf : view::View) -> Unit {
       let _ = cf.row(true).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
-      let _ = shell_ui::shell_settings_danger(cf, fn() { "Confirm Delete Boost " + host }, fn() { boosts_delete(store, host) }, text_by=fn() { "Delete" })
-      let _ = shell_ui::shell_settings_action(cf, fn() { "Cancel Delete Boost " + host }, fn() { store.boost_confirm_host.set("") }, text_by=fn() { "Cancel" })
+      let _ = shell_ui::shell_settings_danger(cf, fn() { shell_ui::tr1("Confirm Delete Boost {0}", "确认删除增强 {0}", host) }, fn() { boosts_delete(store, host) }, text_by=fn() { shell_ui::tr("Delete", "删除") })
+      let _ = shell_ui::shell_settings_action(cf, fn() { shell_ui::tr1("Cancel Delete Boost {0}", "取消删除增强 {0}", host) }, fn() { store.boost_confirm_host.set("") }, text_by=fn() { shell_ui::tr("Cancel", "取消") })
     })
   })
   slot.show(is_open, at_once=true, fn(ed : view::View) -> Unit { bs_editor(ed, store, host, is_asking) })
@@ -394,11 +412,11 @@ fn bs_row(slot : view::View, store : SidebarStore, it : signals::Signal[(Int, Bo
 /// The Boosts page of Settings: lazily built as it is picked, as every page is.
 fn build_zan_settings_boosts(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
   let otr = fn() { store.is_off_the_record.get() }
-  shell_ui::shell_settings_group(parent, "", "Private and Guest windows keep no Boosts. Open a regular window to manage this Profile's Boosts.", otr, fn(g) {
-    shell_ui::shell_settings_row(g, "lock", "Not in Private Windows", fn(tr) {
-      <ui::Text in={tr} size={shell_ui::TX_BODY} lines={1} color_by=>{lg::surface_in(tr).ink_secondary} text="Read-only" />
-    }, whole=true)
-  })
+  shell_ui::shell_settings_group(parent, "", "", otr, fn(g) {
+    shell_ui::shell_settings_row(g, "lock", "", fn(tr_v) {
+      <ui::Text in={tr_v} size={shell_ui::TX_BODY} lines={1} color_by=>{lg::surface_in(tr_v).ink_secondary} text_by=>{shell_ui::tr("Read-only", "只读")} />
+    }, whole=true, label_by=fn() { shell_ui::tr("Not in Private Windows", "隐私窗口中不可用") })
+  }, footnote_by=fn() { shell_ui::tr("Private and Guest windows keep no Boosts. Open a regular window to manage this Profile's Boosts.", "隐私窗口和访客窗口不保存增强。请打开普通窗口来管理此个人资料的增强。") })
   let shown_c = signals::computed(fn(_) { boosts_shown(store, q()) })
   let total = fn() { store.boosts.get().length() }
   // (one row's state told to that row alone: opening one wakes two rows, not every row)
@@ -420,14 +438,14 @@ fn build_zan_settings_boosts(parent : view::View, store : SidebarStore, q : () -
     if open_h != "" && (private || !all.contains(open_h)) { boosts_edit(store, "", keep=false) }
   }, at_start=false)
   shell_ui::shell_settings_group_dyn(parent, "Sites", fn() {
-    if total() == 0 { "" } else { "Boosts belong to this Profile and stay on this device. Turning one off keeps its changes for later." }
+    if total() == 0 { "" } else { shell_ui::tr("Boosts belong to this Profile and stay on this device. Turning one off keeps its changes for later.", "增强归属当前个人资料并仅保存在本机。关闭某项增强仍会保留其更改，方便日后再开启。") }
   }, fn() { !otr() && (total() == 0 || shown_c.get().length() > 0) }, fn(card) {
     card.show(fn() { total() == 0 }, at_once=true, fn(empty : view::View) -> Unit {
       let _ = empty.padding((24.0, 28.0, 24.0, 28.0)).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
       let _ = shell_ui::shell_icon(empty, "palette", size=shell_ui::IC_LG, color_by=fn() { lg::surface_in(empty).ink_secondary })
-      <ui::Text in={empty} size={shell_ui::TX_BODY} weight={600} color_by=>{lg::surface_in(empty).ink} text="No Boosts yet" />
+      <ui::Text in={empty} size={shell_ui::TX_BODY} weight={600} color_by=>{lg::surface_in(empty).ink} text_by=>{shell_ui::tr("No Boosts yet", "尚无增强")} />
       <ui::Text in={empty} size={shell_ui::TX_FOOTNOTE} wrap={true} center={true} color_by=>{lg::surface_in(empty).ink_secondary}
-        text="Open a site and choose Boost This Site in Site Controls or the Command Bar to change its colors, type and clutter. Every Boost you make shows up here." />
+        text_by=>{shell_ui::tr("Open a site and choose Boost This Site in Site Controls or the Command Bar to change its colors, type and clutter. Every Boost you make shows up here.", "打开任意站点，在站点控制面板或命令栏中选择“增强此站点”，即可调整颜色、字体或隐藏页面元素。你创建的增强都会显示在这里。")} />
     })
     card.each(fn() { shown_c.get() }, fn(e) { e.1.host }, fn(slot, it) { bs_row(slot, store, it, open, asking) }, at_once=true)
   }, aside_by=fn() {
@@ -435,7 +453,7 @@ fn build_zan_settings_boosts(parent : view::View, store : SidebarStore, q : () -
     if n == 0 { "" } else {
       let mut on = 0
       for b in store.boosts.get() { if b.enabled { on += 1 } }
-      on.to_string() + " enabled · " + n.to_string() + " total"
+      shell_ui::tr2("{0} enabled · {1} total", "已启用 {0} · 共 {1} 项", on.to_string(), n.to_string())
     }
-  })
+  }, caption_by=fn() { shell_ui::tr("Sites", "站点") })
 }
