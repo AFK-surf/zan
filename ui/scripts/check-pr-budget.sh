@@ -14,7 +14,7 @@
 #      ENGINE_INPUTS (SSOT from engine/scripts/engine-build-id.mjs).
 #
 # Usage:
-#   bash ui/scripts/check-pr-budget.sh [--require-base] [--merge-group] [base-ref]
+#   bash ui/scripts/check-pr-budget.sh [--require-base] [--merge-group] [--base <ref> | base-ref]
 #
 # --merge-group: base-ref..HEAD is a merge queue group (merge_group.base_sha..head_sha), possibly several PRs on top
 # of each other. Every red line holds for the combined result; the single-domain diff cap is a per-PR rule that each
@@ -25,14 +25,47 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 REQUIRE_BASE=0
 MERGE_GROUP=0
 BASE_REF=""
-for arg in "$@"; do
-  if [ "$arg" = "--require-base" ]; then
-    REQUIRE_BASE=1
-  elif [ "$arg" = "--merge-group" ]; then
-    MERGE_GROUP=1
-  elif [ -z "$BASE_REF" ]; then
-    BASE_REF="$arg"
+set_base_ref() {
+  local val="$1"
+  if [ -z "$val" ] || [ "${val#-}" != "$val" ]; then
+    echo "ERROR: invalid base ref '${val}' (must be non-empty and must not start with '-')" >&2
+    exit 1
   fi
+  if [ -n "$BASE_REF" ]; then
+    echo "ERROR: base ref specified more than once ('${BASE_REF}' and '${val}')" >&2
+    exit 1
+  fi
+  BASE_REF="$val"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --require-base)
+      REQUIRE_BASE=1
+      ;;
+    --merge-group)
+      MERGE_GROUP=1
+      ;;
+    --base)
+      if [ "$#" -lt 2 ]; then
+        echo "ERROR: --base requires a git ref argument" >&2
+        exit 1
+      fi
+      set_base_ref "$2"
+      shift
+      ;;
+    --base=*)
+      set_base_ref "${1#--base=}"
+      ;;
+    -*)
+      echo "ERROR: unknown option '$1'" >&2
+      exit 1
+      ;;
+    *)
+      set_base_ref "$1"
+      ;;
+  esac
+  shift
 done
 if [ -z "$BASE_REF" ]; then
   BASE_REF="origin/main"
@@ -194,6 +227,128 @@ PYTHON
         echo "Hint: Retry after the release freeze lifts. See docs/release-policy.md for the host cut procedure." >&2
         exit 1
       fi
+    fi
+  fi
+
+  # 2d. Mixed engine/(overlay|patches) + ui/scripts/real_browser/* harness guard (per-PR only):
+  #     Real-browser harness runs against the published host pinned in engine-manifest.json, not
+  #     unreleased engine/(overlay|patches) source edits. Mixing both without switching at least one
+  #     desktop host artifact (darwin-arm64 / win32-x64 url or sha256) in engine-manifest.json risks
+  #     breaking or hiding regressions against the pinned host.
+  #     Exemptions: *.md docs, top-level ui/scripts/real_browser/*_test.py, and ui/scripts/real_browser/tests/*.
+  #     Skipped under --merge-group because the merge queue can batch independent PRs that already
+  #     passed this check individually.
+  if [ "$MERGE_GROUP" -eq 0 ]; then
+    MIXED_HARNESS_ERR="$(
+      python3 - "$ROOT" "$BASE_REF" <<'PYTHON'
+import json
+import os
+import subprocess
+import sys
+
+root, base_ref = sys.argv[1], sys.argv[2]
+mb = subprocess.run(
+    ["git", "-C", root, "merge-base", base_ref, "HEAD"],
+    capture_output=True,
+    text=True,
+)
+diff_base = mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else base_ref
+raw = subprocess.check_output(
+    ["git", "-C", root, "diff", "-z", "--no-renames", "--name-only", diff_base]
+)
+changed = [tok.decode("utf-8", "surrogateescape") for tok in raw.split(b"\0") if tok]
+
+engine_hits = [
+    p for p in changed
+    if p.startswith("engine/overlay/") or p.startswith("engine/patches/")
+]
+
+def is_real_browser_harness(p: str) -> bool:
+    prefix = "ui/scripts/real_browser/"
+    if not p.startswith(prefix):
+        return False
+    if p.endswith(".md"):
+        return False
+    rel = p[len(prefix):]
+    if rel.endswith("_test.py") and "/" not in rel:
+        return False
+    if rel.startswith("tests/"):
+        return False
+    return True
+
+harness_hits = [p for p in changed if is_real_browser_harness(p)]
+
+def extract_desktop_artifacts(raw_text: str):
+    data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        return None
+    artifacts = data.get("artifacts")
+    if not isinstance(artifacts, dict):
+        return None
+    out = {}
+    for plat in ("darwin-arm64", "win32-x64"):
+        entry = artifacts.get(plat)
+        if not isinstance(entry, dict):
+            return None
+        url = entry.get("url")
+        sha = entry.get("sha256")
+        if not isinstance(url, str) or not url.strip() or not isinstance(sha, str) or not sha.strip():
+            return None
+        out[plat] = (url, sha)
+    return out
+
+def manifest_switched_desktop_host() -> tuple[bool, str]:
+    if "engine-manifest.json" not in changed:
+        return False, "without updating engine-manifest.json"
+    base_res = subprocess.run(
+        ["git", "-C", root, "show", f"{diff_base}:engine-manifest.json"],
+        capture_output=True,
+        text=True,
+    )
+    if base_res.returncode != 0:
+        return False, "and base engine-manifest.json could not be read"
+    cur_path = os.path.join(root, "engine-manifest.json")
+    if not os.path.isfile(cur_path):
+        return False, "and engine-manifest.json was removed (no desktop host artifact url/sha256 switch)"
+    try:
+        with open(cur_path, encoding="utf-8") as f:
+            cur_text = f.read()
+        base_arts = extract_desktop_artifacts(base_res.stdout)
+        cur_arts = extract_desktop_artifacts(cur_text)
+    except (OSError, json.JSONDecodeError):
+        return False, "and engine-manifest.json is not valid JSON"
+    if base_arts is None or cur_arts is None:
+        return False, "and engine-manifest.json is missing valid darwin-arm64/win32-x64 url/sha256 entries"
+    if all(base_arts[plat] == cur_arts[plat] for plat in ("darwin-arm64", "win32-x64")):
+        return (
+            False,
+            "and engine-manifest.json did not switch any desktop host artifact url/sha256 (darwin-arm64/win32-x64 unchanged)",
+        )
+    return True, ""
+
+if engine_hits and harness_hits:
+    switched, reason = manifest_switched_desktop_host()
+    if not switched:
+        print(
+            "ERROR: PR mixes engine/(overlay|patches) changes with ui/scripts/real_browser/* "
+            f"harness changes {reason}:"
+        )
+        print("  engine:")
+        for p in engine_hits:
+            print(f"    {p}")
+        print("  real_browser:")
+        for p in harness_hits:
+            print(f"    {p}")
+        print(
+            "Hint: Split the engine/(overlay|patches) and ui/scripts/real_browser/* harness "
+            "changes into separate PRs, or land them together with the host-cut prepare PR "
+            "that switches darwin-arm64/win32-x64 artifact url/sha256 in engine-manifest.json."
+        )
+PYTHON
+    )"
+    if [ -n "$MIXED_HARNESS_ERR" ]; then
+      printf '%s\n' "$MIXED_HARNESS_ERR" >&2
+      exit 1
     fi
   fi
 

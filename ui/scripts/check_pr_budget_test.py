@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import pathlib
 import shutil
@@ -694,6 +695,173 @@ def test_widevine_rule_4a() -> None:
         res_retired = run_budget()
         assert res_retired.returncode != 0, "expected rule 4n to reject retired arc_legacy_folder_name helper"
         assert "retired legacy-host fallback helper" in res_retired.stderr, res_retired.stderr
+
+        # Rule 2d: disallow mixing engine/(overlay|patches) with ui/scripts/real_browser/* harness
+        # changes unless engine-manifest.json is also updated (offline *_test.py and tests/* exempt).
+        def run_budget_args(*extra_args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["bash", str(repo / "ui/scripts/check-pr-budget.sh"), *extra_args],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+
+        overlay_file = "engine/overlay/chrome/browser/ui/zan/zan_invar_mount.h"
+        harness_file = "ui/scripts/real_browser/extended_smoke.py"
+        harness_unit_test = "ui/scripts/real_browser/extended_smoke_test.py"
+        harness_tests_dir_file = "ui/scripts/real_browser/tests/helper.py"
+
+        def touch_overlay() -> None:
+            p = repo / overlay_file
+            p.write_text(p.read_text(encoding="utf-8") + "// mixed-harness-guard-test\n", encoding="utf-8")
+            subprocess.run(["git", "add", overlay_file], cwd=repo, check=True)
+
+        def touch_file(rel: str, content: str) -> None:
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            subprocess.run(["git", "add", rel], cwd=repo, check=True)
+
+        def commit_all(msg: str) -> None:
+            subprocess.run(
+                ["git", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", msg],
+                cwd=repo,
+                check=True,
+            )
+
+        # Positive 1: pure engine/overlay change passes.
+        reset_repo()
+        touch_overlay()
+        commit_all("pure engine overlay change")
+        res_engine_only = run_budget_args("--require-base", "--base", base_sha)
+        assert res_engine_only.returncode == 0, f"expected pure engine/overlay change to pass, got rc={res_engine_only.returncode}\n{res_engine_only.stderr}"
+
+        # Positive 2: pure real_browser harness change passes.
+        reset_repo()
+        touch_file(harness_file, "# extended smoke change\n")
+        commit_all("pure real_browser change")
+        res_browser_only = run_budget_args("--require-base", base_sha)
+        assert res_browser_only.returncode == 0, f"expected pure real_browser change to pass, got rc={res_browser_only.returncode}\n{res_browser_only.stderr}"
+
+        # Positive 3: engine/overlay + real_browser/*_test.py (offline unit test) passes.
+        reset_repo()
+        touch_overlay()
+        touch_file(harness_unit_test, "# offline unit test\n")
+        commit_all("engine overlay + real_browser offline unit test")
+        res_offline_test = run_budget_args("--require-base", base_sha)
+        assert res_offline_test.returncode == 0, f"expected engine + *_test.py to pass, got rc={res_offline_test.returncode}\n{res_offline_test.stderr}"
+
+        # Positive 4: engine/overlay + real_browser/tests/* passes.
+        reset_repo()
+        touch_overlay()
+        touch_file(harness_tests_dir_file, "# offline test helper\n")
+        commit_all("engine overlay + real_browser/tests/*")
+        res_tests_dir = run_budget_args("--require-base", base_sha)
+        assert res_tests_dir.returncode == 0, f"expected engine + real_browser/tests/* to pass, got rc={res_tests_dir.returncode}\n{res_tests_dir.stderr}"
+
+        # Positive 5: engine/overlay + real_browser/README.md (docs) passes.
+        reset_repo()
+        touch_overlay()
+        touch_file("ui/scripts/real_browser/README.md", "# real browser docs\n")
+        commit_all("engine overlay + real_browser/README.md")
+        res_readme = run_budget_args("--require-base", base_sha)
+        assert res_readme.returncode == 0, f"expected engine + real_browser/README.md to pass, got rc={res_readme.returncode}\n{res_readme.stderr}"
+
+        # Positive 6: engine/overlay + real_browser/extended_smoke.py + real desktop artifact switch in engine-manifest.json passes.
+        reset_repo()
+        touch_overlay()
+        touch_file(harness_file, "# extended smoke with host cut\n")
+        manifest_path = repo / "engine-manifest.json"
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_data["artifacts"]["win32-x64"]["url"] = "0.6.17-m159.0.8154.113/zan-engine-0.6.17-m159.0.8154.113-win32-x64.zip"
+        manifest_data["artifacts"]["win32-x64"]["sha256"] = "a" * 64
+        manifest_path.write_text(json.dumps(manifest_data, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "engine-manifest.json"], cwd=repo, check=True)
+        commit_all("engine overlay + real_browser + real host artifact switch")
+        res_with_manifest = run_budget_args("--require-base", base_sha)
+        assert res_with_manifest.returncode == 0, f"expected engine + real_browser + real host artifact switch to pass, got rc={res_with_manifest.returncode}\n{res_with_manifest.stderr}"
+
+        # Positive 7: --merge-group skips rule 2d so batching a pure engine PR and a pure real_browser PR is not false-rejected.
+        reset_repo()
+        touch_overlay()
+        touch_file(harness_file, "# extended smoke batched in merge queue\n")
+        commit_all("merge group batch: engine overlay + real_browser")
+        res_mg_batch = run_budget_args("--require-base", "--merge-group", base_sha)
+        assert res_mg_batch.returncode == 0, f"expected --merge-group batch to skip rule 2d and pass, got rc={res_mg_batch.returncode}\n{res_mg_batch.stderr}"
+
+        # Negative 1: engine/overlay + real_browser/extended_smoke.py (without engine-manifest.json) MUST fail.
+        reset_repo()
+        touch_overlay()
+        touch_file(harness_file, "# extended smoke mixed with engine overlay\n")
+        commit_all("mixed engine overlay + real_browser without manifest")
+        res_mixed_overlay = run_budget_args("--require-base", base_sha)
+        assert res_mixed_overlay.returncode != 0, "expected mixed engine/overlay + real_browser without engine-manifest.json to fail"
+        assert "ERROR: PR mixes engine/(overlay|patches) changes with ui/scripts/real_browser/* harness changes without updating engine-manifest.json" in res_mixed_overlay.stderr, res_mixed_overlay.stderr
+
+        # Negative 2: engine/patches + real_browser/extended_smoke.py (without engine-manifest.json) MUST fail in PR mode.
+        reset_repo()
+        touch_file("engine/patches/9999-test-mixed.patch", "--- a/x\n+++ b/x\n")
+        touch_file(harness_file, "# extended smoke mixed with engine patch\n")
+        commit_all("mixed engine patches + real_browser without manifest")
+        res_mixed_patches = run_budget_args("--require-base", base_sha)
+        assert res_mixed_patches.returncode != 0, "expected mixed engine/patches + real_browser without engine-manifest.json to fail"
+        assert "ERROR: PR mixes engine/(overlay|patches) changes with ui/scripts/real_browser/* harness changes without updating engine-manifest.json" in res_mixed_patches.stderr, res_mixed_patches.stderr
+
+        # Negative 3: engine/overlay + real_browser/extended_smoke.py + newline-only edit to engine-manifest.json MUST fail.
+        reset_repo()
+        touch_overlay()
+        touch_file(harness_file, "# extended smoke with fake newline manifest edit\n")
+        manifest_path.write_text(manifest_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "engine-manifest.json"], cwd=repo, check=True)
+        commit_all("mixed + newline-only engine-manifest.json")
+        res_newline_manifest = run_budget_args("--require-base", base_sha)
+        assert res_newline_manifest.returncode != 0, "expected newline-only engine-manifest.json edit to be rejected"
+        assert "did not switch any desktop host artifact url/sha256" in res_newline_manifest.stderr, res_newline_manifest.stderr
+
+        # Negative 4: engine/overlay + real_browser/extended_smoke.py + appVersion-only edit to engine-manifest.json MUST fail.
+        reset_repo()
+        touch_overlay()
+        touch_file(harness_file, "# extended smoke with appVersion-only manifest edit\n")
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_data["appVersion"] = "9.9.9"
+        manifest_path.write_text(json.dumps(manifest_data, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "engine-manifest.json"], cwd=repo, check=True)
+        commit_all("mixed + appVersion-only engine-manifest.json")
+        res_appver_manifest = run_budget_args("--require-base", base_sha)
+        assert res_appver_manifest.returncode != 0, "expected appVersion-only engine-manifest.json edit to be rejected"
+        assert "did not switch any desktop host artifact url/sha256" in res_appver_manifest.stderr, res_appver_manifest.stderr
+
+        # Negative 5: engine/overlay + real_browser/extended_smoke.py + deleting engine-manifest.json MUST fail.
+        reset_repo()
+        touch_overlay()
+        touch_file(harness_file, "# extended smoke with deleted manifest\n")
+        subprocess.run(["git", "rm", "-q", "engine-manifest.json"], cwd=repo, check=True)
+        commit_all("mixed + deleted engine-manifest.json")
+        res_deleted_manifest = run_budget_args("--require-base", base_sha)
+        assert res_deleted_manifest.returncode != 0, "expected deleted engine-manifest.json to be rejected"
+        assert "engine-manifest.json was removed" in res_deleted_manifest.stderr, res_deleted_manifest.stderr
+
+        # Negative 6: deeper ui/scripts/real_browser/deep/foo_test.py is NOT exempted from rule 2d.
+        reset_repo()
+        touch_overlay()
+        touch_file("ui/scripts/real_browser/deep/foo_test.py", "# nested test not exempt\n")
+        commit_all("mixed engine overlay + nested deep/foo_test.py")
+        res_nested_test = run_budget_args("--require-base", base_sha)
+        assert res_nested_test.returncode != 0, "expected nested ui/scripts/real_browser/deep/foo_test.py not to be exempt"
+        assert "ERROR: PR mixes engine/(overlay|patches) changes with ui/scripts/real_browser/* harness changes" in res_nested_test.stderr, res_nested_test.stderr
+
+        # Negative 7: --base argument parsing rejects flag-like values, empty values, and duplicate base refs.
+        reset_repo()
+        res_bad_base = run_budget_args("--base", "--merge-group", base_sha)
+        assert res_bad_base.returncode != 0, "expected --base --merge-group <sha> to fail"
+        assert "ERROR: invalid base ref '--merge-group'" in res_bad_base.stderr, res_bad_base.stderr
+        res_empty_base = run_budget_args("--base=")
+        assert res_empty_base.returncode != 0, "expected --base= to fail"
+        assert "ERROR: invalid base ref ''" in res_empty_base.stderr, res_empty_base.stderr
+        res_dup_base = run_budget_args("--base", base_sha, base_sha)
+        assert res_dup_base.returncode != 0, "expected duplicate base ref to fail"
+        assert "ERROR: base ref specified more than once" in res_dup_base.stderr, res_dup_base.stderr
 
 
 if __name__ == "__main__":
