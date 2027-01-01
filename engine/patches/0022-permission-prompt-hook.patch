@@ -1,0 +1,44 @@
+diff --git a/chrome/browser/ui/views/permissions/permission_prompt_factory.cc b/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
+index 45a6f3cc769b2bf79584a140d3486a4fb7268a24..07ee6ff02f18731eb5d277c033e57c59dfb73a0e 100644
+--- a/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
++++ b/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
+@@ -39,6 +39,17 @@
+ #include "third_party/blink/public/common/features_generated.h"
+ #include "url/origin.h"
+ 
++// ZAN_PERMISSION_PROMPT_V1: defined in
++// chrome/browser/ui/zan/zan_permission_prompt.cc.
++namespace zan {
++bool CanShowPermissionPrompt(
++    content::WebContents* web_contents,
++    permissions::PermissionPrompt::Delegate* delegate);
++std::unique_ptr<permissions::PermissionPrompt> CreateZanPermissionPrompt(
++    content::WebContents* web_contents,
++    permissions::PermissionPrompt::Delegate* delegate);
++}  // namespace zan
++
+ namespace {
+ 
+ BrowserWindowInterface* GetBrowser(content::WebContents* web_contents) {
+@@ -313,12 +324,20 @@ bool ShouldShowPermissionPromptEvenIfOmniboxEditedOrEmpty(
+ std::unique_ptr<permissions::PermissionPrompt> CreatePermissionPrompt(
+     content::WebContents* web_contents,
+     permissions::PermissionPrompt::Delegate* delegate) {
++  const bool should_ignore =
++      ShouldIgnorePermissionRequest(web_contents, delegate);
++  if (!should_ignore && zan::CanShowPermissionPrompt(web_contents, delegate)) {
++    if (auto prompt = zan::CreateZanPermissionPrompt(web_contents, delegate)) {
++      return prompt;
++    }
++  }
++
+   if (delegate->ShouldDropCurrentRequestIfCannotShowQuietly() &&
+       IsFullScreenMode(web_contents)) {
+     return nullptr;
+   }
+ 
+-  if (ShouldIgnorePermissionRequest(web_contents, delegate)) {
++  if (should_ignore) {
+     return nullptr;
+   }
+ 

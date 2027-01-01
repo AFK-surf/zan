@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_GPU_MAC_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_GPU_MAC_H_
 
+#include "base/callback_list.h"
 #include "base/functional/callback_forward.h"
 
 struct ZanWebViewApi;
@@ -42,6 +43,8 @@ void WatchRemotePresentation(ZanInvarLoader* owner,
 bool RemoteLayerPresented(ZanInvarLoader* owner, int id);
 // The width of the frame on its layer now, 0 with none.
 int RemoteLayerWidth(ZanInvarLoader* owner, int id);
+base::CallbackListSubscription RegisterMacRemoteFallbackCallback(
+    base::RepeatingClosure callback);
 }  // namespace zan
 
 #endif

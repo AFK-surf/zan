@@ -57,7 +57,8 @@ constexpr uint32_t kRemoteSurfaces =
     ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN |
     ZAN_REMOTE_NTP | ZAN_REMOTE_PEEK_RAIL | ZAN_REMOTE_TOAST |
     ZAN_REMOTE_DRAG_CARD | ZAN_REMOTE_TOP_TOOLBAR | ZAN_REMOTE_SPLIT_HEADER |
-    ZAN_REMOTE_SPACE_TIP | ZAN_REMOTE_DOWNLOAD_FLIGHT;
+    ZAN_REMOTE_SPACE_TIP | ZAN_REMOTE_DOWNLOAD_FLIGHT |
+    ZAN_REMOTE_PERMISSION_PROMPT;
 
 using Action = gpu::mojom::ZanFrameAction;
 using Lease = ZanRemoteLease;
@@ -437,6 +438,11 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     return api;
   }
 
+  bool is_tripped() const { return health_.is_tripped(); }
+  base::CallbackListSubscription AddFallbackCallback(base::RepeatingClosure cb) {
+    if (health_.is_tripped() || !cb) return {};
+    return fallback_callbacks_.Add(std::move(cb));
+  }
   bool receipts() const { return receipts_; }
   bool lazy_boost_css() const { return lazy_boost_css_; }
   bool omnibox_delta() const { return omnibox_delta_; }
@@ -752,6 +758,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
     if (receipts_)
       cc::SetZanFrameObserver(nullptr);
     ResetGpu();
+    fallback_callbacks_.Notify();
   }
 
   void Rebind(Surface& s, int id, bool show) {
@@ -1406,6 +1413,7 @@ class RemoteHost final : public gpu::mojom::ZanFrameClient,
   bool wake_immediate_ = false;
   bool retry_pending_ = false;
   int retry_backoff_ms_ = 0;
+  base::RepeatingClosureList fallback_callbacks_;
   bool deferred_trip_reset_ = false;
   MacRemoteGpuHealthPolicy health_;
   raw_ptr<ui::Compositor> vsync_compositor_ = nullptr;
@@ -1424,7 +1432,8 @@ ZanInvarLoader* ZanInvarLoader::Remote() {
 }
 
 ZanInvarLoader* ZanInvarLoader::RemoteIfLoaded() {
-  return Remote()->is_loaded() ? Remote() : nullptr;
+  return Remote()->is_loaded() && !RemoteHost::Get().is_tripped() ? Remote()
+                                                                  : nullptr;
 }
 
 ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
@@ -1474,11 +1483,13 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
                                 ZAN_INVAR_CAP_DOWNLOAD_FLIGHT |
                                 ZAN_INVAR_CAP_DOWNLOAD_HOLD |
                                 ZAN_INVAR_CAP_RAIL_IN_PLACE |
-                                ZAN_INVAR_CAP_PEEK_BAR);
+                                ZAN_INVAR_CAP_PEEK_BAR |
+                                ZAN_INVAR_CAP_PERMISSION_PROMPT);
       loader->loaded_ = true;
     }
   }
-  return loader;
+  return (loader->is_loaded() && !RemoteHost::Get().is_tripped()) ? loader
+                                                                  : Get();
 }
 
 const ZanWebViewApi* GetMacRemoteWebViewApi() {
@@ -1535,6 +1546,11 @@ int RemoteLayerWidth(ZanInvarLoader* owner, int id) {
   return owner && owner == ZanInvarLoader::RemoteIfLoaded()
              ? RemoteHost::Get().Width(id)
              : 0;
+}
+
+base::CallbackListSubscription RegisterMacRemoteFallbackCallback(
+    base::RepeatingClosure callback) {
+  return RemoteHost::Get().AddFallbackCallback(std::move(callback));
 }
 
 }  // namespace zan

@@ -12,9 +12,11 @@
 #include "chrome/browser/ui/zan/zan_invar_split_header.h"
 #include "chrome/browser/ui/zan/zan_invar_top_toolbar.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
+#include "chrome/browser/ui/zan/zan_prompt_widget.h"
 #include "chrome/browser/ui/zan/zan_split_header_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "content/public/browser/web_contents.h"
+#include "ui/display/screen.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/widget/widget.h"
 
@@ -180,6 +182,64 @@ bool ShouldUseZanTrailingBubbleArrow(BrowserWindowInterface* browser,
   const BubbleAnchorResult result = ResolveAnchor(browser, web_contents);
   return result.IsValid() &&
          result.alignment == BubbleAnchorAlignment::kTrailing;
+}
+
+ZanPromptAnchorSnapshot ResolveZanPromptAnchor(
+    BrowserWindowInterface* browser,
+    content::WebContents* web_contents) {
+  ZanPromptAnchorSnapshot out;
+  const BubbleAnchorResult result = ResolveAnchor(browser, web_contents);
+  if (!result.IsValid()) return out;
+  auto to_pr = [](const BubbleRect& r) { return PermissionRect{r.x, r.y, r.w, r.h}; };
+  auto gfx_pr = [](const gfx::Rect& r) { return PermissionRect{r.x(), r.y(), r.width(), r.height()}; };
+
+  out.valid = true;
+  out.anchor_rect = to_pr(result.anchor_rect);
+  out.align_trailing = (result.alignment == BubbleAnchorAlignment::kTrailing);
+
+  views::Widget* parent = nullptr;
+  gfx::Rect page = web_contents ? web_contents->GetContainerBounds() : gfx::Rect();
+  bool sidebar_right = false;
+  if (web_contents) {
+    if (auto* peek = ZanPeekWidget::FromContents(web_contents); peek && peek->IsOpen()) {
+      parent = views::Widget::GetTopLevelWidgetForNativeView(web_contents->GetNativeView());
+    } else if (auto lz = LittleZanBubbleAnchorForContents(web_contents)) {
+      out.back_button_rect = to_pr(ComputeLittleZanBackButtonRect(lz->geometry));
+      if (page.IsEmpty()) page = {lz->page_bounds.x, lz->page_bounds.y, lz->page_bounds.w, lz->page_bounds.h};
+      parent = views::Widget::GetTopLevelWidgetForNativeView(web_contents->GetNativeView());
+    }
+  }
+  if (!parent && browser) {
+    const auto* host = GetHostForMemberBrowser(browser);
+    auto* shell = host ? const_cast<BrowserWindowInterface*>(host) : browser;
+    sidebar_right = IsSidebarSideRightActiveForBrowser(shell);
+    if (auto* bv = BrowserView::GetBrowserViewForBrowser(shell)) {
+      parent = bv->GetWidget();
+      if (page.IsEmpty()) page = bv->GetBoundsInScreen();
+    }
+    if (auto tb = TopToolbarBubbleAnchor(shell)) {
+      TopToolbarGeometryInput in{ToBubbleRect(tb->toolbar_bounds_in_screen),
+                                 tb->leading_caption_inset, tb->trailing_caption_inset,
+                                 tb->leading_seam_inset, tb->sidebar_visible,
+                                 tb->spans_window, tb->is_mac};
+      out.back_button_rect = to_pr(ComputeTopToolbarBackButtonRect(in));
+    }
+  }
+  out.anchor_kind =
+      result.source == BubbleAnchorSource::kPeekOrLittleZan ? PermissionAnchorKind::kPeekOrLittleZan :
+      result.source == BubbleAnchorSource::kSplitHeader ? PermissionAnchorKind::kSplitHeader :
+      result.source == BubbleAnchorSource::kTopToolbar ? PermissionAnchorKind::kTopToolbar :
+      result.source == BubbleAnchorSource::kSidebarCapsule
+          ? (sidebar_right ? PermissionAnchorKind::kSidebarRight : PermissionAnchorKind::kSidebarLeft)
+          : PermissionAnchorKind::kPageCorner;
+  out.parent_widget = parent;
+  out.page_bounds = gfx_pr(page);
+  if (auto* s = display::Screen::Get(); s && !page.IsEmpty()) {
+    out.viewport_bounds = gfx_pr(s->GetDisplayMatching(page).work_area());
+  } else {
+    out.viewport_bounds = parent ? gfx_pr(parent->GetWorkAreaBoundsInScreen()) : out.page_bounds;
+  }
+  return out;
 }
 
 }  // namespace zan

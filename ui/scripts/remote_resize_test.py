@@ -365,10 +365,8 @@ struct RemoteHost : public ui::CompositorAnimationObserver {
     int clears = 0;
     void Clear() { ++clears; }
   } replies_;
-  struct Images {
-    int resets = 0;
-    void reset() { ++resets; }
-  } images_;
+  struct Images { int resets = 0; void reset() { ++resets; } } images_;
+  struct { int notifies = 0; void Notify() { ++notifies; } } fallback_callbacks_;
   bool retry_pending_ = false;
   int retry_backoff_ms_ = 0;
   bool deferred_trip_reset_ = false;
@@ -473,7 +471,8 @@ int main() {
     for (int i = 0; i < 5; ++i)
       h.timer_.Fire();
     assert(attempts == 5 && !h.in_tick_ && !h.deferred_trip_reset_);
-    assert(!h.timer_.IsRunning() && !h.channel_ && h.replies_.clears == 1);
+    assert(!h.timer_.IsRunning() && !h.channel_ && h.replies_.clears == 1 &&
+           h.fallback_callbacks_.notifies == 1);
   }
   {
     RemoteHost h;
