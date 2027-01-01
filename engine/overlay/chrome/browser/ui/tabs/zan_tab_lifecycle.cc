@@ -12,6 +12,7 @@
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "components/tabs/public/split_tab_data.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/web_contents.h"
 
@@ -304,6 +305,46 @@ std::optional<bool> TabLifecycle::BackWithoutHistory(content::WebContents* conte
     }
   }
   return true;
+}
+
+bool IsCompanionSplit(const TabStripModel& strip,
+                      const split_tabs::SplitTabId& split_id) {
+  auto* data = strip.GetSplitData(split_id);
+  return data && std::ranges::any_of(
+                     data->ListTabs(), [](const tabs::TabInterface* t) {
+                       return t && IsTabLivePageCompanion(t->GetContents());
+                     });
+}
+
+int SessionSelectedIndex(const TabStripModel& strip) {
+  const int active = strip.active_index();
+  if (active < 0 || active >= strip.count() ||
+      !IsTabLivePageCompanion(strip.GetWebContentsAt(active))) {
+    return active;
+  }
+  if (auto split = strip.GetSplitForTab(active)) {
+    if (auto* data = strip.GetSplitData(*split)) {
+      for (const tabs::TabInterface* t : data->ListTabs()) {
+        if (t && !IsTabLivePageCompanion(t->GetContents())) {
+          const int peer = strip.GetIndexOfTab(t);
+          if (peer != TabStripModel::kNoTab) {
+            return peer;
+          }
+        }
+      }
+    }
+  }
+  for (int i = active - 1; i >= 0; --i) {
+    if (!IsTabLivePageCompanion(strip.GetWebContentsAt(i))) {
+      return i;
+    }
+  }
+  for (int i = active + 1; i < strip.count(); ++i) {
+    if (!IsTabLivePageCompanion(strip.GetWebContentsAt(i))) {
+      return i;
+    }
+  }
+  return active;
 }
 
 }  // namespace zan

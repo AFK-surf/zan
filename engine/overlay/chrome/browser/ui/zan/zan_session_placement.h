@@ -54,6 +54,16 @@ std::optional<std::string> TakeRestoredWindowSpace(BrowserWindowInterface* brows
 void SaveTabPlacement(BrowserWindowInterface* browser, content::WebContents* tab,
                       const SessionPlacement& placement);
 void SaveWindowSpace(BrowserWindowInterface* browser, const std::string& space);
+
+// Ephemeral in-memory companion marker helpers stored in TabState (separate
+// from `kTabPlacement`, never written to sessions or closed-tab history).
+bool IsTabLivePageCompanion(const content::WebContents* tab);
+bool IsLivePageCompanionSessionTabId(int tab_id);
+std::string GetTabLivePageCompanionPinId(const content::WebContents* tab);
+void SetTabLivePageCompanion(content::WebContents* tab,
+                             const std::string& pin_id);
+void ClearTabLivePageCompanion(content::WebContents* tab,
+                               bool keep_session_excluded = false);
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_SESSION_PLACEMENT_H_

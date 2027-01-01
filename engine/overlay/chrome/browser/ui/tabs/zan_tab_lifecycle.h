@@ -15,7 +15,15 @@ class TabStripModel;
 class TabStripModelChange;
 struct TabStripSelectionChange;
 
+namespace split_tabs {
+class SplitTabId;
+}
+
 namespace zan {
+
+bool IsCompanionSplit(const TabStripModel& strip,
+                      const split_tabs::SplitTabId& split_id);
+int SessionSelectedIndex(const TabStripModel& strip);
 
 // Owned by one tab strip. Handles survive a discard, and are forgotten on
 // detach so moving a tab back to its original window cannot revive an owner.
