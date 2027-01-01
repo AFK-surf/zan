@@ -2,6 +2,7 @@
  * Pre-publish gate enforcing that any host-cut release (where candidate
  * `engineVersion` differs from live `https://zan.bz/r/latest.json`) is backed
  * by a full `CI` / `CI (Native UI & Updater)` run on the exact 40-char head SHA
+ * (or a `merge_group` run whose commit has the exact same 40-char Git tree SHA)
  * that completed with `conclusion === "success"`, all required desktop browser
  * jobs (including Windows `desktop-layout`) plus `Integration Required`
  * succeeded, both desktop platforms completed the `"Extended desktop smoke"`
@@ -158,7 +159,28 @@ export function fetchRunJobsPaginated({ repoSlug, runId, attempt, run, repo, env
   return jobs;
 }
 
-export function evaluateExtendedSmokeRun({ runData, jobs, expectedHeadSha, repoSlug = "" }) {
+export function defaultResolveCommitTreeSha(sha, { repoSlug = "AFK-surf/zan", run = defaultRun, repo, env } = {}) {
+  const cleanSha = String(sha || "").trim();
+  if (!SHA40_RE.test(cleanSha)) {
+    throw new Error(`invalid commit SHA ${JSON.stringify(sha)} (expected 40-char hex)`);
+  }
+  const raw = run("gh", ["api", `repos/${repoSlug}/git/commits/${cleanSha}`, "--jq", ".tree.sha"], { cwd: repo, env });
+  const treeSha = String(raw || "").trim();
+  if (!SHA40_RE.test(treeSha)) {
+    throw new Error(`invalid Git tree SHA ${JSON.stringify(raw)} for commit ${cleanSha}`);
+  }
+  return treeSha.toLowerCase();
+}
+
+export function evaluateExtendedSmokeRun({
+  runData,
+  jobs,
+  expectedHeadSha,
+  repoSlug = "",
+  runTreeSha = "",
+  expectedTreeSha = "",
+  treeResolutionError = "",
+}) {
   const errors = [];
   const wantSha = String(expectedHeadSha || "").trim();
   if (!SHA40_RE.test(wantSha)) {
@@ -172,6 +194,8 @@ export function evaluateExtendedSmokeRun({ runData, jobs, expectedHeadSha, repoS
       attempt: null,
       workflowName: "",
       headSha: "",
+      matchedBy: null,
+      treeSha: null,
       status: "",
       conclusion: "",
       totalJobs: 0,
@@ -186,11 +210,41 @@ export function evaluateExtendedSmokeRun({ runData, jobs, expectedHeadSha, repoS
   const workflowName = String(runData.name || "").trim();
   const workflowPath = String(runData.path || "").trim();
   const headSha = String(runData.head_sha || "").trim();
+  const runEvent = String(runData.event || "").trim();
   const status = String(runData.status || "").trim();
   const conclusion = String(runData.conclusion ?? "").trim();
 
-  if (!SHA40_RE.test(headSha) || (SHA40_RE.test(wantSha) && headSha.toLowerCase() !== wantSha.toLowerCase())) {
+  let matchedBy = null;
+  let treeSha = null;
+  if (!SHA40_RE.test(headSha)) {
     errors.push(`head_sha mismatch: CI run has ${JSON.stringify(headSha || null)}, expected ${wantSha}`);
+  } else if (SHA40_RE.test(wantSha) && headSha.toLowerCase() === wantSha.toLowerCase()) {
+    matchedBy = "head_sha";
+  } else if (SHA40_RE.test(wantSha)) {
+    if (runEvent !== "merge_group") {
+      errors.push(
+        `head_sha mismatch: CI run has ${JSON.stringify(headSha)}, expected ${wantSha} (event=${JSON.stringify(runEvent || null)}; tree-SHA match is only allowed for merge_group)`,
+      );
+    } else if (treeResolutionError) {
+      errors.push(
+        `head_sha mismatch: CI run has ${headSha}, expected ${wantSha} (merge_group tree SHA resolution failed: ${treeResolutionError})`,
+      );
+    } else {
+      const cleanRunTree = String(runTreeSha || "").trim();
+      const cleanExpectedTree = String(expectedTreeSha || "").trim();
+      if (!SHA40_RE.test(cleanRunTree) || !SHA40_RE.test(cleanExpectedTree)) {
+        errors.push(
+          `head_sha mismatch: CI run has ${headSha} (tree=${JSON.stringify(cleanRunTree || null)}), expected ${wantSha} (tree=${JSON.stringify(cleanExpectedTree || null)}); both must resolve to valid 40-char hex Git tree SHAs`,
+        );
+      } else if (cleanRunTree.toLowerCase() !== cleanExpectedTree.toLowerCase()) {
+        errors.push(
+          `head_sha mismatch: CI run has ${headSha} (tree=${cleanRunTree.toLowerCase()}), expected ${wantSha} (tree=${cleanExpectedTree.toLowerCase()}); merge_group Git tree SHAs differ`,
+        );
+      } else {
+        matchedBy = "merge_group_tree";
+        treeSha = cleanRunTree.toLowerCase();
+      }
+    }
   }
   if (repoSlug && runData.head_repository?.full_name && runData.head_repository.full_name !== repoSlug) {
     errors.push(`head_repository mismatch: "${runData.head_repository.full_name}" != "${repoSlug}"`);
@@ -348,6 +402,8 @@ export function evaluateExtendedSmokeRun({ runData, jobs, expectedHeadSha, repoS
     attempt,
     workflowName,
     headSha,
+    matchedBy,
+    treeSha,
     status,
     conclusion,
     totalJobs: jobList.length,
@@ -406,7 +462,38 @@ export async function verifyExtendedSmokeGate(opts = {}, deps = {}) {
   const runData = JSON.parse(run("gh", ["api", `repos/${repoSlug}/actions/runs/${runId}`], { cwd: repo, env }));
   const attempt = Number.isSafeInteger(runData?.run_attempt) ? runData.run_attempt : null;
   const jobs = fetchRunJobsPaginated({ repoSlug, runId, attempt, run, repo, env });
-  const evaluation = evaluateExtendedSmokeRun({ runData, jobs, expectedHeadSha, repoSlug });
+
+  const runHeadSha = String(runData?.head_sha || "").trim();
+  const runEvent = String(runData?.event || "").trim();
+  const exactHeadMatch =
+    SHA40_RE.test(runHeadSha) &&
+    SHA40_RE.test(expectedHeadSha) &&
+    runHeadSha.toLowerCase() === expectedHeadSha.toLowerCase();
+
+  let runTreeSha = "";
+  let expectedTreeSha = "";
+  let treeResolutionError = "";
+  if (!exactHeadMatch && runEvent === "merge_group" && SHA40_RE.test(runHeadSha) && SHA40_RE.test(expectedHeadSha)) {
+    const resolveCommitTreeSha =
+      deps.resolveCommitTreeSha ||
+      ((sha) => defaultResolveCommitTreeSha(sha, { repoSlug, run, repo, env }));
+    try {
+      runTreeSha = String((await resolveCommitTreeSha(runHeadSha, { repoSlug, repo, env, run })) ?? "").trim();
+      expectedTreeSha = String((await resolveCommitTreeSha(expectedHeadSha, { repoSlug, repo, env, run })) ?? "").trim();
+    } catch (err) {
+      treeResolutionError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const evaluation = evaluateExtendedSmokeRun({
+    runData,
+    jobs,
+    expectedHeadSha,
+    repoSlug,
+    runTreeSha,
+    expectedTreeSha,
+    treeResolutionError,
+  });
   if (!evaluation.ok) {
     throw new Error(
       `Refusing publish: extended_smoke CI run ${runId} failed host-change gate (${liveEngineVersion} -> ${candidateEngineVersion}):\n  - ${evaluation.errors.join("\n  - ")}`,
@@ -416,6 +503,8 @@ export async function verifyExtendedSmokeGate(opts = {}, deps = {}) {
   const modes = Object.entries(evaluation.extendedSmokeChecks)
     .map(([plat, check]) => `${plat}:${check.mode}`)
     .join(", ");
+  const matchDetail =
+    evaluation.matchedBy === "merge_group_tree" ? ` [matched via merge_group tree ${evaluation.treeSha}]` : "";
   return {
     required: true,
     passed: true,
@@ -426,10 +515,12 @@ export async function verifyExtendedSmokeGate(opts = {}, deps = {}) {
     attempt: evaluation.attempt,
     workflowName: evaluation.workflowName,
     headSha: evaluation.headSha,
+    matchedBy: evaluation.matchedBy,
+    treeSha: evaluation.treeSha,
     totalJobs: evaluation.totalJobs,
     requiredJobs: evaluation.requiredJobs,
     extendedSmokeChecks: evaluation.extendedSmokeChecks,
-    reason: `engineVersion changed (${liveEngineVersion} -> ${candidateEngineVersion}); verified CI run ${runId} (${evaluation.workflowName}) completed/success (${evaluation.totalJobs} jobs, all ${REQUIRED_EXTENDED_SMOKE_JOBS.length} required jobs + dual-platform extended_smoke green [${modes}], 0 non-success/skipped)`,
+    reason: `engineVersion changed (${liveEngineVersion} -> ${candidateEngineVersion}); verified CI run ${runId} (${evaluation.workflowName}) completed/success${matchDetail} (${evaluation.totalJobs} jobs, all ${REQUIRED_EXTENDED_SMOKE_JOBS.length} required jobs + dual-platform extended_smoke green [${modes}], 0 non-success/skipped)`,
   };
 }
 

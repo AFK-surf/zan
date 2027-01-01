@@ -12,6 +12,8 @@ import {
 
 const HEAD_SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
+const TREE_SHA_A = "c".repeat(40);
+const TREE_SHA_B = "d".repeat(40);
 const LIVE_ENGINE = "0.6.4-m159.0.8154.113";
 const NEXT_ENGINE = "0.6.5-m159.0.8154.113";
 const VALID_ED25519_SIG_B64 = Buffer.alloc(64, 0x42).toString("base64");
@@ -75,10 +77,12 @@ function makeGhRunner({
   workflowPath = ALLOWED_CI_WORKFLOW_PATH,
   headSha = HEAD_SHA,
   headRepo = "AFK-surf/zan",
+  event = "workflow_dispatch",
   status = "completed",
   conclusion = "success",
   attempt = 1,
   jobs = makeAllGreenJobs(),
+  commitTrees = null,
 } = {}) {
   return (cmd, args) => {
     assert.equal(cmd, "gh");
@@ -90,6 +94,7 @@ function makeGhRunner({
         path: workflowPath,
         head_sha: headSha,
         head_repository: { full_name: headRepo },
+        event,
         status,
         conclusion,
         run_attempt: attempt,
@@ -97,6 +102,16 @@ function makeGhRunner({
     }
     if (args[1].startsWith(`repos/AFK-surf/zan/actions/runs/${runId}/attempts/${attempt}/jobs`)) {
       return JSON.stringify({ total_count: jobs.length, jobs });
+    }
+    const commitMatch = /^repos\/AFK-surf\/zan\/git\/commits\/([0-9a-f]{40})$/i.exec(args[1]);
+    if (commitMatch && args[2] === "--jq" && args[3] === ".tree.sha" && commitTrees) {
+      const sha = commitMatch[1].toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(commitTrees, sha)) {
+        const val = commitTrees[sha];
+        if (val instanceof Error) throw val;
+        return String(val);
+      }
+      throw new Error(`Unexpected commit SHA lookup: ${sha}`);
     }
     throw new Error(`Unexpected gh call: ${args.join(" ")}`);
   };
@@ -506,5 +521,224 @@ describe("verify-extended-smoke-gate", () => {
     });
     assert.equal(failedAuxiliary.ok, false);
     assert.ok(failedAuxiliary.errors.some((e) => /Extra Lint/.test(e)));
+  });
+
+  it("accepts merge_group run with different head_sha when Git tree SHA matches (and still enforces all job/step gates)", async () => {
+    // 1a. Injected resolveCommitTreeSha path
+    const resolvedShas = [];
+    const res = await verifyExtendedSmokeGate(
+      {
+        liveEngineVersion: LIVE_ENGINE,
+        candidateEngineVersion: NEXT_ENGINE,
+        extendedSmokeRunId: "888010",
+        expectedHeadSha: HEAD_SHA,
+      },
+      {
+        run: makeGhRunner({ runId: "888010", headSha: OTHER_SHA, event: "merge_group" }),
+        resolveCommitTreeSha: (sha) => {
+          resolvedShas.push(sha);
+          return TREE_SHA_A;
+        },
+      },
+    );
+    assert.equal(res.passed, true);
+    assert.equal(res.matchedBy, "merge_group_tree");
+    assert.equal(res.treeSha, TREE_SHA_A);
+    assert.deepEqual(resolvedShas, [OTHER_SHA, HEAD_SHA]);
+    assert.match(res.reason, new RegExp(`merge_group tree ${TREE_SHA_A}`));
+
+    // 1b. Default gh api repos/.../git/commits/<sha> --jq .tree.sha path
+    const defaultRes = await verifyExtendedSmokeGate(
+      {
+        liveEngineVersion: LIVE_ENGINE,
+        candidateEngineVersion: NEXT_ENGINE,
+        extendedSmokeRunId: "888011",
+        expectedHeadSha: HEAD_SHA,
+      },
+      {
+        run: makeGhRunner({
+          runId: "888011",
+          headSha: OTHER_SHA,
+          event: "merge_group",
+          commitTrees: { [OTHER_SHA]: TREE_SHA_A.toUpperCase(), [HEAD_SHA]: TREE_SHA_A },
+        }),
+      },
+    );
+    assert.equal(defaultRes.passed, true);
+    assert.equal(defaultRes.matchedBy, "merge_group_tree");
+    assert.equal(defaultRes.treeSha, TREE_SHA_A);
+
+    // 1c. Same tree SHA must still enforce required jobs, dual-platform Extended desktop smoke, and 0 non-passing jobs
+    const missingSmokeStep = makeAllGreenJobs().map((j) =>
+      j.name === "Browser win32-x64 / desktop"
+        ? { ...j, steps: [{ name: "Run browser suites", status: "completed", conclusion: "success" }] }
+        : j,
+    );
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            extendedSmokeRunId: "888012",
+            expectedHeadSha: HEAD_SHA,
+          },
+          {
+            run: makeGhRunner({ runId: "888012", headSha: OTHER_SHA, event: "merge_group", jobs: missingSmokeStep }),
+            resolveCommitTreeSha: () => TREE_SHA_A,
+          },
+        ),
+      new RegExp(`required step "${EXTENDED_SMOKE_STEP_NAME}" in "Browser win32-x64 / desktop" is missing`),
+    );
+
+    const failedAuxJob = makeAllGreenJobs([{ name: "Extra Lint", status: "completed", conclusion: "failure" }]);
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            extendedSmokeRunId: "888013",
+            expectedHeadSha: HEAD_SHA,
+          },
+          {
+            run: makeGhRunner({ runId: "888013", headSha: OTHER_SHA, event: "merge_group", jobs: failedAuxJob }),
+            resolveCommitTreeSha: () => TREE_SHA_A,
+          },
+        ),
+      /Extra Lint/,
+    );
+  });
+
+  it("rejects merge_group run with different head_sha when Git tree SHAs differ", async () => {
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            extendedSmokeRunId: "888020",
+            expectedHeadSha: HEAD_SHA,
+          },
+          {
+            run: makeGhRunner({ runId: "888020", headSha: OTHER_SHA, event: "merge_group" }),
+            resolveCommitTreeSha: (sha) => (sha === OTHER_SHA ? TREE_SHA_A : TREE_SHA_B),
+          },
+        ),
+      new RegExp(`${OTHER_SHA}.*${TREE_SHA_A}.*${HEAD_SHA}.*${TREE_SHA_B}`),
+    );
+  });
+
+  it("rejects merge_group run when tree SHA resolution fails or returns an invalid SHA", async () => {
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            extendedSmokeRunId: "888030",
+            expectedHeadSha: HEAD_SHA,
+          },
+          {
+            run: makeGhRunner({ runId: "888030", headSha: OTHER_SHA, event: "merge_group" }),
+            resolveCommitTreeSha: () => {
+              throw new Error("gh api 404 Not Found");
+            },
+          },
+        ),
+      new RegExp(`${OTHER_SHA}.*${HEAD_SHA}.*gh api 404 Not Found`),
+    );
+
+    for (const badTree of ["", "not-a-sha", "g".repeat(40), "abc123", null]) {
+      await assert.rejects(
+        () =>
+          verifyExtendedSmokeGate(
+            {
+              liveEngineVersion: LIVE_ENGINE,
+              candidateEngineVersion: NEXT_ENGINE,
+              extendedSmokeRunId: "888031",
+              expectedHeadSha: HEAD_SHA,
+            },
+            {
+              run: makeGhRunner({ runId: "888031", headSha: OTHER_SHA, event: "merge_group" }),
+              resolveCommitTreeSha: () => badTree,
+            },
+          ),
+        /valid 40-char hex Git tree SHAs/,
+        `badTree=${JSON.stringify(badTree)}`,
+      );
+    }
+
+    // Default gh api returning malformed tree SHA also fails closed
+    await assert.rejects(
+      () =>
+        verifyExtendedSmokeGate(
+          {
+            liveEngineVersion: LIVE_ENGINE,
+            candidateEngineVersion: NEXT_ENGINE,
+            extendedSmokeRunId: "888032",
+            expectedHeadSha: HEAD_SHA,
+          },
+          {
+            run: makeGhRunner({
+              runId: "888032",
+              headSha: OTHER_SHA,
+              event: "merge_group",
+              commitTrees: { [OTHER_SHA]: "null", [HEAD_SHA]: TREE_SHA_A },
+            }),
+          },
+        ),
+      /invalid Git tree SHA/,
+    );
+  });
+
+  it("rejects non-merge_group events (workflow_dispatch, push, pull_request, empty) on head_sha mismatch even if tree SHAs match", async () => {
+    for (const ev of ["workflow_dispatch", "push", "pull_request", ""]) {
+      let resolverCalls = 0;
+      await assert.rejects(
+        () =>
+          verifyExtendedSmokeGate(
+            {
+              liveEngineVersion: LIVE_ENGINE,
+              candidateEngineVersion: NEXT_ENGINE,
+              extendedSmokeRunId: "888040",
+              expectedHeadSha: HEAD_SHA,
+            },
+            {
+              run: makeGhRunner({ runId: "888040", headSha: OTHER_SHA, event: ev }),
+              resolveCommitTreeSha: () => {
+                resolverCalls++;
+                return TREE_SHA_A;
+              },
+            },
+          ),
+        /head_sha mismatch/,
+        `event=${JSON.stringify(ev)}`,
+      );
+      assert.equal(resolverCalls, 0, `resolveCommitTreeSha must not be called for event=${JSON.stringify(ev)}`);
+    }
+  });
+
+  it("does not invoke resolveCommitTreeSha on exact head_sha match (including case-insensitive match)", async () => {
+    let resolverCalls = 0;
+    const res = await verifyExtendedSmokeGate(
+      {
+        liveEngineVersion: LIVE_ENGINE,
+        candidateEngineVersion: NEXT_ENGINE,
+        extendedSmokeRunId: "888050",
+        expectedHeadSha: HEAD_SHA.toUpperCase(),
+      },
+      {
+        run: makeGhRunner({ runId: "888050", headSha: HEAD_SHA, event: "merge_group" }),
+        resolveCommitTreeSha: () => {
+          resolverCalls++;
+          throw new Error("must not resolve tree SHA on exact head_sha match");
+        },
+      },
+    );
+    assert.equal(res.passed, true);
+    assert.equal(res.matchedBy, "head_sha");
+    assert.equal(res.treeSha, null);
+    assert.equal(resolverCalls, 0);
   });
 });
