@@ -490,6 +490,14 @@ class RemoteHostWin final : public gpu::mojom::ZanFrameClient,
   void Sync(int id, views::NativeViewHost* host, int radius,
             bool align_right = false) {
     if (policy_.is_fallen_back() || !api_ || id <= 0) return;
+    if (host) {
+      const gfx::Rect target = host->GetLocalBounds();
+      if (auto it = input_views_.find(id);
+          it != input_views_.end() && it->second &&
+          ShouldSyncWinRemoteInputViewBounds(it->second->bounds(), target)) {
+        it->second->SetBoundsRect(target);
+      }
+    }
     auto& s = surfaces_[id];
     if (const auto fit = s.placement.Sync<gfx::Rect>(
             align_right, host ? host->size().width() : 0, s.layer)) {
