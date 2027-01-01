@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.13] - 2027-01-01
+
+### Fixed
+- **Lower idle and tab-burst CPU/GPU overhead (#1878, #1879)**: Throttles background favicon sync on inactive tabs while flushing deferred icons before overlay pushes, coalesces rapid selection-only tab bursts without delaying single clicks, and paces Windows remote GPU unpause wakes after present to prevent spin loops.
+
+### Added & Improved
+- **Optional multi-profile Sync staged switching, cross-profile Space moves, and display names (#1860, #1863, #1865, #1870, #1873, #1876, #1877, #1880)**: Wires cross-profile "Set Space Profile" moves to the Sync helper, adds staged account switching and post-commit pause recovery, synthesizes baseline multi-profile `index.json` safely, converges host profile display names in the Sync engine, and adds dev-only isolated loopback OAuth support (unconditionally disabled in official builds). Multi-profile Sync remains off by default.
+- **Faster desktop CI & governance (#1869, #1875, #1882, #1883, #1884, #1885, #1886)**: Shares browser sessions across stateless `extended_smoke` cases (`Browser darwin-arm64 / desktop` down from `195s` to `123s`, `-36.9%`), isolates multi-profile Sync real-browser E2E accounts, and aligns CI classification and review-seat gates.
+
+### Engine
+- Rebuilt `darwin-arm64` (`c389a9fa`, `160.8 MiB` / `168,601,882 B`) and `win32-x64` (`c389a9fa`, `211.0 MiB` / `221,275,092 B`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.13-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads to Sentry).
+
 ## [0.6.12] - 2026-12-31
 
 ### Fixed

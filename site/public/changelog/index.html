@@ -31,6 +31,20 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.6.13">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.6.13</span>
+        <time class="cl-date" datetime="2027-01-01">January 1, 2027</time>
+        <span class="cl-chip">Chromium 159 Stable</span>
+      </div>
+      <h2 class="cl-summary">Lower idle and tab-burst CPU/GPU overhead, optional multi-profile Sync staged switching and display-name convergence, and dual-OS engine host refresh</h2>
+      <ul class="cl-items">
+        <li><strong>Lower idle and tab-burst CPU/GPU overhead</strong>: Throttles background favicon sync on inactive tabs while flushing deferred icons before overlay pushes, coalesces rapid selection-only tab bursts without delaying single clicks, and paces Windows remote GPU unpause wakes after present.</li>
+        <li><strong>Optional multi-profile Sync foundations (off by default)</strong>: Wires cross-profile Space moves to the Sync helper, adds staged account switching with post-commit pause recovery, synthesizes baseline multi-profile <code>index.json</code> safely, and converges host profile display names in the Sync engine. Multi-profile Sync remains off by default.</li>
+        <li><strong>Dual-OS engine host refresh</strong>: Rebuilt macOS and Windows Chromium 159 Stable release hosts (<code>0.6.13-m159.0.8154.113</code>) with Sentry symbol uploads.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.6.12">
       <div class="cl-meta">
         <span class="cl-ver">v0.6.12</span>
