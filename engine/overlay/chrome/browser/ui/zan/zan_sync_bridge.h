@@ -18,9 +18,9 @@
 
 namespace zan {
 
-// Feature gate isolating PDR-014/016 multi-profile install-wide sync bridging.
-// Disabled by default until Part 1B/Part 2 end-to-end validation completes;
-// toggleable via `--enable-features=ZanMultiProfileSync`.
+// Feature gate for PDR-014/016 multi-profile install-wide sync bridging.
+// Enabled by default; emergency kill-switch to disable multi-profile sync
+// via `--disable-features=ZanMultiProfileSync`.
 BASE_DECLARE_FEATURE(kZanMultiProfileSync);
 bool IsMultiProfileSyncEnabled();
 

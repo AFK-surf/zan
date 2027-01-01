@@ -2172,15 +2172,69 @@ void TestInstallPrefsMutatorsAndCrossProfileProjection() {
   CHECK(p_def.feature_enabled && p_def.enabled && p_def.extensions);
   CHECK(p_sec.feature_enabled && p_sec.enabled && p_sec.extensions);
 
-  // SetFeatureEnabled(false) sets explicitly_disabled=true and does NOT bump auth_generation!
+  // SetFeatureEnabled(false) pauses sync (ShouldBlockUpload=true, explicitly_disabled=true)
+  // without clearing `enabled`, `account_email`, or bumping auth_generation; turning it back
+  // on immediately resumes sync, and a restart while OFF keeps feature_enabled=false && enabled=true.
+  const auto scan_id = ctrl.BeginProfileScan({"Default"});
+  CHECK(scan_id.has_value());
+  CHECK(ctrl.CompleteProfileScan(*scan_id, 4, {{"Default", "alice@example.com", false}}).kind ==
+        zan::InstallDecisionKind::kDeferWritePending);
+  writer.DrainAllOk();
+  CHECK(!ctrl.ShouldBlockUpload("Default", "alice@example.com"));
+
   CHECK(ctrl.SetFeatureEnabled(false).kind ==
         zan::InstallDecisionKind::kDeferWritePending);
   writer.DrainAllOk();
-  CHECK(!ctrl.config().feature_enabled && !ctrl.config().enabled &&
-        ctrl.config().explicitly_disabled);
+  CHECK(!ctrl.config().feature_enabled && ctrl.config().enabled &&
+        ctrl.config().explicitly_disabled &&
+        ctrl.config().account_email == "alice@example.com");
   CHECK(ctrl.config().auth_generation == 4);
   CHECK(!ctrl.EffectiveSyncPrefs("Profile 1").feature_enabled);
-  CHECK(!ctrl.EffectiveSyncPrefs("Profile 1").enabled);
+  CHECK(ctrl.EffectiveSyncPrefs("Profile 1").enabled);
+  CHECK(ctrl.ShouldBlockUpload("Default", "alice@example.com"));
+
+  // Simulated restart while OFF: UI still sees feature_enabled=false && enabled=true.
+  {
+    AsyncGlobalWriter restart_writer;
+    zan::InstallSyncControllerCore restarted(restart_writer.MakePersistFn());
+    CHECK(restarted.HydrateFromGlobal(ctrl.config(), true).kind ==
+          zan::InstallDecisionKind::kAccept);
+    const zan::SyncPrefs eff_off = restarted.EffectiveSyncPrefs("Default");
+    CHECK(!eff_off.feature_enabled && eff_off.enabled);
+    CHECK(restarted.config().account_email == "alice@example.com");
+    CHECK(restarted.ShouldBlockUpload("Default", "alice@example.com"));
+  }
+
+  // Re-enabling feature switch immediately restores sync with preserved account & enabled.
+  CHECK(ctrl.SetFeatureEnabled(true).kind ==
+        zan::InstallDecisionKind::kDeferWritePending);
+  writer.DrainAllOk();
+  CHECK(ctrl.config().feature_enabled && ctrl.config().enabled &&
+        !ctrl.config().explicitly_disabled &&
+        ctrl.config().account_email == "alice@example.com");
+  CHECK(ctrl.EffectiveSyncPrefs("Profile 1").feature_enabled);
+  CHECK(ctrl.EffectiveSyncPrefs("Profile 1").enabled);
+  CHECK(!ctrl.ShouldBlockUpload("Default", "alice@example.com"));
+
+  // Migration preserves legacy feature_enabled=true when signed out (enabled=false).
+  {
+    AsyncGlobalWriter mig_writer;
+    zan::InstallSyncControllerCore mig_ctrl(mig_writer.MakePersistFn());
+    CHECK(mig_ctrl.HydrateFromGlobal(zan::InstallSyncConfig{}, true).kind ==
+          zan::InstallDecisionKind::kAccept);
+    const auto mig_scan = mig_ctrl.BeginProfileScan({"Default"});
+    CHECK(mig_scan.has_value());
+    zan::SyncPrefs legacy_feature_only;
+    legacy_feature_only.profile_id = "Default";
+    legacy_feature_only.feature_enabled = true;
+    legacy_feature_only.enabled = false;
+    zan::ProfileScanObservation obs{"Default", {}, false, true, legacy_feature_only};
+    CHECK(mig_ctrl.CompleteProfileScan(*mig_scan, 0, {obs}).kind ==
+          zan::InstallDecisionKind::kDeferWritePending);
+    mig_writer.DrainAllOk();
+    CHECK(mig_ctrl.config().migrated && mig_ctrl.config().feature_enabled &&
+          !mig_ctrl.config().enabled);
+  }
 }
 
 // 23. Review P1 #1: Single sign-out MUST NOT double-bump auth_generation (6->7)

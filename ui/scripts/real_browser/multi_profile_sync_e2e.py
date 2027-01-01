@@ -5,7 +5,7 @@ Reuses the loopback OAuth2 + Drive v3 mock server from `pin_sync_two_profiles.py
 and real-browser helpers from `sync_five_scopes_e2e.py` to verify 8 product
 invariants end-to-end against real Zan/Chromium:
 
-  INV1 (Default OFF zero interference):
+  INV1 (Zero-interference when unconfigured):
        Fresh UserDataDir without sync flags -> alive=1, 0 zan-sync child
        processes, 0 sync files, 0 .dmp crash dumps.
   INV2 (Legacy single-profile Default auto-migration):

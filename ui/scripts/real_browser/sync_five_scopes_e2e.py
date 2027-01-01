@@ -778,6 +778,25 @@ def write_profile_sync_prefs(
     )
     data["syncPrefs"] = prefs
     store_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    # When multi-profile install-wide sync has migrated this UserDataDir,
+    # mirror scope/enabled toggles into `Zan/global.json`'s `installSync`.
+    global_path = user_data_dir / "Zan" / "global.json"
+    if global_path.is_file():
+        gdata = json.loads(global_path.read_text(encoding="utf-8"))
+        if isinstance(gdata, dict) and isinstance(gdata.get("installSync"), dict):
+            gdata["installSync"].update(
+                {
+                    "featureEnabled": feature_enabled,
+                    "enabled": enabled,
+                    "hasExplicitScopes": True,
+                    "tabs": tabs,
+                    "spaces": spaces,
+                    "history": history,
+                    "bookmarks": bookmarks,
+                    "extensions": extensions,
+                }
+            )
+            global_path.write_text(json.dumps(gdata, indent=2), encoding="utf-8")
 
 
 def _open_url_and_wait_loaded(browser, profiles_gate, url: str, expected_title: str) -> str:
@@ -962,7 +981,21 @@ def _click_sync_toggle(browser, profiles_gate) -> None:
 
 
 def _read_feature_enabled_strict(user_data_dir: Path) -> bool | None:
-    """Return persisted `syncPrefs.featureEnabled` only when explicitly a bool (never default False)."""
+    """Return persisted `featureEnabled` (installSync when migrated, else per-profile syncPrefs)."""
+    global_path = user_data_dir / "Zan" / "global.json"
+    if global_path.is_file():
+        try:
+            gdata = json.loads(global_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            gdata = None
+        if isinstance(gdata, dict):
+            isync = gdata.get("installSync")
+            if isinstance(isync, dict) and (
+                bool(isync.get("migrated", False))
+                or isinstance(isync.get("featureEnabled"), bool)
+            ):
+                val = isync.get("featureEnabled")
+                return val if isinstance(val, bool) else None
     val = read_profile_store_prefs(user_data_dir, PROFILE_ID).get("featureEnabled")
     return val if isinstance(val, bool) else None
 
@@ -1227,12 +1260,15 @@ def sign_out_in_settings(
             seconds=25,
         )
         browser.click("Sign Out", control_type="Button", invoke=True)
+        use_multi_profile = (
+            multi_profile or (user_data_dir / "sync" / "install_state.json").is_file()
+        )
         profiles_gate.until(
             "Sign Out settled to signed_out",
             lambda: read_status_json(user_data_dir, slug=profile_slug).get("state") == "signed_out"
             and (
                 _install_sync_signed_out()
-                if multi_profile
+                if use_multi_profile
                 else not bool(read_profile_store_prefs(user_data_dir, profile_id).get("enabled", True))
             ),
             browser.proc,
@@ -2422,6 +2458,19 @@ def run_stage2_and_stage3(
                     raise AssertionError(
                         f"Stage 3 sign-out did not clear space tombstone {space_a_del_id} from global.json"
                     )
+
+                # When multi-profile sync is active, reset install-wide auth state
+                # before CLI-seeding Bob into the same profile so Bob migrates cleanly
+                # while keeping all local history/bookmarks/store files intact for leak checks.
+                inst_state_a = dev_a_dir / "sync" / "install_state.json"
+                if inst_state_a.is_file():
+                    inst_state_a.unlink()
+                    global_path_a = dev_a_dir / "Zan" / "global.json"
+                    if global_path_a.is_file():
+                        gdata_a = json.loads(global_path_a.read_text(encoding="utf-8"))
+                        if isinstance(gdata_a, dict) and "installSync" in gdata_a:
+                            del gdata_a["installSync"]
+                            global_path_a.write_text(json.dumps(gdata_a, indent=2), encoding="utf-8")
 
                 p2p.sign_in_profile_to_mock_google(
                     str(helper_bin),
