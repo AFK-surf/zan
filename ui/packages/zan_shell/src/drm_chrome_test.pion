@@ -219,16 +219,16 @@ test "Top Toolbar DRM badge: activeDrm key, long URL frame-by-frame widths 400..
     debug_assert((l_act_620.url_max_w - l_play_620.url_max_w).abs() < 0.5, "620pt activating reserves pill width identically to playing (act=\{l_act_620.url_max_w} play=\{l_play_620.url_max_w})")
     debug_assert(l_prompt_700.url_max_w > l_play_700.url_max_w + 30.0, "700pt prompt keeps full URL budget (prompt=\{l_prompt_700.url_max_w} play=\{l_play_700.url_max_w})")
     debug_assert((l_offer_620.url_max_w - l_prompt_620.url_max_w).abs() < 0.5, "620pt offer keeps full URL budget")
-    let l_narrow = shell_ui::top_toolbar_layout(play_st, 480.0)
-    let l_wide = shell_ui::top_toolbar_layout(play_st, 560.0)
-    debug_assert(!l_narrow.allow_drm_pill && l_wide.allow_drm_pill, "top_toolbar allow_drm_pill threshold between 480pt and 560pt")
+    let l_narrow = shell_ui::top_toolbar_layout(play_st, 460.0)
+    let l_wide = shell_ui::top_toolbar_layout(play_st, 480.0)
+    debug_assert(!l_narrow.allow_drm_pill && l_wide.allow_drm_pill, "top_toolbar allow_drm_pill threshold between 460pt and 480pt")
 
     // Live render path at 620pt with a long hostname: prompt keeps full URL button width; switching prompt -> playing updates layout_c and narrows URL budget (kills T03, T04).
     let prompt_j = "{\"activating\":false,\"inContainer\":false,\"backend\":\"webview2\",\"fallbackReason\":\"none\",\"canReenter\":false,\"remembered\":\"\",\"prompt\":{\"id\":7,\"backend\":\"webview2\",\"url\":\"https://cinema.example/\"}}"
-    let long_host_url = "\"activeUrl\":\"https://very-long-cinema-streaming-platform-subdomain-for-budget-check.example/watch/12\""
+    let long_host_url = "\"url\":\"https://very-long-cinema-streaming-platform-subdomain-for-budget-check.example/watch/12\""
     let mk_live = fn(drm_j : String) -> String {
       tt_sample_snapshot(false, true, 0, 0, ",\"activeDrm\":" + drm_j).replace(
-        "\"activeUrl\":\"https://github.com/AFK-surf/zan\"",
+        "\"url\":\"https://github.com/AFK-surf/zan\"",
         long_host_url,
       )
     }

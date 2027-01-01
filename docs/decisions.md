@@ -31,12 +31,13 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | PDR-008 | Product | Collapsed icon-rail sidebar (52 DIP, Top Address Toolbar subordinate, Model Y + 2B) | Superseded in part by PDR-011 | 2026-12-23 | `docs/decisions.md`, `zan_sidebar_mode_policy.h` |
 | PDR-009 | Product | Basic Widevine L3 via Chromium Component Updater (no bundled CDM, no VMP) | Superseded in part by PDR-010 | 2026-12-23 | `engine/gn/common.gn`, `ui/scripts/check-pr-budget.sh` |
 | PDR-010 | Product | Mixed DRM Tab: strong-DRM playback in a system engine container inside the same tab | Accepted | 2026-12-26 | `docs/mixed-drm-tab.md`, `zan_drm_tab_policy.h`, `zan_drm_tab_state.h`, `zan_drm_container_host.h`, `zan_drm_webview_api.h` |
-| PDR-011 | Product | The collapsed rail grows where it stands; sidebar toggle in a full-width toolbar; left or right | Accepted | 2026-12-25 | `ui/packages/shell_ui/rail_plan.pion`, `ui/packages/shell_ui/icon_rail.pion`, `ui/packages/shell_ui/top_toolbar.pion` |
+| PDR-011 | Product | The collapsed rail grows where it stands; sidebar toggle in a full-width toolbar; left or right | Superseded in part by PDR-019 | 2026-12-25 | `ui/packages/shell_ui/rail_plan.pion`, `ui/packages/shell_ui/icon_rail.pion`, `ui/packages/shell_ui/top_toolbar.pion` |
 | PDR-012 | Product | Optional Google Drive sync (`drive.appdata`) with pluggable minimal `zan-sync` core | Superseded in part by PDR-014 | 2026-12-27 | `docs/decisions.md`, `site/public/privacy/index.html`, `engine/scripts/verify-engine-pr-approval.mjs`, `scripts/release/version-metadata.mjs` |
 | PDR-013 | Product | Peek card with a navigation bar on top | Accepted | 2026-12-25 | `zan_peek_widget.cc`, `split_header.pion` |
 | PDR-014 | Product | Browser-wide single sync account, per-profile cloud bucketing, and account-switch confirmation gate | Partially superseded by PDR-016 | 2026-12-30 | #1784 |
 | PDR-015 | Product | Today tabs belong to the Profile and sync both ways (`open_tabs.json`) | Partially superseded by PDR-016 | 2026-12-30 | `sync/pion/core/src/schema.pion`, `zan_auto_archive_policy.h`, `ZanInvarSidebar::AppendHeldBackPins` |
 | PDR-016 | Product | Multi-profile sync hardening, no same-name auto-merge, and staged rollout order | Accepted | 2026-12-30 | #1800 |
+| PDR-019 | Product | One top toolbar entry for Site Controls and extensions | Accepted | 2027-01-01 | #1909 |
 
 Rules:
 - Add an entry in the same PR that lands a new architecture, packaging/release, or product-shape decision; never renumber IDs.
@@ -293,6 +294,8 @@ Rules:
 
 ## PDR-011 — The collapsed rail grows where it stands; sidebar toggle in a full-width toolbar; left or right
 
+> **Partially superseded by [PDR-019](#pdr-019--one-top-toolbar-entry-for-site-controls-and-extensions)**. Site Controls replaces the dedicated Extensions puzzle button in the top toolbar.
+
 - **Status**: Accepted (owner-approved 2026-12-29T11:19Z for in-place rail and 2026-12-29T12:01Z for right-side placement default-on after macOS & Windows Real Chromium 159 verification; shipping in v0.6.7) · **Date**: 2026-12-25 · **Ref**: `ui/packages/shell_ui/rail_plan.pion`, `ui/packages/proto/ui_contracts.pion`, `ui/packages/shell_ui/icons.pion`, `ui/scripts/icon_map.txt`, `ui/packages/shell_ui/shell_frame.pion`, `ui/packages/shell_ui/icon_rail.pion`, `ui/packages/shell_ui/top_toolbar.pion`, `ui/packages/zan_shell/src/view.pion`, `ui/packages/zan_shell/src/model.pion`, `ui/packages/zan_shell/src/media_bar.pion`, `ui/packages/zan_shell/src/library_view.pion`, `ui/packages/zan_shell/src/overlay_view.pion`, `ui/packages/zan_shell/src/zan_invar_bridge.c`
 - **Supersedes**: PDR-008 (the hover card of **Geometry & Motion (Model Y)**, **Button Ownership (2B)**, and the permanent exclusion of right-edge placement) and PDR-002 ("no right sidebar" for the tab sidebar only; the Edge-style right Web App sidebar stays excluded).
 - **Decision**:
@@ -474,3 +477,11 @@ Rules:
 - **Consequences**: All permission prompt classification, button rules, S1–S8 decision gating, and card placement live in a single C++20 SSOT header (`zan_permission_prompt_policy.h`) verified offline; remote GPU outages or unplaceable viewports degrade safely to Chromium's native prompt without auto-allowing or silently dropping requests.
 - **Acceptance**: Owner-approved (Peng Xiao approved full-hidden page-corner anchoring without revealing the sidebar; PR 1/2/3 merged on main).
 
+## PDR-019 — One top toolbar entry for Site Controls and extensions
+
+- **Status**: Accepted · **Date**: 2027-01-01 · **Ref**: PR #1909
+- **Supersedes**: PDR-011's requirement for a dedicated puzzle-piece Extensions button in the top toolbar.
+- **Decision**: Copy Link, Split View, and up to six pinned extensions precede the Site Controls slider on macOS and Windows. Site Controls stays at the end of the right group, inside the system caption insets. At narrower widths, pinned extensions give way from right to left, then Split View, then Copy Link. The Site Controls accessible name reports the number of extensions that did not fit.
+- **Why**: Both buttons opened the same panel. One entry leaves more room for pinned extensions and provides a single anchor for the panel.
+- **Consequences**: The existing Site Controls panel continues to offer all extensions, their badges, pinning, and Manage Extensions. Host routing remains compatible with older shells.
+- **Acceptance**: Approved 2027-01-01 (merged duplicate Extensions puzzle button into Site Controls).

@@ -31,7 +31,6 @@ pub let ICON_DOWNLOAD : String = "download"
 pub let ICON_DRAWER : String = "sliders"
 pub let ICON_SETTINGS : String = "settings"
 pub let ICON_MORE : String = "more-horizontal"
-pub let ICON_EXTENSIONS : String = "puzzle"
 ///| Extensions as one row of a settings list: the piece standing upright, its knob on top.
 pub let ICON_EXTENSION_ROW : String = "puzzle-square"
 pub let ICON_CLOSE : String = "close"
