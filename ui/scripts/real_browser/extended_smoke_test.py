@@ -52,6 +52,110 @@ class ExtendedSmokeHelpersTest(unittest.TestCase):
             prefs.write_text(json.dumps({"zan": {"auto_archive_tabs_after": "12h"}}), encoding="utf-8")
             self.assertEqual(extended_smoke.read_auto_archive_pref(profile), "12h")
 
+    def test_classify_permission_prompt_distinguishes_zan_gpu_and_chrome_fallback(self):
+        # Zan GPU permission card exposes Block + Allow + top-right Dismiss.
+        zan_card = extended_smoke.classify_permission_prompt(
+            {"Allow": ["a"], "Block": ["b"], "Dismiss": ["d"]}
+        )
+        self.assertEqual(zan_card, {"mode": "zan-gpu", "allow": "a", "block": "b"})
+
+        # Partial Zan card without Block yet is not ready.
+        self.assertIsNone(
+            extended_smoke.classify_permission_prompt({"Allow": ["a"], "Dismiss": ["d"]})
+        )
+
+        # Legacy Chromium Views bubble without Dismiss classifies as chrome-fallback.
+        fallback = extended_smoke.classify_permission_prompt(
+            {"Allow": ["a"], "Don't allow": ["b"]}
+        )
+        self.assertEqual(fallback, {"mode": "chrome-fallback", "allow": "a", "block": "b"})
+
+        # Ambiguous Allow button fails loud.
+        with self.assertRaises(RuntimeError):
+            extended_smoke.classify_permission_prompt({"Allow": ["a1", "a2"], "Block": ["b"]})
+
+    def test_classify_permission_prompt_windows_rejects_cross_window_mixing_and_ambiguity(self):
+        # Allow-only window A + Block/Dismiss window B must return None (not chrome-fallback or zan-gpu).
+        self.assertIsNone(
+            extended_smoke.classify_permission_prompt_windows([
+                ("win-a", {"Allow": ["a"]}, False),
+                ("win-b", {"Block": ["b"], "Dismiss": ["d"]}, False),
+            ])
+        )
+
+        # Allow+Don't allow in one window and Block+Dismiss in another must stay chrome-fallback without merging.
+        split_prompt = extended_smoke.classify_permission_prompt_windows([
+            ("win-chrome", {"Allow": ["a"], "Don't allow": ["b"]}, True),
+            ("win-other", {"Block": ["b2"], "Dismiss": ["d"]}, False),
+        ])
+        self.assertEqual(
+            split_prompt,
+            {"mode": "chrome-fallback", "window": "win-chrome", "allow": "a", "block": "b"},
+        )
+
+        # Two concurrent prompt windows must raise instead of picking arbitrarily.
+        with self.assertRaises(RuntimeError):
+            extended_smoke.classify_permission_prompt_windows([
+                ("win-zan", {"Allow": ["a1"], "Block": ["b1"], "Dismiss": ["d1"]}, False),
+                ("win-chrome", {"Allow": ["a2"], "Don't allow": ["b2"]}, True),
+            ])
+
+    def test_require_matching_permission_prompt_rejects_mode_and_window_drift(self):
+        initial = {"mode": "zan-gpu", "window": "win-zan", "allow": "a1", "block": "b1"}
+        same = {"mode": "zan-gpu", "window": "win-zan", "allow": "a2", "block": "b2"}
+        self.assertEqual(
+            extended_smoke.require_matching_permission_prompt(initial, same, "allow"),
+            "a2",
+        )
+        with self.assertRaises(AssertionError):
+            extended_smoke.require_matching_permission_prompt(
+                initial,
+                {"mode": "chrome-fallback", "window": "win-zan", "allow": "a2", "block": "b2"},
+                "allow",
+            )
+        with self.assertRaises(AssertionError):
+            extended_smoke.require_matching_permission_prompt(
+                initial,
+                {"mode": "zan-gpu", "window": "win-other", "allow": "a2", "block": "b2"},
+                "allow",
+            )
+
+    def test_assert_permission_unsettled_before_click_rejects_zero_click_settlement(self):
+        extended_smoke.assert_permission_unsettled_before_click("default", None, "127.0.0.1")
+        with self.assertRaises(AssertionError):
+            extended_smoke.assert_permission_unsettled_before_click("granted", "granted", "127.0.0.1")
+        with self.assertRaises(AssertionError):
+            extended_smoke.assert_permission_unsettled_before_click("default", "granted", "127.0.0.1")
+
+    def test_collect_ax_window_buttons_skips_nested_child_ax_window(self):
+        # macOS AppKit exposes attached permission popups both inside the parent
+        # browser window's AXChildren and as their own top-level AXWindows entry.
+        tree = {
+            "parent": ("AXWindow", ["toolbar", "popup"], "Address Bar Page 2 - Zan", None, "parent"),
+            "toolbar": ("AXGroup", [], "Toolbar", None, "parent"),
+            "popup": ("AXWindow", ["allow", "block", "dismiss"], "Show notifications", None, "popup"),
+            "allow": ("AXButton", [], "Allow", None, "popup"),
+            "block": ("AXButton", [], "Block", None, "popup"),
+            "dismiss": ("AXButton", [], "Dismiss", None, "popup"),
+        }
+        labels = ("Allow", "Block", "Dismiss")
+        parent_found = extended_smoke.collect_ax_window_buttons(
+            "parent", labels, read_node=tree.__getitem__
+        )
+        popup_found = extended_smoke.collect_ax_window_buttons(
+            "popup", labels, read_node=tree.__getitem__
+        )
+        self.assertEqual(parent_found, {"Allow": [], "Block": [], "Dismiss": []})
+        self.assertEqual(popup_found, {"Allow": ["allow"], "Block": ["block"], "Dismiss": ["dismiss"]})
+        prompt = extended_smoke.classify_permission_prompt_windows([
+            ("parent", parent_found, False),
+            ("popup", popup_found, False),
+        ])
+        self.assertEqual(
+            prompt,
+            {"mode": "zan-gpu", "window": "popup", "allow": "allow", "block": "block"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

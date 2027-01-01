@@ -654,6 +654,320 @@ def mini_player(b, wait, base):
     wait("media tab closed", lambda: all(t["targetId"] != media_tid for t in targets(b)), b.proc)
 
 
+_PERMISSION_ALLOW_LABELS = ("Allow",)
+_PERMISSION_BLOCK_LABELS = ("Block", "Don't allow", "Never allow")
+_PERMISSION_DISMISS_LABEL = "Dismiss"
+_PERMISSION_COOLDOWN_S = 0.65
+_PERMISSION_MAC_HOVER_SETTLE_S = 0.06
+
+
+def classify_permission_prompt(found_buttons, *, from_chrome_fallback=False):
+    """Classify visible permission prompt buttons from a single popup window."""
+    def pick_unique(labels):
+        for label in labels:
+            matches = found_buttons.get(label) or ()
+            if len(matches) > 1:
+                raise RuntimeError(f"Ambiguous permission prompt button: {label}")
+            if len(matches) == 1:
+                return matches[0]
+        return None
+
+    allow_btn = pick_unique(_PERMISSION_ALLOW_LABELS)
+    block_btn = pick_unique(_PERMISSION_BLOCK_LABELS)
+    if allow_btn is None or block_btn is None:
+        return None
+    dismiss_matches = found_buttons.get(_PERMISSION_DISMISS_LABEL) or ()
+    if not from_chrome_fallback and dismiss_matches:
+        if not found_buttons.get("Block"):
+            return None
+        return {"mode": "zan-gpu", "allow": allow_btn, "block": block_btn}
+    return {"mode": "chrome-fallback", "allow": allow_btn, "block": block_btn}
+
+
+def classify_permission_prompt_windows(window_entries):
+    """Classify per-window button maps without mixing controls across windows.
+
+    Each entry is ``(window_id, found_buttons, from_chrome_fallback)``.
+    Returns the unique matched prompt dict (with ``window`` key) or ``None``.
+    """
+    matched = []
+    for window_id, found_buttons, from_chrome_fallback in window_entries:
+        prompt = classify_permission_prompt(
+            found_buttons, from_chrome_fallback=from_chrome_fallback
+        )
+        if prompt is not None:
+            matched.append({**prompt, "window": window_id})
+    if len(matched) > 1:
+        modes = [item["mode"] for item in matched]
+        raise RuntimeError(
+            f"Ambiguous permission prompts across {len(matched)} windows: {modes}"
+        )
+    return matched[0] if matched else None
+
+
+def require_matching_permission_prompt(initial_prompt, current_prompt, action):
+    """Verify a re-queried prompt still matches initial mode and window before clicking."""
+    if current_prompt is None:
+        return None
+    if current_prompt["mode"] != initial_prompt["mode"]:
+        raise AssertionError(
+            f"Permission prompt mode changed before click: "
+            f"initial={initial_prompt['mode']!r}, current={current_prompt['mode']!r}"
+        )
+    if current_prompt["window"] != initial_prompt["window"]:
+        raise AssertionError(
+            f"Permission prompt window changed before click: "
+            f"initial={initial_prompt['window']!r}, current={current_prompt['window']!r}"
+        )
+    btn = current_prompt.get(action)
+    if btn is None:
+        raise AssertionError(
+            f"Permission prompt ({current_prompt['mode']}) lost {action!r} button before click"
+        )
+    return btn
+
+
+def assert_permission_unsettled_before_click(perm, result, origin_label):
+    """Fail if Notification permission already changed/settled before any OS click."""
+    if perm != "default" or result is not None:
+        raise AssertionError(
+            f"Permission settled before any OS click ({origin_label}): "
+            f"permission={perm!r}, result={result!r}"
+        )
+
+
+def _find_win_chrome_permission_windows(b, *, exclude_hwnds=()):
+    if sys.platform != "win32":
+        return []
+    import win32gui
+    import win32process
+    from pywinauto import controls, uia_element_info
+
+    excluded = set(exclude_hwnds)
+    wanted = set(_PERMISSION_ALLOW_LABELS) | set(_PERMISSION_BLOCK_LABELS)
+    popups = []
+
+    def collect(hwnd, _):
+        try:
+            if (hwnd not in excluded
+                    and win32gui.IsWindowVisible(hwnd)
+                    and win32process.GetWindowThreadProcessId(hwnd)[1] == b.proc.pid
+                    and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1"
+                    and win32gui.GetWindow(hwnd, 4)):
+                popups.append(hwnd)
+        except Exception:
+            pass
+
+    win32gui.EnumWindows(collect, None)
+    entries = []
+    for hwnd in popups:
+        found = {label: [] for label in wanted}
+        try:
+            root = controls.uiawrapper.UIAWrapper(uia_element_info.UIAElementInfo(hwnd))
+            for el in root.descendants(control_type="Button"):
+                name = el.element_info.name
+                if name not in wanted or not el.is_visible():
+                    continue
+                rect = el.rectangle()
+                if rect.width() > 0 and rect.height() > 0:
+                    found[name].append(el)
+        except Exception:
+            continue
+        entries.append((hwnd, found, True))
+    return entries
+
+
+def collect_ax_window_buttons(win, wanted_labels, *, read_node):
+    """Collect AXButton controls owned directly by ``win``, skipping nested child AXWindows."""
+    wanted = set(wanted_labels)
+    found = {label: [] for label in wanted_labels}
+    stack = [win]
+    visited = set()
+    while stack:
+        node = stack.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        role, children, title, desc, owner_window = read_node(node)
+        if role in ("AXWebArea", "AXMenuBar", "AXApplication"):
+            continue
+        if node != win and role == "AXWindow":
+            continue
+        if role == "AXButton":
+            if owner_window is None or owner_window == win:
+                matched = set()
+                for label in (title, desc):
+                    if label in wanted and label not in matched:
+                        found[label].append(node)
+                        matched.add(label)
+        if children:
+            stack.extend(children)
+    return found
+
+
+def _find_permission_prompt(b):
+    labels = (*_PERMISSION_ALLOW_LABELS, *_PERMISSION_BLOCK_LABELS, _PERMISSION_DISMISS_LABEL)
+    entries = []
+    if sys.platform == "darwin":
+        from mac import attr, attrs
+        read_node = lambda node: attrs(
+            node, ("AXRole", "AXChildren", "AXTitle", "AXDescription", "AXWindow")
+        )
+        for win in attr(b.desktop.app, "AXWindows") or ():
+            found = collect_ax_window_buttons(win, labels, read_node=read_node)
+            entries.append((win, found, False))
+        return classify_permission_prompt_windows(entries)
+
+    if sys.platform == "win32":
+        specs = tuple((label, "Button") for label in labels)
+        by_hwnd = {}
+        root_entries_fn = getattr(b.desktop, "_root_entries", None)
+        if callable(root_entries_fn):
+            for top_hwnd, root in root_entries_fn():
+                raw = b.desktop.find_many(specs, within=root)
+                bucket = by_hwnd.setdefault(top_hwnd, {label: [] for label in labels})
+                for label in labels:
+                    bucket[label].extend(raw.get((label, "Button"), []))
+            for top_hwnd, found in by_hwnd.items():
+                entries.append((top_hwnd, found, False))
+            entries.extend(_find_win_chrome_permission_windows(b, exclude_hwnds=by_hwnd.keys()))
+        else:
+            raw = tabs.find_many(b.desktop, specs)
+            found = {label: raw.get((label, "Button"), []) for label in labels}
+            entries.append(("desktop", found, False))
+        return classify_permission_prompt_windows(entries)
+
+    raw = tabs.find_many(b.desktop, tuple((label, "Button") for label in labels))
+    found = {label: raw.get((label, "Button"), []) for label in labels}
+    return classify_permission_prompt_windows([("desktop", found, False)])
+
+
+def _click_permission_button(b, node):
+    if sys.platform == "darwin":
+        from mac import Q
+        point = b.desktop.center(node)
+        # Move pointer into the card button and wait >=3 frames at 60Hz so macOS
+        # ZanPromptWidget's pointer gate clears ignoresMouseEvents before click.
+        move = Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, point, Q.kCGMouseButtonLeft)
+        Q.CGEventPost(Q.kCGHIDEventTap, move)
+        time.sleep(_PERMISSION_MAC_HOVER_SETTLE_S)
+        b.desktop.pointer_click(node)
+    else:
+        b.desktop.click(node)
+
+
+def _exercise_permission_prompt(b, wait, url, *, action, expected, origin_label):
+    tid = b.cdp("Target.createTarget", url=url)["targetId"]
+    session = attach(b, tid)
+    wait(
+        f"permission fixture ready ({origin_label})",
+        lambda: evaluate(b, session, "document.title") == "Address Bar Page 2"
+        and evaluate(b, session, "!document.hidden"),
+        b.proc,
+    )
+    initial = evaluate(b, session, "Notification.permission")
+    if initial != "default":
+        raise AssertionError(
+            f"Expected initial Notification.permission === 'default' on {origin_label}, got {initial!r}"
+        )
+    evaluate(
+        b,
+        session,
+        """(() => {
+            window.__perm_clicked = false;
+            window.__perm_result = null;
+            document.body.innerHTML =
+                '<button id="perm-btn" style="position:fixed;left:20px;top:20px;width:240px;height:80px;font-size:20px">Request</button>';
+            document.getElementById('perm-btn').addEventListener('click', () => {
+                window.__perm_clicked = true;
+                Notification.requestPermission().then((res) => { window.__perm_result = res; });
+            });
+            return true;
+        })()""",
+    )
+    b.desktop.focus()
+    for event in ("mousePressed", "mouseReleased"):
+        b.cdp("Input.dispatchMouseEvent", session=session, type=event, x=80, y=50,
+              button="left", clickCount=1)
+    wait(
+        f"permission button click handled ({origin_label})",
+        lambda: evaluate(b, session, "Boolean(window.__perm_clicked)"),
+        b.proc,
+    )
+    prompt = wait(
+        f"permission prompt visible ({origin_label})",
+        lambda: _find_permission_prompt(b),
+        b.proc,
+        seconds=10,
+    )
+    if prompt["mode"] == "zan-gpu" and prompt["block"] is None:
+        raise AssertionError("Zan GPU permission card must expose both Block and Allow buttons")
+    if prompt[action] is None:
+        raise AssertionError(f"Permission prompt ({prompt['mode']}) missing {action!r} button")
+    print(
+        f"permission_prompt: origin={origin_label} action={action} mode={prompt['mode']} "
+        f"has_block={prompt['block'] is not None}",
+        flush=True,
+    )
+
+    # Respect ZanPromptWidget S1 cooldown (500ms) and Chromium InputEventActivationProtector.
+    time.sleep(_PERMISSION_COOLDOWN_S)
+    assert_permission_unsettled_before_click(
+        evaluate(b, session, "Notification.permission"),
+        evaluate(b, session, "window.__perm_result"),
+        origin_label,
+    )
+
+    last_click = 0.0
+    attempts = 0
+
+    def resolved():
+        nonlocal last_click, attempts
+        now = time.monotonic()
+        if attempts == 0 or (attempts < 3 and now - last_click >= _PERMISSION_COOLDOWN_S + 0.15):
+            current = _find_permission_prompt(b)
+            btn = require_matching_permission_prompt(prompt, current, action)
+            if btn is not None:
+                _click_permission_button(b, btn)
+                last_click = time.monotonic()
+                attempts += 1
+            elif attempts == 0:
+                raise AssertionError(
+                    f"Permission prompt ({prompt['mode']}) disappeared before first OS click ({origin_label})"
+                )
+        if attempts == 0:
+            return False
+        perm = evaluate(b, session, "Notification.permission")
+        res = evaluate(b, session, "window.__perm_result")
+        return perm == expected and res == expected
+
+    wait(f"Notification.permission === {expected!r} ({origin_label})", resolved, b.proc, seconds=10)
+    wait(
+        f"permission prompt closed ({origin_label})",
+        lambda: _find_permission_prompt(b) is None,
+        b.proc,
+        seconds=10,
+    )
+    b.cdp("Target.closeTarget", targetId=tid)
+    wait(
+        f"permission tab closed ({origin_label})",
+        lambda: all(t["targetId"] != tid for t in targets(b)),
+        b.proc,
+    )
+
+
+def permission_prompt(b, wait, base):
+    # Exercise real Notification.requestPermission() end-to-end on two distinct secure
+    # loopback origins: 127.0.0.1 (Allow -> granted) and localhost (Block -> denied).
+    _exercise_permission_prompt(
+        b, wait, base + "page2", action="allow", expected="granted", origin_label="127.0.0.1"
+    )
+    localhost_base = base.replace("http://127.0.0.1:", "http://localhost:", 1)
+    _exercise_permission_prompt(
+        b, wait, localhost_base + "page2", action="block", expected="denied", origin_label="localhost"
+    )
+
+
 def theme(b, wait, base, *, restart=False):
     b.open_settings()
     b.fill("Filter Settings", "Spaces")
@@ -828,7 +1142,7 @@ def system_playback(b, wait, base):
         raise
 
 
-# Group A: 11 single-launch cases that share one browser session with deterministic
+# Group A: 12 single-launch cases that share one browser session with deterministic
 # between-case reset. Order invariants:
 # - flyout_split MUST run before tearoff (shrinks window to width=760) and
 #   custom_shortcuts (rebinds Toggle Sidebar from Cmd+S / Ctrl+Shift+S to Shift+Cmd/Ctrl+Y).
@@ -842,6 +1156,7 @@ _SHARED_CASES = (
     downloads,
     super_copy,
     mini_player,
+    permission_prompt,
     flyout_split,
     tearoff,
     custom_shortcuts,
