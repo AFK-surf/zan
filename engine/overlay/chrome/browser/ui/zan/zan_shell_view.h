@@ -105,6 +105,7 @@ class ZanShellView : public views::View,
       const std::vector<int>& visible_tab_ids);
   void CopyCurrentUrl(base::OnceCallback<void(bool)> done);
   bool IsOverlayShowing() const;
+  bool IsPeekActive() const;
   bool IsEmptyNtpShowing() const;
   bool CanPushOverlayOmniboxDelta() const;
   void NotifyOverlayOmniboxUpdated(const base::DictValue& omnibox_dict);

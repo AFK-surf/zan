@@ -315,6 +315,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   static BrowserWindowInterface* PrepareAtcTarget(
       Profile* profile, const std::string& space_id,
       base::WeakPtr<BrowserWindowInterface>* window);
+  void PushHostUiAction(std::string_view action);
+  void ShowHandoffDownloadToast(const std::string& message, bool held);
   base::DictValue InitialToolbarSnapshot() const { return BuildSnapshot(); }
   void CloseTopToolbarPopups(views::View* anchor);
   bool RunTopToolbarIntent(ToolbarIntent intent,
@@ -993,7 +995,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::optional<gfx::Rect> app_menu_anchor_;
   // A sidebar panel the menu bar asked for (`hostUiAction`, counted up in
   // `hostUiActionSeq`; zan_mac_menu_policy.h HostUiActionFor).
-  void PushHostUiAction(std::string_view action);
   int host_ui_action_seq_ = 0;
   std::string host_ui_action_;
   raw_ptr<BrowserWindowInterface> browser_;
@@ -1375,6 +1376,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ZanExtensionsBridge> extensions_bridge_;
   DownloadDragPointerTracker download_drag_pointer_;
   std::unique_ptr<ZanDownloadObserver> download_observer_;
+  bool download_flight_armed_ = false;
   std::unique_ptr<ZanDownloadThumbnailer> download_thumbnailer_;
   std::unique_ptr<ZanBoostManager> boost_manager_;
   std::unique_ptr<ZanArcImport> arc_import_;

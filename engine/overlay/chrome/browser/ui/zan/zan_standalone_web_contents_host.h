@@ -100,6 +100,10 @@ class ZanStandaloneWebContentsHost final
   // WebContents.
   bool IsModalDialogActive() const;
 
+  // Returns true when this standalone host has armed or scheduled automatic
+  // close for an empty initial direct-download navigation.
+  bool IsPendingAutoCloseForDownload() const;
+
   // Forwards a user-initiated navigation targeting an allowed external scheme
   // (e.g. monoid://, mailto:, slack://) to Chromium's ExternalProtocolHandler.
   // Returns true when handled as an external protocol launch.

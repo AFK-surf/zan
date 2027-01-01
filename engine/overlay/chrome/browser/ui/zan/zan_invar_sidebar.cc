@@ -99,6 +99,7 @@
 #include "chrome/browser/ui/zan/zan_invar_top_toolbar.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
 #include "chrome/browser/ui/zan/zan_delete_space_policy.h"
+#include "chrome/browser/ui/zan/zan_little_zan_download_policy.h"
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_empty_ntp_controller.h"
@@ -8714,12 +8715,14 @@ void ZanInvarSidebar::OnExtensionsChanged() {
 void ZanInvarSidebar::SyncDownloadObserver() {
   if (!download_observer_) {
     download_observer_ = std::make_unique<ZanDownloadObserver>(
-        base::BindRepeating(&ZanInvarSidebar::OnDownloadsChanged,
-                            weak_factory_.GetWeakPtr()),
-        base::BindRepeating(&ZanInvarSidebar::OnDownloadToast,
-                            weak_factory_.GetWeakPtr()),
-        base::BindRepeating(&ZanInvarSidebar::OnDownloadStarted,
-                            weak_factory_.GetWeakPtr()));
+        base::BindRepeating(&ZanInvarSidebar::OnDownloadsChanged, weak_factory_.GetWeakPtr()),
+        base::BindRepeating(&ZanInvarSidebar::OnDownloadToast, weak_factory_.GetWeakPtr()),
+        base::BindRepeating([](base::WeakPtr<ZanInvarSidebar> self) {
+          if (!self) return;
+          views::Widget* w = self->shell_view_ ? self->shell_view_->GetWidget() : nullptr;
+          self->download_flight_armed_ = ShouldShowDownloadFeedbackInHostWindow(self->IsActiveHostWindow(), w && !w->IsClosed() && w->IsVisible(), self->shell_view_ && self->shell_view_->IsPeekActive());
+          self->OnDownloadStarted();
+        }, weak_factory_.GetWeakPtr()));
   }
   if (!download_thumbnailer_) {
     download_thumbnailer_ = std::make_unique<ZanDownloadThumbnailer>(
@@ -8829,9 +8832,7 @@ bool ZanInvarSidebar::IsSiteWindowActive() const {
 bool ZanInvarSidebar::IsActiveHostWindow() const {
   if (!shell_view_ || !browser_) return false;
   views::Widget* host_widget = shell_view_->GetWidget();
-  if (!host_widget || host_widget->IsClosed() || !host_widget->IsVisible()) {
-    return false;
-  }
+  if (!host_widget || host_widget->IsClosed() || !host_widget->IsVisible()) return false;
   if (host_widget->IsActive()) return true;
   if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
     if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
@@ -8842,15 +8843,16 @@ bool ZanInvarSidebar::IsActiveHostWindow() const {
   return false;
 }
 
-void ZanInvarSidebar::OnDownloadToast(const std::string& message, bool held) {
-  if (message.empty() || !IsActiveHostWindow()) return;
-  if (held) {
-    shell_view_->ShowNoticeToast(message);
-  } else {
-    shell_view_->ShowToast(message);
-  }
+void ZanInvarSidebar::ShowHandoffDownloadToast(const std::string& message, bool held) {
+  views::Widget* w = shell_view_ ? shell_view_->GetWidget() : nullptr;
+  if (message.empty() || !w || w->IsClosed() || !w->IsVisible() || w->IsMinimized()) return;
+  if (held) shell_view_->ShowNoticeToast(message); else shell_view_->ShowToast(message);
 }
-
+void ZanInvarSidebar::OnDownloadToast(const std::string& message, bool held) {
+  views::Widget* w = shell_view_ ? shell_view_->GetWidget() : nullptr;
+  if (!ShouldShowDownloadFeedbackInHostWindow(IsActiveHostWindow(), w && !w->IsClosed() && w->IsVisible(), shell_view_ && shell_view_->IsPeekActive())) return;
+  ShowHandoffDownloadToast(message, held);
+}
 bool ZanInvarSidebar::ListsDownloads() const {
   return surface_id_ > 0 && ZanDownloadFlightWidget::IsAvailable();
 }
@@ -8892,23 +8894,16 @@ void ZanInvarSidebar::OnDownloadStarted() {
   }
 }
 
-void ZanInvarSidebar::HideDownloadDock() {
-  if (download_dock_) download_dock_->End();
-}
+void ZanInvarSidebar::HideDownloadDock() { if (download_dock_) download_dock_->End(); }
 
 void ZanInvarSidebar::FlyDownload(std::optional<gfx::Rect> library) {
-  if (!IsActiveHostWindow()) return;
-  views::Widget* widget = shell_view_->GetWidget()->GetTopLevelWidget();
+  views::Widget* w = shell_view_ ? shell_view_->GetWidget() : nullptr;
+  if (!ShouldRunHostDownloadFlight(std::exchange(download_flight_armed_, false), IsActiveHostWindow(), w && !w->IsClosed() && w->IsVisible(), shell_view_ && shell_view_->IsPeekActive())) return;
+  views::Widget* widget = w->GetTopLevelWidget();
   if (!widget || widget->IsMinimized()) return;
-  const ToastColors colors =
-      ComputeToastColors(GetFrameColorForBrowser(browser_));
-  const uint32_t fill = ArgbToRgba(colors.fill_argb);
-  const uint32_t ink = ArgbToRgba(colors.ink_argb);
-  const auto rect = [](const gfx::Rect& r) {
-    return FlightRect{static_cast<double>(r.x()), static_cast<double>(r.y()),
-                      static_cast<double>(r.width()),
-                      static_cast<double>(r.height())};
-  };
+  const ToastColors colors = ComputeToastColors(GetFrameColorForBrowser(browser_));
+  const uint32_t fill = ArgbToRgba(colors.fill_argb), ink = ArgbToRgba(colors.ink_argb);
+  const auto rect = [](const gfx::Rect& r) { return FlightRect{static_cast<double>(r.x()), static_cast<double>(r.y()), static_cast<double>(r.width()), static_cast<double>(r.height())}; };
   const FlightRect window = rect(widget->GetWindowBoundsInScreen());
   FlightRect target;
   if (library) {

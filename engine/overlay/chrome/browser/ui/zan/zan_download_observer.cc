@@ -113,10 +113,12 @@ ZanDownloadItemView BuildItemView(download::DownloadItem* item, int64_t updated_
 ZanDownloadObserver::ZanDownloadObserver(
     base::RepeatingClosure on_snapshot_changed,
     base::RepeatingCallback<void(const std::string&, bool held)> on_toast,
-    base::RepeatingClosure on_started)
+    base::RepeatingClosure on_started,
+    ItemFilter item_filter)
     : on_snapshot_changed_(std::move(on_snapshot_changed)),
       on_toast_(std::move(on_toast)),
-      on_started_(std::move(on_started)) {}
+      on_started_(std::move(on_started)),
+      item_filter_(std::move(item_filter)) {}
 
 ZanDownloadObserver::~ZanDownloadObserver() { Reset(); }
 
@@ -133,6 +135,7 @@ void ZanDownloadObserver::SetProfile(Profile* profile) {
   manager_->GetAllDownloads(&existing);
   for (download::DownloadItem* item : existing) {
     if (!item || item->IsTransient()) continue;
+    if (item_filter_ && !item_filter_.Run(item)) continue;
     if (!item_observations_.IsObservingSource(item)) item_observations_.AddObservation(item);
     tracker_.SeedExistingItem(BuildItemView(item, ExistingItemTimestampMs(item)), false);
   }
@@ -254,6 +257,7 @@ ZanDownloadObserver::ResolveDragTarget(uint32_t id) const {
 
 void ZanDownloadObserver::OnDownloadCreated(content::DownloadManager* manager, download::DownloadItem* item) {
   if (!manager || manager != manager_ || !item || item->IsTransient()) return;
+  if (item_filter_ && !item_filter_.Run(item)) return;
   if (!item_observations_.IsObservingSource(item)) item_observations_.AddObservation(item);
   ApplyEffect(tracker_.OnCreated(
       BuildItemView(item, ItemTimestampMs(item)),
