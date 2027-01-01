@@ -1,5 +1,5 @@
 // Comprehensive unit tests for the Arc-style native GPU Top Address Toolbar (`kind = "top_toolbar"`).
-// Covers flat JSON decoding, `set_insets` preservation, all 11 RPC intents with exact anchor rects,
+// Covers flat JSON decoding, `set_insets` preservation, toolbar RPC intents with exact anchor rects,
 // Reload ShellSpin + activeTabId same-URL switch + mid-spin reduced_motion, Copy Link 1.4s feedback
 // & double-click reset & pending-timer dispose, dynamic contrast across gradients/hover/press/extreme
 // frameBg, 420/600/1200pt dual-inset safe zones, symmetric inset drag-rect updates, badge capping,
@@ -159,7 +159,7 @@ test "top_toolbar flat JSON parsing, activeTabId, URL split, SpaceTheme & set_in
   })
 }
 
-test "top_toolbar dispatches all 11 RPC intents with exact anchor rects and respects disabled nav" {
+test "top_toolbar dispatches toolbar RPC intents with exact anchor rects and respects disabled nav" {
   with_zan_test_globals(fn() {
     let calls : Array[(String, String)] = []
     let st = tt_must_parse(tt_sample_snapshot(false, false, 78, 0, ""))
@@ -201,7 +201,7 @@ test "top_toolbar dispatches all 11 RPC intents with exact anchor rects and resp
     sig.set(shell_ui::TopToolbarState::{ ..sig.untracked(), loading: false })
     t.draw()
 
-    // Exact anchor x/y/w/h checks for focusAddressBar, openSiteControls, activateExtension, openExtensionsMenu.
+    // Exact anchor x/y/w/h checks for focusAddressBar, openSiteControls, and activateExtension.
     let addr_r = t.get(view::Role::Button, label="Address Bar").rect
     t.act(view::Role::Button, view::Action::Activate, label="Address Bar")
     tt_assert_anchor_matches(last_params("focusAddressBar"), addr_r, "focusAddressBar")
@@ -222,9 +222,8 @@ test "top_toolbar dispatches all 11 RPC intents with exact anchor rects and resp
     debug_assert(ext_p.contains("\"id\":\"ext-1p\""), "activateExtension id: \{ext_p}")
     tt_assert_anchor_matches(ext_p, ext_r, "activateExtension")
 
-    let more_r = t.get(view::Role::Button, label="Extensions").rect
-    t.act(view::Role::Button, view::Action::Activate, label="Extensions")
-    tt_assert_anchor_matches(last_params("openExtensionsMenu"), more_r, "openExtensionsMenu")
+    debug_assert(t.query(view::Role::Button, label="Extensions") is None, "Site Controls is the only panel entry")
+    debug_assert(site_r.0 >= ext_r.0 + ext_r.2, "Site Controls follows the pinned extensions")
 
     // Disabled Back/Forward emit zero RPCs; sidebarVisible=true hides Toggle Sidebar.
     let before = calls.length()
@@ -560,20 +559,23 @@ test "top_toolbar 420/600/1200pt dual-inset safe zones (sb false/true) & symmetr
         debug_assert(t.query(view::Role::Button, label="Forward") is Some(_), "\{tag}: Forward missing")
         debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "\{tag}: Reload missing")
         debug_assert(t.query(view::Role::Button, label="Address Bar") is Some(_), "\{tag}: Address Bar missing")
-        debug_assert(t.query(view::Role::Button, label="Site Controls") is Some(_), "\{tag}: Site Controls missing")
         // Verify leading and trailing caption insets are strictly respected.
         let buttons = t.all(view::Role::Button)
         let mut min_left = w
         let mut max_right = 0.0
+        let mut site_right = 0.0
+        let mut site_count = 0
         for b in buttons {
           if b.rect.0 < min_left { min_left = b.rect.0 }
           let r = b.rect.0 + b.rect.2
           if r > max_right { max_right = r }
+          if b.label.starts_with("Site Controls") { site_right = r; site_count += 1 }
           debug_assert(
             !t.drags_window_at(b.rect.0 + b.rect.2 / 2.0, b.rect.1 + b.rect.3 / 2.0),
             "\{tag}: interactive button \{b.label} must not drag window",
           )
         }
+        debug_assert(site_count == 1 && site_right == max_right, "\{tag}: one Site Controls button at the trailing edge")
         if lead > 0 {
           debug_assert(min_left >= lead.to_double() - 0.5, "\{tag}: left edge (\{min_left}) intruded into leading inset \{lead}")
         }
@@ -711,7 +713,7 @@ test "top_toolbar dynamic 80-extension fanout < 64 and entry.pion attach/detach/
       fanout_limit=64,
     )
     t.draw()
-    debug_assert(t.query(view::Role::Button, label="Extensions (74 more)") is Some(_), "overflow count accurate for 80 extensions")
+    debug_assert(t.query(view::Role::Button, label="Site Controls, 74 more extensions") is Some(_), "overflow count accurate for 80 extensions")
     tt_assert_zero_hz(t, "80-ext-idle")
 
     // Dynamic mutations under fanout_limit=64: theme toggle, width resize, and extension list update.
@@ -721,11 +723,19 @@ test "top_toolbar dynamic 80-extension fanout < 64 and entry.pion attach/detach/
     t.draw()
     t.resize(420.0, 40.0)
     t.draw()
+    t.resize(480.0, 40.0)
+    t.draw()
+    let narrow_label = "Site Controls, 75 more extensions"
+    let narrow_site = t.get(view::Role::Button, label=narrow_label).rect
+    debug_assert((narrow_site.0 + narrow_site.2 - 472.0).abs() < 0.5, "narrow Site Controls stays at the trailing inset")
+    debug_assert(t.query(view::Role::Button, label="Ext 4") is Some(_), "leftmost extensions stay pinned")
+    debug_assert(t.query(view::Role::Button, label="Ext 5") is None, "rightmost extension moves into Site Controls")
+    tt_assert_no_overlap_in_bounds(t, 480.0, 40.0, "narrow-extension-overflow")
     t.resize(1200.0, 40.0)
     t.draw()
     sig.set(shell_ui::TopToolbarState::{ ..sig.untracked(), dark: false, extensions: make_exts(82, "new") })
     t.draw()
-    debug_assert(t.query(view::Role::Button, label="Extensions (76 more)") is Some(_), "82 extensions updated under fanout_limit=64")
+    debug_assert(t.query(view::Role::Button, label="Site Controls, 76 more extensions") is Some(_), "82 extensions updated under fanout_limit=64")
     tt_assert_zero_hz(t, "80-ext-after-mutations")
     t.dispose()
 

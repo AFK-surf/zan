@@ -106,7 +106,6 @@ pub enum TopToolbarIntent {
   OpenSiteControls(Double, Double, Double, Double)
   OpenDrmCard(Double, Double, Double, Double)
   ActivateExtension(String, Double, Double, Double, Double)
-  OpenExtensionsMenu(Double, Double, Double, Double)
   OpenAppMenu(Double, Double, Double, Double)
 }
 
@@ -124,7 +123,6 @@ pub struct TopToolbarLayout {
   pub show_copy : Bool
   pub show_copy_word : Bool
   pub show_split : Bool
-  pub show_more : Bool
   pub visible_ext_count : Int
   pub overflow_ext_count : Int
   pub url_max_w : Double
@@ -211,7 +209,7 @@ fn top_toolbar_url_insecure(s : TopToolbarState) -> Bool {
 }
 
 ///| Responsive width budget: prioritizes caption insets, nav, core domain, Site Controls,
-///| overflow `…` (when extensions exist), Copy Link, Split View, then pinned extensions.
+///| Copy Link, Split View, then pinned extensions.
 pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayout {
   let w = if width > 0.0 { width } else { 1200.0 }
   let seam = if s.leading_seam_inset > 0.0 { s.leading_seam_inset } else { 0.0 }
@@ -238,13 +236,10 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   let url_min_w = if !show_addr { 0.0 } else { dmath::clamp(avail_for_addr, 24.0, 40.0) }
   let mut rem = inner - core_btns_w - gap_l - spacer_min - drm_w - TOP_TOOLBAR_URL_MIN_W
   let ext_total = s.extensions.length()
-  let mut show_more = false
-  if ext_total > 0 && rem >= btn_w { show_more = true; rem -= btn_w }
   let mut show_copy = false
   if rem >= btn_w { show_copy = true; rem -= btn_w }
   let mut show_split = false
   if rem >= btn_w { show_split = true; rem -= btn_w }
-  if !show_more && rem >= btn_w { show_more = true; rem -= btn_w }
   let mut visible_ext_count = 0
   if ext_total > 0 && rem >= btn_w {
     let cap = if ext_total < TOP_TOOLBAR_MAX_PINNED_EXT { ext_total } else { TOP_TOOLBAR_MAX_PINNED_EXT }
@@ -253,7 +248,7 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
     rem -= visible_ext_count.to_double() * btn_w
   }
   let show_copy_word = show_copy && rem >= 80.0
-  let right_btns = 1 + (if show_copy { 1 } else { 0 }) + (if show_split { 1 } else { 0 }) + (if show_more { 1 } else { 0 }) + visible_ext_count
+  let right_btns = 1 + (if show_copy { 1 } else { 0 }) + (if show_split { 1 } else { 0 }) + visible_ext_count
   let avail_mid = dmath::max(0.0, inner - (left_n + right_btns).to_double() * btn_w - gap_l - spacer_min - drm_w)
   let url_budget = if avail_mid >= TOP_TOOLBAR_URL_MIN_W + TOP_TOOLBAR_DRAG_RESERVE_W + 48.0 { avail_mid - TOP_TOOLBAR_DRAG_RESERVE_W } else { avail_mid }
   let drm_vis = drm_badge_visual(s.drm)
@@ -265,7 +260,7 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   let url_max_w = if !show_addr { 0.0 } else { dmath::clamp(eff_url_budget, url_min_w, TOP_TOOLBAR_URL_MAX_W) }
   TopToolbarLayout::{
     lead, trail, btn_w, gap_l, spacer_min, url_min_w, show_addr,
-    show_sidebar_toggle, show_app_menu, show_copy, show_copy_word, show_split, show_more,
+    show_sidebar_toggle, show_app_menu, show_copy, show_copy_word, show_split,
     visible_ext_count, overflow_ext_count: ext_total - visible_ext_count, url_max_w,
     show_drm_badge, allow_drm_pill,
   }
@@ -928,22 +923,17 @@ pub fn build_top_toolbar(
           fn() { let (_, cnt) = split_s.get(); if cnt > 1 { tr1("Split View ({0} panes)", "分屏视图（{0} 栏）", cnt.to_string()) } else { tr("Split View", "分屏视图") } },
           fn() { ICON_SPLIT }, fn(_v) { emit(TopToolbarIntent::ToggleSplitView) }, active=fn() { split_s.get().0 })
       })
-      let _ = top_toolbar_icon_btn(right, th, btn_w_c, fn() { tr("Site Controls", "站点控制") }, fn() { ICON_DRAWER }, fn(v) {
-        let (x, y, w, h) = v.placed_window_now()
-        emit(TopToolbarIntent::OpenSiteControls(x, y, w, h))
-      })
       right.each(fn() { visible_exts_c.get() }, fn(e : TopToolbarExtension) { e.id }, fn(slot, ext_sig) {
         build_top_toolbar_ext_btn(slot, th, btn_w_c, favicon_scope_s, ext_sig, emit)
       }, at_once=true)
-      right.show(fn() { layout_c.get().show_more }, at_once=true, fn(slot : view::View) -> Unit {
-        let _ = slot.rigid().moves_window(false)
-        let _ = top_toolbar_icon_btn(slot, th, btn_w_c,
-          fn() { let n = layout_c.get().overflow_ext_count; if n > 0 { tr1("Extensions ({0} more)", "扩展（还有 {0} 个）", n.to_string()) } else { tr("Extensions", "扩展") } },
-          // (`…` is the Zan Menu's; beside it, two of the same glyph would open two things)
-          fn() { if spans_s.get() { ICON_EXTENSIONS } else { ICON_MORE } }, fn(v) {
-            let (x, y, w, h) = v.placed_window_now()
-            emit(TopToolbarIntent::OpenExtensionsMenu(x, y, w, h))
-          })
+      let _ = top_toolbar_icon_btn(right, th, btn_w_c, fn() {
+        let n = layout_c.get().overflow_ext_count
+        if n == 0 { tr("Site Controls", "站点控制") }
+        else if n == 1 { tr("Site Controls, 1 more extension", "站点控制，另有 1 个扩展") }
+        else { tr1("Site Controls, {0} more extensions", "站点控制，另有 {0} 个扩展", n.to_string()) }
+      }, fn() { ICON_DRAWER }, fn(v) {
+        let (x, y, w, h) = v.placed_window_now()
+        emit(TopToolbarIntent::OpenSiteControls(x, y, w, h))
       })
     })
 
