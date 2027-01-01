@@ -1,0 +1,152 @@
+import "json"
+import "mobile_core"
+import "ui"
+
+fn peer_session(state : MobileAppState) -> Int {
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "phone", .IOS)
+  state.attach_sync_controller(ctrl)
+  state.set_sync_feature_enabled(true)
+  ctrl.activate_session("token", Some("lin@example.com"))
+}
+
+fn peer_snapshot(state : MobileAppState, epoch : Int, peers : Int, devices : String, seq~ : Int = 1, buckets~ : Array[(String, String)] = [("", "Personal")]) -> Unit {
+  let ctrl = match state.sync_ctrl.v { Some(c) => c; None => panic("no controller") }
+  let base = match make_sync_done_ev(epoch, seq, state.now(), worker_gen=ctrl.worker_gen()) { SyncDone(p) => p; _ => panic("done") }
+  let profiles = mobile_core::SyncProfiles::{ ..mobile_core::empty_sync_profiles(), available: buckets, peers }
+  let checkpoint = json::to_string(SyncCheckpoint::{ profiles, binding: None, cursors: Map::new() })
+  state.handle_sync_event(.SyncDone(SyncDonePayload::{ ..base, other_devices_json: devices, history_cursors_json: checkpoint }))
+}
+
+fn peer_mac(tabs : String) -> String {
+  "[[\"desktop\",\"MacBook Air\",{\"platform\":\"macos\",\"updated_at_ms\":499999999,\"tabs\":[" + tabs + "]}]]"
+}
+
+let peer_pages : String = "{\"title\":\"Field notes\",\"url\":\"https://notes.example.org/field\",\"last_active_ms\":1},{\"title\":\"Harbour walks\",\"url\":\"https://maps.example.org/harbour\",\"pinned\":true,\"last_active_ms\":5}"
+
+test "peer tabs: search opens the list and a pinned page switches to its existing tab" {
+  for dark in [false, true] {
+    let r = family_rig(at=1, dark~, clock=fn() { 500000000L }, boot=fn(state) {
+      if !dark { state.set_ui_style(.Tactile) }
+      peer_snapshot(state, peer_session(state), 1, peer_mac(peer_pages))
+    })
+    r.go("tap New Tab\nwait 700")
+    r.sound("devices in search")
+    r.go("tap Mac\nwait 700")
+    debug_assert(r.shows("Other Devices") && !r.state.normal_search_field.focused(), "list without keyboard")
+    r.sound("peer tabs")
+    r.go("tap Harbour walks\nwait 700")
+    debug_assert(r.state.shell_tab.untracked() == 0 && r.state.manager.v.tabs.length() == 3, "reuse")
+    debug_assert(r.state.manager.v.active_tab() is Some(t) && t.url == "https://maps.example.org/harbour", "selected")
+    r.t.dispose()
+  }
+}
+
+test "peer tabs: Sync only claims zero peers after success and follows live changes" {
+  let r = family_rig(at=1, dark=true)
+  let epoch = peer_session(r.state)
+  r.go("tap Settings\nwait 600\ntap Sync\nwait 700")
+  let empty = "No other devices yet. Sign in to Zan on your computer with this account, and its Spaces and tabs show up here."
+  debug_assert(!r.shows(empty), "first sync pending")
+  peer_snapshot(r.state, epoch, 0, "[]")
+  r.rest()
+  debug_assert(r.shows(empty) && r.shows("lin@example.com") && !r.shows("Profile"), "first snapshot")
+  r.sound("no peers")
+  let ctrl = match r.state.sync_ctrl.v { Some(c) => c; None => panic("controller") }
+  ctrl.store.ui_state = .Syncing
+  r.state.bump_sync()
+  r.rest()
+  debug_assert(!r.shows(empty), "no empty message during refresh")
+  peer_snapshot(r.state, epoch, 2, "[]", seq=2)
+  r.rest()
+  debug_assert(r.shows(empty), "other profiles have peers but this profile has no device rows")
+  peer_snapshot(r.state, epoch, 1, peer_mac(""), seq=3)
+  r.rest()
+  debug_assert(!r.shows(empty) && r.shows("No tabs") && family_device_tile(r.state) == "", "empty device")
+  r.go("tap MacBook Air\nwait 700")
+  debug_assert(r.shows("No tabs on other devices"), "empty list")
+  peer_snapshot(r.state, epoch, 1, peer_mac(peer_pages), seq=4)
+  r.rest()
+  debug_assert(r.shows("Field notes") && !r.shows("No tabs on other devices"), "list repopulated")
+  r.t.dispose()
+}
+
+test "peer tabs: windowed duplicate URLs sort by recency, skip empty peers and open in regular Space" {
+  let r = family_rig(w=466.0, h=678.0, android=true, at=1, dark=true, clock=fn() { 500000000L })
+  let state = r.state
+  let epoch = peer_session(state)
+  let repeat : Array[String] = []
+  for i in 0..<120 { repeat.push("{\"title\":\"Article \{i}\",\"url\":\"https://news.example.org\",\"last_active_ms\":\{i}}") }
+  let mac = peer_mac(repeat.join(","))
+  let other = "[\"pc\",\"Studio PC\",{\"platform\":\"windows\",\"updated_at_ms\":300000000,\"tabs\":[{\"title\":\"Project\",\"url\":\"https://studio.example.org\"}]}]"
+  let empty = "[\"ipad\",\"Tablet\",{\"platform\":\"ios\",\"tabs\":[]}]"
+  peer_snapshot(state, epoch, 3, "[" + other + "," + empty + "," + mac.slice(1, mac.length()))
+  let list = family_device_list(state)
+  debug_assert(list.keys.length() == 123 && list.rows.length() == 123, "two headers, every tab")
+  debug_assert(list.rows.get(list.keys[121]) is Some(Header("Studio PC", "Last active 2 days ago")), "older device below")
+  debug_assert(family_last_active(86400001L, 1L) == "" && family_last_active(86400002L, 1L) == "Last active 1 day ago", "strictly over one day")
+  debug_assert(family_device_tile(state) == "Devices", "multi-device tile")
+  let space = state.space_store.v.active_space_id
+  state.set_incognito(true)
+  state.select_shell_tab(2)
+  r.rest()
+  debug_assert(family_device_tile(state) == "", "no private search entry")
+  r.go("tap Sync\nwait 700\ntap Tablet\nwait 700")
+  debug_assert(r.shows("Article 119") && !r.shows("Article 0") && !r.shows("Tablet"), "newest rows only")
+  debug_assert(r.t.scroll_each_faults().is_empty(), "windowed even with 120 tabs")
+  r.sound("windowed devices")
+  r.go("tap Article 119\nwait 700")
+  debug_assert(!state.is_incognito() && state.space_store.v.active_space_id == space && state.shell_tab.untracked() == 0, "regular reading")
+  debug_assert(state.manager.v.active_tab() is Some(t) && t.url == "https://news.example.org" && !t.incognito, "opened regular tab")
+  r.t.dispose()
+}
+
+test "peer tabs: profile picker hides ids and selection requests the chosen profile" {
+  let r = family_rig(at=1)
+  let state = r.state
+  let epoch = peer_session(state)
+  let ctrl = match state.sync_ctrl.v { Some(c) => c; None => panic("controller") }
+  let (sw, ctx) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  peer_snapshot(state, epoch, 1, peer_mac(peer_pages), buckets=[("", "Personal"), ("p2", "Studio"), ("p3", "p3")])
+  r.go("tap Settings\nwait 700\ntap Sync\nwait 700")
+  r.sound("peer summary")
+  r.go("tap Profile\nwait 700")
+  debug_assert(r.shows("Personal") && r.shows("Studio") && r.shows("Profile 3") && !r.shows("p3"), "names only")
+  r.sound("profiles")
+  r.go("tap Studio\nwait 600")
+  debug_assert(state.sync_active_bucket_id() == "p2" && ctrl.is_sync_in_flight(), "selected and syncing")
+  let _ = recv_run_sync(ctx, "new profile")
+  ctrl.close_worker()
+  r.t.dispose()
+}
+
+test "peer tabs: large type on a narrow phone wraps actions" {
+  let r = family_rig(w=280.0, h=852.0, scale=1.4, at=1)
+  let ep = peer_session(r.state)
+  peer_snapshot(r.state, ep, 1, peer_mac(peer_pages))
+  r.go("tap Settings\nwait 700\ntap Sync\nwait 700")
+  let sync = match r.at("Sync now") { Some(box) => box; None => panic("missing action") }
+  let out = match r.at("Sign out") { Some(box) => box; None => panic("missing action") }
+  debug_assert(sync.1 >= out.1 + out.3, "primary action wraps below sign out")
+  r.sound("narrow sync")
+  r.t.dispose()
+}
+
+test "peer tabs: empty search reserves only the last site and restores it on sign out" {
+  let r = family_rig(at=1, pages=0)
+  let state = r.state
+  for i in 0..<8 { family_open(r.t, state, "https://site\{i}.org", "Site \{i}") }
+  state.select_shell_tab(1)
+  r.rest()
+  r.go("tap New Tab\nwait 700")
+  debug_assert(r.shows("site7.org") && !r.shows("Mac"), "all sites while off")
+  let ep = peer_session(state)
+  peer_snapshot(state, ep, 1, peer_mac(peer_pages))
+  r.rest()
+  debug_assert(r.shows("Mac") && r.shows("site6.org") && !r.shows("site7.org"), "seven sites and a device")
+  state.sign_out_sync()
+  r.rest()
+  debug_assert(r.shows("site7.org") && !r.shows("Mac"), "restored on sign out")
+  r.t.dispose()
+}

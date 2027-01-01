@@ -12,7 +12,7 @@ import "ui"
 import "view"
 
 #derive(Eq)
-enum FamilyRoute { Browse; Settings; SearchEngines; OpenTo; Style; Archive; Sync; About }
+enum FamilyRoute { Browse; Settings; SearchEngines; OpenTo; Style; Archive; Sync; SyncProfile; OtherDevices; About }
 
 struct FamilyState {
   app : MobileAppState
@@ -499,6 +499,8 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
               Style => family_style(v, s)
               Archive => family_archive(v, s)
               Sync => family_sync(v, s)
+              SyncProfile => family_sync_profile(v, s)
+              OtherDevices => family_other_devices(v, s)
               About => family_about(v, s)
             }
           },
@@ -540,10 +542,13 @@ fn family_push_row(
 
 ///| A site's mark until its own icon can be fetched safely: its first letter.
 #render_thread
-fn family_site_mark(parent : view::View, url : String, size : Double, by? : view::View) -> Unit {
+fn family_site_mark(parent : view::View, url : String, size : Double, by? : view::View, device? : invar_icons::Icon) -> Unit {
   let held = fn(box : view::View) {
     let _ = box.fixed(size, size).center().hides(view::Live::Is(true))
-    let _ = family_text(box, fn() { family_letter(url) }, .Title3)
+    match device {
+      Some(icon) => { let _ = mobile_ui::Glyph(box, name=icon, size=mobile_tokens::g_22) }
+      None => { let _ = family_text(box, fn() { family_letter(url) }, .Title3) }
+    }
   }
   // (tactile, one that is pressed (`by`, its `mobile_ui::Pressable`) is a key)
   match by {
