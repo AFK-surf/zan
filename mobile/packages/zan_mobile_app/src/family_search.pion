@@ -228,23 +228,48 @@ fn family_search_head(col : view::View, s : FamilyState) -> Unit {
   })
 }
 
+#derive(Eq)
+enum FamilyTile { Site(mobile_core::PinnedSite); Devices(String) }
+
+fn FamilyState::search_tiles(self : FamilyState) -> Array[FamilyTile] {
+  let device = family_device_tile(self.app)
+  let tiles : Array[FamilyTile] = []
+  for p in self.sites() {
+    if tiles.length() == 7 && device != "" { break }
+    tiles.push(.Site(p))
+  }
+  if device != "" { tiles.push(.Devices(device)) }
+  tiles
+}
+
 ///| Four to a row, each in a quarter of the page: a 56pt mark so stands in as far as the page's words.
 #render_thread
 fn family_sites(room : view::View, s : FamilyState) -> Unit {
   let _ = room.padding(view::Live::Is((0.0, mobile_tokens::sp_24, 0.0, 0.0))).gap(view::Live::Is(mobile_tokens::sp_24))
-  room.each(fn() { let n = s.sites().length(); if n == 0 { [] } else if n <= 4 { [0] } else { [0, 1] } }, fn(r) { r }, fn(line, r) {
+  let tiles = family_look(room, fn() { s.search_tiles() })
+  room.each(fn() { let n = tiles().length(); if n == 0 { [] } else if n <= 4 { [0] } else { [0, 1] } }, fn(r) { r }, fn(line, r) {
     let _ = line.row(view::Live::Is(true))
     let from = r.untracked() * 4
     for i in 0..<4 {
       let at = from + i
       let _ = line.box(fn(cell) {
         let _ = cell.grow(view::Live::Is(1.0)).width(view::Live::Is(Some(0.0)))
-        cell.switch_by(fn() { let all = s.sites(); if at < all.length() { Some(all[at]) } else { None } }, fn(slot, site) {
-          let p = match site { Some(x) => x; None => return }
-          let _ = mobile_ui::Pressable(slot, label=fn() { p.title }, on_press=fn() { s.submit(p.url) }, feel=family_feel(slot), children=fn(tile) {
+        cell.switch_by(fn() { let all = tiles(); if at < all.length() { Some(all[at]) } else { None } }, fn(slot, site) {
+          let item = match site { Some(x) => x; None => return }
+          let (title, url) = match item { Site(p) => (p.title, p.url); Devices(name) => (name, "") }
+          let press = fn() {
+            match item {
+              Site(p) => s.submit(p.url)
+              Devices(_) => { s.search_ended(); s.show_other_devices() }
+            }
+          }
+          let _ = mobile_ui::Pressable(slot, label=fn() { title }, on_press=press, feel=family_feel(slot), children=fn(tile) {
             let _ = tile.gap(view::Live::Is(mobile_tokens::sp_8)).padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
-            let _ = tile.box(fn(mark) { family_site_mark(mark.align_items(view::Along::Middle), p.url, 56.0, by=tile) })
-            let _ = family_text(tile, fn() { p.title }, .Caption1, ink=.Secondary, centered=true)
+            let _ = tile.box(fn(mark) {
+              let icon = match item { Site(_) => None; Devices(label) => Some(family_device_icon(label)) }
+              family_site_mark(mark.align_items(view::Along::Middle), url, 56.0, by=tile, device?=icon)
+            })
+            let _ = family_text(tile, fn() { title }, .Caption1, ink=.Secondary, centered=true)
           })
         })
       })

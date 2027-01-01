@@ -1,0 +1,166 @@
+import "invar_icons"
+import "mobile_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "view"
+import "zan_sync_core"
+
+fn family_platform(platform : mobile_core::Platform) -> String {
+  match platform { MacOS => "Mac"; Windows => "PC"; IOS => "iPhone"; Android => "Android"; Unknown(_) => "Devices" }
+}
+
+fn family_device_icon(label : String) -> invar_icons::Icon {
+  match label { "Mac" => invar_icons::laptop(); "PC" => invar_icons::monitor(); "iPhone" | "Android" => invar_icons::smartphone(); _ => invar_icons::devices() }
+}
+
+fn family_device_name(info : mobile_core::DeviceInfo) -> String {
+  if info.name.trim() != "" && info.name != info.device_id { return info.name }
+  match info.platform { Unknown(_) => "Other Device"; x => family_platform(x) }
+}
+
+fn family_device_tile(app : MobileAppState) -> String {
+  if app.is_incognito() || !app.sync_feature_enabled() || app.sync_settings_mode() != "signed_in" { return "" }
+  let devices = app.synced_other_devices()
+  for pair in devices {
+    let (info, tabs) = pair
+    if !tabs.is_empty() { return if devices.length() > 1 { "Devices" } else { family_platform(info.platform) } }
+  }
+  ""
+}
+
+fn FamilyState::show_other_devices(self : FamilyState) -> Unit {
+  self.app.on_other_devices_opened()
+  self.stack.push("other-devices", .OtherDevices)
+}
+
+fn FamilyState::read_remote_tab(self : FamilyState, tab : mobile_core::SyncedTab) -> Unit {
+  if self.app.manager.v.incognito_mode { self.app.set_incognito(false) }
+  let store = self.app.space_store.v
+  for local in store.tabs_in_space(store.active_space_id) {
+    if local.url == tab.url { self.select(local.id); return }
+  }
+  self.open(tab.url, title=tab.title)
+}
+
+fn family_last_active(now : Int64, updated : Int64) -> String {
+  let day = 86400000L
+  if updated <= 0L || now - updated <= day { return "" }
+  let days = (now - updated) / day
+  if days == 1L { "Last active 1 day ago" } else { "Last active \{days} days ago" }
+}
+
+fn family_recent_first(a : Int64, b : Int64) -> Int { if a > b { -1 } else if a < b { 1 } else { 0 } }
+
+enum FamilyDeviceRow { Header(String, String); Tab(mobile_core::SyncedTab) }
+
+struct FamilyDeviceList {
+  keys : Array[String]
+  rows : Map[String, FamilyDeviceRow]
+}
+
+///| A snapshot can contain several tabs at one address. Keep each occurrence,
+///| and sort copies so opening this page never reorders the shared sync view.
+fn family_device_list(app : MobileAppState) -> FamilyDeviceList {
+  let list = FamilyDeviceList::{ keys: [], rows: Map::new() }
+  if !app.sync_feature_enabled() || app.sync_settings_mode() != "signed_in" { return list }
+  let devices : Array[(mobile_core::DeviceInfo, Array[mobile_core::SyncedTab])] = []
+  for pair in app.synced_other_devices() { if !pair.1.is_empty() { devices.push(pair) } }
+  zan_sync_core::stable_sort(devices, fn(a, b) { family_recent_first(a.0.updated_at_ms, b.0.updated_at_ms) })
+  let now = app.now()
+  for pair in devices {
+    let (info, source) = pair
+    let name = family_device_name(info)
+    let age = family_last_active(now, info.updated_at_ms)
+    let id = info.device_id
+    let head = "head:\{id.length()}:\{id}:\{age}:\{name}"
+    list.keys.push(head)
+    list.rows.set(head, .Header(name, age))
+    let tabs : Array[mobile_core::SyncedTab] = []
+    for t in source { tabs.push(t) }
+    zan_sync_core::stable_sort(tabs, fn(a, b) { family_recent_first(a.last_active_ms.unwrap_or(a.updated_at_ms), b.last_active_ms.unwrap_or(b.updated_at_ms)) })
+    let seen : Map[String, Int] = Map::new()
+    for tab in tabs {
+      let n = seen.get(tab.url).unwrap_or(0)
+      seen.set(tab.url, n + 1)
+      let key = "tab:\{id.length()}:\{id}:\{n}:\{tab.url.length()}:\{tab.url}:\{tab.title}"
+      list.keys.push(key)
+      list.rows.set(key, .Tab(tab))
+    }
+  }
+  list
+}
+
+#render_thread
+fn family_other_devices(v : view::View, s : FamilyState) -> Unit {
+  family_page(v, s, "Other Devices", fn(page) {
+    let list = signals::detached(fn() { signals::computed_ref(fn(_prev : Option[FamilyDeviceList]) { family_device_list(s.app) }) })
+    page.owns(fn() { list.dispose() })
+    let _ = mobile_ui::WindowedList(page, keys=fn() { list.get().keys }, row=fn(line, key) {
+      match signals::untracked(fn() { list.get().rows.get(key()) }) {
+        Some(Header(name, age)) => {
+          let _ = mobile_ui::SectionHeader(line, title=fn() { name }, style=.Prominent)
+          if age != "" { let _ = line.box(fn(at) { let _ = mobile_ui::Footnote(at.pad_xy(mobile_tokens::page_x, 0.0), text=fn() { age }) }) }
+        }
+        Some(Tab(tab)) => {
+          let _ = mobile_ui::Row(line, title=fn() { tab.title }, subtitle=fn() { family_host(tab.url) }, density=.Setting, on_press=fn() { s.read_remote_tab(tab) })
+        }
+        None => ()
+      }
+    }, empty=fn(at) {
+      let _ = mobile_ui::EmptyState(at, title=fn() { "No tabs on other devices" }, message=fn() { "Tabs open in Zan on your other devices show up here." })
+    })
+  }, scrolls=false)
+}
+
+fn family_profile_name(pair : (String, String), index : Int) -> String {
+  if pair.1.trim() != "" && pair.1 != pair.0 { pair.1 } else if pair.0 == "" { "Default" } else { "Profile \{index + 1}" }
+}
+
+fn family_active_profile(app : MobileAppState) -> String {
+  let buckets = app.sync_available_buckets()
+  for i in 0..<buckets.length() {
+    if buckets[i].0 == app.sync_active_bucket_id() { return family_profile_name(buckets[i], i) }
+  }
+  ""
+}
+
+#render_thread
+fn family_sync_profile(v : view::View, s : FamilyState) -> Unit {
+  family_page(v, s, "Profile", fn(page) {
+    page.switch_by(fn() { s.app.sync_available_buckets() }, fn(col, buckets) {
+      for i in 0..<buckets.length() {
+        let pair = buckets[i]
+        let name = family_profile_name(pair, i)
+        let _ = mobile_ui::RadioRow(col, title=fn() { name }, density=.Setting, selected=fn() { s.app.sync_active_bucket_id() == pair.0 }, on_select=fn() { s.app.select_sync_profile_bucket(pair.0) })
+      }
+    })
+  })
+}
+
+#render_thread
+fn family_sync_devices(sec : view::View, s : FamilyState) -> Unit {
+  let app = s.app
+  sec.switch_by(fn() {
+    let rows : Array[(String, String, Int)] = []
+    for pair in app.synced_other_devices() {
+      let (info, tabs) = pair
+      rows.push((family_device_name(info), family_platform(info.platform), tabs.length()))
+    }
+    rows
+  }, fn(col, rows) {
+    for pair in rows {
+      let (name, platform, count) = pair
+      family_push_row(col, name, leading=.Glyph(family_device_icon(platform), .Primary), value=fn() {
+        if count == 0 { "No tabs" } else if count == 1 { "1 tab" } else { "\{count} tabs" }
+      }, on_push=fn() { s.show_other_devices() })
+    }
+  })
+  sec.switch_by(fn() { app.sync_has_synced() && app.synced_other_devices().is_empty() && !(app.sync_ui_state() is Syncing) }, fn(at, empty) {
+    if empty {
+      let _ = mobile_ui::Footnote(at.pad_xy(mobile_tokens::page_x, mobile_tokens::sp_8), text=fn() {
+        "No other devices yet. Sign in to Zan on your computer with this account, and its Spaces and tabs show up here."
+      })
+    }
+  })
+}

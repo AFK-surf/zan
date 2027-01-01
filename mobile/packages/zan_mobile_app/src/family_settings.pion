@@ -8,9 +8,9 @@ import "signals"
 import "view"
 
 #render_thread
-fn family_page(v : view::View, s : FamilyState, title : String, children : (view::View) -> Unit) -> Unit {
+fn family_page(v : view::View, s : FamilyState, title : String, children : (view::View) -> Unit, scrolls~ : Bool = true) -> Unit {
   // (its own way back: in two panes the stack shows none on the first page beside Spaces, and this one is over the page)
-  let _ = mobile_ui::NavPage(v, title=fn() { title }, children~, leading=fn(at) {
+  let _ = mobile_ui::NavPage(v, title=fn() { title }, scrolls~, children~, leading=fn(at) {
     let _ = mobile_ui::IconButton(at, icon=invar_icons::chevron_left(), label=fn() { "Back" }, on_press=fn() { let _ = s.stack.pop() })
   })
 }
@@ -124,11 +124,23 @@ fn family_sync(v : view::View, s : FamilyState) -> Unit {
         let _ = mobile_ui::Footnote(sec.pad_xy(mobile_tokens::page_x, mobile_tokens::sp_8), text=fn() { "Sync is off by default. Turn it on to sync your Spaces and tabs across devices." })
         return
       }
-      let _ = mobile_ui::ValueRow(sec, title=fn() { "Sync Status" }, value=fn() { app.sync_settings_status() })
+      if mode == "signed_in" {
+        sec.switch_by(fn() { app.sync_account_email() }, fn(at, email) {
+          if email != "" { let _ = mobile_ui::ValueRow(at, title=fn() { "Account" }, value=fn() { email }) }
+        })
+        sec.switch_by(fn() { app.sync_available_buckets().length() > 1 }, fn(at, many) {
+          if many {
+            family_push_row(at, "Profile", value=fn() { family_active_profile(app) }, on_push=fn() { s.stack.push("sync-profile", .SyncProfile) })
+          }
+        })
+      }
+      let _ = mobile_ui::ValueRow(sec, title=fn() { if mode == "signed_in" { "Status" } else { "Sync Status" } }, value=fn() { app.sync_settings_status() })
       sec.switch_by(fn() { app.sync_diagnostic_code() != "" }, fn(note, shown) {
         if shown { let _ = mobile_ui::Footnote(note.pad_xy(mobile_tokens::page_x, 0.0), text=fn() { app.sync_diagnostic_code() }) }
       })
+      if mode == "signed_in" { family_sync_devices(sec, s) }
       let _ = sec.box(fn(row) {
+        if mode == "signed_in" { let _ = row.wraps(view::Live::Is(Some(mobile_tokens::sp_12)), reverse=true) }
         let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_12)).pad_xy(mobile_tokens::page_x, mobile_tokens::sp_12)
         let act = fn(label : String, main : Bool, run : () -> Unit) {
           let _ = mobile_ui::Button(row, label=fn() { label }, kind=if main { .Primary } else { .Secondary }, size=.M, on_press=run)
