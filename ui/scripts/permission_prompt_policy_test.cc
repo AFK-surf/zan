@@ -1245,6 +1245,138 @@ void TestPromptCardWindowTargeterHitTestBounds() {
   assert(!(outer.w - 10 >= hit.x && outer.w - 10 < hit.right()));
 }
 
+void TestCooldownResetOnlyOnActualBoundsChange() {
+  using zan::ShouldResetPermissionCooldownOnBoundsChange;
+  const PermissionRect base{100, 80, 316, 112};
+
+  // Fail-closed when no previous rect has been recorded yet.
+  assert(ShouldResetPermissionCooldownOnBoundsChange(std::nullopt, base));
+
+  // 0px no-op must NOT reset cooldown.
+  assert(!ShouldResetPermissionCooldownOnBoundsChange(base, base));
+
+  // Any 1px change in x, y, w, or h MUST reset cooldown.
+  assert(ShouldResetPermissionCooldownOnBoundsChange(
+      base, PermissionRect{101, 80, 316, 112}));
+  assert(ShouldResetPermissionCooldownOnBoundsChange(
+      base, PermissionRect{100, 81, 316, 112}));
+  assert(ShouldResetPermissionCooldownOnBoundsChange(
+      base, PermissionRect{100, 80, 317, 112}));
+  assert(ShouldResetPermissionCooldownOnBoundsChange(
+      base, PermissionRect{100, 80, 316, 113}));
+
+  // End-to-end PermissionPromptDecisionGate: after 500ms, a 0px no-op
+  // UpdateAnchor (e.g. BrowserView::Layout() on WA_INACTIVE between LEFTDOWN
+  // and LEFTUP) must preserve the elapsed cooldown so the first click succeeds,
+  // while a genuine 1px shift resets cooldown and rejects with kCooldownActive.
+  constexpr int64_t kMs = 1000;
+  const std::array reqs{PermissionRequestButtonSpec{
+      .kind = PermissionRequestKind::kNotifications,
+      .supports_one_time = false,
+      .allow_always_label = {},
+      .block_label = {}}};
+  const PermissionButtonsSpec buttons = ComputePermissionButtons(reqs);
+
+  {
+    PermissionPromptDecisionGate gate;
+    const uint64_t pid = gate.BeginPrompt(1000 * kMs, buttons);
+    std::optional<PermissionRect> last_card = base;
+
+    // 650ms elapsed; 0px no-op UpdateAnchor arrives right before click release.
+    if (ShouldResetPermissionCooldownOnBoundsChange(last_card, base)) {
+      gate.ResetCooldown(1650 * kMs);
+    }
+    gate.RecordOsInputEvent(1u, 1660 * kMs, false, false);
+    const auto eval = gate.EvaluateDecision(pid, "allow", 1665 * kMs);
+    assert(eval.accepted);
+    assert(eval.outcome == PermissionDelegateOutcome::kAccept);
+  }
+
+  {
+    PermissionPromptDecisionGate gate;
+    const uint64_t pid = gate.BeginPrompt(1000 * kMs, buttons);
+    std::optional<PermissionRect> last_card = base;
+    const PermissionRect shifted{101, 80, 316, 112};
+
+    // 650ms elapsed; genuine 1px card move arrives right before click release.
+    if (ShouldResetPermissionCooldownOnBoundsChange(last_card, shifted)) {
+      last_card = shifted;
+      gate.ResetCooldown(1650 * kMs);
+    }
+    gate.RecordOsInputEvent(1u, 1660 * kMs, false, false);
+    const auto blocked = gate.EvaluateDecision(pid, "allow", 1665 * kMs);
+    assert(!blocked.accepted);
+    assert(blocked.reason == PermissionGateRejectReason::kCooldownActive);
+
+    // After a fresh 500ms cooldown window passes, click is accepted.
+    gate.RecordOsInputEvent(2u, 2200 * kMs, false, false);
+    const auto allowed = gate.EvaluateDecision(pid, "allow", 2205 * kMs);
+    assert(allowed.accepted);
+    assert(allowed.outcome == PermissionDelegateOutcome::kAccept);
+  }
+
+  // DecidePermissionPromptReposition: fractional DPI round-trip (125%:
+  // requested 420 DIP settles as 422 DIP), OS external drift, 1 DIP target
+  // change, and initial invisible positioning.
+  {
+    using zan::DecidePermissionPromptReposition;
+    const PermissionRect card{100, 80, 316, 112};
+    const PermissionRect req_420{48, 28, 420, 216};
+    const PermissionRect settled_422{48, 28, 422, 216};
+
+    // 1) Initial invisible positioning (Show -> Reposition before ShowInactive):
+    //    never flags actual_drifted; needs SetBounds for first requested rect.
+    const auto d_init = DecidePermissionPromptReposition(
+        std::nullopt, card, std::nullopt, req_420, std::nullopt,
+        PermissionRect{0, 0, 0, 0}, /*reset_cooldown_requested=*/false,
+        /*widget_visible=*/false);
+    assert(d_init.needs_set_bounds);
+    assert(!d_init.should_reset_cooldown);
+
+    // 2) 125% DPI round-trip: requested stays 420, actual stays 422 -> no-op,
+    //    cooldown preserved and first click accepted.
+    {
+      PermissionPromptDecisionGate gate;
+      const uint64_t pid = gate.BeginPrompt(1000 * kMs, buttons);
+      const auto d_dpi = DecidePermissionPromptReposition(
+          card, card, req_420, req_420, settled_422, settled_422,
+          /*reset_cooldown_requested=*/true, /*widget_visible=*/true);
+      assert(!d_dpi.needs_set_bounds);
+      assert(!d_dpi.should_reset_cooldown);
+      if (d_dpi.should_reset_cooldown) gate.ResetCooldown(1650 * kMs);
+      gate.RecordOsInputEvent(1u, 1660 * kMs, false, false);
+      assert(gate.EvaluateDecision(pid, "allow", 1665 * kMs).accepted);
+    }
+
+    // 3) OS/WM external move: settled was 422, current actual drifted to 423
+    //    while target is still 420 -> realign and reset cooldown (kCooldownActive).
+    {
+      PermissionPromptDecisionGate gate;
+      const uint64_t pid = gate.BeginPrompt(1000 * kMs, buttons);
+      const PermissionRect drifted_423{49, 28, 422, 216};
+      const auto d_drift = DecidePermissionPromptReposition(
+          card, card, req_420, req_420, settled_422, drifted_423,
+          /*reset_cooldown_requested=*/true, /*widget_visible=*/true);
+      assert(d_drift.needs_set_bounds);
+      assert(d_drift.should_reset_cooldown);
+      if (d_drift.should_reset_cooldown) gate.ResetCooldown(1650 * kMs);
+      gate.RecordOsInputEvent(1u, 1660 * kMs, false, false);
+      const auto eval = gate.EvaluateDecision(pid, "allow", 1665 * kMs);
+      assert(!eval.accepted);
+      assert(eval.reason == PermissionGateRejectReason::kCooldownActive);
+    }
+
+    // 4) Target moves by 1 DIP (420 -> 421) -> SetBounds + cooldown reset.
+    const PermissionRect card_421{101, 80, 316, 112};
+    const PermissionRect req_421{49, 28, 420, 216};
+    const auto d_move = DecidePermissionPromptReposition(
+        card, card_421, req_420, req_421, settled_422, settled_422,
+        /*reset_cooldown_requested=*/true, /*widget_visible=*/true);
+    assert(d_move.needs_set_bounds);
+    assert(d_move.should_reset_cooldown);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1258,6 +1390,7 @@ int main() {
   TestPipOcclusionIgnoresShadowRoomAndKeepsCooldown();
   TestPromptFamilyActivationTracker();
   TestPromptCardWindowTargeterHitTestBounds();
+  TestCooldownResetOnlyOnActualBoundsChange();
   std::cout << "permission_prompt_policy_test: OK\n";
   return 0;
 }

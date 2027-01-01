@@ -618,6 +618,47 @@ constexpr PermissionRect ComputePermissionCardBoundsFromWidgetBounds(
           widget_bounds.y + kPermissionCardShadowRoomDip, w, h};
 }
 
+// S2/S3: Only reset the 500ms S1 cooldown when geometry actually changes
+// (fail-closed when no previous rect has been recorded yet).
+constexpr bool ShouldResetPermissionCooldownOnBoundsChange(
+    const std::optional<PermissionRect>& previous,
+    const PermissionRect& current) {
+  return !previous.has_value() || *previous != current;
+}
+
+struct PermissionPromptRepositionDecision {
+  bool needs_set_bounds = false;
+  bool should_reset_cooldown = false;
+};
+
+// Separates requested target bounds (DIP) from settled actual screen bounds
+// (which can round outward by 1-2 DIP under fractional Windows DPI like
+// 125%/150%/175%) so 0px no-op anchor updates never trigger spurious SetBounds
+// or cooldown resets, while external OS/WM moves still trigger realignment and
+// S2 cooldown reset.
+constexpr PermissionPromptRepositionDecision DecidePermissionPromptReposition(
+    const std::optional<PermissionRect>& prev_card_rect,
+    const PermissionRect& next_card_rect,
+    const std::optional<PermissionRect>& prev_requested_widget_bounds,
+    const PermissionRect& next_requested_widget_bounds,
+    const std::optional<PermissionRect>& prev_settled_actual_bounds,
+    const PermissionRect& current_actual_bounds,
+    bool reset_cooldown_requested,
+    bool widget_visible) {
+  const bool card_changed = ShouldResetPermissionCooldownOnBoundsChange(
+      prev_card_rect, next_card_rect);
+  const bool requested_changed = ShouldResetPermissionCooldownOnBoundsChange(
+      prev_requested_widget_bounds, next_requested_widget_bounds);
+  const bool actual_drifted =
+      widget_visible && ShouldResetPermissionCooldownOnBoundsChange(
+                            prev_settled_actual_bounds, current_actual_bounds);
+  return {
+      .needs_set_bounds = requested_changed || actual_drifted,
+      .should_reset_cooldown =
+          reset_cooldown_requested && (card_changed || actual_drifted),
+  };
+}
+
 // Single-slot mutual exclusion for camera/mic device dropdowns (#1898 P2-1).
 struct PermissionDeviceListState {
   bool camera_open = false;

@@ -32,9 +32,18 @@
 #if BUILDFLAG(IS_MAC)
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #elif BUILDFLAG(IS_WIN)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
 #include "ui/aura/window.h"
 #include "ui/aura/window_targeter.h"
+#include "ui/views/win/hwnd_util.h"
 #endif
 
 namespace zan {
@@ -152,6 +161,8 @@ bool ZanPromptWidget::Show(const ZanPromptAnchorSnapshot& anchor,
   }
 
   parent_widget_ = anchor.parent_widget;
+  last_parent_bounds_ =
+      ToPermissionRect(parent_widget_->GetWindowBoundsInScreen());
   parent_widget_->AddObserver(this);
 
   widget_ = std::make_unique<views::Widget>();
@@ -239,6 +250,10 @@ bool ZanPromptWidget::Show(const ZanPromptAnchorSnapshot& anchor,
     TearDownSurfaceAndWidget();
     return false;
   }
+  const PermissionRect settled =
+      ToPermissionRect(widget_->GetWindowBoundsInScreen());
+  last_prompt_bounds_ = settled;
+  last_settled_actual_bounds_ = settled;
 #if BUILDFLAG(IS_MAC)
   SyncMacPointerGate();
 #endif
@@ -291,15 +306,27 @@ void ZanPromptWidget::OnWidgetDestroying(views::Widget* widget) {
   }
 }
 
-void ZanPromptWidget::OnWidgetBoundsChanged(views::Widget* widget, const gfx::Rect&) {
-  if (widget_ && widget_->IsVisible() && (widget == parent_widget_ || widget == widget_.get())) {
+void ZanPromptWidget::OnWidgetBoundsChanged(views::Widget* widget,
+                                            const gfx::Rect& new_bounds) {
+  if (!widget_ || !widget_->IsVisible()) return;
+  const bool is_parent = (widget == parent_widget_);
+  const bool is_prompt = (widget == widget_.get());
+  if (!is_parent && !is_prompt) return;
+
+  const PermissionRect current = ToPermissionRect(new_bounds);
+  std::optional<PermissionRect>& last_bounds =
+      is_parent ? last_parent_bounds_ : last_prompt_bounds_;
+  if (ShouldResetPermissionCooldownOnBoundsChange(last_bounds, current)) {
+    last_bounds = current;
     gate_.ResetCooldown(NowUs());
     if (outer_widget_pip_occluded_) RecomputePipOcclusion();
+  }
+  if (is_prompt) {
 #if BUILDFLAG(IS_MAC)
-    if (widget == widget_.get()) SyncMacPointerGate();
+    SyncMacPointerGate();
 #elif BUILDFLAG(IS_WIN)
-    if (widget == widget_.get() && invar_attached_ && invar_host_ &&
-        invar_surface_id_ > 0 && owner_ && owner_->is_loaded()) {
+    if (invar_attached_ && invar_host_ && invar_surface_id_ > 0 && owner_ &&
+        owner_->is_loaded()) {
       if (void* nv = owner_->native_view()(invar_surface_id_)) {
         widget_->LayoutRootViewIfNecessary();
         SyncInvarNativeViewBoundsPlatform(invar_host_, nv);
@@ -333,10 +360,26 @@ void ZanPromptWidget::OnWidgetActivationChanged(views::Widget* widget, bool acti
 
 void ZanPromptWidget::SettleFamilyDeactivation(uint64_t seq) {
   if (seq != deactivation_seq_) return;
-  const bool any_active =
+  bool any_active =
       (parent_widget_ && !parent_widget_->IsClosed() &&
        parent_widget_->IsActive()) ||
       (widget_ && !widget_->IsClosed() && widget_->IsActive());
+#if BUILDFLAG(IS_WIN)
+  if (!any_active) {
+    HWND fg = ::GetForegroundWindow();
+    if (fg && !::IsIconic(fg)) {
+      HWND parent_hwnd = (parent_widget_ && !parent_widget_->IsClosed())
+                             ? views::HWNDForWidget(parent_widget_.get())
+                             : nullptr;
+      HWND prompt_hwnd = (widget_ && !widget_->IsClosed())
+                             ? views::HWNDForWidget(widget_.get())
+                             : nullptr;
+      if (fg == parent_hwnd || fg == prompt_hwnd) {
+        any_active = true;
+      }
+    }
+  }
+#endif
   activation_tracker_.CommitPendingDeactivation(any_active);
 }
 
@@ -528,11 +571,25 @@ bool ZanPromptWidget::Reposition(const ZanPromptAnchorSnapshot& anchor,
   last_anchor_ = anchor;
   current_card_width_ = place.card_rect.w;
   flipped_above_ = place.flipped_above;
-  if (reset_cooldown) {
+  const PermissionRect wb = ComputePermissionPromptWidgetBounds(place.card_rect);
+  const bool visible = widget_->IsVisible();
+  const PermissionRect current_actual =
+      ToPermissionRect(widget_->GetWindowBoundsInScreen());
+  const auto decision = DecidePermissionPromptReposition(
+      last_placed_card_rect_, place.card_rect, last_widget_bounds_, wb,
+      last_settled_actual_bounds_, current_actual, reset_cooldown, visible);
+  if (decision.should_reset_cooldown) {
     gate_.ResetCooldown(NowUs());
   }
-  const PermissionRect wb = ComputePermissionPromptWidgetBounds(place.card_rect);
-  widget_->SetBounds({wb.x, wb.y, wb.w, wb.h});
+  last_placed_card_rect_ = place.card_rect;
+  last_widget_bounds_ = wb;
+  if (decision.needs_set_bounds) {
+    widget_->SetBounds({wb.x, wb.y, wb.w, wb.h});
+    if (widget_->IsVisible()) {
+      last_settled_actual_bounds_ =
+          ToPermissionRect(widget_->GetWindowBoundsInScreen());
+    }
+  }
 #if BUILDFLAG(IS_MAC)
   if (widget_->IsVisible()) SyncMacPointerGate();
 #endif
@@ -682,6 +739,11 @@ void ZanPromptWidget::DetachSurfaceAndObservers() {
 
 void ZanPromptWidget::TearDownSurfaceAndWidget() {
   DetachSurfaceAndObservers();
+  last_placed_card_rect_.reset();
+  last_widget_bounds_.reset();
+  last_settled_actual_bounds_.reset();
+  last_parent_bounds_.reset();
+  last_prompt_bounds_.reset();
   if (widget_) {
 #if BUILDFLAG(IS_MAC)
     SetWindowPointerGatePlatform(widget_.get(), nullptr, 0, 0, 0, 0);
