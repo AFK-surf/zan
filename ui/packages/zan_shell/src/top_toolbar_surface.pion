@@ -209,5 +209,7 @@ pub fn build_top_toolbar_surface(
       shell_ui::TopToolbarIntent::ActivateExtension(id, x, y, w, h) => invoke("activateExtension", tt_ext_json(id, x, y, w, h))
       shell_ui::TopToolbarIntent::OpenAppMenu(x, y, w, h) => invoke("openAppMenu", tt_rect_json(x, y, w, h))
     }
-  }, on_drag_rects=on_drag_rects)
+  }, on_drag_rects=on_drag_rects, on_drm_pill_width=Some(fn(w : Int) {
+    invoke("reportDrmPillWidth", "{\"w\":" + w.to_string() + "}")
+  }))
 }

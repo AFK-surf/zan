@@ -412,6 +412,54 @@ void TestAdversarialNeverOverlapsBackButton() {
   }
 }
 
+void TestSpanningTopToolbarDrmPillExpand() {
+  // Verify DRM word-pill expansion (26 -> 124 DIP, +98 DIP) shifts address
+  // anchor X identically on macOS and Windows across collapsed, mid-transition,
+  // and full-expand states, while suppressing extra X when narrow width
+  // disallows the pill (`allow_drm_pill == false`).
+  for (const bool is_mac : {true, false}) {
+    TopToolbarGeometryInput tb;
+    tb.toolbar_bounds = {0, 0, 1200, 40};
+    tb.leading_caption_inset = is_mac ? 80 : 0;
+    tb.trailing_caption_inset = is_mac ? 8 : 138;
+    tb.sidebar_visible = true;
+    tb.spans_window = true;
+    tb.is_mac = is_mac;
+    tb.has_sidebar_edge = true;
+    tb.nav_gap_dip = is_mac ? 136 : 176;  // Back at 248 on both platforms
+    tb.drm_badge_w_dip = 26;
+    tb.drm_may_expand = true;
+
+    tb.drm_pill_extra_w_dip = 0;
+    const BubbleRect collapsed = ComputeTopToolbarAddressRect(tb);
+    assert(collapsed.x == 376);
+
+    tb.drm_pill_extra_w_dip = 49;
+    const BubbleRect mid = ComputeTopToolbarAddressRect(tb);
+    assert(mid.x == 425);
+    assert(mid.w == collapsed.w);
+
+    tb.drm_pill_extra_w_dip = 98;
+    const BubbleRect expanded = ComputeTopToolbarAddressRect(tb);
+    assert(expanded.x == 474);
+    assert(expanded.w == collapsed.w);
+
+    // Clamped above 98 DIP.
+    tb.drm_pill_extra_w_dip = 150;
+    assert(ComputeTopToolbarAddressRect(tb).x == 474);
+
+    // Narrow window where allow_drm_pill is false ignores drm_pill_extra_w_dip.
+    TopToolbarGeometryInput narrow = tb;
+    narrow.toolbar_bounds = {0, 0, 520, 40};
+    narrow.nav_gap_dip = 0;
+    narrow.drm_pill_extra_w_dip = 0;
+    const BubbleRect narrow_collapsed = ComputeTopToolbarAddressRect(narrow);
+    narrow.drm_pill_extra_w_dip = 98;
+    const BubbleRect narrow_expanded = ComputeTopToolbarAddressRect(narrow);
+    assert(narrow_expanded.x == narrow_collapsed.x);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -425,6 +473,7 @@ int main() {
   TestFullHiddenPageCornerAndRtlNoDoubleMirror();
   TestNonTabWebUiDoesNotReenterActiveTabAnchor();
   TestAdversarialNeverOverlapsBackButton();
+  TestSpanningTopToolbarDrmPillExpand();
   std::cout << "bubble_anchor_policy_test: OK\n";
   return 0;
 }

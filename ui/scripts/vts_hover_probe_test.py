@@ -200,7 +200,7 @@ struct Vts {
   int width() const { return width_dip; }
   bool IsZanAnimatingSize() const { return animating_size; }
   int ZanCollapsedWidthDip() const { return collapsed_w; } bool replaces_native_tabs_ = true; bool ReplacesNativeTabs() const { return replaces_native_tabs_; }
-  bool IsZanRailInPlaceActive() const { return false; }
+  bool IsZanRailInPlaceActive() const { return false; } bool IsZanTopToolbarSpanActive() const { return false; }
   bool IsZanRightSideActive() const { return right_side; }
   int y() const { return y_pos; }
   int height() const { return h_pos; }
@@ -1362,7 +1362,7 @@ class VerticalTabStripRegionView : public views::View {
     return std::min(preferred, browser.window_cap);
   }
   int ZanCollapsedWidthDip() const { return collapsed_w; } bool replaces_native_tabs_ = true; bool ReplacesNativeTabs() const { return replaces_native_tabs_; }
-  bool IsZanRailInPlaceActive() const { return shell.IsRailInPlaceActive(); }
+  bool IsZanRailInPlaceActive() const { return shell.IsRailInPlaceActive(); } bool IsZanTopToolbarSpanActive() const { return false; }
   bool IsZanRightSideActive() const;
   int ZanSidebarPushForLayout(int client_width, int strip_width, bool docked) const;
   int LegacyHandleXDip(int handle_w) const {

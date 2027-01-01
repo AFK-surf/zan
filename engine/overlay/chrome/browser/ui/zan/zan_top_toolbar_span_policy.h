@@ -12,21 +12,33 @@ namespace zan {
 // navigation button when the sidebar does not claim the 8 DIP frame seam.
 inline constexpr int kTopToolbarFrameGapDip = 8;
 
-// Capabilities reported by the remote UI process that the macOS Remote GPU
-// host forwards into `ZanInvarLoader::capabilities_`.
-inline constexpr uint32_t kMacRemoteUiCapabilitiesMask =
+// Shared remote UI capability bits forwarded on both macOS and Windows.
+inline constexpr uint32_t kCommonRemoteUiCapabilitiesMask =
     ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL | ZAN_INVAR_CAP_FOLDER_DELETE_ASK |
     ZAN_INVAR_CAP_DOWNLOAD_FLIGHT | ZAN_INVAR_CAP_DOWNLOAD_HOLD |
     ZAN_INVAR_CAP_RAIL_IN_PLACE | ZAN_INVAR_CAP_PEEK_BAR |
-    ZAN_INVAR_CAP_PERMISSION_PROMPT | ZAN_INVAR_CAP_LIVE_PAGES |
-    ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN;
+    ZAN_INVAR_CAP_PERMISSION_PROMPT | ZAN_INVAR_CAP_LIVE_PAGES;
+
+// macOS forwards bit 30 (`ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN`); Windows forwards
+// bit 31 (`ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN`) so older Windows UI DLLs that
+// advertised bit 30 before Windows `sidebarEdgeX` support fail open safely.
+inline constexpr uint32_t kMacRemoteUiCapabilitiesMask =
+    kCommonRemoteUiCapabilitiesMask | ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN;
+inline constexpr uint32_t kWinRemoteUiCapabilitiesMask =
+    kCommonRemoteUiCapabilitiesMask | ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN;
 
 constexpr uint32_t FilterMacRemoteUiCapabilities(uint32_t ui_capabilities) {
   return ui_capabilities & kMacRemoteUiCapabilitiesMask;
 }
 
+constexpr uint32_t FilterWinRemoteUiCapabilities(uint32_t ui_capabilities) {
+  return ui_capabilities & kWinRemoteUiCapabilitiesMask;
+}
+
 struct TopToolbarSpanInput {
   bool is_mac = false;
+  bool is_win = false;
+  bool is_rtl = false;
   bool is_right_side = false;
   bool is_fullscreen = false;
   bool is_member_browser = false;
@@ -36,14 +48,19 @@ struct TopToolbarSpanInput {
   uint32_t ui_capabilities = 0;
 };
 
-// Returns true when macOS left-docked mode should span the native top toolbar
-// across the full window width (PDR-020), anchoring the sidebar toggle right of
-// the traffic lights without borrowing or mutating `IsRailInPlaceActive`.
-constexpr bool ShouldSpanMacTopToolbar(const TopToolbarSpanInput& input) {
-  return input.is_mac && !input.is_right_side && !input.is_fullscreen &&
-         !input.is_member_browser && input.native_top_toolbar_mounted &&
-         input.top_toolbar_visible && !input.rail_in_place &&
-         ((input.ui_capabilities & ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN) != 0u);
+// Returns true when macOS (bit 30) or Windows (bit 31) left-docked mode should
+// span the native top toolbar across the full window width (PDR-020), anchoring
+// the leading controls without mutating `IsRailInPlaceActive`.
+constexpr bool ShouldSpanTopToolbar(const TopToolbarSpanInput& input) {
+  const bool has_platform_cap =
+      (input.is_mac &&
+       (input.ui_capabilities & ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN) != 0u) ||
+      (input.is_win &&
+       (input.ui_capabilities & ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN) != 0u);
+  return has_platform_cap && !input.is_rtl && !input.is_right_side &&
+         !input.is_fullscreen && !input.is_member_browser &&
+         input.native_top_toolbar_mounted && input.top_toolbar_visible &&
+         !input.rail_in_place;
 }
 
 // Mirrors `drm_badge_visible()` in `ui/packages/shell_ui/drm_badge.pion`:

@@ -109,6 +109,12 @@ extern "C" {
 // traffic lights, and glides Back/Forward/Reload/URL with `sidebarEdgeX`.
 // Bidirectional mixed-version gate: hosts span only when this bit is set.
 #define ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN (1u << 30)
+// The UI supports Windows left-docked spanning top toolbar (PDR-020): the top
+// toolbar spans the full window width, anchors `[Zan Menu]` + `[|]` at 32 DIP
+// each (`leading_fixed_w = 64 DIP`), and glides Back/Forward/Reload/URL with
+// `sidebarEdgeX`. Separate from bit 30 so hosts never pair with older Windows
+// UI DLLs that advertised bit 30 while only consuming `sidebarEdgeX` on macOS.
+#define ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN (1u << 31)
 
 typedef struct ZanInvarRect {
   float x;

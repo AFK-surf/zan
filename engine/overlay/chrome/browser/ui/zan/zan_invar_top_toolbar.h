@@ -26,6 +26,7 @@ struct TopToolbarBubbleAnchorInfo {
   int nav_gap_dip = 0;
   int drm_badge_w_dip = 0;
   bool drm_may_expand = false;
+  int drm_pill_extra_w_dip = 0;
   int extension_count = 0;
 };
 void UpdateTopToolbar(BrowserWindowInterface* browser,

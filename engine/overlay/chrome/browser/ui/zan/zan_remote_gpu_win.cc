@@ -47,6 +47,7 @@
 #include "chrome/browser/ui/zan/zan_remote_win_api.h"
 #include "chrome/browser/ui/zan/zan_remote_win_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_top_toolbar_span_policy.h"
 #include "components/viz/common/gpu/context_lost_observer.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
 #include "components/viz/common/quads/compositor_frame.h"
@@ -79,6 +80,15 @@
 
 namespace zan {
 namespace {
+
+// Keep inline mask in `ForSurface` (extracted standalone by
+// `win_remote_host_test.py`) locked to `kWinRemoteUiCapabilitiesMask`.
+static_assert(
+    (ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL | ZAN_INVAR_CAP_FOLDER_DELETE_ASK |
+     ZAN_INVAR_CAP_DOWNLOAD_FLIGHT | ZAN_INVAR_CAP_DOWNLOAD_HOLD |
+     ZAN_INVAR_CAP_RAIL_IN_PLACE | ZAN_INVAR_CAP_PEEK_BAR |
+     ZAN_INVAR_CAP_PERMISSION_PROMPT | ZAN_INVAR_CAP_LIVE_PAGES |
+     ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN) == kWinRemoteUiCapabilitiesMask);
 
 constexpr uint32_t kWinRemoteSurfaces =
     ZAN_REMOTE_SIDEBAR | ZAN_REMOTE_OVERLAY | ZAN_REMOTE_LITTLE_ZAN |
@@ -1561,7 +1571,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
           (ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL | ZAN_INVAR_CAP_FOLDER_DELETE_ASK |
            ZAN_INVAR_CAP_DOWNLOAD_FLIGHT | ZAN_INVAR_CAP_DOWNLOAD_HOLD |
            ZAN_INVAR_CAP_RAIL_IN_PLACE | ZAN_INVAR_CAP_PEEK_BAR |
-           ZAN_INVAR_CAP_PERMISSION_PROMPT | ZAN_INVAR_CAP_LIVE_PAGES);
+           ZAN_INVAR_CAP_PERMISSION_PROMPT | ZAN_INVAR_CAP_LIVE_PAGES |
+           ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN);
       loader->loaded_ = true;
     }
   }
