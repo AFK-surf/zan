@@ -2614,6 +2614,10 @@ pub struct SidebarStore {
   pub context_menu_target_id : signals::Signal[String]
   pub context_menu_anchor_y : signals::Signal[Double]
   pub status_notice : signals::Signal[String]
+  github_folder_error : signals::Signal[Option[GitHubFolderError]]
+  github_folder_busy : signals::Signal[Bool]
+  github_folder_req : signals::Ref[Int64]
+  github_folder_visit : signals::Signal[Option[GitHubFolderVisit]]
   pub arc_import : signals::Signal[ArcImport]
   pub arc_import_req_seq : signals::Ref[Int]
   pub arc_host_busy_req : signals::Ref[Int]
@@ -3101,6 +3105,10 @@ pub fn SidebarStore::new(
     context_menu_target_id: signals::signal(""),
     context_menu_anchor_y: signals::signal(0.0),
     status_notice: signals::signal(""),
+    github_folder_error: signals::signal(None),
+    github_folder_busy: signals::signal(false),
+    github_folder_req: signals::ref_new(-1L),
+    github_folder_visit: signals::signal(None),
     arc_import,
     arc_import_req_seq: signals::ref_new(0),
     arc_host_busy_req: signals::ref_new(0),
@@ -3509,9 +3517,17 @@ fn SidebarStore::reset_external_drag(self : SidebarStore) -> Unit {
   self.clear_external_drag_handoff()
 }
 
-pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
+pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String, params~ : String = "") -> Unit {
   let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.overlay_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method == "setUiLanguage" { g_pending_ui_lang_seq.v } else if method == "setDefaultBrowser" && self.default_browser_calling.v { 0 - self.default_browser_req_seq.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
+  if method == "createLiveFolder" && params == json_obj_str2("type", "github", "spaceId", zan_effective_space_id(self.snapshot.untracked())) {
+    self.github_folder_req.v = req_id
+    self.github_folder_busy.set(true)
+  }
+  if method == "createTab" && params == json_obj_str("url", github_pulls_url) &&
+      self.github_folder_visit.untracked() is Some(visit) && visit.request_id < 0L {
+    visit.request_id = req_id
+  }
   if method == "syncSignIn" {
     self.sync_sign_in_req.set(req_id)
   } else if method == "syncNow" {
@@ -3621,8 +3637,6 @@ fn format_invoke_error(method : String, raw_payload : String, window_command~ : 
     "Archive save failed (tab restored)"
   } else if code == "invalid_feed" {
     "No RSS or Atom feed was found at that address"
-  } else if code == "github_unavailable" {
-    "Could not read your pull requests. Sign in to github.com in this profile and try again."
   } else if code == "invalid_url" {
     "Open a web page first"
   } else if code == "cannot_delete_last_space" {
@@ -4082,6 +4096,25 @@ pub fn SidebarStore::handle_invoke_reply(
   // (the sidebar's own New Folder, not Settings': its row waits for this whatever overlay came or went since)
   if method == "createFolder" && self.settings_create_folder_pending.v == 0 {
     new_folder_answered(self, ok)
+  }
+  if method == "createTab" && !ok && self.github_folder_visit.untracked() is Some(visit) &&
+      visit.request_id == req_id {
+    self.github_folder_visit.set(None)
+  }
+  if method == "createLiveFolder" {
+    let tracked = req_id == self.github_folder_req.v
+    if tracked {
+      self.github_folder_req.v = -1L
+      self.github_folder_busy.set(false)
+    }
+    if !ok && github_folder_error(invoke_error_code(payload_json)) is Some(error) {
+      if tracked { self.github_folder_error.set(Some(error)) }
+      return
+    }
+    if tracked && ok {
+      self.dismiss_github_folder_error()
+      return
+    }
   }
   if origin_overlay_seq != self.last_overlay_seq.v {
     return
@@ -6274,6 +6307,13 @@ fn SidebarStore::apply_snapshot_inner(
     if self.url_field.caret() != 0 {
       self.url_field.set_selection(0, 0)
     }
+  }
+  if prev_profile_id != snap.active_profile_id || prev_space_id != snap.active_space_id {
+    self.dismiss_github_folder_error()
+    self.github_folder_req.v = -1L
+    self.github_folder_busy.set(false)
+  } else {
+    self.observe_github_folder_visit(snap)
   }
   // Evict closed tabs' drafts for the active Profile in O(drafts) using tabs_by_id.
   if self.drafts_by_target.length() > 0 {

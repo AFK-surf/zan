@@ -2321,9 +2321,21 @@ fn build_sidebar_footer(
   store : SidebarStore,
   root : view::View,
   tips : shell_ui::SidebarTips,
+  focus_library : () -> Unit,
   rail_place~ : Option[shell_ui::RailPlace] = None,
 ) -> Unit {
-  build_sync_strip(sb, store, root, tips, rail_place~)
+  let github_notice = signals::computed(fn(_) -> Option[SidebarNotice] {
+    match store.github_folder_error.get() {
+      Some(error) => Some(SidebarNotice::GitHub(error))
+      None => None
+    }
+  })
+  let sync_notice = signals::computed(fn(_) -> Option[SidebarNotice] {
+    let sync = sync_strip_kind(store.sync_status.get(), store.sync_supported.get(), store.is_off_the_record.get())
+    if sync == SyncStripKind::None { None } else { Some(SidebarNotice::Sync(sync)) }
+  })
+  build_sidebar_notice(sb, store, root, tips, fn() { github_notice.get() }, focus_library, rail_place~)
+  build_sidebar_notice(sb, store, root, tips, fn() { sync_notice.get() }, focus_library, rail_place~)
   zan_bind_update_restart_timeout(sb, store)
   // Arc-style compact Update Ready pill in the sidebar footer when a staged
   // incremental update is ready to apply on restart.
@@ -3214,6 +3226,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let foot_tips : signals::Ref[Option[shell_ui::SidebarTips]] = ui::ref_new(None)
   let gear_lead_active : signals::Signal[Bool] = signals::signal(false)
   let _ = root.owns(fn() { foot_tips.v = None })
+  let lib_btn_ref : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
+  let focus_library = fn() {
+    if lib_btn_ref.v is Some(id) && root.tree.view_of(id) is Some(button) {
+      button.ask_focus(visible=true) |> ignore
+    }
+  }
   let library_gone = motion::NodeWay::new(0.0)
   let trailing = fn() {
     if store.sidebar_pinned.get() || store.rail_in_place.get() {
@@ -3358,7 +3376,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     footer_slot=Some(fn(sb : view::View, tips : shell_ui::SidebarTips) -> Unit {
       foot_tips.v = Some(tips)
       let rp = if store.rail_in_place.untracked() { rail_place } else { None }
-      build_sidebar_footer(sb, store, root, tips, rail_place=rp)
+      build_sidebar_footer(sb, store, root, tips, focus_library, rail_place=rp)
     }),
     // Zen's foot: the Library at its start, the `+` (Create New) at its end, every Space between them.
     // Zen's `...` app menu at the very start of the top row, where the system gives the window no
@@ -3394,7 +3412,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         let cw = store.sidebar_content_w(root)
         if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
       }
-      let lib_btn_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
       let gear_btn_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
       let _ = bar.owns(fn() { lib_btn_ref.v = None; gear_btn_ref.v = None })
       let space_count = fn() -> Int { if store.is_off_the_record.get() { 0 } else { store.space_ids.get().length() } }
@@ -3460,9 +3477,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           if next != prev {
             if prev && !next && !lib_on && !hover_row && !collapsed {
               if gear_btn_ref.v is Some(gb) && gb.alive() && (gb.focused() || gb.focus_within()) {
-                if lib_btn_ref.v is Some(lb) && lb.alive() {
-                  lb.ask_focus(visible=true) |> ignore
-                }
+                focus_library()
               }
             }
             gear_fits.set(next)
@@ -3497,7 +3512,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
             zan_dl_foot_progress(b, store); zan_held_dot(b, store, spaced.dark); zan_dl_foot_catches(b, store); dl_peek(b)
           }),
           setup=Some(fn(b) {
-            lib_btn_ref.v = Some(b)
+            lib_btn_ref.v = Some(b.id())
             if foot_tips.v is Some(tips) {
               tips.add(b, fn() {
                 shell_ui::SidebarTipSpec::{ title: shell_ui::tr("Library", "资料库"), subtitle: "", caps: [] }

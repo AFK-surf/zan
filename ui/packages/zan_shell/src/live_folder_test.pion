@@ -1,6 +1,7 @@
 // Live folders in the sidebar: made from a feed's address (the Space's menu), refreshed, and an entry taken out by
 // hand. On the mock host; reading feeds is the host's (live_folder_policy_test.cc).
 
+import "lg"
 import "ui"
 import "view"
 
@@ -166,10 +167,33 @@ test "live folder: New Live Folder lists its kinds where the host has GitHub's: 
     t.click(view::Role::Button, label="GitHub Pull Requests")
     t.run_for(300.0)
     debug_assert(calls == ["createLiveFolder:{\"type\":\"github\",\"spaceId\":\"s0\"}"] && !store.new_folder_open.get() && store.context_menu_kind.get() == "", calls.join(","))
-    store.track_invoke(900L, "createLiveFolder")
+    store.track_invoke(900L, "createLiveFolder", params=json_obj_str2("type", "github", "spaceId", "s0"))
     store.handle_invoke_reply(900L, false, "\"github_unavailable\"")
-    t.run_for(100.0)
-    debug_assert(store.status_notice.get().contains("Sign in to github.com"), store.status_notice.get())
+    t.run_for(350.0)
+    debug_assert(t.query(view::Role::Status, label="Couldn’t load GitHub") is Some(_), "old host error is announced")
+    t.click(view::Role::Button, label="Open")
+    debug_assert(calls[calls.length() - 1] == "createTab:{\"url\":\"https://github.com/pulls\"}", calls.join(","))
+    debug_assert(t.get(view::Role::Button, label="Open").disabled, "opening GitHub disables the action until the visit ends")
+    let call_count = calls.length()
+    store.github_folder_action()
+    debug_assert(calls.length() == call_count, "a pending visit opens only one tab")
+    store.apply_snapshot(lf_snapshot("failed", github=true))
+    t.run_for(350.0)
+    debug_assert(t.query(view::Role::Button, label="Couldn’t refresh. Retry") is Some(_), "last fetch failure is actionable in the folder row")
+    calls.clear()
+    t.click(view::Role::Button, label="Couldn’t refresh. Retry")
+    debug_assert(calls == ["refreshLiveFolder:{\"id\":\"f\"}"], calls.join(","))
+    let visiting = fn(url : String, loading : Bool) -> SidebarSnapshot {
+      let snap = lf_snapshot("failed", github=true)
+      let tab = TabItem::{ ..snap.tabs[0], id: 2, url, loading }
+      SidebarSnapshot::{ ..snap, active_tab_id: 2, active_url: url, tabs: [snap.tabs[0], tab] }
+    }
+    store.apply_snapshot(visiting("https://github.com/login?return_to=%2Fpulls", false))
+    store.apply_snapshot(visiting(github_pulls_url, true))
+    debug_assert(calls.length() == 1, "wait for the GitHub destination to finish loading")
+    store.apply_snapshot(visiting(github_pulls_url, false))
+    store.apply_snapshot(visiting(github_pulls_url, false))
+    debug_assert(calls == ["refreshLiveFolder:{\"id\":\"f\"}", "createLiveFolder:{\"type\":\"github\",\"spaceId\":\"s0\"}"], calls.join(","))
     // Another Space's: the window goes there first.
     let _ = sim_open(t, store, "Home", "s1")
     t.click(view::Role::Button, label="New Live Folder")
@@ -180,6 +204,89 @@ test "live folder: New Live Folder lists its kinds where the host has GitHub's: 
     debug_assert(calls == [sim_go("Default", "s1")], calls.join(","))
     sim_lands(t, store, lf_snapshot("", active="s1", github=true))
     debug_assert(calls[calls.length() - 1] == "createLiveFolder:{\"type\":\"github\",\"spaceId\":\"s1\"}", calls.join(","))
+    t.dispose()
+  })
+}
+
+
+fn github_notice_snapshot(dark : Bool, theme : String) -> SidebarSnapshot {
+  let raw = sim_json(extra=",\"sidebarWidth\":240,\"windowTranslucent\":false")
+    .replace("\"darkMode\":false", "\"darkMode\":\{dark}")
+    .replace("\"name\":\"Work\"", "\"name\":\"Work\"" + theme)
+    .replace("\"name\":\"Reading\"", "\"name\":\"Pull Requests\",\"live\":\"failed\"")
+  parse_snapshot_json(raw)
+}
+
+fn github_notice_themes() -> Array[(String, Bool, String)] {
+  let blue = ",\"theme\":{\"points\":[{\"x\":0.6,\"y\":0.3,\"color\":\"#A4C7F4\"}],\"mode\":\"auto\",\"intensity\":0.8}"
+  [
+    ("light-blue", false, blue),
+    ("light-gray", false, ""),
+    ("dark", true, ""),
+    ("dark-blue", true, blue),
+  ]
+}
+
+test "live folder: GitHub error and failed row pass contrast in light-blue, light-gray and dark Spaces" {
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    for entry in github_notice_themes() {
+      let (name, dark, theme) = entry
+      lg::set_dark(Some(dark))
+      let store = SidebarStore::new(5701, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(github_notice_snapshot(dark, theme))
+      store.track_invoke(900L, "createLiveFolder", params=json_obj_str2("type", "github", "spaceId", "s0"))
+      store.handle_invoke_reply(900L, false, "\"github_signed_out\"")
+      let t = sim_tree(store)
+      debug_assert(t.query(view::Role::Status, label="GitHub signed out") is Some(_), name)
+      debug_assert(t.query(view::Role::Button, label="Sign In") is Some(_), name)
+      debug_assert(t.query(view::Role::Button, label="Couldn’t refresh. Retry") is Some(_), name)
+      let faults = t.contrast_faults()
+      debug_assert(faults.length() == 0, name + " contrast: " + faults.join("; "))
+      debug_assert(t.corner_faults().length() == 0, name + " corners: " + t.corner_faults().join("; "))
+      t.dispose()
+    }
+  })
+  lg::set_dark(appearance)
+}
+
+
+test "live folder: GitHub busy, keyboard dismissal and Space or Profile changes clear the right state" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let home = lf_snapshot("", github=true)
+    store.apply_snapshot(home)
+    let t = sim_tree(store)
+    let show_error = fn() {
+      store.track_invoke(900L, "createLiveFolder", params=json_obj_str2("type", "github", "spaceId", "s0"))
+      let call_count = calls.length()
+      store.create_github_folder("s0")
+      debug_assert(calls.length() == call_count, "an in-flight create ignores a duplicate")
+      store.handle_invoke_reply(900L, false, "\"github_unavailable\"")
+      t.run_for(350.0)
+    }
+    show_error()
+    guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+    for n in tree.said_order() {
+      if n.said is Some(said) && said.label == "Dismiss" && tree.view_of(n.id) is Some(button) {
+        button.ask_focus(visible=true) |> ignore
+      }
+    }
+    debug_assert(t.get(view::Role::Button, label="Dismiss").focused, "keyboard focus is on the close action")
+    t.key(ui::key_enter)
+    t.run_for(350.0)
+    debug_assert(t.query(view::Role::Status, label="Couldn’t load GitHub") is None, "Enter dismisses the notice")
+    debug_assert(t.get(view::Role::Button, label="Library").focused, "keyboard dismissal returns focus to Library")
+    for next in [lf_snapshot("", active="s1", github=true), SidebarSnapshot::{ ..home, active_profile_id: "Other" }] {
+      store.apply_snapshot(home)
+      show_error()
+      store.github_folder_action()
+      debug_assert(store.github_folder_visit.untracked() is Some(_), "the login visit is pending")
+      store.apply_snapshot(next)
+      debug_assert(store.github_folder_visit.untracked() is None, "switching Space or Profile cancels the visit")
+      debug_assert(store.github_folder_error.untracked() is None, "switching Space or Profile dismisses the notice")
+    }
     t.dispose()
   })
 }

@@ -8363,7 +8363,7 @@ test "sidebar footer surfaces persisted update failure message while staying cle
     t.run_for(120.0)
     debug_assert(drawn_text().contains("Update conflicts with the installed version"), "Windows exit 17 relaunch conflict message visible in sidebar footer (error)")
 
-    // 4) Ready state with persisted relaunch failure (source="relaunch") surfaces visible notice below Restart button.
+    // 4) A persisted relaunch failure remains a separate, multiline notice below Restart.
     let busy_msg = "Another Zan window is still open. Close it and click Restart to Update to try again."
     store.apply_snapshot(make_snap("{\"state\":\"ready\",\"source\":\"relaunch\",\"currentVersion\":\"0.5.8\",\"availableVersion\":\"0.5.9\",\"message\":\"" + busy_msg + "\"}"))
     t.run_for(120.0)

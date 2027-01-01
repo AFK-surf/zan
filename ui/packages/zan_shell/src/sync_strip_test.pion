@@ -646,3 +646,29 @@ test "sync strip under railInPlace: 148pt IconOnly stays inside 52pt rail column
   })
   lg::set_dark(appearance)
 }
+
+
+test "sync strip: failed reauthentication and GitHub status leave both Sync and footer messages visible" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(19241, fn(method, _) { if method == "syncSignIn" { calls.push(method) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(ss_snapshot_json(state="paused_reauth", sidebar_w=260)))
+    let t = ss_tester(store, 260.0)
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Sign in again")
+    store.track_invoke(900L, "syncSignIn")
+    store.handle_invoke_reply(900L, false, "\"sync_offline\"")
+    t.run_for(300.0)
+    debug_assert(t.rect_of("Offline. Sync will resume automatically.") is Some(_), "failed sign-in is shown")
+    debug_assert(t.query(view::Role::Button, label="Sign in again") is Some(_), "failed sign-in leaves the recovery action available")
+    store.track_invoke(901L, "createLiveFolder", params=json_obj_str2("type", "github", "spaceId", "sp-a"))
+    store.handle_invoke_reply(901L, false, "\"github_unavailable\"")
+    store.status_notice.set("Could not copy the current URL")
+    t.run_for(350.0)
+    debug_assert(t.query(view::Role::Status, label="Couldn’t load GitHub") is Some(_), "GitHub error is visible")
+    debug_assert(t.rect_of("Could not copy the current URL") is Some(_), "ordinary status stays visible with GitHub error")
+    t.click(view::Role::Button, label="Sign in again")
+    debug_assert(calls == ["syncSignIn", "syncSignIn"], "Sync recovery remains clickable: " + calls.join(","))
+    t.dispose()
+  })
+}

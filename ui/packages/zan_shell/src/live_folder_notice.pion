@@ -1,0 +1,86 @@
+import "shell_ui"
+
+let github_pulls_url : String = "https://github.com/pulls"
+
+#derive(Eq)
+enum GitHubFolderError {
+  Unavailable
+  SignedOut
+  Network
+}
+
+fn github_folder_error(code : String) -> Option[GitHubFolderError] {
+  match code {
+    "github_unavailable" => Some(GitHubFolderError::Unavailable)
+    "github_signed_out" => Some(GitHubFolderError::SignedOut)
+    "github_network_error" => Some(GitHubFolderError::Network)
+    _ => None
+  }
+}
+
+fn GitHubFolderError::message(self : GitHubFolderError) -> String {
+  match self {
+    Unavailable => shell_ui::tr("Couldn’t load GitHub", "未能载入 GitHub")
+    SignedOut => shell_ui::tr("GitHub signed out", "未登录 GitHub")
+    Network => shell_ui::tr("Can’t reach GitHub", "无法连接 GitHub")
+  }
+}
+
+fn GitHubFolderError::action(self : GitHubFolderError) -> String {
+  match self {
+    Unavailable => shell_ui::tr("Open", "打开")
+    SignedOut => shell_ui::tr("Sign In", "登录")
+    Network => shell_ui::tr("Retry", "重试")
+  }
+}
+
+#derive(Eq)
+struct GitHubFolderVisit {
+  before : Array[Int]
+  mut tab_id : Int
+  mut request_id : Int64
+}
+
+fn SidebarStore::create_github_folder(self : SidebarStore, space : String) -> Unit {
+  if self.github_folder_busy.untracked() { return }
+  (self.invoke)("createLiveFolder", json_obj_str2("type", "github", "spaceId", space))
+}
+
+fn SidebarStore::dismiss_github_folder_error(self : SidebarStore) -> Unit {
+  self.github_folder_error.set(None)
+  self.github_folder_visit.set(None)
+}
+
+fn SidebarStore::github_folder_action(self : SidebarStore) -> Unit {
+  if self.github_folder_busy.untracked() || self.github_folder_visit.untracked() is Some(_) { return }
+  match self.github_folder_error.untracked() {
+    Some(GitHubFolderError::Network) => self.create_github_folder(zan_effective_space_id(self.snapshot.untracked()))
+    Some(_) => {
+      let before : Array[Int] = []
+      for tab in self.snapshot.untracked().tabs { before.push(tab.id) }
+      self.github_folder_visit.set(Some(GitHubFolderVisit::{ before, tab_id: -1, request_id: -1L }))
+      (self.invoke)("createTab", json_obj_str("url", github_pulls_url))
+    }
+    None => ()
+  }
+}
+
+fn SidebarStore::observe_github_folder_visit(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
+  guard self.github_folder_visit.untracked() is Some(visit) else { return }
+  for tab in snap.tabs {
+    // createTab replies with a Bool on the old host. Its foreground tab is
+    // identified by the new id and the exact GitHub destination or login path.
+    if visit.tab_id < 0 && tab.id == snap.active_tab_id && !visit.before.contains(tab.id) &&
+        (tab.url == github_pulls_url || tab.url.starts_with("https://github.com/login?")) {
+      visit.tab_id = tab.id
+    }
+    if visit.tab_id >= 0 && tab.id == visit.tab_id {
+      if tab.url == github_pulls_url && !tab.loading {
+        self.github_folder_visit.set(None)
+        self.create_github_folder(zan_effective_space_id(snap))
+      }
+      return
+    }
+  }
+  if visit.tab_id >= 0 { self.github_folder_visit.set(None) }
+}

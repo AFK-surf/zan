@@ -123,7 +123,7 @@ fn zan_space_menu_do(store : SidebarStore, sb : SidebarStore, sid : String, what
     SpaceMenuAct::Folder => zan_open_new_folder(sb)
     SpaceMenuAct::LiveFolder => zan_open_new_folder(sb, live=true)
     // (made once GitHub's page is read: `github_unavailable` says it could not be)
-    SpaceMenuAct::LivePulls => (sb.invoke)("createLiveFolder", json_obj_str2("type", "github", "spaceId", sid))
+    SpaceMenuAct::LivePulls => sb.create_github_folder(sid)
     SpaceMenuAct::Theme => zan_open_space_theme(store)
     SpaceMenuAct::Profile(pid) => zan_ask_space_profile(store, sid, pid)
     SpaceMenuAct::Delete => zan_ask_delete_space(store, sid)
