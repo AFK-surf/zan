@@ -852,6 +852,28 @@ def _find_win_chrome_permission_windows(b, *, exclude_hwnds=()):
     return entries
 
 
+def _resolve_ax_owner_window(node, owner_window, *, read_node):
+    """Resolve the owning AXWindow for ``node``, walking AXParent when AXWindow is absent."""
+    if owner_window is not None:
+        return owner_window
+    cur = node
+    seen = {cur}
+    for _ in range(32):
+        info = read_node(cur)
+        role = info[0]
+        cur_win = info[4]
+        parent = info[5] if len(info) > 5 else None
+        if cur_win is not None:
+            return cur_win
+        if cur != node and role == "AXWindow":
+            return cur
+        if parent is None or parent in seen:
+            return None
+        seen.add(parent)
+        cur = parent
+    return None
+
+
 def collect_ax_window_buttons(win, wanted_labels, *, read_node):
     """Collect AXButton controls owned directly by ``win``, skipping nested child AXWindows."""
     wanted = set(wanted_labels)
@@ -863,18 +885,24 @@ def collect_ax_window_buttons(win, wanted_labels, *, read_node):
         if node in visited:
             continue
         visited.add(node)
-        role, children, title, desc, owner_window = read_node(node)
+        info = read_node(node)
+        role, children, title, desc, owner_window = info[:5]
         if role in ("AXWebArea", "AXMenuBar", "AXApplication"):
             continue
         if node != win and role == "AXWindow":
             continue
         if role == "AXButton":
-            if owner_window is None or owner_window == win:
-                matched = set()
-                for label in (title, desc):
-                    if label in wanted and label not in matched:
+            matched = []
+            for label in (title, desc):
+                if label in wanted and label not in matched:
+                    matched.append(label)
+            if matched:
+                resolved_owner = _resolve_ax_owner_window(
+                    node, owner_window, read_node=read_node
+                )
+                if resolved_owner is None or resolved_owner == win:
+                    for label in matched:
                         found[label].append(node)
-                        matched.add(label)
         if children:
             stack.extend(children)
     return found
@@ -886,7 +914,7 @@ def _find_permission_prompt(b):
     if sys.platform == "darwin":
         from mac import attr, attrs
         read_node = lambda node: attrs(
-            node, ("AXRole", "AXChildren", "AXTitle", "AXDescription", "AXWindow")
+            node, ("AXRole", "AXChildren", "AXTitle", "AXDescription", "AXWindow", "AXParent")
         )
         for win in attr(b.desktop.app, "AXWindows") or ():
             found = collect_ax_window_buttons(win, labels, read_node=read_node)
@@ -936,8 +964,11 @@ def _exercise_permission_prompt(b, wait, url, *, action, expected, origin_label,
     session = attach(b, tid)
     wait(
         f"permission fixture ready ({origin_label})",
-        lambda: evaluate(b, session, "document.title") == "Address Bar Page 2"
-        and evaluate(b, session, "!document.hidden"),
+        lambda: evaluate(
+            b,
+            session,
+            "document.readyState === 'complete' && document.title === 'Address Bar Page 2' && !document.hidden",
+        ),
         b.proc,
     )
     initial = evaluate(b, session, "Notification.permission")
@@ -951,22 +982,67 @@ def _exercise_permission_prompt(b, wait, url, *, action, expected, origin_label,
         """(() => {
             window.__perm_clicked = false;
             window.__perm_result = null;
+            window.__perm_btn_ready = false;
             document.body.innerHTML =
                 '<button id="perm-btn" style="position:fixed;left:20px;top:20px;width:240px;height:80px;font-size:20px">Request</button>';
             document.getElementById('perm-btn').addEventListener('click', () => {
                 window.__perm_clicked = true;
                 Notification.requestPermission().then((res) => { window.__perm_result = res; });
             });
+            requestAnimationFrame(() => requestAnimationFrame(() => { window.__perm_btn_ready = true; }));
             return true;
         })()""",
     )
+    btn_center = wait(
+        f"permission trigger button laid out ({origin_label})",
+        lambda: evaluate(
+            b,
+            session,
+            """(() => {
+                if (!window.__perm_btn_ready) return null;
+                const btn = document.getElementById('perm-btn');
+                if (!btn) return null;
+                const r = btn.getBoundingClientRect();
+                if (!(r.width > 0 && r.height > 0)) return null;
+                return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)];
+            })()""",
+        ),
+        b.proc,
+    )
     b.desktop.focus()
-    for event in ("mousePressed", "mouseReleased"):
-        b.cdp("Input.dispatchMouseEvent", session=session, type=event, x=80, y=50,
-              button="left", clickCount=1)
+    last_dispatch = 0.0
+    dispatch_attempts = 0
+    max_dispatch_attempts = 8
+
+    def trigger_clicked():
+        nonlocal last_dispatch, dispatch_attempts
+        if evaluate(b, session, "Boolean(window.__perm_clicked)"):
+            return True
+        now = time.monotonic()
+        if (
+            dispatch_attempts < max_dispatch_attempts
+            and (dispatch_attempts == 0 or now - last_dispatch >= 0.3)
+            and evaluate(b, session, "Notification.permission") == "default"
+        ):
+            if dispatch_attempts > 0:
+                b.desktop.focus()
+            for event in ("mousePressed", "mouseReleased"):
+                b.cdp(
+                    "Input.dispatchMouseEvent",
+                    session=session,
+                    type=event,
+                    x=btn_center[0],
+                    y=btn_center[1],
+                    button="left",
+                    clickCount=1,
+                )
+            last_dispatch = time.monotonic()
+            dispatch_attempts += 1
+        return evaluate(b, session, "Boolean(window.__perm_clicked)")
+
     wait(
         f"permission button click handled ({origin_label})",
-        lambda: evaluate(b, session, "Boolean(window.__perm_clicked)"),
+        trigger_clicked,
         b.proc,
     )
     prompt = wait(
