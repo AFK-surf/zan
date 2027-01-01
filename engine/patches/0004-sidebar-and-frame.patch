@@ -103,10 +103,10 @@ index 70eb3d5ac8ebd51ad55ac97076afc61a8798c748..168c2f07d65575e2778a686677e26d94
      ":contents_container_view",
      ":contents_separator",
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index bac0151e6196b9606e0fd5ddd58e67f81aea6662..cd3bc76d25562d1949d909314c4007868855fe83 100644
+index bac0151e6196b9606e0fd5ddd58e67f81aea6662..867c7b779b9a710ce56debb25cdeb153856f9e86 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -2,8 +2,23 @@
+@@ -2,8 +2,24 @@
  // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
  
@@ -120,6 +120,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..cd3bc76d25562d1949d909314c400786
 +#include "chrome/browser/ui/zan/zan_window_backdrop.h"
 +#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
 +#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
++#include "chrome/browser/ui/zan/zan_live_pages_rail.h"
 +#include "chrome/browser/ui/zan/zan_shell_view.h"
 +#include "chrome/browser/ui/zan/zan_switches.h"
 +#include "chrome/browser/ui/zan/zan_top_toolbar.h"
@@ -130,12 +131,13 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..cd3bc76d25562d1949d909314c400786
  #include <stdint.h>
  
  #include <algorithm>
-@@ -956,8 +967,9 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -956,8 +968,10 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
  
    toolbar_ = top_container_->AddChildView(
        std::make_unique<ToolbarView>(browser_.get(), this));
  
 +  zan::InstallTopToolbar(top_container_, browser_);
++  zan::InstallLivePagesRail(this, browser_);
    top_container_separator_ = top_container_->AddChildView(
        ContentsSeparator::CreateContentsSeparator());
    top_container_separator_->SetProperty(views::kElementIdentifierKey,
@@ -993,7 +995,7 @@ index bac0151e6196b9606e0fd5ddd58e67f81aea6662..cd3bc76d25562d1949d909314c400786
    // sent to the ExclusiveAccessManager for press-and-hold fullscreen exit.
    // This is only needed on macOS due to AppKit fullscreen transitions leaving
 diff --git a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
-index 87b2cca2a37cf11275148f49e8cde0125aaeb566..a8ced71f1579e04902a5de2157876ebec5c2d677 100644
+index 87b2cca2a37cf11275148f49e8cde0125aaeb566..c534aa9d91e56826f6268f36815280e3fae76088 100644
 --- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
 @@ -4,8 +4,9 @@
@@ -1006,13 +1008,14 @@ index 87b2cca2a37cf11275148f49e8cde0125aaeb566..a8ced71f1579e04902a5de2157876ebe
  #include <optional>
  #include <utility>
  
-@@ -38,8 +39,15 @@
+@@ -38,8 +39,16 @@
  #include "chrome/browser/ui/views/frame/layout/browser_view_layout_impl.h"
  #include "chrome/browser/ui/views/frame/layout/browser_view_layout_params.h"
  #include "chrome/browser/ui/views/frame/multi_contents_view.h"
  #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 +#include "chrome/browser/ui/zan/zan_frame_spacing.h"
 +#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
++#include "chrome/browser/ui/zan/zan_live_pages_rail.h"
 +#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
 +#include "chrome/browser/ui/zan/zan_switches.h"
 +#include "chrome/browser/ui/zan/zan_top_toolbar.h"
@@ -1352,7 +1355,7 @@ index 87b2cca2a37cf11275148f49e8cde0125aaeb566..a8ced71f1579e04902a5de2157876ebe
    const gfx::Size bookmark_bar_size =
        (views().bookmark_bar && views().bookmark_bar->GetVisible())
            ? views().bookmark_bar->GetMinimumSize()
-@@ -729,10 +934,9 @@ gfx::Size BrowserViewTabbedLayoutImpl::GetMinimumMainAreaSize(
+@@ -729,10 +935,12 @@ gfx::Size BrowserViewTabbedLayoutImpl::GetMinimumMainAreaSize(
        views().infobar_container->GetMinimumSize();
    const gfx::Size contents_size = views().multi_contents_view->GetMinimumSize();
  
@@ -1360,6 +1363,9 @@ index 87b2cca2a37cf11275148f49e8cde0125aaeb566..a8ced71f1579e04902a5de2157876ebe
 -                        infobar_container_size.width(),
 -                            kContentsContainerMinimumWidth});
 +                        infobar_container_size.width(), content_width});
++  width += zan::LivePagesRailReservedWidth(
++      views().browser_view, vertical,
++      is_fullscreen(delegate().GetBrowserWindowState()));
    const int height = toolbar_size.height() + bookmark_bar_size.height() +
                       infobar_container_size.height() + contents_size.height();
  
@@ -1775,7 +1781,7 @@ index 87b2cca2a37cf11275148f49e8cde0125aaeb566..a8ced71f1579e04902a5de2157876ebe
        }
      }
    }
-@@ -1194,8 +1633,22 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+@@ -1194,8 +1637,38 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
          GetTopContainerBoundsInParent(top_container_local_bounds, params);
      params.SetTop(top_container_layout.bounds.bottom());
    }
@@ -1790,7 +1796,23 @@ index 87b2cca2a37cf11275148f49e8cde0125aaeb566..a8ced71f1579e04902a5de2157876ebe
 +    if (unclipped_contents_region.y() < strip_bottom) {
 +      unclipped_contents_region.SetVerticalBounds(
 +          strip_bottom,
-+          std::max(strip_bottom, unclipped_contents_region.bottom()));
++          (std::max)(strip_bottom, unclipped_contents_region.bottom()));
++    }
++  }
++
++  const zan::LivePagesRailLayoutResult lp_rail =
++      zan::PrepareLivePagesRailLayout(
++          views().browser_view,
++          layout_data_->tab_strip_type == TabStripType::kVertical,
++          is_fullscreen(layout_data_->window_state),
++          params.visual_client_area, zan_sidebar_right);
++  if (lp_rail.view) {
++    layout.AddChild(lp_rail.view, lp_rail.bounds, lp_rail.visible);
++    if (lp_rail.visible) {
++      params.visual_client_area.Inset(
++          gfx::Insets::TLBR(0, lp_rail.reserve_left, 0, lp_rail.reserve_right));
++      unclipped_contents_region.Inset(
++          gfx::Insets::TLBR(0, lp_rail.reserve_left, 0, lp_rail.reserve_right));
 +    }
 +  }
 +

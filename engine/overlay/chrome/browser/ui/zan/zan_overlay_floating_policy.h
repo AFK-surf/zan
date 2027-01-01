@@ -49,7 +49,8 @@ inline constexpr int SaturatingAddInt(int origin, int64_t offset) {
 }
 
 inline constexpr FloatingOverlayRect ComputeFloatingBoostBounds(
-    FloatingOverlayRect browser_client) {
+    FloatingOverlayRect browser_client,
+    int right_rail_inset_dip = 0) {
   const int client_w = browser_client.width > 0 ? browser_client.width : 0;
   const int client_h = browser_client.height > 0 ? browser_client.height : 0;
 
@@ -67,9 +68,11 @@ inline constexpr FloatingOverlayRect ComputeFloatingBoostBounds(
     height = client_h;
   }
 
+  const int rail_inset = right_rail_inset_dip > 0 ? right_rail_inset_dip : 0;
   int64_t x_offset = static_cast<int64_t>(client_w) -
                      static_cast<int64_t>(width) -
-                     static_cast<int64_t>(kFloatingBoostRightInset);
+                     static_cast<int64_t>(kFloatingBoostRightInset) -
+                     static_cast<int64_t>(rail_inset);
   if (x_offset < 0) {
     x_offset = 0;
   }
