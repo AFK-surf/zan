@@ -1,6 +1,7 @@
 ///| Inline folder rename and inline New Folder placeholder row in the sidebar.
 ///| Mirrors `pinned_row.pion` so creating and renaming a folder share the same
 ///| in-row input appearance, focus, blur, outside-click, and CJK IME Escape rules.
+import "headless"
 import "lg"
 import "shell_ui"
 import "signals"
@@ -197,6 +198,33 @@ fn build_folder_inline_field(
 
 fn zan_folder_row(store : SidebarStore) -> shell_ui::ShellFolderRow {
   shell_ui::ShellFolderRow::{
+    tail: fn(host, id, tips, dark, visible) {
+      host.show(fn() {
+        let fid = id()
+        fid != "" && !store.folder_rename.at.has(fid) && store.folder_signal(fid).get().live == "failed"
+      }, at_once=true, fn(slot) {
+        let _ = slot
+          .hides(view::Live::By(fn() { !visible() }))
+          .presses(view::Live::By(visible))
+          .in_use(view::Live::By(visible))
+        let name = fn() { shell_ui::tr("Couldn’t refresh. Retry", "刷新失败，请重试") }
+        let button = headless::button(slot, name, fn(_b) {
+          let fid = id()
+          if fid != "" { (store.invoke)("refreshLiveFolder", json_obj_str("id", fid)) }
+        }, fn(b, state) {
+          let _ = b.width(24.0).height(24.0).rigid().center().radius(8.0)
+          let _ = b.ground(view::Live::By(fn() {
+            if state.hovered() || state.pressed() { shell_ui::shell_wash_hover(dark()) } else { 0L }
+          }))
+          shell_ui::shell_press(b, fn() { state.pressed() })
+          shell_ui::shell_focus_ring(b, fn() { state.focus_shown() }, 8.0)
+          let _ = shell_ui::shell_icon(b, "alert-circle", size=14.0, color_by=fn() { shell_ui::shell_frame_ink(dark()) })
+        })
+        tips.add(button, fn() {
+          shell_ui::SidebarTipSpec::{ title: name(), subtitle: "", caps: [] }
+        }, side=view::Side::Bottom, along=view::Along::End)
+      })
+    },
     renaming: fn(fid) { store.folder_rename.at.has(fid) },
     rename: fn(at) {
       build_folder_inline_field(

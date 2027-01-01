@@ -115,6 +115,8 @@ pub struct ShellPinnedRow {
 }
 
 pub struct ShellFolderRow {
+  ///| Mounts an optional trailing control with the current folder id, theme, and visibility outside the collapsed rail.
+  pub tail : (view::View, () -> String, SidebarTips, () -> Bool, () -> Bool) -> Unit
   pub renaming : (String) -> Bool
   ///| Mounts the inline name field in the folder's title slot.
   pub rename : (view::View) -> Unit
@@ -6257,6 +6259,7 @@ fn sidebar_plain_row(
   gap~ : Double = SP_10,
   sinks~ : Bool = false,
   renaming~ : () -> Bool = fn() { false },
+  tail~ : Option[(view::View, () -> Bool) -> Unit] = None,
   rail_at~ : Option[(RailPlace, motion::Moves)] = None,
 ) -> Unit {
   let _ = headless::button(
@@ -6337,6 +6340,13 @@ fn sidebar_plain_row(
           text_by=>{label()}
         />.allow_ellipsis(view::Live::Is(true)).alpha(view::Live::By(fn() { if renaming() { 0.0 } else { 1.0 } }))
       })
+      if tail is Some(build) {
+        build(fh, fn() {
+          if rail_at is Some((at, _)) {
+            at.pinned_layout.get() || at.open.get()
+          } else { true }
+        })
+      }
     },
   )
 }
@@ -8580,6 +8590,10 @@ fn build_sidebar_contents(
           icon_in=fn() { SP_2 },
           gap=SP_4,
           renaming=fn() { folder_row is Some(fr) && (fr.renaming)(folder_id_c.get()) },
+          tail=match folder_row {
+            Some(fr) => Some(fn(host, visible) { (fr.tail)(host, fn() { folder_id_c.get() }, sidebar_tips, model.dark, visible) })
+            None => None
+          },
           rail_at~,
         )
         if folder_row is Some(fr) {

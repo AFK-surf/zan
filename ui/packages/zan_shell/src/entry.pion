@@ -265,7 +265,7 @@ fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit 
   let req = next_req_id.v
   next_req_id.v = req + 1L
   match stores_by_wid.get(surface_id) {
-    Some(store) => store.track_invoke(req, method)
+    Some(store) => store.track_invoke(req, method, params=params_json)
     None => ()
   }
   let m_bytes = method.to_bytes()

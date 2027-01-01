@@ -1,8 +1,4 @@
-// Sidebar footer sync recovery strip (Step 3c-2 / Plan B):
-// Quiet, zero-glass recovery row shown at the top of `build_sidebar_footer` ONLY when
-// optional Google Drive sync needs user attention (`paused_reauth`, or >= 2 consecutive
-// failures while `error` or retrying `syncing`). Zero pixels and zero icons in all normal,
-// signed-out, disabled, unsupported, or private-window states.
+// Shared sidebar recovery strip for independent Sync and GitHub Live Folder notices.
 
 import "headless"
 import "lg"
@@ -111,28 +107,49 @@ fn sync_strip_run_action(store : SidebarStore, k : SyncStripKind) -> Unit {
   }
 }
 
-fn build_sync_strip(
+#derive(Eq)
+enum SidebarNotice {
+  Sync(SyncStripKind)
+  GitHub(GitHubFolderError)
+}
+
+fn SidebarNotice::message(self : SidebarNotice) -> String {
+  match self {
+    Sync(k) => sync_strip_text(k)
+    GitHub(error) => error.message()
+  }
+}
+
+fn SidebarNotice::action(self : SidebarNotice) -> String {
+  match self {
+    Sync(k) => sync_strip_action_text(k)
+    GitHub(error) => error.action()
+  }
+}
+
+fn build_sidebar_notice(
   sb : view::View,
   store : SidebarStore,
   root : view::View,
   tips : shell_ui::SidebarTips,
+  notice : () -> Option[SidebarNotice],
+  focus_library : () -> Unit,
   rail_place~ : Option[shell_ui::RailPlace] = None,
 ) -> Unit {
-  let kind = signals::computed(fn(_) -> SyncStripKind {
-    sync_strip_kind(store.sync_status.get(), store.sync_supported.get(), store.is_off_the_record.get())
-  })
-  let _ = zan_footer_reveal(sb, fn() { kind.get() != SyncStripKind::None }, fn(bar : view::View) -> Unit {
-    let last : signals::Ref[SyncStripKind] = ui::ref_new(match signals::untracked(fn() { kind.get() }) {
-      SyncStripKind::None => SyncStripKind::Failing
-      k => k
-    })
-    let cur = fn() -> SyncStripKind {
-      match kind.get() {
-        SyncStripKind::None => last.v
-        k => {
-          last.v = k
-          k
-        }
+  let _ = zan_footer_reveal(sb, fn() { notice() is Some(_) }, fn(bar : view::View) -> Unit {
+    let last = ui::ref_new(signals::untracked(notice))
+    let cur = fn() -> SidebarNotice {
+      if notice() is Some(value) { last.v = Some(value) }
+      match last.v {
+        Some(value) => value
+        None => SidebarNotice::Sync(SyncStripKind::None)
+      }
+    }
+    let run = fn() -> Unit {
+      match signals::untracked(notice) {
+        Some(SidebarNotice::Sync(k)) => sync_strip_run_action(store, k)
+        Some(SidebarNotice::GitHub(_)) => store.github_folder_action()
+        _ => ()
       }
     }
     let init_w = signals::untracked(fn() { store.sidebar_content_w(root) })
@@ -157,7 +174,11 @@ fn build_sync_strip(
       }
     }
     let action_disabled = fn() -> Bool {
-      cur() == SyncStripKind::Failing && store.sync_status.get().state == "syncing"
+      match notice() {
+        Some(SidebarNotice::Sync(SyncStripKind::Failing)) => store.sync_status.get().state == "syncing"
+        Some(SidebarNotice::GitHub(_)) => store.github_folder_busy.get() || store.github_folder_visit.get() is Some(_)
+        _ => false
+      }
     }
     let _ = bar
     .row(view::Live::Is(true))
@@ -182,7 +203,14 @@ fn build_sync_strip(
         _ => g
       }
     }))
-    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=shell_ui::tr("Sync", "同步"))) }))
+    .presses(view::Live::By(fn() { notice() is Some(_) }))
+    .in_use(view::Live::By(fn() { notice() is Some(_) }))
+    .says(view::Live::By(fn() {
+      match cur() {
+        SidebarNotice::Sync(_) => Some(view::said(view::Role::Group, label=shell_ui::tr("Sync", "同步")))
+        _ => Some(view::said(view::Role::Status, label=cur().message()))
+      }
+    }))
     if rail_place is Some(at) && at.moves.v is Some(m) {
       m.moves_with(bar)
     }
@@ -203,8 +231,8 @@ fn build_sync_strip(
         // never hides the icon outside the 52pt rail clip).
         let btn_v = headless::button(
           slot,
-          fn() { sync_strip_action_text(cur()) },
-          fn(_e) -> Unit { sync_strip_run_action(store, cur()) },
+          fn() { cur().action() },
+          fn(_e) -> Unit { run() },
           fn(b : view::View, btn : headless::Button) -> Unit {
             let _ = b
             .row(view::Live::Is(true))
@@ -229,15 +257,14 @@ fn build_sync_strip(
             }))
             shell_ui::shell_press(b, fn() { !action_disabled() && btn.pressed() })
             shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, shell_ui::SHELL_ROW_R)
-            let _ = shell_ui::shell_icon(b, "alert-circle", size=shell_ui::IC_COMPACT, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark()) })
+            let _ = shell_ui::shell_icon(b, "alert-circle", size=shell_ui::IC_COMPACT, color_by=fn() { if cur() is SidebarNotice::Sync(_) { shell_ui::shell_frame_ink_secondary(dark()) } else { shell_ui::shell_frame_ink(dark()) } })
           },
           disabled=action_disabled,
         )
         tips.add(
           btn_v,
           fn() {
-            let k = cur()
-            shell_ui::SidebarTipSpec::{ title: sync_strip_text(k), subtitle: sync_strip_action_text(k), caps: [] }
+            shell_ui::SidebarTipSpec::{ title: cur().message(), subtitle: cur().action(), caps: [] }
           },
           side=view::Side::Top,
           along=view::Along::Middle,
@@ -246,8 +273,22 @@ fn build_sync_strip(
         // Leading settings button: Full (`grow 1` with label) or Compact (`32pt` icon-only with tooltip).
         let lead_v = headless::button(
           slot,
-          fn() { sync_strip_lead_a11y(cur()) },
-          fn(_e) -> Unit { zan_open_sync_settings(store) },
+          fn() {
+            match cur() {
+              SidebarNotice::Sync(k) => sync_strip_lead_a11y(k)
+              _ => shell_ui::tr("Dismiss", "关闭")
+            }
+          },
+          fn(e) -> Unit {
+            match signals::untracked(notice) {
+              Some(SidebarNotice::Sync(_)) => zan_open_sync_settings(store)
+              Some(SidebarNotice::GitHub(_)) => {
+                if e.focused() { focus_library() }
+                store.dismiss_github_folder_error()
+              }
+              _ => ()
+            }
+          },
           fn(b : view::View, btn : headless::Button) -> Unit {
             let _ = if t == 0 {
               b
@@ -261,7 +302,7 @@ fn build_sync_strip(
                 if in_rail_row() {
                   (shell_ui::rail_icon_lead(shell_ui::IC_COMPACT) - shell_ui::RAIL_HOVER_EDGE, 0.0, 6.0, 0.0)
                 } else {
-                  (12.0, 0.0, 6.0, 0.0)
+                  (12.0, 0.0, if cur() is SidebarNotice::Sync(_) { 6.0 } else { 0.0 }, 0.0)
                 }
               }))
               .gap(view::Live::Is(8.0))
@@ -288,7 +329,11 @@ fn build_sync_strip(
               if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(dark()) } else { 0L }
             }))
             shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, shell_ui::SHELL_ROW_R)
-            let _ = shell_ui::shell_icon(b, "alert-circle", size=shell_ui::IC_COMPACT, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark()) })
+            let _ = shell_ui::shell_icon_by(b, fn() {
+              if cur() is SidebarNotice::GitHub(_) && (btn.hovered() || b.focused()) { "x" } else { "alert-circle" }
+            }, size=shell_ui::IC_COMPACT, color_by=fn() {
+              if cur() is SidebarNotice::Sync(_) { shell_ui::shell_frame_ink_secondary(dark()) } else { shell_ui::shell_frame_ink(dark()) }
+            })
             if t == 0 {
               let lbl = <ui::Text
                 in={b}
@@ -296,7 +341,7 @@ fn build_sync_strip(
                 weight={500}
                 lines={1}
                 color_by=>{shell_ui::shell_frame_ink(dark())}
-                text_by=>{sync_strip_text(cur())}
+                text_by=>{cur().message()}
               />.allow_ellipsis(view::Live::Is(true))
               if rail_place is Some(at) {
                 let _ = lbl.alpha(view::Live::By(fn() { if (at.on)() { shell_ui::rail_reveal_e(at, lbl) } else { 1.0 } }))
@@ -304,23 +349,34 @@ fn build_sync_strip(
             }
           },
         )
-        if t == 1 {
+        let dismiss = fn() { shell_ui::tr("Dismiss", "关闭") }
+        if t == 1 || signals::untracked(fn() { cur() is SidebarNotice::GitHub(_) }) {
           tips.add(
             lead_v,
-            fn() { shell_ui::SidebarTipSpec::{ title: sync_strip_text(cur()), subtitle: shell_ui::tr("Open Sync settings", "打开同步设置"), caps: [] } },
+            fn() {
+              match cur() {
+                SidebarNotice::Sync(_) => shell_ui::SidebarTipSpec::{
+                  title: cur().message(), subtitle: shell_ui::tr("Open Sync settings", "打开同步设置"), caps: [],
+                }
+                SidebarNotice::GitHub(_) => shell_ui::SidebarTipSpec::{ title: dismiss(), subtitle: "", caps: [] }
+              }
+            },
             side=view::Side::Top,
             along=view::Along::Start,
           )
+        }
+        if t == 1 {
           let _ = slot.box(fn(sp : view::View) -> Unit {
             let _ = sp.grow(view::Live::Is(1.0)).shrink(view::Live::Is(0.0)).basis(view::Live::Is(Some(2.0))).min_width(view::Live::Is(Some(2.0)))
           })
         }
-        // Trailing primary action button (28pt tall, 8pt radius concentric with 12-4, 8pt horizontal pad, rigid).
+        // Preserve the Sync action’s original radius. The GitHub status bar uses
+        // the 12pt step required by the Invar corner audit for its action.
         let build_action = fn(host : view::View, allowed : () -> Bool) -> Unit {
           zan_media_btn(
             host,
-            fn() { sync_strip_action_text(cur()) },
-            fn() { if signals::untracked(allowed) { sync_strip_run_action(store, cur()) } },
+            fn() { cur().action() },
+            fn() { if signals::untracked(allowed) { run() } },
             fn(b : view::View) -> Unit {
               let _ = <ui::Text
                 in={b}
@@ -328,12 +384,12 @@ fn build_sync_strip(
                 weight={600}
                 lines={1}
                 color_by=>{shell_ui::shell_frame_ink(dark())}
-                text_by=>{sync_strip_action_text(cur())}
+                text_by=>{cur().action()}
               />
             },
             wide=true,
             height=28.0,
-            radius=8.0,
+            radius=if signals::untracked(fn() { cur() is SidebarNotice::Sync(_) }) { 8.0 } else { 12.0 },
             pad_x=8.0,
             washed=true,
             disabled=action_disabled,
