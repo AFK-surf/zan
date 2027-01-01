@@ -1,0 +1,940 @@
+///| Native GPU Permission Prompt Card (`zan_shell/src/permission_card.pion`).
+///| Implements Wave 1 Section 2 design spec (with master-approved 316pt default width for >= 10pt button padding):
+///| - 316pt default width (`avail - 16` when avail < 332, floor 240pt), r12, 14pt padding on all sides (288pt inner).
+///| - Reuses `zan_menu_card_surface` (macOS Liquid Glass / Win11 Acrylic / solid fallback), zero color accents,
+///|   zero blue buttons, zero inner borders, zero favicons, zero redundant dividers.
+///| - Header 13/600 (max 2 lines) + top-right `×` (12pt glyph, 24pt circular hit target) + primary-ink origin 12/500
+///|   with grapheme-safe head-only ellipsis (`…login.example.com`) and hover tooltip showing full origin when truncated.
+///| - Single-device plain row, multi-device in-card `headless::listbox` (28pt rows, checkmark, <=5 rows scrollable,
+///|   Arrow/Home/End navigation, focus restoration to trigger on close), empty-device notice, 48x3 neutral mic level bar,
+///|   and opt-in camera `headless::toggle` (`Preview` / `预览`, off by default) expanding a 288x162 (16:9) r8 video slot.
+///| - Proportional horizontal `Block` (1.0) | `Allow Once` (1.25) | `Allow` (1.0) buttons (32pt, r8, 13/500, gap 8,
+///|   >= 10pt side padding) auto-stacking vertically (`Allow` -> `Allow Once` -> `Block`) at <=256pt or label overflow.
+///| - Focus-safe keyboard support: never steals focus on mount, no default Enter button, cycling Tab order
+///|   (device rows -> Block -> Allow Once -> Allow -> ×), Esc closes open device list first (restoring focus) then dismisses.
+///| - Hot-reopen resets transient dropdown/preview/device state on `(reopen_key, shown, origin, kind)` change.
+
+import "headless"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+pub let PERM_CARD_W : Double = 316.0
+pub let PERM_CARD_MIN_W : Double = 240.0
+pub let PERM_CARD_R : Double = 12.0
+pub let PERM_CARD_PAD : Double = 14.0
+pub let PERM_BTN_H : Double = 32.0
+pub let PERM_BTN_R : Double = 8.0
+pub let PERM_BTN_GAP : Double = 8.0
+pub let PERM_DEVICE_ROW_H : Double = 32.0
+pub let PERM_DEVICE_OPT_H : Double = 28.0
+pub let PERM_DEVICE_MAX_VISIBLE : Int = 5
+pub let PERM_MIC_METER_W : Double = 48.0
+pub let PERM_MIC_METER_H : Double = 3.0
+pub let PERM_PREVIEW_BASE_W : Double = 288.0
+pub let PERM_PREVIEW_BASE_H : Double = 162.0
+
+///| User decision emitted by the permission prompt card.
+#derive(Eq)
+pub enum PermissionDecision {
+  Allow
+  AllowOnce
+  Block
+  Dismiss
+}
+
+///| A selectable media device (camera or microphone).
+#derive(Eq)
+pub struct PermissionDevice {
+  id : String
+  label : String
+}
+
+///| A single permission entry inside a multi-permission card.
+#derive(Eq)
+pub struct PermissionItem {
+  kind : PermissionKind
+}
+
+///| Pure UI model for the permission prompt card (fed by mock data in PR 2, C++ bridge in PR 3-6).
+///| Language follows `shell_ui::current_locale()` reactively.
+#derive(Eq)
+pub struct PermissionPromptModel {
+  kind : PermissionKind
+  origin : String
+  allow_once_enabled : Bool
+  allow_label_override : String
+  allow_once_label_override : String
+  block_label_override : String
+  note : String
+  items : Array[PermissionItem]
+  has_camera : Bool
+  cameras : Array[PermissionDevice]
+  selected_camera_id : String
+  camera_preview_supported : Bool
+  has_mic : Bool
+  mics : Array[PermissionDevice]
+  selected_mic_id : String
+  mic_level : Double
+}
+
+pub fn PermissionPromptModel::basic(
+  kind : PermissionKind,
+  origin : String,
+  allow_once_enabled~ : Bool = true,
+  note~ : String = "",
+) -> PermissionPromptModel {
+  PermissionPromptModel::{
+    kind,
+    origin,
+    allow_once_enabled,
+    allow_label_override: "",
+    allow_once_label_override: "",
+    block_label_override: "",
+    note,
+    items: [],
+    has_camera: false,
+    cameras: [],
+    selected_camera_id: "",
+    camera_preview_supported: false,
+    has_mic: false,
+    mics: [],
+    selected_mic_id: "",
+    mic_level: 0.0,
+  }
+}
+
+///| Resolves card width: 316pt default, `avail_w - 16` when avail < 332, floored at 240pt.
+pub fn permission_card_width(avail_w : Double) -> Double {
+  if !(avail_w > 0.0) || avail_w >= 332.0 {
+    PERM_CARD_W
+  } else {
+    (avail_w - 16.0).max(PERM_CARD_MIN_W)
+  }
+}
+
+///| Returns true when action buttons must stack vertically (`Allow` -> `Allow Once` -> `Block`):
+///| narrow card (<= 256pt) or any button label overflows its horizontal slot with >= 10pt padding per side.
+pub fn permission_buttons_vertical_with(
+  card_w : Double,
+  labels : Array[String],
+  measure : (String) -> Double,
+) -> Bool {
+  if card_w <= 256.0 || labels.is_empty() {
+    return true
+  }
+  let inner_w = card_w - PERM_CARD_PAD * 2.0
+  let n = labels.length()
+  let total_w = inner_w - PERM_BTN_GAP * (n - 1).to_double()
+  for idx, lbl in labels {
+    let slot_w = if n == 3 {
+      let w = if idx == 1 { 1.25 } else { 1.0 }
+      total_w * w / 3.25
+    } else {
+      total_w / n.to_double()
+    }
+    if measure(lbl) + 20.0 > slot_w {
+      return true
+    }
+  }
+  false
+}
+
+pub fn permission_buttons_vertical(card_w : Double, labels : Array[String]) -> Bool {
+  permission_buttons_vertical_with(card_w, labels, fn(s : String) -> Double {
+    ui::measure_text_width(s, shell_ui::TX_BODY, weight=500)
+  })
+}
+
+///| Neutral secondary ink tuned for >= 4.5:1 on both solid cards and Win11 Acrylic (rest & hovered over black/white).
+fn permission_secondary_ink(dark : Bool) -> Int64 {
+  if zan_menu_is_win() {
+    if dark { 0xD2D2D8FFL } else { 0x44454AFFL }
+  } else {
+    shell_ui::shell_frame_ink_secondary(dark)
+  }
+}
+
+///| Neutral muted ink for empty-device status text, aligned with `zan_menu_off_ink` on Windows Acrylic (>= 4.5:1).
+fn permission_muted_text_ink(dark : Bool) -> Int64 {
+  if zan_menu_is_win() {
+    zan_menu_off_ink(dark)
+  } else if dark {
+    0x9A9AA0FFL
+  } else {
+    0x626368FFL
+  }
+}
+
+fn permission_selected_device_label(devices : Array[PermissionDevice], selected_id : String) -> String {
+  for d in devices {
+    if d.id == selected_id {
+      return d.label
+    }
+  }
+  if devices.length() > 0 { devices[0].label } else { "" }
+}
+
+fn permission_action_labels(m : PermissionPromptModel) -> Array[String] {
+  let out : Array[String] = [permission_block_label(m.block_label_override)]
+  if m.allow_once_enabled {
+    out.push(permission_allow_once_label(m.allow_once_label_override))
+  }
+  out.push(permission_allow_label(m.allow_label_override))
+  out
+}
+
+fn permission_has_content(m : PermissionPromptModel) -> Bool {
+  m.has_camera || m.has_mic || m.note != "" || m.items.length() > 0
+}
+
+fn permission_restore_focus(anchor : view::View, target_ref : signals::Ref[Option[view::NodeId]], visible : Bool) -> Unit {
+  if target_ref.v is Some(nid) && anchor.tree.view_of(nid) is Some(v) {
+    v.ask_focus(visible=visible) |> ignore
+  }
+}
+
+fn permission_primary_btn(
+  parent : view::View,
+  label : () -> String,
+  run : () -> Unit,
+  dark_by~ : () -> Bool,
+  grow~ : Bool,
+) -> view::View {
+  headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b
+    .height(PERM_BTN_H)
+    .padding((10.0, 0.0, 10.0, 0.0))
+    .radius(PERM_BTN_R)
+    .center()
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })
+    .ring_inset(true)
+    .ground(fn() {
+      let d = dark_by()
+      let base = if d { 0xF0F1F3FFL } else { 0x1C1E21FFL }
+      let hover = if d { 0xFFFFFFFFL } else { 0x33363BFFL }
+      shell_ui::shell_mix(base, hover, hover_t())
+    })
+    if grow {
+      let _ = b.grow(1.0).basis(0.0).min_width(0.0)
+    } else {
+      let _ = b.rigid()
+    }
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    let _ = <ui::Text
+      in={b}
+      size={shell_ui::TX_BODY}
+      weight={500}
+      lines={1}
+      color_by=>{if dark_by() { 0x16171AFFL } else { 0xFFFFFFFFL }}
+      text_by=>{label()}
+    />
+  })
+}
+
+fn permission_secondary_btn(
+  parent : view::View,
+  label : () -> String,
+  run : () -> Unit,
+  dark_by~ : () -> Bool,
+  grow~ : Bool,
+) -> view::View {
+  headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b
+    .height(PERM_BTN_H)
+    .padding((10.0, 0.0, 10.0, 0.0))
+    .radius(PERM_BTN_R)
+    .center()
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })
+    .ring_inset(true)
+    .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+    if grow {
+      let _ = b.grow(1.0).basis(0.0).min_width(0.0)
+    } else {
+      let _ = b.rigid()
+    }
+    shell_ui::shell_press(b, fn() { btn.pressed() })
+    let _ = <ui::Text
+      in={b}
+      size={shell_ui::TX_BODY}
+      weight={500}
+      lines={1}
+      color_by=>{shell_ui::shell_frame_ink(dark_by())}
+      text_by=>{label()}
+    />
+  })
+}
+
+fn permission_device_dropdown(
+  parent : view::View,
+  devices_by : () -> Array[PermissionDevice],
+  selected_id_by : () -> String,
+  on_select : (String, Bool) -> Unit,
+  dark_by~ : () -> Bool,
+) -> Unit {
+  let is_sel_id = fn(id : String) -> Bool {
+    let cur = selected_id_by()
+    if cur != "" {
+      cur == id
+    } else {
+      let all = devices_by()
+      all.length() > 0 && all[0].id == id
+    }
+  }
+  let _ = headless::listbox(
+    parent,
+    fn() { permission_devices_a11y_label() },
+    is_sel_id,
+    fn(id : String) { on_select(id, false) },
+    fn(list_wrap : view::View, lb : headless::Listbox[String]) -> Unit {
+      let visible_h = fn() -> Double {
+        let n = devices_by().length().min(PERM_DEVICE_MAX_VISIBLE).max(1)
+        n.to_double() * PERM_DEVICE_OPT_H + 4.0
+      }
+      let _ = list_wrap
+      .margin((0.0, 4.0, 0.0, 0.0))
+      .height(fn() { Some(visible_h()) })
+      .radius(PERM_BTN_R)
+      .clips(true)
+      .rigid()
+      .ground(fn() { shell_ui::shell_wash(dark_by()) })
+      let _ = shell_ui::shell_scroll_box(list_wrap, dark_by=dark_by, fn(body : view::View) -> Unit {
+        let _ = body.padding((2.0, 2.0, 2.0, 2.0)).rigid()
+        body.each(devices_by, fn(d : PermissionDevice) { d.id }, fn(slot : view::View, dev) {
+          let _ = slot.rigid()
+          let dev_id = signals::untracked(fn() { dev.get().id })
+          let opt = lb.option(
+            slot,
+            dev_id,
+            fn() { dev.get().label },
+            fn(row : view::View, lo : headless::ListOption) -> Unit {
+              let hover_t = shell_ui::shell_fade(row, fn() { lo.hovered() || lo.pressed() })
+              let _ = row
+              .row(true)
+              .height(PERM_DEVICE_OPT_H)
+              .padding((8.0, 0.0, 8.0, 0.0))
+              .gap(6.0)
+              .radius(6.0)
+              .rigid()
+              .lines_up(Some(view::Along::Middle))
+              .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(row).accent)) })
+              .ring_inset(true)
+              .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) })
+              let _ = row.box(fn(chk : view::View) -> Unit {
+                let _ = chk.width(14.0).height(14.0).rigid().center().points(false)
+                chk.show(fn() { lo.selected() }, at_once=true, fn(ic : view::View) -> Unit {
+                  let _ = shell_ui::shell_icon(ic, shell_ui::ICON_CHECK, size=shell_ui::IC_COMPACT, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
+                })
+              })
+              let _ = row.box(fn(tw : view::View) -> Unit {
+                let _ = tw.grow(1.0).basis(0.0).min_width(0.0).points(false)
+                let _ = <ui::Text
+                  in={tw}
+                  size={12.5}
+                  weight={400}
+                  lines={1}
+                  color_by=>{shell_ui::shell_frame_ink(dark_by())}
+                  text_by=>{dev.get().label}
+                />.allow_ellipsis(true)
+              })
+            },
+          )
+          // Ensure activating/clicking any option (including the already-selected one) selects, collapses, and restores focus.
+          let _ = opt.on_press(fn() {
+            let (_, vis) = opt.tree.focused_now()
+            on_select(dev_id, vis)
+          })
+        }, at_once=true)
+      })
+    },
+    wraps=true,
+  )
+}
+
+fn permission_media_row(
+  parent : view::View,
+  is_camera : Bool,
+  model_by : () -> PermissionPromptModel,
+  devices_by : () -> Array[PermissionDevice],
+  selected_id_by : () -> String,
+  dropdown_open : signals::Signal[Bool],
+  other_dropdown_open : signals::Signal[Bool],
+  combo_ref : signals::Ref[Option[view::NodeId]],
+  preview_open : signals::Signal[Bool],
+  card_w_by : () -> Double,
+  on_select_device : (Bool, String) -> Unit,
+  on_toggle_preview : (Bool) -> Unit,
+  dark_by~ : () -> Bool,
+) -> Unit {
+  let icon_name = if is_camera { "camera" } else { "mic" }
+  let _ = parent.box(fn(sec : view::View) -> Unit {
+    let _ = sec.rigid()
+    let has_devices = fn() { devices_by().length() > 0 }
+    let has_multi = fn() { devices_by().length() > 1 }
+    let label_text = fn() -> String {
+      let devs = devices_by()
+      if devs.is_empty() {
+        permission_no_device_label(is_camera)
+      } else {
+        permission_selected_device_label(devs, selected_id_by())
+      }
+    }
+
+    let _ = sec.box(fn(line : view::View) -> Unit {
+      let _ = line.row(true).height(PERM_DEVICE_ROW_H).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
+
+      // Left main part: clickable selector when > 1 device, plain non-interactive row when 0 or 1 device.
+      line.show(has_multi, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.grow(1.0).basis(0.0).min_width(0.0).row(true)
+        let combo_btn = headless::button(slot, label_text, fn(v : view::View) {
+          let next = !dropdown_open.get()
+          if next { other_dropdown_open.set(false) }
+          dropdown_open.set(next)
+          if !v.focus_within() {
+            v.ask_focus(visible=false) |> ignore
+          }
+        }, fn(b : view::View, btn : headless::Button) -> Unit {
+          let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+          let _ = b
+          .grow(1.0)
+          .basis(0.0)
+          .min_width(0.0)
+          .height(PERM_DEVICE_ROW_H)
+          .row(true)
+          .gap(8.0)
+          .padding((4.0, 0.0, 4.0, 0.0))
+          .radius(PERM_BTN_R)
+          .lines_up(Some(view::Along::Middle))
+          .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })
+          .ring_inset(true)
+          .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) })
+          let _ = shell_ui::shell_icon(b, icon_name, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
+          let _ = b.box(fn(tw : view::View) -> Unit {
+            let _ = tw.grow(1.0).basis(0.0).min_width(0.0).points(false)
+            let _ = <ui::Text
+              in={tw}
+              size={12.5}
+              weight={400}
+              lines={1}
+              color_by=>{shell_ui::shell_frame_ink(dark_by())}
+              text_by=>{label_text()}
+            />.allow_ellipsis(true)
+          })
+          let _ = shell_ui::shell_icon_by(b, fn() {
+            if dropdown_open.get() { shell_ui::ICON_CHEVRON_UP } else { shell_ui::ICON_CHEVRON_DOWN }
+          }, size=shell_ui::IC_SM, color_by=fn() { permission_secondary_ink(dark_by()) })
+        })
+        combo_ref.v = Some(combo_btn.id())
+        let _ = combo_btn.says(fn() {
+          Some(view::said(view::Role::Combobox, label=label_text(), expanded=dropdown_open.get()))
+        })
+      })
+
+      line.show(fn() { !has_multi() }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot
+        .grow(1.0)
+        .basis(0.0)
+        .min_width(0.0)
+        .height(PERM_DEVICE_ROW_H)
+        .row(true)
+        .gap(8.0)
+        .padding((4.0, 0.0, 4.0, 0.0))
+        .lines_up(Some(view::Along::Middle))
+        let _ = shell_ui::shell_icon(slot, icon_name, size=shell_ui::IC_MD, color_by=fn() {
+          if has_devices() { shell_ui::shell_frame_ink(dark_by()) } else { permission_muted_text_ink(dark_by()) }
+        })
+        let _ = slot.box(fn(tw : view::View) -> Unit {
+          let _ = tw.grow(1.0).basis(0.0).min_width(0.0).points(false)
+          let _ = <ui::Text
+            in={tw}
+            size={12.5}
+            weight={400}
+            lines={1}
+            color_by=>{if has_devices() { shell_ui::shell_frame_ink(dark_by()) } else { permission_muted_text_ink(dark_by()) }}
+            text_by=>{label_text()}
+          />.allow_ellipsis(true)
+        })
+      })
+
+      // Right accessory: mic 48x3 neutral level bar OR camera Preview toggle (`headless::toggle`).
+      if !is_camera {
+        line.show(has_devices, at_once=true, fn(meter_slot : view::View) -> Unit {
+          let _ = meter_slot
+          .width(PERM_MIC_METER_W)
+          .height(PERM_MIC_METER_H)
+          .radius(PERM_MIC_METER_H / 2.0)
+          .clips(true)
+          .rigid()
+          .ground(fn() { shell_ui::shell_wash(dark_by()) })
+          .says(fn() {
+            let lv = model_by().mic_level.max(0.0).min(1.0)
+            Some(view::said(view::Role::Meter, label=permission_mic_meter_a11y_label(), range=(0.0, 1.0, lv)))
+          })
+          let _ = meter_slot.box(fn(bar : view::View) -> Unit {
+            let _ = bar
+            .height(PERM_MIC_METER_H)
+            .width(fn() {
+              let lv = model_by().mic_level.max(0.0).min(1.0)
+              Some(PERM_MIC_METER_W * lv)
+            })
+            .radius(PERM_MIC_METER_H / 2.0)
+            .rigid()
+            .ground(fn() { shell_ui::shell_frame_ink(dark_by()) })
+          })
+        })
+      } else {
+        line.show(fn() { has_devices() && model_by().camera_preview_supported }, at_once=true, fn(pv_slot : view::View) -> Unit {
+          let _ = pv_slot.rigid()
+          let pv_label = fn() { permission_preview_label(preview_open.get()) }
+          let pv_ref : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+          let pv_btn = headless::toggle(
+            pv_slot,
+            headless::ToggleKind::Button,
+            pv_label,
+            fn() { preview_open.get() },
+            fn(next : Bool) {
+              preview_open.set(next)
+              on_toggle_preview(next)
+              if pv_ref.v is Some(nid) && pv_slot.tree.view_of(nid) is Some(v) && !v.focus_within() {
+                v.ask_focus(visible=false) |> ignore
+              }
+            },
+            fn(b : view::View, tg : headless::Toggle) -> Unit {
+              let hover_t = shell_ui::shell_fade(b, fn() { tg.hovered() || tg.pressed() })
+              let _ = b
+              .height(24.0)
+              .padding((8.0, 0.0, 8.0, 0.0))
+              .radius(6.0)
+              .rigid()
+              .center()
+              .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })
+              .ring_inset(true)
+              .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) })
+              let _ = <ui::Text
+                in={b}
+                size={shell_ui::TX_FOOTNOTE}
+                weight={500}
+                lines={1}
+                color_by=>{permission_secondary_ink(dark_by())}
+                text_by=>{pv_label()}
+              />
+            },
+          )
+          pv_ref.v = Some(pv_btn.id())
+        })
+      }
+    })
+
+    // In-card expandable device list (`headless::listbox`, <=5 rows scrollable, no second window).
+    sec.show(fn() { has_multi() && dropdown_open.get() }, at_once=true, fn(dd_slot : view::View) -> Unit {
+      let _ = dd_slot.rigid()
+      permission_device_dropdown(dd_slot, devices_by, selected_id_by, fn(dev_id : String, vis : Bool) {
+        dropdown_open.set(false)
+        on_select_device(is_camera, dev_id)
+        permission_restore_focus(sec, combo_ref, vis)
+      }, dark_by=dark_by)
+    })
+
+    // Camera preview slot (off by default; expands 16:9 288x162 r8 slot when user clicks Preview).
+    if is_camera {
+      sec.show(fn() { has_devices() && model_by().camera_preview_supported && preview_open.get() }, at_once=true, fn(pv_wrap : view::View) -> Unit {
+        let slot_w = fn() -> Double { (card_w_by() - PERM_CARD_PAD * 2.0).max(160.0) }
+        let slot_h = fn() -> Double { (slot_w() * PERM_PREVIEW_BASE_H / PERM_PREVIEW_BASE_W).round() }
+        let _ = pv_wrap
+        .margin((0.0, 6.0, 0.0, 2.0))
+        .width(fn() { Some(slot_w()) })
+        .height(fn() { Some(slot_h()) })
+        .radius(PERM_BTN_R)
+        .clips(true)
+        .rigid()
+        .center()
+        .ground(fn() { if dark_by() { 0x111214FFL } else { 0xEAEBEEFFL } })
+        .says(fn() { Some(view::said(view::Role::Image, label=permission_preview_slot_label())) })
+        let _ = pv_wrap.box(fn(ph : view::View) -> Unit {
+          let _ = ph.gap(6.0).center().points(false)
+          let _ = shell_ui::shell_icon(ph, "camera", size=shell_ui::IC_LG, color_by=fn() { permission_secondary_ink(dark_by()) })
+          let _ = <ui::Text
+            in={ph}
+            size={shell_ui::TX_FOOTNOTE}
+            weight={500}
+            lines={1}
+            color_by=>{permission_secondary_ink(dark_by())}
+            text_by=>{permission_preview_slot_label()}
+          />
+        })
+      })
+    }
+  })
+}
+
+///| Builds the complete native GPU permission prompt card inside `parent`.
+///| `own_window`: true when hosted in a dedicated transparent popup window (macOS Liquid Glass / Win11 Acrylic).
+pub fn build_permission_card(
+  parent : view::View,
+  model_by : () -> PermissionPromptModel,
+  on_decision : (PermissionDecision) -> Unit,
+  on_select_device~ : (Bool, String) -> Unit = fn(_, _) { () },
+  on_toggle_preview~ : (Bool) -> Unit = fn(_) { () },
+  dark_by~ : () -> Bool,
+  avail_w_by~ : () -> Double = fn() { 0.0 },
+  own_window~ : Bool = false,
+  shown~ : () -> Bool = fn() { true },
+  reopen_key~ : () -> String = fn() { "" },
+  shadow_room~ : Double = 8.0,
+  initial_mic_open~ : Bool = false,
+  initial_camera_open~ : Bool = false,
+  initial_preview_open~ : Bool = false,
+) -> view::View {
+  let camera_dd_open = signals::signal(initial_camera_open)
+  let mic_dd_open = signals::signal(initial_mic_open)
+  let preview_open = signals::signal(initial_preview_open)
+  let sel_camera = signals::signal(signals::untracked(model_by).selected_camera_id)
+  let sel_mic = signals::signal(signals::untracked(model_by).selected_mic_id)
+  let cam_combo_ref : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+  let mic_combo_ref : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+  let origin_ref : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+  let tip_shown : signals::Signal[Option[Int]] = signals::signal(None)
+  let origin_tips : headless::TooltipGroup[Int] = headless::TooltipGroup::new(
+    fn() { tip_shown.get() },
+    fn(k) { tip_shown.set(k) },
+    open_delay_ms=250.0,
+    warmup_ms=300.0,
+  )
+
+  let card_w_by = fn() -> Double { permission_card_width(avail_w_by()) }
+  let inner_w_by = fn() -> Double { (card_w_by() - PERM_CARD_PAD * 2.0).max(160.0) }
+  let title_by = fn() -> String { permission_title(model_by().kind) }
+
+  let card = parent.box(fn(card : view::View) -> Unit {
+    zan_menu_card_surface(card, dark_by, own_window~, shown~, reopen_key~, shadow_room~)
+    let _ = card
+    .width(fn() { Some(card_w_by()) })
+    .padding((PERM_CARD_PAD, PERM_CARD_PAD, PERM_CARD_PAD, PERM_CARD_PAD))
+    .rigid()
+    .focusable(true, keys=0)
+    .tab_stop(fn() { card.focused() })
+    .cursor(view::Cursor::Arrow)
+    .says(fn() {
+      let m = model_by()
+      Some(view::said(view::Role::Dialog, label=m.origin + " — " + permission_title(m.kind)))
+    })
+
+    // Sync device selection if model updates its selected IDs.
+    card.reacts(fn() { (model_by().selected_camera_id, model_by().selected_mic_id) }, fn(ids : (String, String)) {
+      sel_camera.set(ids.0)
+      sel_mic.set(ids.1)
+    }, at_start=false)
+
+    // Hot-reopen & origin/kind switch reset: never leak previous site's preview/dropdown/device state.
+    card.reacts(fn() {
+      let m = model_by()
+      (reopen_key(), shown(), m.origin, m.kind)
+    }, fn(_) {
+      camera_dd_open.set(false)
+      mic_dd_open.set(false)
+      preview_open.set(false)
+      let m = signals::untracked(model_by)
+      sel_camera.set(m.selected_camera_id)
+      sel_mic.set(m.selected_mic_id)
+    }, at_start=false)
+
+    // Keyboard handler:
+    // - Esc (only when focused): collapse open device dropdown first & restore focus to trigger; else dismiss.
+    // - Enter when focus is on the card itself: intentionally NO-OP (no default button, Spec 2.8).
+    // - Tab / Shift+Tab: cycle cleanly across focusable controls inside the card.
+    let _ = card.on_focused_key(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_escape && k.mods == 0 {
+        if camera_dd_open.get() || mic_dd_open.get() {
+          let (_, vis) = card.tree.focused_now()
+          let was_cam = camera_dd_open.get()
+          camera_dd_open.set(false)
+          mic_dd_open.set(false)
+          if was_cam {
+            permission_restore_focus(card, cam_combo_ref, vis)
+          } else {
+            permission_restore_focus(card, mic_combo_ref, vis)
+          }
+          return true
+        }
+        on_decision(PermissionDecision::Dismiss)
+        return true
+      }
+      if k.code == ui::key_code_enter && card.focused() {
+        return true
+      }
+      if k.code == ui::key_tab && (k.mods == 0 || k.mods == ui::mod_shift_key) {
+        let backward = (k.mods & ui::mod_shift_key) != 0
+        let raw_order = card.tree.focus_order(within=card.id())
+        let stops : Array[view::NodeId] = []
+        for item in raw_order {
+          if item.id != card.id() { stops.push(item.id) }
+        }
+        if stops.is_empty() { return false }
+        let cur = card.tree.focused_now().0
+        if card.focused() {
+          let target = if backward { stops[stops.length() - 1] } else { stops[0] }
+          if card.tree.view_of(target) is Some(v) {
+            return v.ask_focus(visible=true)
+          }
+        } else if !backward && cur == Some(stops[stops.length() - 1]) {
+          if card.tree.view_of(stops[0]) is Some(v) {
+            return v.ask_focus(visible=true)
+          }
+        } else if backward && cur == Some(stops[0]) {
+          if card.tree.view_of(stops[stops.length() - 1]) is Some(v) {
+            return v.ask_focus(visible=true)
+          }
+        }
+      }
+      false
+    })
+
+    // 1. Header: title (13/600, max 2 lines) with right clearance for the top-right `×` button.
+    let _ = card.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr.padding((0.0, 0.0, 26.0, 0.0)).rigid()
+      let _ = <ui::Text
+        in={hdr}
+        size={shell_ui::TX_BODY}
+        weight={600}
+        lines={2}
+        wrap
+        color_by=>{shell_ui::shell_frame_ink(dark_by())}
+        text_by=>{title_by()}
+      />
+    })
+
+    // 2. Origin line: 12/500 primary ink (security info), grapheme-safe head-only ellipsis,
+    //    full domain in a11y + hover tooltip when truncated.
+    let org_node = card.box(fn(org : view::View) -> Unit {
+      let _ = org
+      .margin((0.0, 2.0, 0.0, 0.0))
+      .rigid()
+      .points(true)
+      .says(fn() { Some(view::said(view::Role::Text, label=model_by().origin)) })
+      let _ = <ui::Text
+        in={org}
+        size={shell_ui::TX_FOOTNOTE}
+        weight={500}
+        lines={1}
+        color_by=>{shell_ui::shell_frame_ink(dark_by())}
+        text_by=>{permission_truncate_origin_head(model_by().origin, inner_w_by())}
+      />
+    })
+    origin_ref.v = Some(org_node.id())
+    origin_tips.trigger(org_node, 1)
+
+    // 3. Optional body content (media device rows, multi-permission list, or storage-access note).
+    card.show(fn() { permission_has_content(model_by()) }, at_once=true, fn(body : view::View) -> Unit {
+      let _ = body.margin((0.0, 12.0, 0.0, 0.0)).gap(4.0).rigid()
+
+      // Camera device row + optional Preview slot
+      body.show(fn() { model_by().has_camera }, at_once=true, fn(cam_slot : view::View) -> Unit {
+        let _ = cam_slot.rigid()
+        permission_media_row(
+          cam_slot,
+          true,
+          model_by,
+          fn() { model_by().cameras },
+          fn() { sel_camera.get() },
+          camera_dd_open,
+          mic_dd_open,
+          cam_combo_ref,
+          preview_open,
+          card_w_by,
+          fn(is_cam : Bool, id : String) {
+            sel_camera.set(id)
+            on_select_device(is_cam, id)
+          },
+          on_toggle_preview,
+          dark_by=dark_by,
+        )
+      })
+
+      // Microphone device row + 48x3 neutral level bar
+      body.show(fn() { model_by().has_mic }, at_once=true, fn(mic_slot : view::View) -> Unit {
+        let _ = mic_slot.rigid()
+        permission_media_row(
+          mic_slot,
+          false,
+          model_by,
+          fn() { model_by().mics },
+          fn() { sel_mic.get() },
+          mic_dd_open,
+          camera_dd_open,
+          mic_combo_ref,
+          preview_open,
+          card_w_by,
+          fn(is_cam : Bool, id : String) {
+            sel_mic.set(id)
+            on_select_device(is_cam, id)
+          },
+          on_toggle_preview,
+          dark_by=dark_by,
+        )
+      })
+
+      // Multi-permission list (non camera+mic)
+      body.show(fn() { model_by().items.length() > 0 }, at_once=true, fn(list_slot : view::View) -> Unit {
+        let _ = list_slot.gap(6.0).rigid().says(Some(view::said(view::Role::List, label="Permissions")))
+        list_slot.each(
+          fn() { model_by().items },
+          fn(it : PermissionItem) { permission_icon_name(it.kind) + ":" + permission_item_phrase_for(it.kind, shell_ui::Locale::En) },
+          fn(row : view::View, item) {
+            let _ = row
+            .row(true)
+            .min_height(24.0)
+            .gap(8.0)
+            .rigid()
+            .lines_up(Some(view::Along::Middle))
+            .says(fn() {
+              let it = item.get()
+              Some(view::said(view::Role::ListItem, label=permission_item_phrase(it.kind)))
+            })
+            let _ = shell_ui::shell_icon_by(row, fn() { permission_icon_name(item.get().kind) }, size=shell_ui::IC_MD, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
+            let _ = row.box(fn(tw : view::View) -> Unit {
+              let _ = tw.grow(1.0).basis(0.0).min_width(0.0).points(false)
+              let _ = <ui::Text
+                in={tw}
+                size={12.5}
+                weight={400}
+                lines={2}
+                wrap
+                color_by=>{shell_ui::shell_frame_ink(dark_by())}
+                text_by=>{permission_item_phrase(item.get().kind)}
+              />
+            })
+          },
+          at_once=true,
+        )
+      })
+
+      // Storage Access explanatory note (12/400 secondary ink, only when non-empty).
+      body.show(fn() { model_by().note != "" }, at_once=true, fn(note_slot : view::View) -> Unit {
+        let _ = note_slot.rigid()
+        let _ = <ui::Text
+          in={note_slot}
+          size={shell_ui::TX_FOOTNOTE}
+          weight={400}
+          lines={4}
+          wrap
+          color_by=>{permission_secondary_ink(dark_by())}
+          text_by=>{model_by().note}
+        />
+      })
+    })
+
+    // 4. Action buttons: horizontal (`Block` | `Allow Once` | `Allow`) or vertical (`Allow` -> `Allow Once` -> `Block`).
+    let is_vertical = fn() -> Bool {
+      permission_buttons_vertical(card_w_by(), permission_action_labels(model_by()))
+    }
+    let block_lbl = fn() { permission_block_label(model_by().block_label_override) }
+    let once_lbl = fn() { permission_allow_once_label(model_by().allow_once_label_override) }
+    let allow_lbl = fn() { permission_allow_label(model_by().allow_label_override) }
+
+    let _ = card.box(fn(acts : view::View) -> Unit {
+      let _ = acts.margin((0.0, 12.0, 0.0, 0.0)).rigid()
+
+      // Horizontal row: Block (1.0) | Allow Once (optional, 1.25) | Allow (1.0) — uniform zero-padding flex slots.
+      acts.show(fn() { !is_vertical() }, at_once=true, fn(hrow : view::View) -> Unit {
+        let _ = hrow.row(true).gap(PERM_BTN_GAP).rigid()
+        let _ = hrow.box(fn(bslot : view::View) -> Unit {
+          let _ = bslot.grow(1.0).basis(0.0).min_width(0.0).row(true)
+          let _ = permission_secondary_btn(bslot, block_lbl, fn() { on_decision(PermissionDecision::Block) }, dark_by=dark_by, grow=true)
+        })
+        hrow.show(fn() { model_by().allow_once_enabled }, at_once=true, fn(oslot : view::View) -> Unit {
+          let _ = oslot.grow(1.25).basis(0.0).min_width(0.0).row(true)
+          let _ = permission_secondary_btn(oslot, once_lbl, fn() { on_decision(PermissionDecision::AllowOnce) }, dark_by=dark_by, grow=true)
+        })
+        let _ = hrow.box(fn(aslot : view::View) -> Unit {
+          let _ = aslot.grow(1.0).basis(0.0).min_width(0.0).row(true)
+          let _ = permission_primary_btn(aslot, allow_lbl, fn() { on_decision(PermissionDecision::Allow) }, dark_by=dark_by, grow=true)
+        })
+      })
+
+      // Vertical stacked column (<=256pt or long labels): Allow -> Allow Once (optional) -> Block
+      acts.show(is_vertical, at_once=true, fn(vcol : view::View) -> Unit {
+        let _ = vcol.gap(PERM_BTN_GAP).rigid()
+        let _ = permission_primary_btn(vcol, allow_lbl, fn() { on_decision(PermissionDecision::Allow) }, dark_by=dark_by, grow=false)
+        vcol.show(fn() { model_by().allow_once_enabled }, at_once=true, fn(oslot : view::View) -> Unit {
+          let _ = oslot.rigid()
+          let _ = permission_secondary_btn(oslot, once_lbl, fn() { on_decision(PermissionDecision::AllowOnce) }, dark_by=dark_by, grow=false)
+        })
+        let _ = permission_secondary_btn(vcol, block_lbl, fn() { on_decision(PermissionDecision::Block) }, dark_by=dark_by, grow=false)
+      })
+    })
+
+    // 5. Top-right `×` dismiss button: placed last in DOM order so natural Tab order is
+    //    device rows -> Block -> Allow Once -> Allow -> × (Spec 2.8), positioned cleanly at top-right.
+    let _ = headless::button(card, fn() { permission_dismiss_a11y_label() }, fn(_) {
+      on_decision(PermissionDecision::Dismiss)
+    }, fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let _ = b
+      .over(true, edges=(None, Some(10.0), Some(10.0), None))
+      .width(24.0)
+      .height(24.0)
+      .radius(12.0)
+      .rigid()
+      .center()
+      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) })
+      .ring_inset(true)
+      .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) })
+      shell_ui::shell_press(b, fn() { btn.pressed() })
+      let _ = shell_ui::shell_icon(b, shell_ui::ICON_CLOSE, size=shell_ui::IC_SM, color_by=fn() {
+        let d = dark_by()
+        shell_ui::shell_mix(shell_ui::shell_frame_ink_tertiary(d), shell_ui::shell_frame_ink(d), hover_t())
+      })
+    })
+  })
+
+  // 6. Full-origin hover tooltip overlay (only shown when head-ellipsis truncated the origin).
+  let _ = parent.box(fn(tip_layer : view::View) -> Unit {
+    let _ = tip_layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+    tip_layer.switch_by(fn() {
+      if origin_tips.shown() is Some(_) {
+        let m = model_by()
+        if permission_truncate_origin_head(m.origin, inner_w_by()) != m.origin {
+          Some(m.origin)
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+    }, fn(v : view::View, full : Option[String]) -> Unit {
+      match full {
+        Some(full_origin) => {
+          if origin_ref.v is Some(anchor_id) {
+            let _ = headless::tooltip_bubble(v, fn() { full_origin }, fn(b : view::View) -> Unit {
+              let _ = b
+              .beside(anchor_id, side=view::Side::Bottom, along=view::Along::Start, offset=4.0, padding=6.0)
+              .padding((8.0, 4.0, 8.0, 4.0))
+              .radius(6.0)
+              .points(false)
+              .ground(fn() { sidebar_menu_ground_for(dark_by()) })
+              .edge(fn() { (0.5, shell_ui::shell_popover_edge_color(dark_by())) })
+              .shadow(fn() { shell_ui::shell_popover_shadow(dark_by(), room=6.0) })
+              .shadow_outside(true)
+              let _ = <ui::Text
+                in={b}
+                size={shell_ui::TX_CAPTION}
+                weight={500}
+                lines={2}
+                wrap
+                color_by=>{shell_ui::shell_frame_ink(dark_by())}
+                text={full_origin}
+              />
+            })
+          }
+        }
+        None => ()
+      }
+    })
+  })
+
+  card
+}

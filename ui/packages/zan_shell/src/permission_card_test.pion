@@ -1,0 +1,664 @@
+///| High-density unit, craft, keyboard, i18n, tooltip, listbox/toggle, hot-reopen, and Win11 Acrylic contrast tests
+///| for the Native Permission Prompt Card (`permission_copy.pion` + `permission_card.pion`):
+///| - All 5 morphologies (Notifications, Mic + level + multi-device, Camera+Mic preview collapsed/expanded 288x162,
+///|   Multi-permission list, Storage Access note with `allow_once_enabled=false`) x Light/Dark x En/ZhHans
+///| - Live `shell_ui::Locale::En <-> Locale::ZhHans` hot-switching while card is open
+///| - Narrow 240pt vertical stacking (`Allow` -> `Allow Once` -> `Block`) & custom Chromium button label overrides
+///| - Grapheme-safe head-only origin ellipsis (`…login.example.com`, NFD combining marks) + hover full-origin tooltip
+///| - `headless::listbox` Arrow/Home/End navigation, `headless::toggle` `pressed` state, dropdown focus restoration on
+///|   Esc/Enter/click (including already-selected option), and hot-reopen state reset (`#derive(Eq)` signal model)
+///| - Win11 Acrylic (`own_window=true, platform=3`) >= 4.5:1 contrast over pure black & pure white
+///| - Zero `contrast_faults()`, `assert_shadow_clip(sigma=2.5, include_viewport=true)`, and 0Hz idle after settle
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn perm_test_mic_devices() -> Array[PermissionDevice] {
+  [
+    PermissionDevice::{ id: "mic-1", label: "MacBook Pro Microphone" },
+    PermissionDevice::{ id: "mic-2", label: "Studio USB Microphone" },
+    PermissionDevice::{ id: "mic-3", label: "AirPods Pro Hands-Free" },
+    PermissionDevice::{ id: "mic-4", label: "Desk Condenser Mic" },
+    PermissionDevice::{ id: "mic-5", label: "Headset Boom Mic" },
+    PermissionDevice::{ id: "mic-6", label: "External Audio Interface" },
+  ]
+}
+
+fn perm_test_cam_devices() -> Array[PermissionDevice] {
+  [
+    PermissionDevice::{ id: "cam-1", label: "FaceTime HD Camera" },
+    PermissionDevice::{ id: "cam-2", label: "Studio 4K Webcam" },
+  ]
+}
+
+fn perm_test_mic_model() -> PermissionPromptModel {
+  PermissionPromptModel::{
+    ..PermissionPromptModel::basic(PermissionKind::Microphone, "example.com"),
+    has_mic: true,
+    mics: perm_test_mic_devices(),
+    selected_mic_id: "mic-1",
+    mic_level: 0.62,
+  }
+}
+
+fn perm_test_cam_mic_model(origin~ : String = "meet.example.com") -> PermissionPromptModel {
+  PermissionPromptModel::{
+    ..PermissionPromptModel::basic(PermissionKind::CameraAndMic, origin),
+    has_camera: true,
+    cameras: perm_test_cam_devices(),
+    selected_camera_id: "cam-1",
+    camera_preview_supported: true,
+    has_mic: true,
+    mics: perm_test_mic_devices(),
+    selected_mic_id: "mic-1",
+    mic_level: 0.45,
+  }
+}
+
+fn perm_test_multi_model() -> PermissionPromptModel {
+  PermissionPromptModel::{
+    ..PermissionPromptModel::basic(PermissionKind::Multi, "app.example.com"),
+    items: [
+      PermissionItem::{ kind: PermissionKind::Notifications },
+      PermissionItem::{ kind: PermissionKind::Geolocation },
+      PermissionItem::{ kind: PermissionKind::Clipboard },
+    ],
+  }
+}
+
+fn perm_test_storage_model(loc : shell_ui::Locale) -> PermissionPromptModel {
+  let note = shell_ui::tr_for(
+    loc,
+    "This embedded site wants to use cookies and site data it saved when you visited it before.",
+    "此嵌入站点希望使用你此前访问时保存的 Cookie 和站点数据。",
+  )
+  PermissionPromptModel::basic(PermissionKind::StorageAccess, "embed.example.com", allow_once_enabled=false, note~)
+}
+
+fn perm_test_zero_hz(t : ui::Tester, label : String) -> Unit {
+  let mut unwanted = 0
+  for _ in 0..<24 {
+    if t.wanted_after().is_finite() || t.frames_paced() > 0.0 || !t.cycles().is_empty() {
+      unwanted += 1
+      t.frame(ms=16.6667)
+    }
+  }
+  debug_assert(
+    unwanted == 0 && !t.wanted_after().is_finite() && t.frames_paced() == 0.0 && t.cycles().is_empty(),
+    "\{label}: expected 0Hz idle, got unwanted=\{unwanted}",
+  )
+}
+
+test "permission_copy: 316pt width math, grapheme-safe head ellipsis (NFD/IDN), icons in catalog, and En/ZhHans fallback" {
+  // Card width clamping: 316 default, avail - 16 when < 332, floor 240.
+  debug_assert(permission_card_width(0.0) == 316.0, "0 avail -> 316")
+  debug_assert(permission_card_width(400.0) == 316.0, "400 avail -> 316")
+  debug_assert(permission_card_width(332.0) == 316.0, "332 avail -> 316")
+  debug_assert(permission_card_width(316.0) == 300.0, "316 avail -> 300")
+  debug_assert(permission_card_width(256.0) == 240.0, "256 avail -> 240")
+  debug_assert(permission_card_width(200.0) == 240.0, "200 avail -> 240 floor")
+
+  // Head-only ellipsis preserves tail registrable domain, never truncates tail.
+  let long_origin = "very-long-subdomain.sso.region-east.login.example.com"
+  let trunc = permission_truncate_origin_head_with(long_origin, 160.0, fn(s : String) -> Double {
+    s.length().to_double() * 8.0
+  })
+  debug_assert(trunc.starts_with("…"), "must start with ellipsis: \{trunc}")
+  debug_assert(trunc.ends_with("login.example.com"), "must preserve tail domain: \{trunc}")
+  debug_assert(trunc != long_origin, "long origin must truncate")
+
+  // Grapheme-safe head ellipsis: NFD combining mark (`e` + U+0301) is never orphaned at the start after `…`.
+  let nfd_origin = "aaa.cafe\u{0301}.example.com"
+  let nfd_trunc = permission_truncate_origin_head_with(nfd_origin, 128.0, fn(s : String) -> Double {
+    s.length().to_double() * 8.0
+  })
+  debug_assert(nfd_trunc.starts_with("…"), "NFD trunc starts with ellipsis: \{nfd_trunc}")
+  debug_assert(!nfd_trunc.starts_with("…\u{0301}"), "must never orphan NFD combining mark after ellipsis: \{nfd_trunc}")
+  debug_assert(nfd_trunc.ends_with(".example.com"), "NFD trunc preserves tail: \{nfd_trunc}")
+
+  // Short origin passes through untouched.
+  let short_origin = "example.com"
+  let short_res = permission_truncate_origin_head_with(short_origin, 200.0, fn(s : String) -> Double {
+    s.length().to_double() * 8.0
+  })
+  debug_assert(short_res == short_origin, "short origin untouched")
+
+  // Unlisted Chromium type passes through Chromium localized string; empty falls back cleanly.
+  let custom = permission_kind_from_key("smart_card_reader", fallback_title="Use your smart card reader?")
+  debug_assert(permission_title_for(custom, shell_ui::Locale::En) == "Use your smart card reader?", "custom pass-through En")
+  debug_assert(permission_title_for(custom, shell_ui::Locale::ZhHans) == "Use your smart card reader?", "custom pass-through ZhHans")
+  let empty_custom = permission_kind_from_key("unknown_future_perm")
+  debug_assert(permission_title_for(empty_custom, shell_ui::Locale::En) == "Allow this permission?", "empty custom fallback En")
+  debug_assert(permission_title_for(empty_custom, shell_ui::Locale::ZhHans) == "允许此权限？", "empty custom fallback ZhHans")
+
+  // Every mapped icon exists in shell_ui::shell_icon_names() and every ZhHans title ends with full-width `？`.
+  let catalog = shell_ui::shell_icon_names()
+  let kinds : Array[PermissionKind] = [
+    PermissionKind::Notifications,
+    PermissionKind::Microphone,
+    PermissionKind::Camera,
+    PermissionKind::CameraAndMic,
+    PermissionKind::Geolocation,
+    PermissionKind::Clipboard,
+    PermissionKind::StorageAccess,
+    PermissionKind::MultipleDownloads,
+    PermissionKind::LocalNetwork,
+    PermissionKind::LocalFonts,
+    PermissionKind::Midi,
+    PermissionKind::WindowManagement,
+    PermissionKind::IdleDetection,
+    PermissionKind::ProtocolHandler,
+    PermissionKind::Sensors,
+    PermissionKind::Ar,
+    PermissionKind::Vr,
+    PermissionKind::Multi,
+    PermissionKind::Custom("Custom"),
+  ]
+  for k in kinds {
+    let ic = permission_icon_name(k)
+    debug_assert(catalog.contains(ic), "icon '\{ic}' must be in shell_icon_names()")
+    if !(k is PermissionKind::Custom(_)) {
+      let zh = permission_title_for(k, shell_ui::Locale::ZhHans)
+      debug_assert(zh.ends_with("？") && !zh.ends_with("?"), "ZhHans title must end with full-width ？: \{zh}")
+    }
+  }
+}
+
+test "permission_card: 5 morphologies x Light/Dark x En/ZhHans pass contrast_faults == 0, assert_shadow_clip, and 0Hz idle" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for loc in [shell_ui::Locale::En, shell_ui::Locale::ZhHans] {
+        shell_ui::set_locale(loc)
+        let cases : Array[(String, PermissionPromptModel)] = [
+          ("notifications", PermissionPromptModel::basic(PermissionKind::Notifications, "example.com")),
+          ("microphone", perm_test_mic_model()),
+          ("cam_mic", perm_test_cam_mic_model()),
+          ("multi", perm_test_multi_model()),
+          ("storage", perm_test_storage_model(loc)),
+        ]
+        for pair in cases {
+          let (tag, model) = pair
+          let decisions : Array[PermissionDecision] = []
+          let t = ui::Tester::tree(
+            fn(root : view::View) -> Unit {
+              lg::provide_dark_by(root, fn() { Some(dark) })
+              let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(if dark { 0x16171AFFL } else { 0xF2F3F5FFL })
+              let _ = build_permission_card(
+                root,
+                fn() { model },
+                fn(d) { decisions.push(d) },
+                dark_by=fn() { dark },
+              )
+            },
+            w=380.0,
+            h=480.0,
+            dark=dark,
+            theme=lg::ui_theme,
+          )
+          t.run_for(200.0)
+          t.draw()
+
+          let title = permission_title_for(model.kind, loc)
+          debug_assert(t.find(title) is Some(_), "\{tag} dark=\{dark} missing title: \{title}")
+          debug_assert(t.find(model.origin) is Some(_), "\{tag} dark=\{dark} missing origin: \{model.origin}")
+          let faults = t.contrast_faults()
+          debug_assert(faults.is_empty(), "\{tag} dark=\{dark} contrast faults: " + faults.join("; "))
+          t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="perm_card \{tag} dark=\{dark}")
+          perm_test_zero_hz(t, "perm_card \{tag} dark=\{dark}")
+
+          // Verify 316pt cards lay out buttons horizontally (Block | Allow Once | Allow) with >= 98pt middle slot.
+          let allow_lbl = permission_allow_label("")
+          let block_lbl = permission_block_label("")
+          let once_lbl = permission_allow_once_label("")
+          let block_b = t.get(view::Role::Button, label=block_lbl)
+          let allow_b = t.get(view::Role::Button, label=allow_lbl)
+          debug_assert((block_b.rect.1 - allow_b.rect.1).abs() < 1.0 && block_b.rect.0 < allow_b.rect.0, "\{tag}: 316pt buttons must sit on one horizontal row")
+          if model.allow_once_enabled {
+            let once_b = t.get(view::Role::Button, label=once_lbl)
+            debug_assert((block_b.rect.1 - once_b.rect.1).abs() < 1.0 && block_b.rect.0 < once_b.rect.0 && once_b.rect.0 < allow_b.rect.0, "\{tag}: Block | Allow Once | Allow horizontal order")
+            debug_assert(once_b.rect.2 >= 98.0, "\{tag}: middle Allow Once button >= 98pt for >=10pt side padding, got \{once_b.rect.2}")
+          } else {
+            debug_assert(t.query(view::Role::Button, label=once_lbl) is None, "\{tag}: Allow Once button must be absent when allow_once_enabled=false")
+          }
+
+          // Clicking Allow emits Allow decision.
+          t.act(view::Role::Button, view::Action::Activate, label=allow_lbl)
+          t.draw()
+          debug_assert(decisions.length() == 1 && decisions[0] == PermissionDecision::Allow, "\{tag}: Allow click")
+          t.dispose()
+        }
+      }
+    }
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "permission_card: live Locale::En <-> Locale::ZhHans hot-switching while card is open" {
+  with_zan_test_globals(fn() {
+    shell_ui::set_locale(shell_ui::Locale::En)
+    let model = signals::signal(perm_test_cam_mic_model())
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(0xF2F3F5FFL)
+        let _ = build_permission_card(root, fn() { model.get() }, fn(_) { () }, dark_by=fn() { false })
+      },
+      w=380.0,
+      h=460.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("Use your camera and mic?") is Some(_), "initial En title")
+    debug_assert(t.query(view::Role::Button, label="Allow Once") is Some(_), "initial En Allow Once")
+    debug_assert(t.query(view::Role::Button, label="Preview") is Some(_), "initial En Preview")
+
+    // Switch live to Simplified Chinese without remounting.
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    t.run_for(60.0)
+    t.draw()
+    debug_assert(t.find("允许使用摄像头和麦克风？") is Some(_), "hot-switched ZhHans title")
+    debug_assert(t.query(view::Role::Button, label="仅本次允许") is Some(_), "hot-switched ZhHans Allow Once")
+    debug_assert(t.query(view::Role::Button, label="允许") is Some(_), "hot-switched ZhHans Allow")
+    debug_assert(t.query(view::Role::Button, label="拒绝") is Some(_), "hot-switched ZhHans Block")
+    debug_assert(t.query(view::Role::Button, label="预览") is Some(_), "hot-switched ZhHans Preview")
+
+    // Switch back to English live.
+    shell_ui::set_locale(shell_ui::Locale::En)
+    t.run_for(60.0)
+    t.draw()
+    debug_assert(t.find("Use your camera and mic?") is Some(_), "switched back to En title")
+    debug_assert(t.query(view::Role::Button, label="Allow") is Some(_), "switched back to En Allow")
+    t.dispose()
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "permission_card: headless::toggle Preview pressed state (288x162), listbox Arrow/Home/End nav, and already-selected click" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let preview_events : Array[Bool] = []
+    let dev_events : Array[(Bool, String)] = []
+    let decisions : Array[PermissionDecision] = []
+    let model = signals::signal(perm_test_cam_mic_model())
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(0xF2F3F5FFL)
+        let _ = build_permission_card(
+          root,
+          fn() { model.get() },
+          fn(d) { decisions.push(d) },
+          on_select_device=fn(is_cam, id) { dev_events.push((is_cam, id)) },
+          on_toggle_preview=fn(on) { preview_events.push(on) },
+          dark_by=fn() { false },
+        )
+      },
+      w=380.0,
+      h=660.0,
+      dark=false,
+      theme=lg::ui_theme,
+    )
+    t.run_for(200.0)
+    t.draw()
+
+    // 1. Camera preview OFF by default, `headless::toggle` reports `pressed == Some(false)`.
+    debug_assert(t.query(view::Role::Image, label="Camera preview") is None, "camera preview hidden by default")
+    let pv_off = t.get(view::Role::Button, label="Preview")
+    debug_assert(pv_off.pressed == Some(false), "Preview toggle starts pressed=false")
+
+    // 2. Click Preview -> `pressed == Some(true)`, expands 288x162 16:9 slot, fires callback(true).
+    t.click(view::Role::Button, label="Preview")
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(preview_events.length() == 1 && preview_events[0], "on_toggle_preview(true)")
+    let pv_on = t.get(view::Role::Button, label="Hide")
+    debug_assert(pv_on.pressed == Some(true), "Hide toggle reports pressed=true")
+    let pv_node = t.get(view::Role::Image, label="Camera preview")
+    debug_assert((pv_node.rect.2 - 288.0).abs() < 1.0 && (pv_node.rect.3 - 162.0).abs() < 1.0, "preview slot 16:9 288x162, got \{pv_node.rect.2}x\{pv_node.rect.3}")
+    debug_assert(t.contrast_faults().is_empty(), "preview open contrast: " + t.contrast_faults().join("; "))
+
+    // 3. After mouse-clicking Preview, pressing Esc immediately dismisses card (focus kept on toggle).
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(decisions.length() == 1 && decisions[0] == PermissionDecision::Dismiss, "Esc after mouse click on Preview dismisses card")
+
+    // 4. Click Hide -> collapses preview slot and fires callback(false).
+    t.click(view::Role::Button, label="Hide")
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Image, label="Camera preview") is None, "preview collapsed after Hide")
+    debug_assert(preview_events.length() == 2 && !preview_events[1], "on_toggle_preview(false)")
+
+    // 5. Open mic listbox -> ArrowDown/End/Home navigation via `headless::listbox` -> Enter selects & restores focus.
+    t.click(view::Role::Combobox, label="MacBook Pro Microphone")
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Listbox, label="Devices") is Some(_), "mic listbox opened")
+    debug_assert(t.contrast_faults().is_empty(), "mic listbox contrast: " + t.contrast_faults().join("; "))
+    t.key(ui::key_tab)
+    t.draw()
+    t.key(ui::key_code_down)
+    t.draw()
+    debug_assert(match t.focused() { Some(n) => n.label == "Studio USB Microphone"; None => false }, "ArrowDown moves focus to 2nd mic")
+    t.key(ui::key_code_end)
+    t.draw()
+    debug_assert(match t.focused() { Some(n) => n.label == "External Audio Interface"; None => false }, "End moves focus to last mic")
+    t.key(ui::key_code_home)
+    t.draw()
+    debug_assert(match t.focused() { Some(n) => n.label == "MacBook Pro Microphone"; None => false }, "Home moves focus to first mic")
+    t.key(ui::key_code_down)
+    t.draw()
+    t.key(ui::key_code_enter)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Listbox, label="Devices") is None, "Enter selects and collapses listbox")
+    debug_assert(dev_events.length() == 1 && !dev_events[0].0 && dev_events[0].1 == "mic-2", "selected mic-2 via Enter")
+    debug_assert(match t.focused() { Some(n) => n.label == "Studio USB Microphone"; None => false }, "focus restored to mic combobox after Enter")
+
+    // 6. Re-open mic listbox and click ALREADY-SELECTED item -> still collapses & restores focus!
+    t.click(view::Role::Combobox, label="Studio USB Microphone")
+    t.run_for(120.0)
+    t.draw()
+    t.click(view::Role::Option, label="Studio USB Microphone")
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Listbox, label="Devices") is None, "clicking already-selected option collapses listbox")
+    t.dispose()
+  })
+}
+
+test "permission_card: hot-reopen resets dropdown, preview, and device selection across sites" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let model = signals::signal(perm_test_cam_mic_model(origin="site-a.example.com"))
+    let reopen_k = signals::signal("req-1")
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(0xF2F3F5FFL)
+        let _ = build_permission_card(
+          root,
+          fn() { model.get() },
+          fn(_) { () },
+          dark_by=fn() { false },
+          reopen_key=fn() { reopen_k.get() },
+        )
+      },
+      w=380.0,
+      h=660.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(120.0)
+    t.draw()
+
+    // On site A: open Preview and select 2nd mic, then open camera dropdown.
+    t.click(view::Role::Button, label="Preview")
+    t.click(view::Role::Combobox, label="MacBook Pro Microphone")
+    t.run_for(60.0)
+    t.click(view::Role::Option, label="Studio USB Microphone")
+    t.click(view::Role::Combobox, label="FaceTime HD Camera")
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Image, label="Camera preview") is Some(_), "site A preview open")
+    debug_assert(t.query(view::Role::Listbox, label="Devices") is Some(_), "site A camera dropdown open")
+    debug_assert(t.query(view::Role::Combobox, label="Studio USB Microphone") is Some(_), "site A picked mic-2")
+
+    // Switch to site B -> preview MUST be off, dropdowns CLOSED, mic reset to site B's default ("mic-1").
+    model.set(perm_test_cam_mic_model(origin="site-b.example.com"))
+    reopen_k.set("req-2")
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("site-b.example.com") is Some(_), "site B origin rendered")
+    debug_assert(t.query(view::Role::Image, label="Camera preview") is None, "hot-reopen resets camera preview OFF")
+    debug_assert(t.query(view::Role::Listbox, label="Devices") is None, "hot-reopen closes open device dropdown")
+    debug_assert(t.query(view::Role::Combobox, label="MacBook Pro Microphone") is Some(_), "hot-reopen resets selected mic to site B default")
+    t.dispose()
+  })
+}
+
+test "permission_card: narrow 240pt vertical stacking, head ellipsis, and hover tooltip for truncated origin" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let long_origin = "accounts.enterprise-sso.us-west-2.login.example.com"
+    let model = PermissionPromptModel::basic(PermissionKind::Notifications, long_origin)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.padding((20.0, 20.0, 20.0, 20.0)).ground(0xF2F3F5FFL)
+        let _ = build_permission_card(
+          root,
+          fn() { model },
+          fn(_) { () },
+          dark_by=fn() { false },
+          avail_w_by=fn() { 250.0 },
+        )
+      },
+      w=340.0,
+      h=340.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(200.0)
+    t.draw()
+
+    let allow_b = t.get(view::Role::Button, label="Allow")
+    let once_b = t.get(view::Role::Button, label="Allow Once")
+    let block_b = t.get(view::Role::Button, label="Block")
+    debug_assert(allow_b.rect.1 < once_b.rect.1 && once_b.rect.1 < block_b.rect.1, "240pt stacks Allow -> Allow Once -> Block")
+
+    // Full origin preserved in screen-reader node AND shown in hover tooltip when truncated.
+    let org_node = t.get(view::Role::Text, label=long_origin)
+    debug_assert(t.query(view::Role::Tooltip, label=long_origin) is None, "tooltip hidden before hover")
+    t.move_to(org_node.rect.0 + 10.0, org_node.rect.1 + org_node.rect.3 / 2.0)
+    t.run_for(500.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip, label=long_origin) is Some(_), "hovering truncated origin shows full-origin tooltip")
+    debug_assert(t.contrast_faults().is_empty(), "narrow 240pt + tooltip contrast: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="perm_card narrow 240pt")
+    t.dispose()
+  })
+}
+
+test "permission_card: keyboard semantics (no focus steal, Enter no-op, Tab cycle, Tab-into-dropdown -> Esc 1 restores focus -> Esc 2 dismisses)" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let decisions : Array[PermissionDecision] = []
+    let model = perm_test_mic_model()
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.padding((20.0, 20.0, 20.0, 20.0)).ground(0xF2F3F5FFL)
+        let _ = build_permission_card(
+          root,
+          fn() { model },
+          fn(d) { decisions.push(d) },
+          dark_by=fn() { false },
+        )
+      },
+      w=380.0,
+      h=480.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(200.0)
+    t.draw()
+
+    let focused_lbl = fn() -> String {
+      match t.focused() {
+        Some(n) => n.label
+        None => "<none>"
+      }
+    }
+
+    // 1. Does not steal focus on mount.
+    debug_assert(focused_lbl() == "<none>", "must not steal focus on mount")
+
+    // 2. Focus card itself -> Enter does NOTHING (no default button, Spec 2.8).
+    t.act(view::Role::Dialog, view::Action::Focus, label="example.com — Use your microphone?")
+    t.draw()
+    t.key(ui::key_code_enter)
+    t.draw()
+    debug_assert(decisions.is_empty(), "Enter on card itself must not trigger any decision")
+
+    // 3. Tab order: Device row -> Block -> Allow Once -> Allow -> Dismiss (×) -> wraps to Device row.
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(focused_lbl() == "MacBook Pro Microphone", "Tab 1 -> mic combobox, got \{focused_lbl()}")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(focused_lbl() == "Block", "Tab 2 -> Block, got \{focused_lbl()}")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(focused_lbl() == "Allow Once", "Tab 3 -> Allow Once, got \{focused_lbl()}")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(focused_lbl() == "Allow", "Tab 4 -> Allow, got \{focused_lbl()}")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(focused_lbl() == "Dismiss", "Tab 5 -> Dismiss (×), got \{focused_lbl()}")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(focused_lbl() == "MacBook Pro Microphone", "Tab 6 wraps to mic combobox, got \{focused_lbl()}")
+
+    // 4. Open dropdown -> Tab into listbox option -> Esc 1 closes dropdown & restores focus to combobox -> Esc 2 dismisses card!
+    t.key(ui::key_code_enter)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Listbox, label="Devices") is Some(_), "dropdown open before Tab")
+    t.key(ui::key_tab)
+    t.draw()
+    debug_assert(focused_lbl() == "MacBook Pro Microphone", "Tab entered listbox option")
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(t.query(view::Role::Listbox, label="Devices") is None, "Esc 1 closes dropdown")
+    debug_assert(decisions.is_empty(), "Esc 1 must not dismiss card while dropdown was open")
+    debug_assert(focused_lbl() == "MacBook Pro Microphone", "Esc 1 restores focus to combobox trigger, got \{focused_lbl()}")
+    t.key(ui::key_escape)
+    t.draw()
+    debug_assert(decisions.length() == 1 && decisions[0] == PermissionDecision::Dismiss, "Esc 2 dismisses card immediately")
+    t.dispose()
+  })
+}
+
+test "permission_card: Win11 Acrylic (own_window=true, platform=3) holds >= 4.5:1 contrast over pure black & pure white" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    for dark in [false, true] {
+      for page_bg in [0x000000FFL, 0xFFFFFFFFL] {
+        let empty_cam_mic = PermissionPromptModel::{
+          ..PermissionPromptModel::basic(
+            PermissionKind::CameraAndMic,
+            "example.com",
+            note="This embedded site wants to use cookies and site data.",
+          ),
+          has_camera: true,
+          cameras: perm_test_cam_devices(),
+          selected_camera_id: "cam-1",
+          camera_preview_supported: true,
+          has_mic: true,
+          mics: [],
+        }
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            lg::provide_dark_by(root, fn() { Some(dark) })
+            let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(page_bg)
+            let _ = build_permission_card(
+              root,
+              fn() { empty_cam_mic },
+              fn(_) { () },
+              dark_by=fn() { dark },
+              own_window=true,
+            )
+          },
+          w=380.0,
+          h=440.0,
+          dark=dark,
+          platform=3,
+          theme=lg::ui_theme,
+        )
+        t.run_for(200.0)
+        t.draw()
+        let faults = t.contrast_faults()
+        debug_assert(faults.is_empty(), "Win11 Acrylic rest contrast dark=\{dark} bg=\{page_bg}: " + faults.join("; "))
+        // Hover the Preview toggle button to verify double-composited hover wash contrast >= 4.5:1.
+        let pv = t.get(view::Role::Button, label="Preview")
+        t.move_to(pv.rect.0 + pv.rect.2 / 2.0, pv.rect.1 + pv.rect.3 / 2.0)
+        t.run_for(120.0)
+        t.draw()
+        let hover_faults = t.contrast_faults()
+        debug_assert(hover_faults.is_empty(), "Win11 Acrylic Preview hover contrast dark=\{dark} bg=\{page_bg}: " + hover_faults.join("; "))
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "permission_card: single device has no combobox, empty device shows muted notice, and custom button overrides stack vertically" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    // 1. Single device -> plain row (no Combobox).
+    let single_m = PermissionPromptModel::{
+      ..PermissionPromptModel::basic(PermissionKind::Microphone, "example.com"),
+      has_mic: true,
+      mics: [PermissionDevice::{ id: "m1", label: "Built-in Mic" }],
+      selected_mic_id: "m1",
+      mic_level: 0.3,
+    }
+    let t1 = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.padding((20.0, 20.0, 20.0, 20.0)).ground(0xF2F3F5FFL)
+        let _ = build_permission_card(root, fn() { single_m }, fn(_) { () }, dark_by=fn() { false })
+      },
+      w=360.0,
+      h=280.0,
+      theme=lg::ui_theme,
+    )
+    t1.run_for(120.0)
+    t1.draw()
+    debug_assert(t1.find("Built-in Mic") is Some(_), "single device name visible")
+    debug_assert(t1.query(view::Role::Combobox, label="Built-in Mic") is None, "single device must not render combobox")
+    t1.dispose()
+
+    // 2. Empty device + long custom override -> vertical stack with Allow first, 0 contrast faults.
+    for loc in [shell_ui::Locale::En, shell_ui::Locale::ZhHans] {
+      shell_ui::set_locale(loc)
+      for dark in [false, true] {
+        let empty_m = PermissionPromptModel::{
+          ..PermissionPromptModel::basic(PermissionKind::Microphone, "example.com"),
+          has_mic: true,
+          mics: [],
+          allow_label_override: shell_ui::tr_for(loc, "Allow on Every Visit", "每次访问都允许"),
+        }
+        let decisions : Array[PermissionDecision] = []
+        let t2 = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            lg::provide_dark_by(root, fn() { Some(dark) })
+            let _ = root.padding((20.0, 20.0, 20.0, 20.0)).ground(if dark { 0x16171AFFL } else { 0xF2F3F5FFL })
+            let _ = build_permission_card(root, fn() { empty_m }, fn(d) { decisions.push(d) }, dark_by=fn() { dark })
+          },
+          w=360.0,
+          h=340.0,
+          dark=dark,
+          theme=lg::ui_theme,
+        )
+        t2.run_for(120.0)
+        t2.draw()
+        let expect_empty = permission_no_device_label(false)
+        debug_assert(t2.find(expect_empty) is Some(_), "empty mic text: \{expect_empty}")
+        debug_assert(t2.contrast_faults().is_empty(), "empty mic contrast dark=\{dark}: " + t2.contrast_faults().join("; "))
+        let allow_b = t2.get(view::Role::Button, label=empty_m.allow_label_override)
+        let block_b = t2.get(view::Role::Button, label=permission_block_label(""))
+        debug_assert(allow_b.rect.1 < block_b.rect.1, "long override stacks vertically with Allow on top")
+        t2.act(view::Role::Button, view::Action::Activate, label=empty_m.allow_label_override)
+        debug_assert(decisions.length() == 1 && decisions[0] == PermissionDecision::Allow, "custom override Allow works")
+        t2.dispose()
+      }
+    }
+    shell_ui::reset_locale_for_test()
+  })
+}
