@@ -46,28 +46,32 @@ fn map_dal_error(err : dal::DalError) -> SyncFailureKind {
   match err {
     dal::DalError::AuthFailed(_, _) => SyncFailureKind::AuthExpired
     dal::DalError::RateLimited(_, _, _) => SyncFailureKind::RateLimited
+    dal::DalError::QuotaExceeded(_) => SyncFailureKind::QuotaExceeded
     dal::DalError::InvalidConfig(_) => SyncFailureKind::MissingConfig
     dal::DalError::Timeout(_) => SyncFailureKind::Offline
-    other => SyncFailureKind::TransportError(other.to_string())
+    _ => SyncFailureKind::TransportError("drive")
   }
 }
 
-fn map_transport_error(msg : String) -> SyncFailureKind {
-  let low = zan_sync_core::ascii_lower(msg)
-  if low.contains("offline") || low.contains("refused") || low.contains("timeout") || low.contains("unreachable") || low.contains("dns") { SyncFailureKind::Offline } else { SyncFailureKind::TransportError(msg) }
+fn map_transport_error(reason : SyncDiagReason) -> SyncFailureKind {
+  match reason {
+    Dns | Connect | Timeout => SyncFailureKind::Offline
+    Cancelled => SyncFailureKind::TransportError("cancelled")
+    _ => SyncFailureKind::TransportError("transport")
+  }
 }
 
 fn check_cancelled(should_cancel : () -> Bool) -> Result[Unit, SyncFailureKind] {
   if should_cancel() { Err(SyncFailureKind::TransportError("cancelled")) } else { Ok(()) }
 }
 
-fn run_drive_req[T](req_res : Result[seep_webdav::HttpRequestSpec, dal::DalError], parse : (seep_webdav::HttpResponseView) -> Result[T, dal::DalError], exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String]) -> Result[T, SyncFailureKind] {
+fn run_drive_req[T](req_res : Result[seep_webdav::HttpRequestSpec, dal::DalError], parse : (seep_webdav::HttpResponseView) -> Result[T, dal::DalError], exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason]) -> Result[T, SyncFailureKind] {
   let req = match req_res { Ok(r) => r; Err(e) => return Err(map_dal_error(e)) }
   let resp = match exec(req) { Ok(r) => r; Err(e) => return Err(map_transport_error(e)) }
   match parse(resp) { Ok(v) => Ok(v); Err(e) => Err(map_dal_error(e)) }
 }
 
-fn list_all_device_entries_raw(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[Array[(String, dal::GdrivePathEntry)], SyncFailureKind] {
+fn list_all_device_entries_raw(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason], should_cancel : () -> Bool) -> Result[Array[(String, dal::GdrivePathEntry)], SyncFailureKind] {
   let all : Array[(String, dal::GdrivePathEntry)] = []
   let seen : Map[String, Bool] = Map::new()
   let mut cursor : Option[String] = None
@@ -88,7 +92,7 @@ fn list_all_device_entries_raw(cfg : dal::GdriveConfig, exec : (seep_webdav::Htt
   Ok(all)
 }
 
-fn list_all_device_files(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[Map[String, dal::GdrivePathEntry], SyncFailureKind] {
+fn list_all_device_files(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason], should_cancel : () -> Bool) -> Result[Map[String, dal::GdrivePathEntry], SyncFailureKind] {
   let raw_entries = list_all_device_entries_raw(cfg, exec, should_cancel)?
   let grouped : Map[String, Array[dal::GdrivePathEntry]] = Map::new()
   for item in raw_entries {
@@ -129,12 +133,12 @@ fn concat_bytes(a : Bytes, b : Bytes) -> Bytes {
   out
 }
 
-fn fetch_drive_read_resp(cfg : dal::GdriveConfig, fid : String, rng : Option[dal::ByteRange], exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String]) -> Result[seep_webdav::HttpResponseView, SyncFailureKind] {
+fn fetch_drive_read_resp(cfg : dal::GdriveConfig, fid : String, rng : Option[dal::ByteRange], exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason]) -> Result[seep_webdav::HttpResponseView, SyncFailureKind] {
   let req = match dal::gdrive_read_request(cfg, fid, rng) { Ok(r) => r; Err(e) => return Err(map_dal_error(e)) }
   match exec(req) { Ok(r) => Ok(r); Err(e) => Err(map_transport_error(e)) }
 }
 
-fn read_drive_file_full(cfg : dal::GdriveConfig, fid : String, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String]) -> Result[dal::ReadResult, SyncFailureKind] {
+fn read_drive_file_full(cfg : dal::GdriveConfig, fid : String, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason]) -> Result[dal::ReadResult, SyncFailureKind] {
   let resp = fetch_drive_read_resp(cfg, fid, None, exec)?
   match dal::parse_gdrive_read_response(resp, None, DRIVE_MAX_FILE_BYTES) { Ok(res) => Ok(res); Err(e) => Err(map_dal_error(e)) }
 }
@@ -150,7 +154,7 @@ pub fn check_drive_upload_size_limit(raw_json : String, max_bytes~ : Int64 = DRI
 
 ///| Reads a remote append-only JSONL file to EOF, inspecting HTTP `200`/`416` BEFORE `dal::parse_gdrive_read_response`.
 ///| Returns `(bytes, base_offset, was_reset)` so callers replace the per-file history bucket on any reset or offset-0 read.
-fn read_jsonl_to_eof(cfg : dal::GdriveConfig, entry : dal::GdrivePathEntry, prev_cursor : Option[(String, Int64)], exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[(Bytes, Int64, Bool), SyncFailureKind] {
+fn read_jsonl_to_eof(cfg : dal::GdriveConfig, entry : dal::GdrivePathEntry, prev_cursor : Option[(String, Int64)], exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason], should_cancel : () -> Bool) -> Result[(Bytes, Int64, Bool), SyncFailureKind] {
   let mut was_reset = false
   let mut base_off = match prev_cursor {
     Some((pfid, poff)) => {
@@ -212,7 +216,7 @@ fn validate_outbound_jsonl_bytes(data : Bytes, max_bytes : Int64) -> Result[Unit
   Ok(())
 }
 
-fn upload_drive_bytes(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, String], path : String, data : Bytes, seed : Int64, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[String, SyncFailureKind] {
+fn upload_drive_bytes(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, String], path : String, data : Bytes, seed : Int64, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason], should_cancel : () -> Bool) -> Result[String, SyncFailureKind] {
   check_cancelled(should_cancel)?
   if fresh_file_ids.get(path) is Some(fid) && fid != "" {
     let req = match dal::gdrive_write_update_request(cfg, fid, data) { Ok(r) => r; Err(e) => return Err(map_dal_error(e)) }
@@ -229,7 +233,7 @@ fn upload_drive_bytes(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, Stri
   fresh_file_ids.set(path, cid); Ok(cid)
 }
 
-fn upload_drive_json(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, String], path : String, raw_json : String, seed : Int64, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String], should_cancel : () -> Bool) -> Result[String, SyncFailureKind] {
+fn upload_drive_json(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, String], path : String, raw_json : String, seed : Int64, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason], should_cancel : () -> Bool) -> Result[String, SyncFailureKind] {
   check_cancelled(should_cancel)?
   if validate_outbound_sync_payload(raw_json) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
   upload_drive_bytes(cfg, fresh_file_ids, path, raw_json.to_bytes(), seed, exec, should_cancel)
@@ -240,7 +244,7 @@ fn upload_drive_json(cfg : dal::GdriveConfig, fresh_file_ids : Map[String, Strin
 pub fn delete_remote_device_data(
   config : dal::GdriveConfig,
   self_device_id : String,
-  exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String],
+  exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason],
   should_cancel~ : () -> Bool = fn() { false },
 ) -> Result[Int, SyncFailureKind] {
   check_cancelled(should_cancel)?
@@ -282,8 +286,9 @@ fn replace_history_bucket[T](buckets : Array[(String, Bool, Array[T])], path : S
 
 pub fn run_drive_sync_cycle(
   input : DriveSyncInput,
-  exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String],
+  exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason],
   should_cancel~ : () -> Bool = fn() { false },
+  on_preflight~ : () -> Unit = fn() { () },
   max_upload_bytes~ : Int64 = DRIVE_MAX_FILE_BYTES,
   device_name~ : String = "",
   app_version~ : String = "0.1.0",
@@ -564,6 +569,7 @@ pub fn run_drive_sync_cycle(
   }
 
   // Pre-flight ALL outbound documents (strict schema + secret guard + byte cap) BEFORE any Drive write.
+  on_preflight()
   let self_meta_wire = zan_sync_core::stringify_device_meta(build_mobile_device_meta(input.self_device_id, device_name, input.platform, app_version, input.now_ms, extra=remote_self_meta_extra))
   if zan_sync_core::parse_device_meta(self_meta_wire) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound meta.json: " + msg)) }
   if validate_outbound_sync_payload(self_meta_wire) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
@@ -700,6 +706,7 @@ pub fn run_drive_sync_cycle(
           }
         }
         if !to_append.is_empty() {
+          on_preflight()
           match zan_sync_core::append_jsonl_visits(existing, to_append) {
             Ok(Some(combined)) => {
               if validate_outbound_jsonl_bytes(combined, max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
@@ -724,6 +731,7 @@ pub fn run_drive_sync_cycle(
       }
       None => Bytes::new(0)
     }
+    on_preflight()
     match zan_sync_core::append_jsonl_deletes(existing, pending_history_deletes) {
       Ok(Some(combined)) => {
         if validate_outbound_jsonl_bytes(combined, max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }

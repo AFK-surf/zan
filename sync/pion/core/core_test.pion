@@ -876,3 +876,13 @@ test "avatar_image_validation_about_parser_meta_and_status_roundtrip" {
   let rt_av = ok_or_fail(parse_status(stringify_status(with_av)), "status with avatar roundtrip")
   assert(rt_av.avatar_file == Some(AVATAR_FILE_NAME) && rt_av.avatar_sha256 == Some(sha), "avatar fields roundtrip")
 }
+
+test "OAuth checks explicit Drive grants on exchange and refresh" {
+  let prefix = "{\"access_token\":\"a\""
+  assert(parse_oauth_token_response(prefix + ",\"scope\":\"" + GOOGLE_DRIVE_APPDATA_SCOPE + "\",\"scope\":\"openid\"}", 0L).is_err(), "duplicate grant")
+  assert(parse_oauth_token_response(prefix + "}", 0L).is_ok(), "unchanged grant")
+  assert(parse_oauth_token_response(prefix + ",\"scope\":\"openid " + GOOGLE_DRIVE_APPDATA_SCOPE + " email\"}", 0L).is_ok(), "exact grant")
+  for raw in ["null", "42", "\"\"", "\"openid\"", "\"" + GOOGLE_DRIVE_APPDATA_SCOPE + ".extra\""] {
+    debug_assert(parse_oauth_token_response(prefix + ",\"scope\":" + raw + "}", 0L, existing_refresh_token="old") is Err(OAUTH_SCOPE_MISSING), "reject missing scope")
+  }
+}

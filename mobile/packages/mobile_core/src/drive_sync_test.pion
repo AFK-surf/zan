@@ -59,7 +59,7 @@ fn MockDriveServer::find_by_id(self : MockDriveServer, fid : String) -> Option[F
   None
 }
 
-fn MockDriveServer::handle(self : MockDriveServer, spec : seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String] {
+fn MockDriveServer::handle(self : MockDriveServer, spec : seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason] {
   if self.force_status > 0 {
     return Ok(seep_webdav::HttpResponseView::{ status: self.force_status, headers: [], body: "{\"error\":\"forced\"}".to_bytes() })
   }
@@ -170,7 +170,7 @@ fn MockDriveServer::handle(self : MockDriveServer, spec : seep_webdav::HttpReque
       e.body = spec.body.to_string()
       if self.fail_patch_after_write {
         self.fail_patch_after_write = false
-        return Err("connection reset after server persisted PATCH")
+        return Err(.Connect)
       }
       let resp = json::stringify(json::JsonValue::JObj([json::field("id", json::JsonValue::JStr(fid)), json::field("version", json::JsonValue::JStr("2"))]))
       return Ok(seep_webdav::HttpResponseView::{ status: 200, headers: [], body: resp.to_bytes() })
@@ -203,7 +203,7 @@ fn MockDriveServer::handle(self : MockDriveServer, spec : seep_webdav::HttpReque
     }
     return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
   }
-  Err("unexpected request: " + spec.method + " " + spec.url)
+  Err(.Unknown)
 }
 
 fn test_cfg() -> dal::GdriveConfig {
@@ -597,7 +597,9 @@ test "strict rejection matrix (0 POST / 0 PATCH): mistyped fields, non-nullable 
   // Over-32 MiB payload rejection (both hard cap >32 MiB and outbound payload exceeding limit) with 0 writes.
   let srv_sz = MockDriveServer::new()
   debug_assert(check_drive_upload_size_limit("{}", max_bytes=33554433L).is_err(), ">32 MiB cap rejected")
-  debug_assert(run_drive_sync_cycle(clean_in, fn(req) { srv_sz.handle(req) }, max_upload_bytes=10L).is_err(), "outbound tabs.json exceeding byte limit rejected")
+  let mut stage = SyncDiagStage::Decode
+  debug_assert(run_drive_sync_cycle(clean_in, fn(req) { stage = .List; srv_sz.handle(req) }, on_preflight=fn() { stage = .Write }, max_upload_bytes=10L).is_err(), "outbound tabs.json exceeding byte limit rejected")
+  debug_assert(stage == .Write, "size preflight must supersede a successful list")
   debug_assert(srv_sz.create_count == 0 && srv_sz.patch_count == 0, "0 POST / 0 PATCH on oversized payload")
 
   // P1 #1 LWW invariant regressions: blank id and missing updated_at_ms rejected on both other device and self (with & without pending pins), 0 writes.

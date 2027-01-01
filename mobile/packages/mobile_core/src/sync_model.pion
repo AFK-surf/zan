@@ -107,6 +107,7 @@ pub enum SyncFailureKind {
   Offline
   AuthExpired
   RateLimited
+  QuotaExceeded
   MissingConfig
   CloudDataDeleted
   TransportError(String)
@@ -152,10 +153,11 @@ pub fn SyncUiState::from_failure(kind : SyncFailureKind) -> SyncUiState {
   match kind {
     Offline => SyncUiState::Offline
     AuthExpired => SyncUiState::PausedReauth
+    QuotaExceeded => SyncUiState::Error("quota")
     RateLimited => SyncUiState::Error("rate_limited")
     MissingConfig => SyncUiState::Error("missing_config")
     CloudDataDeleted => SyncUiState::SignedOut
-    TransportError(raw) => SyncUiState::Error(raw)
+    TransportError(_) => SyncUiState::Error("transport")
   }
 }
 

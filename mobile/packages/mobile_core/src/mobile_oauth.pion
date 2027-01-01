@@ -616,23 +616,28 @@ pub fn MobileOAuthMachine::finish_token_exchange(
   response_body : Result[String, String],
   now_ms : Int64,
 ) -> Result[zan_sync_core::OAuthTokens, SyncUiState] {
-  if self.phase != MobileAuthPhase::ExchangingCode(request_id) {
-    return Err(SyncUiState::from_failure(SyncFailureKind::TransportError("stale_exchange")))
+  let parsed = match response_body {
+    Ok(body) => zan_sync_core::parse_oauth_token_response(body, now_ms)
+    Err(e) => Err(e)
   }
-  match response_body {
-    Ok(body) => match zan_sync_core::parse_oauth_token_response(body, now_ms) {
-      Ok(tokens) => {
-        self.phase = MobileAuthPhase::SignedIn(tokens.account_email)
-        Ok(tokens)
-      }
-      Err(e) => {
-        let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError(e))
-        self.phase = MobileAuthPhase::Failed(ui_err)
-        Err(ui_err)
-      }
+  self.finish_parsed_exchange(request_id, parsed)
+}
+
+pub fn MobileOAuthMachine::finish_parsed_exchange(
+  self : MobileOAuthMachine,
+  request_id : Int,
+  result : Result[zan_sync_core::OAuthTokens, String],
+) -> Result[zan_sync_core::OAuthTokens, SyncUiState] {
+  if self.phase != MobileAuthPhase::ExchangingCode(request_id) {
+    return Err(SyncUiState::Error("stale_exchange"))
+  }
+  match result {
+    Ok(tokens) => {
+      self.phase = MobileAuthPhase::SignedIn(tokens.account_email)
+      Ok(tokens)
     }
-    Err(e) => {
-      let ui_err = SyncUiState::from_failure(SyncFailureKind::TransportError(e))
+    Err(_) => {
+      let ui_err = SyncUiState::Error("exchange")
       self.phase = MobileAuthPhase::Failed(ui_err)
       Err(ui_err)
     }

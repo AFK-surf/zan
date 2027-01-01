@@ -124,13 +124,23 @@ fn family_sync(v : view::View, s : FamilyState) -> Unit {
         let _ = mobile_ui::Footnote(sec.pad_xy(mobile_tokens::page_x, mobile_tokens::sp_8), text=fn() { "Sync is off by default. Turn it on to sync your Spaces and tabs across devices." })
         return
       }
-      let _ = mobile_ui::ValueRow(sec, title=fn() { "Sync Status" }, value=fn() { app.sync_ui_state().message() })
+      let _ = mobile_ui::ValueRow(sec, title=fn() { "Sync Status" }, value=fn() { app.sync_settings_status() })
+      sec.switch_by(fn() { app.sync_diagnostic_code() != "" }, fn(note, shown) {
+        if shown { let _ = mobile_ui::Footnote(note.pad_xy(mobile_tokens::page_x, 0.0), text=fn() { app.sync_diagnostic_code() }) }
+      })
       let _ = sec.box(fn(row) {
         let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_12)).pad_xy(mobile_tokens::page_x, mobile_tokens::sp_12)
         let act = fn(label : String, main : Bool, run : () -> Unit) {
           let _ = mobile_ui::Button(row, label=fn() { label }, kind=if main { .Primary } else { .Secondary }, size=.M, on_press=run)
         }
-        if mode == "signed_in" { act("Sync now", true, fn() { let _ = app.request_sync() }) } else { act(if mode == "reauth" { "Sign In" } else { "Sign in with Google" }, true, fn() { let _ = app.start_sign_in() }) }
+        if mode == "signed_in" {
+          act("Sync now", true, fn() {
+            let feedback = app.request_sync_feedback()
+            s.toasts.show(.Note, fn() { feedback })
+          })
+        } else {
+          act(if mode == "reauth" { "Sign In" } else { "Sign in with Google" }, true, fn() { let _ = app.start_sign_in() })
+        }
         if mode != "signed_out" { act("Sign out", false, fn() { app.sign_out_sync() }) }
       })
       sec.switch_by(fn() { app.sync_auth_notice() != "" }, fn(note, shown) {

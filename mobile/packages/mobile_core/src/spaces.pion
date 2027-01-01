@@ -878,14 +878,22 @@ pub fn MobileSpaceStore::unpin_site_by_sync_id(
 
 ///| Clears `sync_pin_id` and `sync_account_id` on pinned sites not owned by `keep_account_id`
 ///| (or on all pinned sites when `keep_account_id` is `None`, e.g. on sign-out or ephemeral session).
-pub fn MobileSpaceStore::clear_sync_pin_metadata(self : MobileSpaceStore, keep_account_id~ : Option[String] = None) -> Bool {
+pub fn MobileSpaceStore::clear_sync_pin_metadata(self : MobileSpaceStore, keep_account_id~ : Option[String] = None, session_pins~ : Array[zan_sync_core::LwwEntry] = []) -> Bool {
   let mut changed = false
+  let new_ids : Map[String, Bool] = Map::new()
+  for entry in session_pins { if entry.deleted_at_ms is None { new_ids.set(entry.id, true) } }
   for i in 0..<self.spaces.length() {
     let sp = self.spaces[i]
     if sp.is_incognito() { continue }
     let next_pins : Array[PinnedSite] = []
     let mut space_changed = false
     for p in sp.pinned_sites {
+      // Only adopt a pin created by this unbound session, never a stale disk ID.
+      if keep_account_id.is_some() && p.sync_account_id is None && p.sync_pin_id is Some(id) && new_ids.get(id) == Some(true) {
+        next_pins.push(PinnedSite::{ ..p, sync_account_id: keep_account_id })
+        space_changed = true
+        continue
+      }
       let keep = match keep_account_id {
         Some(acc) if acc != "" => p.sync_account_id == Some(acc)
         _ => false

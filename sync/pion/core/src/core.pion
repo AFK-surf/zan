@@ -9,6 +9,8 @@ pub let GOOGLE_AUTH_URL : String = "https://accounts.google.com/o/oauth2/v2/auth
 pub let GOOGLE_TOKEN_URL : String = "https://oauth2.googleapis.com/token"
 pub let GOOGLE_DRIVE_APPDATA_SCOPE : String = "https://www.googleapis.com/auth/drive.appdata"
 pub let DRIVE_ABOUT_FIELDS_QUERY : String = "/about?fields=user(emailAddress,displayName,photoLink)"
+pub let DRIVE_ABOUT_EMAIL_QUERY : String = "/about?fields=user(emailAddress)"
+pub let OAUTH_SCOPE_MISSING : String = "missing_required_scope"
 pub let AVATAR_FILE_NAME : String = "avatar.img"
 pub let AVATAR_META_FILE_NAME : String = "avatar_meta.json"
 pub let MAX_AVATAR_BYTES : Int = 524288
@@ -555,6 +557,16 @@ pub fn parse_oauth_token_response(
   body : String, now_ms : Int64, existing_refresh_token : String = "", existing_email : Option[String] = None,
 ) -> Result[OAuthTokens, String] {
   let f = parse_obj(body, "token response")?
+  // OAuth permits omission when unchanged. A returned grant must contain the exact scope.
+  if j_get_unique(f, "scope", "token response")? is Some(value) {
+    let mut granted = false
+    if value is json::JsonValue::JStr(scopes) {
+      for grant in scopes.split(" ") {
+        if grant == GOOGLE_DRIVE_APPDATA_SCOPE { granted = true; break }
+      }
+    }
+    if !granted { return Err(OAUTH_SCOPE_MISSING) }
+  }
   let access_token = match opt_str(f, "access_token", "token response")? {
     Some(s) if s.length() > 0 => s
     _ => return Err("token response missing access_token")

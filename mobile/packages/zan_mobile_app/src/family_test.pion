@@ -1334,7 +1334,7 @@ test "family: concurrent Sync now keeps Settings summary Syncing when older requ
 
   // First request fails -> releases in_flight and arms 30s backoff; coalesced follow-up waits for backoff.
   now.v = 2000L
-  s.handle_sync_event(SyncEv::SyncFailed(req1.worker_gen, ep, req1.sync_seq, mobile_core::SyncFailureKind::TransportError("transient")))
+  s.handle_sync_event(SyncEv::SyncFailed(req1.worker_gen, ep, req1.sync_seq, mobile_core::SyncFailureKind::TransportError("transient"), mobile_core::SyncDiag::new(.List, .Timeout)))
   r.rest()
   debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler released in_flight after failure")
   debug_assert(ctrl.scheduler.backoff_until_ms() == Some(32000L), "30s backoff armed after failure")
@@ -1385,7 +1385,7 @@ test "family: concurrent Sync now keeps Settings summary Syncing when older requ
 
   // Second request fails -> transitions to terminal Error.
   now.v = 3000L
-  s.handle_sync_event(SyncEv::SyncFailed(req2.worker_gen, ep, req2.sync_seq, mobile_core::SyncFailureKind::Offline))
+  s.handle_sync_event(SyncEv::SyncFailed(req2.worker_gen, ep, req2.sync_seq, mobile_core::SyncFailureKind::Offline, mobile_core::SyncDiag::new(.List, .Timeout)))
   r.rest()
   debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler idle after newest request finishes")
   debug_assert(r.shows("Offline") && !r.shows("Syncing"), "Settings home transitions to terminal Offline")

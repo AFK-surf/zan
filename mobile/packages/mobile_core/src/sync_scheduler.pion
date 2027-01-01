@@ -22,6 +22,9 @@ pub enum SyncBannerKind {
   Hidden
   NeedsReauth
   ConsecutiveFailures(Int)
+  Retrying
+  Queued
+  Waiting
 }
 
 ///| User-facing recovery copy for non-hidden sync banners; empty when `Hidden`.
@@ -29,6 +32,9 @@ pub fn SyncBannerKind::message(self : SyncBannerKind) -> String {
   match self {
     Hidden => ""
     NeedsReauth => "Sign in again to resume syncing."
+    Retrying => "Retrying sync…"
+    Queued => "Sync queued."
+    Waiting => "Waiting to sync…"
     ConsecutiveFailures(_) => "Could not update right now. Tap to retry."
   }
 }
