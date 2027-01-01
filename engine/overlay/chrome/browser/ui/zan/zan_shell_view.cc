@@ -692,7 +692,7 @@ bool ZanShellView::IsTopToolbarSpanActive() const {
 }
 
 bool ZanShellView::GetPopupGeometryOrigin(views::Widget** out_browser,
-                                          gfx::Point* out_origin) const {
+                                          gfx::Point* out_origin) {
   views::Widget* widget = GetWidget();
   views::Widget* browser = widget ? widget->GetTopLevelWidget() : nullptr;
   if (!browser) {
