@@ -29,10 +29,10 @@ fn family_glow(v : view::View) -> view::View {
 }
 
 ///| The shape of the page a tab is read in, as `arc_page_shape` says it: the window's own under the screen's head to
-///| its foot, or the pane's that stands beside Spaces; no other for a keyboard, which only stands over it.
+///| the reading bar, or the pane's that stands beside Spaces; no other for a keyboard, which only stands over it.
 fn family_page_shape(v : view::View) -> Double {
   let wide = match family_panes(v) { Some((_, right)) => right; None => v.window_w() - mobile_tokens::safe_left(v) - mobile_tokens::safe_right(v) }
-  arc_page_shape(wide, v.window_h() + v.keyboard_inset() - mobile_tokens::safe_top(v))
+  arc_page_shape(wide, v.window_h() + v.keyboard_inset() - mobile_tokens::safe_top(v) - family_bar_tall(v, false))
 }
 
 ///| Spaces: the open one's colour behind, every Space a pill in a row, its tabs a deck of cards, the bar the page has.
@@ -48,11 +48,13 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
     let open = root.memo(fn() { let store = s.store(); (store.active_space_id, store.tabs_in_space(store.active_space_id).length() == 0) })
     // (the deck under the Spaces' row and the bar, in all the page: a card carried up leaves by the screen's head;
     // while the keyboard is up the bar gives its room to the deck, matching `family_reading`)
-    let typing = fn() { root.keyboard_inset() > 0.0 }
+    let typing = fn() { s.keyboard_replaces_bar() }
+    let pins = family_look(root, fn() { let space = s.space(); !space.is_incognito() && space.pinned_sites.length() > 0 })
+    let pin_height = fn() { if pins() { family_pins_height(root) } else { 0.0 } }
     let foot = fn() { if typing() { 0.0 } else { family_bar_tall(page, false) } }
     root.switch_by(open, fn(at, now) {
       let _ = at.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-      if !now.1 { arc_cards(at, s, ArcDeck::new(lift), fn() { family_top(root) + family_deck_top }, foot, fn() { family_page_shape(root) }) }
+      if !now.1 { arc_cards(at, s, ArcDeck::new(lift), fn() { family_top(root) + family_deck_top + pin_height() }, foot, fn() { family_page_shape(root) }) }
     })
     let scroll = view::Scroll::across()
     let row = mobile_ui::ScrollRow(root, label=fn() { "All Spaces" }, scroll~, children=fn(row) {
@@ -77,10 +79,15 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
     let _ = row.margin(view::Live::By(fn() { (mobile_tokens::safe_left(root), family_top(root) + 1.0, mobile_tokens::safe_right(root), 0.0) })).alpha(view::Live::By(fn() { arc_head_seen(lift, row) }))
     // (Incognito is last, past the edge of a phone: in sight while it is the open one)
     row.reacts(fn() { s.space().is_incognito() && row.laid_size_told() is Some(_) }, fn(last) { scroll.put(if last { scroll.most() } else { 0.0 }) })
+    root.show(pins, at_once=true, fn(section) {
+      let _ = section.margin(view::Live::By(fn() { (mobile_tokens::safe_left(root), 0.0, mobile_tokens::safe_right(root), 0.0) }))
+      .height(view::Live::By(fn() { Some(pin_height()) })).shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { arc_head_seen(lift, section) }))
+      section.switch_by(s.here, fn(group, id) { family_pins(group, s, id) })
+    })
     let _ = root.box(fn(room) {
       let _ = room.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).center().points(view::Live::Is(false))
       // (with room for it, not Incognito, and no search beside that has it, the cat over a plate; else the Space's own mark as before)
-      room.switch_by(fn() { let now = open(); (now.0, now.1, now.1 && !s.space().is_incognito() && !s.beside.get() && family_cat_fits(page, root)) }, fn(at, now) {
+      room.switch_by(fn() { let now = open(); (now.0, now.1, now.1 && !s.space().is_incognito() && !s.beside.get() && family_cat_fits(page, root, pin_height())) }, fn(at, now) {
         if !now.1 { return }
         let hidden = s.app.space_store.v.active_space().is_incognito()
         let title = fn() { "No tabs in " + s.space().title }
@@ -97,6 +104,46 @@ fn family_spaces(v : view::View, s : FamilyState) -> Unit {
         family_bar_key(row, invar_icons::archive(), fn() { "Archive" }, fn() { s.app.select_shell_tab(2); s.stack.push("archive", .Archive) })
         family_bar_plus(row, s)
         family_bar_key(row, invar_icons::settings(), fn() { "Settings" }, fn() { s.app.select_shell_tab(2) })
+      })
+    })
+  })
+}
+
+///| The section is independent of the deck. Unlike search suggestions, pins are
+///| addresses, so two pages on one site always have separate targets.
+fn family_pins_height(v : view::View) -> Double {
+  let scale = mobile_tokens::type_scale_of(v)
+  let heading = mobile_tokens::scaled_line_height(.Footnote, scale)
+  let item = mobile_tokens::scaled_line_height(.Subheadline, scale).max(mobile_tokens::round_btn)
+  (mobile_tokens::sp_12 + heading + item + mobile_tokens::sp_12).max(84.0)
+}
+
+#render_thread
+fn family_pins(group : view::View, s : FamilyState, id : String) -> Unit {
+  let side = fn() { mobile_tokens::tray_side_in(family_wide(group)).max(mobile_tokens::page_x) }
+  let _ = group.box(fn(header) {
+    let _ = header.padding(view::Live::By(fn() { (side(), mobile_tokens::sp_8, side(), mobile_tokens::sp_4) }))
+    let _ = family_text(header, fn() { "Pinned" }, .Footnote, ink=.Secondary)
+  })
+  let _ = mobile_ui::ScrollRow(group, label=fn() { "Pinned pages" }, children=fn(row) {
+    let _ = row.padding(view::Live::By(fn() { (side(), 0.0, side(), 0.0) }))
+    row.each(fn() { s.space().pinned_sites }, fn(p) { p.url }, fn(cell, site) {
+      let _ = cell.shrink(view::Live::Is(0.0))
+      let title = fn() { let p = site.get(); if p.title == "" { p.url } else { p.title } }
+      let _ = mobile_ui::Pressable(cell, label=title, description=fn() { site.get().url }, feel=family_feel(cell), on_press=fn() {
+        let p = site.get()
+        if (s.here)() != id || !s.pinned(p.url) { return }
+        for tab in s.tabs_here() {
+          if tab.url.trim() == p.url { return s.select(tab.id) }
+        }
+        s.open(p.url, title=p.title)
+      }, children=fn(press) {
+        let _ = press.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_8)).min_height(view::Live::Is(Some(mobile_tokens::round_btn)))
+        family_site_mark(press, site.untracked().url, mobile_tokens::sp_32, by=press)
+        let _ = press.box(fn(name) {
+          let _ = name.max_width(view::Live::Is(Some(124.0)))
+          let _ = family_text(name, title, .Subheadline)
+        })
       })
     })
   })
@@ -176,8 +223,8 @@ let family_plate_room : Double = 156.0
 
 ///| Whether the room between the Spaces' row and the bar holds the cat over its plate: the cat's own rise and, by the
 ///| size of the page's type, the plate with room about them. On a phone held on its side it does not.
-fn family_cat_fits(page : view::View, root : view::View) -> Bool {
-  let room = page.window_h() - family_top(root) - mobile_tokens::round_btn - family_bar_tall(page, false)
+fn family_cat_fits(page : view::View, root : view::View, pins : Double) -> Bool {
+  let room = page.window_h() - pins - family_top(root) - mobile_tokens::round_btn - family_bar_tall(page, false)
   room >= cat_rise(family_cat_space_w) + family_plate_room * mobile_tokens::type_scale_here(page)
 }
 
@@ -191,7 +238,8 @@ fn family_cat_plate(at : view::View, s : FamilyState, title : () -> String, mess
     let says = fn(plate : view::View) {
       let _ = plate.shrink(view::Live::Is(0.0)).gap(view::Live::Is(mobile_tokens::empty_title_to_message)).pad_xy(mobile_tokens::sp_24, mobile_tokens::sp_20).max_width(view::Live::Is(Some(mobile_tokens::empty_message_w + 2.0 * mobile_tokens::sp_24)))
       let _ = mobile_ui::Title(plate, text=title, level=3, lines=.Wrap, centered=true)
-      let _ = mobile_ui::Label(plate, text=message, style=.Subheadline, ink=.Secondary, wrap=true, centered=true)
+      // Secondary on the light well measures 4.34:1 for this 15pt text.
+      let _ = mobile_ui::Label(plate, text=message, style=.Subheadline, ink=.Primary, wrap=true, centered=true)
     }
     // (tactile, a pane of the plate's own glass)
     if family_tactile(col) { let _ = family_pane(col, .R(mobile_tokens::r_m), says) } else { let _ = mobile_ui::Surface(col, kind=.Well, radius=.R(mobile_tokens::r_m), children=says) }

@@ -466,20 +466,18 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
     let tab_id = match state.active_tab_id() { Some(id) => id; None => panic(tag + ": expected active tab") }
     let nv = match state.browser_for(tab_id) { Some(v) => v; None => panic(tag + ": expected browser") }
     debug_assert(nv.page_at().0 == "https://zan.bz", tag + ": navigated to zan.bz")
-    // (the bar's keys stand on the middle of its 56pt `+`, 12 under its head; the browser extends to the screen foot
-    // underneath the floating bar and takes the bar's height as its bottom scroll inset)
+    // (the bar's keys stand on the middle of its 56pt `+`, 12 under its head; the browser stops at its head)
     let bar_top = { let more = t.all(view::Role::Button, label="More"); debug_assert(more.length() == 1, tag + ": reading bar missing"); more[0].rect.1 + more[0].rect.3 / 2.0 - 40.0 }
-    let expected_inset = h - bar_top
     match t.view_stands(nv) {
       Some((vx0, vy0, vx1, vy1, shown)) => {
         debug_assert(shown, "\{tag}: browser must be shown")
         debug_assert(vx0 == 0.0 && vx1 == w, "\{tag}: browser not as wide as the screen: \{vx0}..\{vx1}")
         debug_assert((vy0 - safe_top).abs() < 0.6, "\{tag}: browser starts at \{vy0}, not under the status bar \{safe_top}")
-        debug_assert((h - vy1).abs() < 0.6, "\{tag}: browser must extend to screen foot \{h}, got \{vy1}")
+        debug_assert((bar_top - vy1).abs() < 0.6, "\{tag}: browser must end above the bar at \{bar_top}, got \{vy1}")
       }
       None => panic(tag + ": browser view not standing")
     }
-    debug_assert((t.browser_bottom_inset(nv.id()) - expected_inset).abs() < 0.6, "\{tag}: browser bottom inset \{t.browser_bottom_inset(nv.id())} != bar height \{expected_inset}")
+    debug_assert(t.browser_bottom_inset(nv.id()) == 0.0, tag + ": no additional scroll space")
 
     // The page's own keyboard: the reading bar hides and the bottom scroll inset clears to zero.
     t.set_ime_inset(260.0)
@@ -494,7 +492,7 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
     }
     t.set_ime_inset(0.0)
     t.frame()
-    debug_assert((t.browser_bottom_inset(nv.id()) - expected_inset).abs() < 0.6, "\{tag}: keyboard close must restore bottom inset \{expected_inset}, got \{t.browser_bottom_inset(nv.id())}")
+    debug_assert(t.browser_bottom_inset(nv.id()) == 0.0, tag + ": no additional scroll space")
 
     t.dispose()
     assert_all_views_closed(t, tag + "-home-searchfield")
@@ -527,11 +525,11 @@ test "home SearchField and browser layout fit tight bounds on 390x844, 402x874, 
   match tl.view_stands(l_nv) {
     Some((vx0, vy0, vx1, vy1, shown)) => {
       debug_assert(shown && vx1 - vx0 >= 400.0 && vy1 - vy0 >= 80.0, "844x390: browser rect invalid")
-      debug_assert(vx0 >= 59.0 && vx1 <= 785.0 && (390.0 - vy1).abs() < 0.6, "844x390: browser bounds invalid")
+      debug_assert(vx0 >= 59.0 && vx1 <= 785.0 && (298.0 - vy1).abs() < 0.6, "844x390: browser bounds invalid")
     }
     None => panic("844x390: browser not standing")
   }
-  debug_assert(tl.browser_bottom_inset(l_nv.id()) == 92.0, "844x390: browser bottom inset should match floating bar 92, got \{tl.browser_bottom_inset(l_nv.id())}")
+  debug_assert(tl.browser_bottom_inset(l_nv.id()) == 0.0, "844x390: no additional scroll space, got \{tl.browser_bottom_inset(l_nv.id())}")
   tl.dispose()
   assert_all_views_closed(tl, "844x390-landscape")
 }
@@ -1356,6 +1354,7 @@ test "browse page has zero persistent sync banner normally and renders single-li
   debug_assert(retry_said.contains("DRIVE PASS"), retry_said.join("\n"))
   let r_retry = recv_run_sync(sctx, "banner Retry Sync tap")
   debug_assert(t.rect_of("Retrying sync…") is Some(_) && t.rect_of("LIST · HTTP 503") is None, "browse feedback contains no diagnostics")
+  debug_assert(t.rect_of("Syncing") is Some(_), "accepted retry shows sync progress")
 
   // AuthExpired: NeedsReauth banner appears and tapping Sign in again starts iOS PKCE sign-in.
   now.v = 37000L

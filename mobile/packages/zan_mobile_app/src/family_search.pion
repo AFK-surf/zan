@@ -104,7 +104,7 @@ let family_list_fade : Double = 40.0
 fn family_search(v : view::View, s : FamilyState) -> Unit {
   let col = v.fill().padding(view::Live::By(fn() { (mobile_tokens::safe_left(v), family_top(v) + mobile_tokens::sp_8, mobile_tokens::safe_right(v), 0.0) }))
   family_search_head(col, s)
-  family_sync_banner(col, s.app)
+  family_sync_banner(col, s)
   let field = s.app.active_search_field()
   // (on its way out it stands as it did: its field is empty already)
   let was = signals::ref_new(false)

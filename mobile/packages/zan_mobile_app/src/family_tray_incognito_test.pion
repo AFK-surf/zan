@@ -26,6 +26,7 @@ test "family tray: incognito Page sheet shows actionable Find in Page and omits 
       r.go("tap More\nwait 700")
       debug_assert(r.shows("Page"), tag + ": Page sheet opened")
       debug_assert(r.shows("Find in Page"), tag + ": Find in Page visible in incognito Page sheet")
+      debug_assert(!r.shows("Pin to Space") && !r.shows("Unpin"), tag + ": private pages cannot be pinned")
       debug_assert(!r.shows("Move to Another Space"), tag + ": Move to Another Space omitted in incognito Page sheet")
 
       r.press("Find in Page")
@@ -77,5 +78,42 @@ test "family tray: regular Page sheet shows actionable Find in Page and Move to 
 
       r.t.dispose()
     }
+  }
+}
+
+test "family tray: local pins survive zero tabs, reopen or reuse the exact page and unpin independently" {
+  for style in [mobile_core::UiStyle::Family, mobile_core::UiStyle::Tactile] {
+    let r = family_rig(pages=0, boot=fn(state) { state.set_ui_style(style) })
+    let app = r.state
+    let guide = "https://docs.example.net/guide"
+    let notes = "https://docs.example.net/notes"
+    family_open(r.t, app, guide, "Guide")
+    r.rest()
+    let first = match app.active_tab_id() { Some(id) => id; None => panic("missing guide") }
+    r.press("More")
+    r.press("Pin to Space")
+    debug_assert(r.shows("Pinned to Work") && app.space_store.v.active_space().pinned_sites.length() == 1, "signed out saves locally")
+    family_open(r.t, app, notes, "Notes")
+    r.rest()
+    r.press("More")
+    debug_assert(!r.shows("Unpin"), "different path on the same host")
+    r.press("Pin to Space")
+    app.select_shell_tab(1)
+    r.rest()
+    debug_assert(r.shows("Pinned") && r.shows("Guide") && r.shows("Notes"), "both paths visible")
+    r.press("Guide")
+    debug_assert(app.active_tab_id() == Some(first) && app.manager.v.tabs.length() == 2 && r.shows("More"), "select the existing tab")
+    for id in r.tab_ids() { let _ = app.close_tab(id) }
+    app.select_shell_tab(1)
+    r.rest()
+    debug_assert(r.shows("No tabs in Work") && r.shows("Pinned"), "pins stay when the deck is empty")
+    r.sound("pinned empty space")
+    r.press("Notes")
+    debug_assert(app.manager.v.tabs.length() == 1 && app.manager.v.active_tab() is Some(t) && t.url == notes, "reopens only notes")
+    r.press("More")
+    r.press("Unpin")
+    let remaining = app.space_store.v.active_space().pinned_sites
+    debug_assert(r.shows("Unpinned") && remaining.length() == 1 && remaining[0].url == guide, "only notes removed")
+    r.t.dispose()
   }
 }

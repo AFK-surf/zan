@@ -55,11 +55,23 @@ fn family_search_layer(room : view::View, s : FamilyState, moves : Bool) -> Unit
 #render_thread
 fn family_reading(v : view::View, s : FamilyState) -> Unit {
   // (while the page's own field has the keyboard the bar gives its room to the page)
-  let typing = fn() { v.keyboard_inset() > 0.0 }
-  let _ = v.padding(view::Live::By(fn() { (mobile_tokens::safe_left(v), mobile_tokens::safe_top(v), mobile_tokens::safe_right(v), 0.0) }))
+  let typing = fn() { s.keyboard_replaces_bar() }
+  let _ = v.box(fn(content) {
+    let _ = content.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+    family_page_content(content, s)
+  })
   v.reacts(typing, fn(_up) { s.fold.open(anew=true) }, at_start=false)
+  v.show(fn() { !typing() }, at_once=true, fn(foot) {
+    let site = foot.memo(fn() { match s.tab() { Some(t) => family_host(t.url); None => "" } })
+    family_bar(foot, s, site)
+  })
+}
+
+#render_thread
+fn family_page_content(v : view::View, s : FamilyState) -> Unit {
+  let _ = v.padding(view::Live::By(fn() { (mobile_tokens::safe_left(v), mobile_tokens::safe_top(v), mobile_tokens::safe_right(v), 0.0) }))
   family_page_banner(v, s.app)
-  family_sync_banner(v, s.app)
+  family_sync_banner(v, s)
   family_find_bar(v, s)
   let _ = v.box(fn(stage) {
     let _ = stage.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
@@ -71,7 +83,6 @@ fn family_reading(v : view::View, s : FamilyState) -> Unit {
       match s.app.browser_for(id) {
         Some(nv) => {
           let _ = ui::native(pane, nv, kept=true).fill()
-          pane.reacts(fn() { family_browser_bottom_inset(v, s) }, fn(inset) { nv.set_browser_bottom_inset(inset) })
         }
         None => {
           let _ = mobile_ui::EmptyState(
@@ -83,20 +94,6 @@ fn family_reading(v : view::View, s : FamilyState) -> Unit {
       }
     })
   })
-  v.show(fn() { !typing() }, at_once=true, fn(foot) {
-    let site = foot.memo(fn() { match s.tab() { Some(t) => family_host(t.url); None => "" } })
-    // (tactile, the bar is a plate with its keys on it: it gives way to the tray that comes up over it, whose corners it
-    // would show under, and takes no press there)
-    if family_tactile(foot) {
-      let clear = mobile_tokens::way_on(foot, fn() { !s.tray.is_open() }, spec=mobile_tokens::m_snap, back=mobile_tokens::m_leave)
-      let _ = foot.alpha(view::Live::By(fn() { clear.shown(foot) })).presses(view::Live::By(fn() { !s.tray.is_open() }))
-    }
-    family_bar(foot, site, fn() { s.fold.folded.get() }, fn() { s.fold.open() }, fn(row) {
-      family_dock_key(row, invar_icons::tabs(), fn() { let n = s.tabs_here().length(); if n == 1 { "1 tab" } else { "\{n} tabs" } }, fn() { s.app.select_shell_tab(1) }, shown=fn() { !mobile_ui::stack_paned(row) })
-      family_dock_site(row, s, site)
-      family_dock_key(row, invar_icons::plus(), fn() { "New Tab" }, fn() { s.search(new_tab=true) }, ink=true)
-    })
-  })
 }
 
 ///| How tall the bar's `+` is and how far its row stands under the bar's head; how tall the name it folds to is.
@@ -104,6 +101,7 @@ let family_plus_h : Double = 56.0
 let family_plus_w : Double = 96.0
 let family_bar_top : Double = 12.0
 let family_fold_h : Double = 24.0
+let family_fold_hit : Double = mobile_tokens::round_btn + mobile_tokens::sp_4
 
 ///| How much room the bar leaves under its controls at the screen's foot: clear of a home indicator or Android 3-button nav.
 fn family_bar_under(v : view::View) -> Double {
@@ -113,67 +111,86 @@ fn family_bar_under(v : view::View) -> Double {
 ///| How tall the bar stands on the screen's foot, whole or `folded`: clear of a home indicator where there is one.
 fn family_bar_tall(v : view::View, folded : Bool) -> Double {
   let under = family_bar_under(v)
-  if folded { family_fold_h + under } else { family_bar_top + family_plus_h + under }
+  if !folded { return family_bar_top + family_plus_h + under }
+  if mobile_tokens::safe_bottom(v) >= 44.0 { family_fold_hit + mobile_tokens::safe_bottom(v).max(under) } else { (family_fold_h + under).max(family_fold_hit) }
 }
 
-///| Bottom scroll content inset for the active browser view so document flow scrolls clear of the floating bar
-///| while the view itself extends to the screen's foot. Zero while the keyboard replaces the bar.
-fn family_browser_bottom_inset(v : view::View, s : FamilyState) -> Double {
-  if v.keyboard_inset() > 0.0 { 0.0 } else { family_bar_tall(v, s.fold.folded.get()) }
-}
-
-///| The bar at the page's foot: its keys, whole; folded, they give way to the site's name alone, a press on which
-///| brings them back. Neither changes its size: one fades as the other comes.
+///| The page ends above the bar, including fixed-position content. Switch the
+///| address and its hit target together. Only the side keys cross the transition.
 #render_thread
-fn family_bar(foot : view::View, site : () -> String, folded : () -> Bool, open : () -> Unit, keys : (view::View) -> Unit) -> Unit {
+fn family_bar(foot : view::View, s : FamilyState, site : () -> String) -> Unit {
+  let folded = fn() { s.fold.folded.get() }
   let whole = mobile_tokens::way_on(foot, fn() { !folded() }, spec=mobile_tokens::m_snap, back=mobile_tokens::m_leave)
-  let _ = foot
-  .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
-  .height(view::Live::By(fn() { Some(family_bar_tall(foot, folded())) }))
-  let min_fold_hit = mobile_tokens::round_btn + mobile_tokens::sp_4
+  let _ = foot.shrink(view::Live::Is(0.0))
   let hard_foot = fn() { mobile_tokens::safe_bottom(foot) >= 44.0 }
   let fold_clear = fn() { mobile_tokens::safe_bottom(foot).max(family_bar_under(foot)) }
-  let _ = foot.box(fn(name) {
-    let _ = name
-    .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
-    .height(view::Live::By(fn() { Some(if hard_foot() { min_fold_hit + fold_clear() } else { family_bar_tall(foot, true).max(min_fold_hit) }) }))
-    .padding(view::Live::By(fn() { (mobile_tokens::safe_left(foot), 0.0, mobile_tokens::safe_right(foot), 0.0) }))
-    .align_items(view::Along::Middle)
-    .presses(view::Live::By(folded)).hides(view::Live::By(fn() { !folded() })).alpha(view::Live::By(fn() { 1.0 - whole.shown(name) }))
-    let _ = mobile_ui::Pressable(name, label=fn() { "Show Toolbar" }, value=site, on_press=open, feel=family_feel(name), children=fn(press) {
-      let _ = press
-      .center()
-      .min_width(view::Live::Is(Some(120.0)))
-      .height(view::Live::By(fn() { Some(if hard_foot() { min_fold_hit } else { family_bar_tall(foot, true).max(min_fold_hit) }) }))
-      .margin(view::Live::By(fn() { if hard_foot() { (0.0, 0.0, 0.0, fold_clear()) } else { (0.0, 0.0, 0.0, 0.0) } }))
-      .padding(view::Live::By(fn() {
-        if hard_foot() {
-          (0.0, 0.0, 0.0, 0.0)
-        } else if mobile_tokens::safe_bottom(foot) > 0.0 {
-          (0.0, 0.0, 0.0, (family_bar_under(foot) - mobile_tokens::sp_8).max(0.0))
-        } else {
-          (0.0, 0.0, 0.0, mobile_tokens::sp_8)
-        }
-      }))
-      let told = fn(pill : view::View) {
-        let _ = pill.center().height(view::Live::Is(Some(family_fold_h))).max_width(view::Live::Is(Some(220.0))).pad_xy(mobile_tokens::sp_12, 0.0)
-        let _ = mobile_ui::Label(pill, text=site, style=.Caption1, weight=mobile_tokens::w_semibold, lines=.One)
+  // Centre fading side keys in the same band as the compact address.
+  let hit = fn() { if hard_foot() { family_fold_hit } else { family_bar_tall(foot, true) } }
+  let pad = fn() {
+    if hard_foot() { 0.0 } else if mobile_tokens::safe_bottom(foot) > 0.0 { family_bar_under(foot) - mobile_tokens::sp_8 } else { mobile_tokens::sp_8 }
+  }
+  foot.switch_by(folded, fn(dock, compact) {
+    family_dock_surface(dock)
+    if compact {
+      let _ = dock.box(fn(name) {
+        let _ = name
+        .height(view::Live::By(fn() { Some(family_bar_tall(foot, true)) }))
+        .padding(view::Live::By(fn() { (mobile_tokens::safe_left(foot), 0.0, mobile_tokens::safe_right(foot), 0.0) }))
+        .align_items(view::Along::Middle)
+        let _ = mobile_ui::Pressable(name, label=fn() { "Show Toolbar" }, value=site, on_press=fn() { s.fold.open() }, feel=family_feel(name), children=fn(press) {
+          let _ = press
+          .center()
+          .min_width(view::Live::Is(Some(120.0)))
+          .height(view::Live::By(fn() { Some(hit()) }))
+          .margin(view::Live::By(fn() { if hard_foot() { (0.0, 0.0, 0.0, fold_clear()) } else { (0.0, 0.0, 0.0, 0.0) } }))
+          .padding(view::Live::By(fn() { (0.0, 0.0, 0.0, pad()) }))
+          let told = fn(pill : view::View) {
+            let _ = pill.center().height(view::Live::Is(Some(family_fold_h))).max_width(view::Live::Is(Some(220.0))).pad_xy(mobile_tokens::sp_12, 0.0)
+            let _ = mobile_ui::Label(pill, text=site, style=.Caption1, weight=mobile_tokens::w_semibold, lines=.One)
+          }
+          if family_tactile(press) { let _ = family_key(press, .Capsule, children=told) } else { let _ = mobile_ui::Surface(press, kind=.Well, radius=.Capsule, fill_by=fn() { let th = mobile_tokens::theme(press); if th.dark { th.floating } else { th.well } }, children=told) }
+        })
+      })
+    }
+    let _ = dock.box(fn(bar) {
+      let _ = bar
+      .over(view::Live::Is(compact), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+      .presses(view::Live::Is(!compact)).hides(view::Live::Is(compact))
+      .height(view::Live::By(fn() { Some(family_bar_tall(foot, compact)) }))
+      .padding(view::Live::By(fn() { (mobile_tokens::safe_left(foot), if compact { 0.0 } else { family_bar_top }, mobile_tokens::safe_right(foot), 0.0) }))
+      // The tray has rounded corners. Fade the keys behind them, never the plate.
+      if family_tactile(bar) {
+        let clear = mobile_tokens::way_on(bar, fn() { !s.tray.is_open() }, spec=mobile_tokens::m_snap, back=mobile_tokens::m_leave)
+        let _ = bar.alpha(view::Live::By(fn() { clear.shown(bar) })).presses(view::Live::By(fn() { !s.tray.is_open() }))
       }
-      if family_tactile(press) { let _ = family_key(press, .Capsule, children=told) } else { let _ = mobile_ui::Surface(press, kind=.Well, radius=.Capsule, children=told) }
+      let _ = bar.box(fn(row) {
+        let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_6)).height(view::Live::By(fn() { Some(if compact { hit() - pad() } else { family_plus_h }) })).padding(view::Live::By(fn() { let x = family_bar_side(row); (x, 0.0, x, 0.0) }))
+        let alpha = fn() { whole.shown(row) }
+        family_dock_key(row, compact, alpha, invar_icons::tabs(), fn() { let n = s.tabs_here().length(); if n == 1 { "1 tab" } else { "\{n} tabs" } }, fn() { s.app.select_shell_tab(1) }, shown=fn() { !mobile_ui::stack_paned(row) })
+        if compact {
+          let _ = row.box(fn(space) { let _ = space.grow(view::Live::Is(1.0)) })
+        } else {
+          family_dock_site(row, s, site)
+        }
+        family_dock_key(row, compact, alpha, invar_icons::plus(), fn() { "New Tab" }, fn() { s.search(new_tab=true) }, ink=true)
+      })
     })
   })
-  let _ = foot.box(fn(bar) {
-    let _ = bar
-    .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
-    .height(view::Live::By(fn() { Some(family_bar_tall(foot, false)) }))
-    .padding(view::Live::By(fn() { (mobile_tokens::safe_left(foot), family_bar_top, mobile_tokens::safe_right(foot), 0.0) }))
-    .presses(view::Live::By(fn() { !folded() })).hides(view::Live::By(folded)).alpha(view::Live::By(fn() { whole.shown(bar) }))
-    if family_tactile(foot) { let _ = family_deck(bar) }
-    let _ = bar.box(fn(row) {
-      let _ = row.row(view::Live::Is(true)).align_items(view::Along::Middle).gap(view::Live::Is(mobile_tokens::sp_6)).height(view::Live::Is(Some(family_plus_h))).padding(view::Live::By(fn() { let x = family_bar_side(row); (x, 0.0, x, 0.0) }))
-      keys(row)
+}
+
+#render_thread
+fn family_dock_surface(foot : view::View) -> Unit {
+  // The page ends at this edge. Keep the same square plate behind both
+  // addresses, including while the Page sheet covers the controls.
+  if family_tactile(foot) {
+    let _ = family_plate(foot).ground(view::Live::By(fn() { family_plate_glass(mobile_tokens::theme(foot)).1 }))
+  } else {
+    let _ = foot.ground(view::Live::By(fn() { let th = mobile_tokens::theme(foot); if th.dark { th.well } else { th.canvas } }))
+    let _ = foot.box(fn(line) {
+      let _ = line.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+      .height(view::Live::Is(Some(family_line_w))).ground(view::Live::By(fn() { mobile_tokens::theme(foot).rule })).points(view::Live::Is(false))
     })
-  })
+  }
 }
 
 ///| The line a floating field or key of the page is drawn in: half a point of the ink round it, light and dark, where
@@ -188,9 +205,10 @@ fn family_lined(v : view::View) -> view::View {
 
 ///| A round key floating at a side of the page's bar, as tall as the address between them.
 #render_thread
-fn family_dock_key(row : view::View, icon : invar_icons::Icon, label : () -> String, run : () -> Unit, shown~ : () -> Bool = fn() { true }, ink~ : Bool = false) -> Unit {
+fn family_dock_key(row : view::View, compact : Bool, alpha : () -> Double, icon : invar_icons::Icon, label : () -> String, run : () -> Unit, shown~ : () -> Bool = fn() { true }, ink~ : Bool = false) -> Unit {
   row.show(shown, at_once=true, fn(slot) {
-    let _ = slot.shrink(view::Live::Is(0.0))
+    let _ = slot.shrink(view::Live::Is(0.0)).alpha(view::Live::By(alpha))
+    if compact { let _ = slot.scale(view::Live::Is(family_fold_h / mobile_tokens::round_btn)) }
     let _ = mobile_ui::Pressable(slot, label~, on_press=run, feel=family_feel(slot), children=fn(press) {
       if family_tactile(press) {
         let _ = family_key(press, .Capsule, ink~, children=fn(disc) {
@@ -290,11 +308,22 @@ fn family_page_banner(v : view::View, app : MobileAppState) -> Unit {
 }
 
 #render_thread
-fn family_sync_banner(v : view::View, app : MobileAppState) -> Unit {
+fn family_sync_banner(v : view::View, s : FamilyState) -> Unit {
+  let app = s.app
   v.switch_by(fn() { app.sync_banner_key() }, fn(host, key) {
     if key == "" { return }
     let text = fn() { if key == "reauth" && app.sync_auth_notice() != "" { app.sync_auth_notice() } else { app.sync_banner_kind().message() } }
-    family_banner(host, text, if key == "reauth" { "Sign In" } else { "Retry Sync" }, fn() { let _ = app.trigger_sync_recovery() })
+    family_banner(host, text, if key == "reauth" { "Sign In" } else { "Retry Sync" }, fn() {
+      let started = app.trigger_sync_recovery()
+      if key == "reauth" && started { return }
+      if started || app.sync_ui_state() is Syncing {
+        s.toasts.show(.Note, fn() { "Syncing" })
+      } else if key == "retry" && app.pins_load_phase() is Loading(_, _) {
+        s.toasts.show(.Note, fn() { "Sync queued" })
+      } else {
+        s.toasts.show(.Failure, fn() { if key == "reauth" { "Couldn’t start sign-in" } else { "Couldn’t start sync" } })
+      }
+    })
   })
 }
 
@@ -319,6 +348,28 @@ fn family_action(row : view::View, count : Int, name : String, icon : invar_icon
       if family_tactile(press) { let _ = family_key(press, .R(mobile_tokens::r_m), children=held) } else { let _ = mobile_ui::Surface(press, kind=.Well, radius=.R(mobile_tokens::r_m), children=held) }
     })
   })
+}
+
+fn FamilyState::pinned(self : FamilyState, url : String) -> Bool {
+  let clean = url.trim()
+  for pin in self.space().pinned_sites { if pin.url == clean { return true } }
+  false
+}
+
+fn FamilyState::set_pin(self : FamilyState, tab : mobile_core::MobileTab, pin : Bool) -> Unit {
+  let space = self.space()
+  if tab.incognito || space.is_incognito() || tab.url.trim() == "" { return }
+  // A local write can succeed even when there is no account to sync it to.
+  if pin {
+    let _ = self.app.pin_url_to_space(tab.url, tab.title, space.id)
+  } else {
+    let _ = self.app.unpin_site_from_space(space.id, tab.url)
+  }
+  if self.pinned(tab.url) == pin {
+    self.toasts.show(.Success, fn() { if pin { "Pinned to " + space.title } else { "Unpinned" } })
+  } else {
+    self.toasts.show(.Failure, fn() { if pin { "Couldn’t pin page" } else { "Couldn’t unpin page" } })
+  }
 }
 
 fn family_menu_step(s : FamilyState) -> mobile_ui::TrayStep {
@@ -362,6 +413,11 @@ fn family_menu_step(s : FamilyState) -> mobile_ui::TrayStep {
           })
           if !incognito {
             if grooved { col.show(fn() { s.app.can_find() }, at_once=true, fn(slot) { let _ = family_groove(slot) }) }
+            col.show(fn() { s.tab() is Some(t) && t.id == id && t.url.trim() != "" && !s.space().is_incognito() }, at_once=true, fn(slot) {
+              let pinned = slot.memo(fn() { s.tab() is Some(t) && s.pinned(t.url) })
+              let _ = mobile_ui::Row(slot, title=fn() { if pinned() { "Unpin" } else { "Pin to Space" } }, leading=.Glyph(invar_icons::pin(), .Primary), density=.Compact, on_press=act(fn(t) { s.set_pin(t, !s.pinned(t.url)) }))
+              if grooved { let _ = slot.box(fn(line) { let _ = family_groove(line) }) }
+            })
             family_push_row(col, "Move to Another Space", leading=.Glyph(invar_icons::folder(), .Primary), density=.Compact, on_push=fn() { if signals::untracked(fn() { host.step() }) == Some("menu") { host.push(family_move_step(s, id)) } })
           }
         }
