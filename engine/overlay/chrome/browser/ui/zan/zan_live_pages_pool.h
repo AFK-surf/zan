@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -70,6 +71,9 @@ class ZanLivePagesPool final : public base::SupportsUserData::Data,
   ZanLivePagesPool& operator=(const ZanLivePagesPool&) = delete;
   ~ZanLivePagesPool() override;
 
+  base::CallbackListSubscription RegisterChangedCallback(
+      base::RepeatingClosure cb);
+
   bool RegisterBrowser(BrowserWindowInterface* browser);
   void HandleCompanionInserted(BrowserWindowInterface* target_browser,
                                TabStripModel* model,
@@ -81,6 +85,7 @@ class ZanLivePagesPool final : public base::SupportsUserData::Data,
   void SetEnabled(bool enabled);
   void ParkWarm(const std::string& pin_id,
                 std::unique_ptr<content::WebContents> wc);
+  std::unique_ptr<content::WebContents> TakeWarm(const std::string& pin_id);
   void NoteMounted(const std::string& pin_id,
                    MountKind kind,
                    BrowserWindowInterface* browser,
@@ -93,7 +98,13 @@ class ZanLivePagesPool final : public base::SupportsUserData::Data,
     return bound_pin_ids_.contains(pin_id);
   }
   bool HasLiveInstance(const std::string& pin_id) const;
+  BrowserWindowInterface* FindMountedBrowser(const std::string& pin_id) const;
+  std::optional<MountKind> GetMountKind(const std::string& pin_id) const;
+  std::optional<std::string_view> FindBoundPinUrl(
+      const std::string& pin_id) const;
+
   bool enabled() const { return enabled_; }
+  int card_width_dip() const { return card_width_dip_; }
   const std::string& bound_folder_id() const { return bound_folder_id_; }
 
  private:
@@ -110,17 +121,21 @@ class ZanLivePagesPool final : public base::SupportsUserData::Data,
   void RebuildBoundPinsFromStore();
   void EnforceWarmLimit(size_t limit);
   void OnMemoryPressure(base::MemoryPressureLevel level) override;
+  void NotifyChanged();
 
   raw_ptr<Profile> profile_;
   bool enabled_ = false;
   bool explicitly_unbound_ = false;
+  int card_width_dip_ = kLivePagesCardDefaultWidthDip;
   std::string bound_folder_id_;
   uint64_t seq_ = 0;
   std::map<std::string, bool> store_folder_is_live_;
   std::map<std::string, std::set<std::string>> store_pins_by_folder_;
+  std::map<std::string, std::string> store_pin_urls_;
   std::set<std::string> bound_pin_ids_;
   std::map<std::string, Entry> entries_;
   std::map<BrowserWindowInterface*, BrowserReg> browsers_;
+  base::RepeatingClosureList changed_callbacks_;
   base::MemoryPressureListenerRegistration pressure_reg_;
 };
 
