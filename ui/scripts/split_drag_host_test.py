@@ -362,8 +362,8 @@ std::string EffectiveSpaceProfileId(const base::DictValue& sp) {
   const std::string* p = sp.FindString("profileId"); return (p && !p->empty()) ? *p : "Default";
 }
 bool IsPinSuppressedByReconciler(const std::string&, const std::string&) { return false; }
-
 bool IsEmptyPlaceholderTab(content::WebContents* wc) { return wc && wc->placeholder; }
+bool IsLivePageCompanionWebContents(const content::WebContents*) { return false; }
 bool IsBlankOrInternalNewTab(const std::string& url) {
   return url.empty() || url == "about:blank" || url == "chrome://newtab" || url == "chrome://newtab/";
 }
