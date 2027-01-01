@@ -17,6 +17,7 @@
 #include "base/location.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/no_destructor.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/bind_post_task.h"
@@ -41,6 +42,7 @@
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/startup/startup_tab.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_bubble_anchor_policy.h"
 #include "chrome/browser/ui/zan/zan_context_menu_widget.h"
 #include "chrome/browser/ui/zan/zan_copy_url_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
@@ -340,6 +342,13 @@ std::string Field(const base::DictValue& dict, const char* key) {
   return value ? *value : std::string();
 }
 
+class LittleZan;
+
+std::vector<LittleZan*>& LiveLittleZanWindows() {
+  static base::NoDestructor<std::vector<LittleZan*>> windows;
+  return *windows;
+}
+
 // A top-level OS window independent of the lifetime, visibility and desktop of
 // any BrowserView. Its only children are the live page and Invar's native view.
 class LittleZan final : public views::WidgetDelegate,
@@ -353,9 +362,12 @@ class LittleZan final : public views::WidgetDelegate,
         profile_(profile),
         profile_id_(profile->GetPath().BaseName().AsUTF8Unsafe()),
         contents_(content::WebContents::Create(
-            content::WebContents::CreateParams(profile))) {}
+            content::WebContents::CreateParams(profile))) {
+    LiveLittleZanWindows().push_back(this);
+  }
 
   ~LittleZan() override {
+    std::erase(LiveLittleZanWindows(), this);
     if (toast_) {
       toast_->Dismiss();
       toast_.reset();
@@ -560,6 +572,38 @@ class LittleZan final : public views::WidgetDelegate,
       widget_->Activate();
     }
 #endif
+  }
+
+  std::optional<LittleZanBubbleAnchorSnapshot> BubbleAnchorForContents(
+      const content::WebContents* wc) const {
+    if (!wc || contents_.get() != wc || !widget_ || widget_->IsClosed()) {
+      return std::nullopt;
+    }
+    LittleZanBubbleAnchorSnapshot out;
+    const bool tab_fullscreen = fullscreen_.IsTabFullscreen();
+    const bool bar_drawn = mounted_ && bar_ && bar_->IsDrawn();
+    out.geometry.bar_visible = LittleZanBarVisible(tab_fullscreen) && bar_drawn;
+    if (out.geometry.bar_visible) {
+      const gfx::Rect bar_screen = bar_->GetBoundsInScreen();
+      if (!bar_screen.IsEmpty()) {
+        out.geometry.bar_bounds = BubbleRect{
+            bar_screen.x(), bar_screen.y(), bar_screen.width(),
+            (std::min)(kLittleZanBarHeight, bar_screen.height())};
+      }
+    }
+    out.geometry.leading_caption_inset = insets_.first;
+    out.geometry.trailing_caption_inset = insets_.second;
+    out.geometry.can_go_back = contents_->GetController().CanGoBack();
+    out.geometry.is_mac = !!BUILDFLAG(IS_MAC);
+    out.geometry.win_caption_buttons = !!BUILDFLAG(IS_WIN);
+
+    gfx::Rect page_screen = contents_->GetContainerBounds();
+    if (page_screen.IsEmpty() && page_) {
+      page_screen = page_->GetBoundsInScreen();
+    }
+    out.page_bounds = BubbleRect{page_screen.x(), page_screen.y(),
+                                 page_screen.width(), page_screen.height()};
+    return out;
   }
 
  private:
@@ -2007,6 +2051,19 @@ class LittleZan final : public views::WidgetDelegate,
 };
 
 }  // namespace
+
+std::optional<LittleZanBubbleAnchorSnapshot> LittleZanBubbleAnchorForContents(
+    const content::WebContents* web_contents) {
+  if (!web_contents) {
+    return std::nullopt;
+  }
+  for (LittleZan* win : LiveLittleZanWindows()) {
+    if (auto info = win->BubbleAnchorForContents(web_contents)) {
+      return info;
+    }
+  }
+  return std::nullopt;
+}
 
 bool CanOpenLittleZan(Profile* profile, const GURL& url) {
   return profile && profile->IsRegularProfile() && url.is_valid() &&
