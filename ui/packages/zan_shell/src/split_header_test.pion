@@ -522,3 +522,57 @@ test "split_header on the Peek card: its own controls, and a pane's once the pag
     pane.dispose()
   })
 }
+
+test "split_header livePage JSON parsing and 4-intent RPC round-trip" {
+  with_zan_test_globals(fn() {
+    // Omitting livePage fields preserves safe defaults.
+    let def = sh_must_parse(sh_sample_json(true, false, "https://example.com", "example.com"))
+    debug_assert(!def.live_page && def.rail_on_right && def.can_reload && def.can_open_as_tab && def.can_close && def.pin_disabled_reason == "", "livePage defaults")
+
+    let lp_json = "{\"livePage\":true,\"title\":\"Linear\",\"dark\":true,\"railOnRight\":false,\"canSplit\":true,\"pinDisabledReason\":\"\",\"canReload\":true,\"canOpenAsTab\":true,\"canClose\":true,\"cornerRadius\":12}"
+    let st = sh_must_parse(lp_json)
+    debug_assert(st.live_page && st.title == "Linear" && st.dark && !st.rail_on_right, "livePage basic fields parsed")
+    debug_assert(st.can_split && st.can_reload && st.can_open_as_tab && st.can_close && st.corner_radius == 12.0, "livePage flags parsed")
+
+    let sig = signals::signal(st)
+    let calls : Array[String] = []
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_split_header_surface(root, sig, fn(m : String, p : String) -> Unit { calls.push(m + ":" + p) })
+      },
+      w=420.0,
+      h=shell_ui::SPLIT_HEADER_H,
+      theme=lg::ui_theme,
+      dark=true,
+      fanout_limit=64,
+    )
+    t.draw()
+    debug_assert(t.contrast_faults().length() == 0, "livePage surface contrast == 0")
+    t.act(view::Role::Button, view::Action::Activate, label="Pin to Split")
+    t.act(view::Role::Button, view::Action::Activate, label="Reload")
+    t.act(view::Role::Button, view::Action::Activate, label="Open as Tab")
+    t.act(view::Role::Button, view::Action::Activate, label="Close")
+    t.draw()
+    debug_assert(
+      calls == ["toggleSplitView:{}", "reload:{}", "openAsTab:{}", "closePane:{}"],
+      "livePage 4 RPC intents: " + calls.join(","),
+    )
+
+    // Disabled pin with reason code parsed and reflected in a11y description.
+    let disabled_json = "{\"livePage\":true,\"title\":\"Docs\",\"dark\":false,\"railOnRight\":true,\"canSplit\":false,\"pinDisabledReason\":\"window_too_narrow\",\"canReload\":false,\"canOpenAsTab\":false,\"canClose\":false,\"cornerRadius\":12}"
+    let st2 = sh_must_parse(disabled_json)
+    debug_assert(!st2.can_split && st2.pin_disabled_reason == "window_too_narrow" && !st2.can_reload && !st2.can_open_as_tab && !st2.can_close, "disabled flags parsed")
+    sig.set(st2)
+    t.draw()
+    let pin_btn = t.get(view::Role::Button, label="Pin to Split")
+    debug_assert(pin_btn.disabled && pin_btn.description == "Window is too narrow to pin to Split View (< 520 DIP).", "disabled reason description")
+    calls.clear()
+    t.act(view::Role::Button, view::Action::Activate, label="Pin to Split")
+    t.act(view::Role::Button, view::Action::Activate, label="Reload")
+    t.act(view::Role::Button, view::Action::Activate, label="Open as Tab")
+    t.act(view::Role::Button, view::Action::Activate, label="Close")
+    t.draw()
+    debug_assert(calls.length() == 0, "disabled livePage buttons emit no RPC")
+    t.dispose()
+  })
+}

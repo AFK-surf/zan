@@ -41,12 +41,7 @@ inline constexpr int kLivePagesCardMinWidthDip = 320;
 inline constexpr int kLivePagesCardMaxWidthDip = 720;
 inline constexpr int kLivePagesCardHardFloorDip = 200;
 inline constexpr int kLivePagesCardCornerRadiusDip = 12;
-inline constexpr int kLivePagesCardHeaderHeightDip = 32;
-inline constexpr int kLivePagesCardHeaderDividerHeightDip = 1;
 inline constexpr int kLivePagesCardResizeHandleWidthDip = 6;
-inline constexpr int kLivePagesCardHeaderButtonWidthDip = 28;
-inline constexpr int kLivePagesCardHeaderButtonHeightDip = 24;
-inline constexpr int kLivePagesCardHeaderButtonGapDip = 2;
 inline constexpr int kLivePagesBaseMinFloorDip = 320;
 inline constexpr int kLivePagesWinTopClearanceDip = 34;
 inline constexpr size_t kLivePagesWarmPoolLimit = 3;
@@ -284,6 +279,22 @@ enum class LivePagesPinDisabledReason {
   kModalLocked,
 };
 
+inline constexpr std::string_view LivePagesPinDisabledReasonCode(
+    LivePagesPinDisabledReason reason) {
+  switch (reason) {
+    case LivePagesPinDisabledReason::kAlreadySplit:
+      return "already_split";
+    case LivePagesPinDisabledReason::kNarrowWindow:
+      return "window_too_narrow";
+    case LivePagesPinDisabledReason::kNoBaseTab:
+      return "no_base_tab";
+    case LivePagesPinDisabledReason::kModalLocked:
+      return "modal_locked";
+    case LivePagesPinDisabledReason::kNone:
+      return {};
+  }
+}
+
 struct LivePagesPinButtonState {
   bool enabled = false;
   LivePagesPinDisabledReason reason = LivePagesPinDisabledReason::kNone;
@@ -396,16 +407,6 @@ inline int SelectLivePagesPinSplitBaseIndex(
     }
   }
   return -1;
-}
-
-inline constexpr bool IsLivePagesChineseUiLocale(
-    std::string_view ui_lang_pref,
-    std::string_view app_locale) {
-  if (ui_lang_pref == "zh-Hans") return true;
-  if (ui_lang_pref == "en") return false;
-  return app_locale.size() >= 2 &&
-         (app_locale[0] == 'z' || app_locale[0] == 'Z') &&
-         (app_locale[1] == 'h' || app_locale[1] == 'H');
 }
 
 struct LivePageUnreadInfo {

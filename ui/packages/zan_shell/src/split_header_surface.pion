@@ -81,6 +81,12 @@ pub fn parse_split_header_json(raw : String) -> Option[shell_ui::SplitHeaderStat
         peek: jv_bool(m, "peek", false),
         can_peek: jv_bool(m, "canPeek", false),
         can_split: jv_bool(m, "canSplit", true),
+        live_page: jv_bool(m, "livePage", false),
+        rail_on_right: jv_bool(m, "railOnRight", true),
+        can_reload: jv_bool(m, "canReload", true),
+        can_open_as_tab: jv_bool(m, "canOpenAsTab", true),
+        can_close: jv_bool(m, "canClose", true),
+        pin_disabled_reason: jv_str(m, "pinDisabledReason", ""),
       })
     }
     _ => None

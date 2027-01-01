@@ -37,7 +37,7 @@ VIEWS_PAINT_WHITELIST: Dict[str, int] = {
     "zan_frame_theme_view.cc": 4,
     "zan_frame_theme_view.h": 3,
     "zan_inset_corner_masks.cc": 2,
-    "zan_live_pages_overlay.cc": 14,
+    "zan_live_pages_overlay.cc": 3,
     "zan_sidebar_resize_grip.cc": 2,
     "zan_sidebar_resize_grip.h": 2,
     "zan_split_drop_preview.cc": 2,

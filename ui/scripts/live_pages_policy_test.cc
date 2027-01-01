@@ -364,11 +364,15 @@ void TestCardHeaderPinButtonAndLocalePolicy() {
   assert(zan::ComputeLivePagesPinButtonState(true, true, true, false, 1200) ==
          (zan::LivePagesPinButtonState{false, Reason::kModalLocked}));
 
-  assert(zan::IsLivePagesChineseUiLocale("zh-Hans", "en-US"));
-  assert(!zan::IsLivePagesChineseUiLocale("en", "zh-CN"));
-  assert(zan::IsLivePagesChineseUiLocale("auto", "zh-CN"));
-  assert(zan::IsLivePagesChineseUiLocale("auto", "ZH-Hans"));
-  assert(!zan::IsLivePagesChineseUiLocale("auto", "en-US"));
+  assert(zan::LivePagesPinDisabledReasonCode(Reason::kNone).empty());
+  assert(zan::LivePagesPinDisabledReasonCode(Reason::kAlreadySplit) ==
+         "already_split");
+  assert(zan::LivePagesPinDisabledReasonCode(Reason::kNarrowWindow) ==
+         "window_too_narrow");
+  assert(zan::LivePagesPinDisabledReasonCode(Reason::kNoBaseTab) ==
+         "no_base_tab");
+  assert(zan::LivePagesPinDisabledReasonCode(Reason::kModalLocked) ==
+         "modal_locked");
 }
 
 void TestNormalPinTakeoverBoundaries() {

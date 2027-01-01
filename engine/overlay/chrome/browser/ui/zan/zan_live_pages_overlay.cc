@@ -13,7 +13,6 @@
 #include "cc/paint/draw_looper.h"
 #include "cc/paint/paint_flags.h"
 #include "chrome/app/chrome_command_ids.h"
-#include "chrome/browser/browser_process.h"
 #include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/profiles/profile.h"
@@ -30,11 +29,12 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_invar_split_header.h"
 #include "chrome/browser/ui/zan/zan_live_pages_policy.h"
 #include "chrome/browser/ui/zan/zan_live_pages_pool.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_session_placement.h"
-#include "chrome/browser/ui/zan/zan_ui_language_prefs.h"
+#include "chrome/browser/ui/zan/zan_split_header_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/input/native_web_keyboard_event.h"
@@ -56,7 +56,6 @@
 #include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
 #include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
 #include "third_party/skia/include/core/SkColor.h"
-#include "third_party/skia/include/core/SkPathBuilder.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/base/cursor/cursor.h"
 #include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
@@ -69,17 +68,12 @@
 #include "ui/events/blink/web_input_event.h"
 #include "ui/events/event.h"
 #include "ui/gfx/canvas.h"
-#include "ui/gfx/font_list.h"
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/geometry/vector2d.h"
 #include "ui/gfx/shadow_value.h"
 #include "ui/gfx/skia_paint_util.h"
-#include "ui/gfx/text_constants.h"
 #include "ui/views/accessibility/view_accessibility.h"
-#include "ui/views/background.h"
-#include "ui/views/controls/button/button.h"
-#include "ui/views/controls/label.h"
 #include "ui/views/controls/webview/webview.h"
 #include "url/gurl.h"
 
@@ -249,55 +243,6 @@ int CardTopInsetDip(BrowserWindowInterface* browser,
       host_bv && host_bv->IsFullscreen(), contents_top);
 }
 
-bool IsChineseUiLanguage() {
-  const PrefService* ls =
-      g_browser_process ? g_browser_process->local_state() : nullptr;
-  const std::string_view pref = ReadUiLanguageFromLocalState(ls);
-  const std::string locale =
-      g_browser_process ? g_browser_process->GetApplicationLocale()
-                        : std::string();
-  return IsLivePagesChineseUiLocale(pref, locale);
-}
-
-std::u16string BiText(bool zh, const char* en_utf8, const char* zh_utf8) {
-  return base::UTF8ToUTF16(zh ? zh_utf8 : en_utf8);
-}
-
-std::u16string PinDisabledReasonText(LivePagesPinDisabledReason reason,
-                                     bool zh) {
-  switch (reason) {
-    case LivePagesPinDisabledReason::kAlreadySplit:
-      return BiText(
-          zh, "Split View already has two panes. Open it as a tab instead.",
-          "\xE5\xB7\xB2\xE6\x9C\x89\xE4\xB8\xA4\xE6\xA0\x8F\xE5\x88\x86\xE5"
-          "\xB1\x8F\xEF\xBC\x8C\xE6\x97\xA0\xE6\xB3\x95\xE5\x86\x8D\xE5\x9B"
-          "\xBA\xE5\xAE\x9A\xE3\x80\x82\xE5\x8F\xAF\xE5\x9C\xA8\xE4\xB8\xBB"
-          "\xE6\xA0\x87\xE7\xAD\xBE\xE9\xA1\xB5\xE4\xB8\xAD\xE6\x89\x93\xE5"
-          "\xBC\x80\xE3\x80\x82");
-    case LivePagesPinDisabledReason::kNarrowWindow:
-      return BiText(
-          zh, "Window is too narrow to pin to Split View (< 520 DIP).",
-          "\xE7\xAA\x97\xE5\x8F\xA3\xE8\xBF\x87\xE7\xAA\x84\xEF\xBC\x8C\xE6"
-          "\x97\xA0\xE6\xB3\x95\xE5\x9B\xBA\xE5\xAE\x9A\xE5\x88\xB0\xE5\x88"
-          "\x86\xE5\xB1\x8F\xEF\xBC\x88\xE9\x9C\x80\xE8\x87\xB3\xE5\xB0\x91"
-          " 520 DIP\xEF\xBC\x89\xE3\x80\x82");
-    case LivePagesPinDisabledReason::kNoBaseTab:
-      return BiText(
-          zh, "Open a page first before pinning to Split View.",
-          "\xE8\xAF\xB7\xE5\x85\x88\xE6\x89\x93\xE5\xBC\x80\xE4\xB8\x80\xE4"
-          "\xB8\xAA\xE9\xA1\xB5\xE9\x9D\xA2\xE5\x86\x8D\xE5\x9B\xBA\xE5\xAE"
-          "\x9A\xE5\x88\xB0\xE5\x88\x86\xE5\xB1\x8F\xE3\x80\x82");
-    case LivePagesPinDisabledReason::kModalLocked:
-      return BiText(
-          zh, "Finish the active dialog before pinning to Split View.",
-          "\xE8\xAF\xB7\xE5\x85\x88\xE5\xAE\x8C\xE6\x88\x90\xE5\xBD\x93\xE5"
-          "\x89\x8D\xE5\xAF\xB9\xE8\xAF\x9D\xE6\xA1\x86\xE5\x86\x8D\xE5\x9B"
-          "\xBA\xE5\xAE\x9A\xE5\x88\xB0\xE5\x88\x86\xE5\xB1\x8F\xE3\x80\x82");
-    case LivePagesPinDisabledReason::kNone:
-      return {};
-  }
-}
-
 bool IsWebContentsModalLocked(content::WebContents* wc) {
   if (!wc) return false;
   if (auto* mgr =
@@ -311,144 +256,6 @@ bool IsWebContentsModalLocked(content::WebContents* wc) {
   }
   return false;
 }
-
-enum class HeaderIconKind { kPinSplit, kReload, kOpenTab, kClose };
-
-class HeaderIconButton final : public views::Button {
-  METADATA_HEADER(HeaderIconButton, views::Button)
-
- public:
-  HeaderIconButton(PressedCallback callback, HeaderIconKind kind)
-      : views::Button(std::move(callback)), kind_(kind) {
-    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
-  }
-
-  void SetAppearance(bool dark, bool rail_on_right) {
-    if (dark_ == dark && rail_on_right_ == rail_on_right) return;
-    dark_ = dark;
-    rail_on_right_ = rail_on_right;
-    SchedulePaint();
-  }
-
-  void SetA11yAndTooltip(const std::u16string& name,
-                         const std::u16string& tooltip,
-                         const std::u16string& description) {
-    SetTooltipText(tooltip);
-    GetViewAccessibility().SetName(name);
-    if (description.empty()) {
-      GetViewAccessibility().RemoveDescription();
-    } else {
-      GetViewAccessibility().SetDescription(description);
-    }
-  }
-
-  ui::Cursor GetCursor(const ui::MouseEvent& event) override {
-    return GetEnabled() ? ui::Cursor(ui::mojom::CursorType::kHand)
-                        : ui::Cursor();
-  }
-
-  void PaintButtonContents(gfx::Canvas* canvas) override {
-    if (!canvas) return;
-    const gfx::RectF bounds(GetLocalBounds());
-    const bool enabled = GetEnabled();
-    const ButtonState st = GetState();
-    if (enabled && (st == STATE_HOVERED || st == STATE_PRESSED)) {
-      cc::PaintFlags bg;
-      bg.setAntiAlias(true);
-      bg.setStyle(cc::PaintFlags::kFill_Style);
-      const U8CPU alpha =
-          st == STATE_PRESSED ? (dark_ ? 40 : 32) : (dark_ ? 24 : 18);
-      bg.setColor(SkColorSetA(dark_ ? SK_ColorWHITE : SK_ColorBLACK, alpha));
-      canvas->DrawRoundRect(bounds, 6.0f, bg);
-    }
-    if (HasFocus()) {
-      gfx::RectF ring = bounds;
-      ring.Inset(1.0f);
-      cc::PaintFlags rf;
-      rf.setAntiAlias(true);
-      rf.setStyle(cc::PaintFlags::kStroke_Style);
-      rf.setStrokeWidth(1.5f);
-      rf.setColor(dark_ ? SkColorSetA(SkColorSetRGB(0x40, 0x9C, 0xFF), 220)
-                        : SkColorSetA(SkColorSetRGB(0x00, 0x66, 0xCC), 200));
-      canvas->DrawRoundRect(ring, 5.0f, rf);
-    }
-
-    const SkColor base_ink = dark_ ? SkColorSetRGB(0xD1, 0xD1, 0xD6)
-                                   : SkColorSetRGB(0x3A, 0x3A, 0x3C);
-    const SkColor hot_ink =
-        dark_ ? SK_ColorWHITE : SkColorSetRGB(0x1D, 0x1D, 0x1F);
-    SkColor ink = base_ink;
-    if (!enabled) {
-      ink = SkColorSetA(base_ink, dark_ ? 76 : 82);
-    } else if (st == STATE_HOVERED || st == STATE_PRESSED) {
-      ink = hot_ink;
-    }
-
-    cc::PaintFlags stroke;
-    stroke.setAntiAlias(true);
-    stroke.setStyle(cc::PaintFlags::kStroke_Style);
-    stroke.setStrokeWidth(1.35f);
-    stroke.setStrokeCap(cc::PaintFlags::kRound_Cap);
-    stroke.setStrokeJoin(cc::PaintFlags::kRound_Join);
-    stroke.setColor(ink);
-
-    const float ox = (bounds.width() - 14.0f) * 0.5f;
-    const float oy = (bounds.height() - 14.0f) * 0.5f;
-    switch (kind_) {
-      case HeaderIconKind::kPinSplit: {
-        cc::PaintFlags fill;
-        fill.setAntiAlias(true);
-        fill.setStyle(cc::PaintFlags::kFill_Style);
-        fill.setColor(SkColorSetA(ink, enabled ? 64 : 32));
-        canvas->DrawRoundRect(
-            gfx::RectF(ox + (rail_on_right_ ? 8.2f : 1.5f), oy + 2.5f, 4.3f,
-                       9.0f),
-            1.0f, fill);
-        canvas->DrawRoundRect(gfx::RectF(ox + 1.0f, oy + 2.0f, 12.0f, 10.0f),
-                              2.0f, stroke);
-        const float dx = ox + (rail_on_right_ ? 8.0f : 6.0f);
-        canvas->DrawLine(gfx::PointF(dx, oy + 2.0f),
-                         gfx::PointF(dx, oy + 12.0f), stroke);
-        break;
-      }
-      case HeaderIconKind::kReload: {
-        SkPathBuilder p;
-        p.arcTo(SkRect::MakeXYWH(ox + 2.25f, oy + 2.25f, 9.5f, 9.5f), -35.0f,
-                295.0f, true);
-        p.moveTo(ox + 11.4f, oy + 2.1f).lineTo(ox + 11.4f, oy + 5.3f)
-            .lineTo(ox + 8.2f, oy + 5.3f);
-        canvas->DrawPath(p.detach(), stroke);
-        break;
-      }
-      case HeaderIconKind::kOpenTab: {
-        SkPathBuilder p;
-        p.moveTo(ox + 6.8f, oy + 2.5f).lineTo(ox + 3.0f, oy + 2.5f)
-            .lineTo(ox + 2.5f, oy + 3.0f).lineTo(ox + 2.5f, oy + 11.0f)
-            .lineTo(ox + 3.0f, oy + 11.5f).lineTo(ox + 11.0f, oy + 11.5f)
-            .lineTo(ox + 11.5f, oy + 11.0f).lineTo(ox + 11.5f, oy + 7.2f)
-            .moveTo(ox + 6.4f, oy + 7.6f).lineTo(ox + 11.6f, oy + 2.4f)
-            .moveTo(ox + 8.3f, oy + 2.4f).lineTo(ox + 11.6f, oy + 2.4f)
-            .lineTo(ox + 11.6f, oy + 5.7f);
-        canvas->DrawPath(p.detach(), stroke);
-        break;
-      }
-      case HeaderIconKind::kClose:
-        canvas->DrawLine(gfx::PointF(ox + 3.5f, oy + 3.5f),
-                         gfx::PointF(ox + 10.5f, oy + 10.5f), stroke);
-        canvas->DrawLine(gfx::PointF(ox + 10.5f, oy + 3.5f),
-                         gfx::PointF(ox + 3.5f, oy + 10.5f), stroke);
-        break;
-    }
-  }
-
- private:
-  HeaderIconKind kind_;
-  bool dark_ = false;
-  bool rail_on_right_ = true;
-};
-
-BEGIN_METADATA(HeaderIconButton)
-END_METADATA
 
 }  // namespace
 
@@ -478,136 +285,6 @@ class ZanLivePagesOverlay::ModalFileSelectListener final
   scoped_refptr<content::FileSelectListener> inner_;
 };
 
-class ZanLivePagesOverlay::HeaderView final : public views::View {
-  METADATA_HEADER(HeaderView, views::View)
-
- public:
-  explicit HeaderView(ZanLivePagesOverlay* owner) : owner_(owner) {
-    auto label = std::make_unique<views::Label>();
-    label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
-    label->SetElideBehavior(gfx::ELIDE_TAIL);
-    label->SetMultiLine(false);
-    label->SetAutoColorReadabilityEnabled(false);
-    label->SetFontList(views::Label::GetDefaultFontList().Derive(
-        0, gfx::Font::NORMAL, gfx::Font::Weight::MEDIUM));
-    title_label_ = AddChildView(std::move(label));
-
-    auto add_btn = [&](void (HeaderView::*fn)(), HeaderIconKind kind) {
-      return AddChildView(std::make_unique<HeaderIconButton>(
-          base::BindRepeating(fn, base::Unretained(this)), kind));
-    };
-    pin_btn_ = add_btn(&HeaderView::OnPinPressed, HeaderIconKind::kPinSplit);
-    reload_btn_ = add_btn(&HeaderView::OnReloadPressed,
-                          HeaderIconKind::kReload);
-    open_tab_btn_ = add_btn(&HeaderView::OnOpenTabPressed,
-                            HeaderIconKind::kOpenTab);
-    close_btn_ = add_btn(&HeaderView::OnClosePressed, HeaderIconKind::kClose);
-  }
-
-  void DetachOwner() { owner_ = nullptr; }
-
-  void UpdateState(const std::u16string& title,
-                   const LivePagesPinButtonState& pin_state,
-                   bool has_contents,
-                   bool modal_locked,
-                   bool dark,
-                   bool rail_on_right,
-                   bool zh) {
-    dark_ = dark;
-    const SkColor bg = dark_ ? SkColorSetRGB(0x1E, 0x1E, 0x20)
-                             : SkColorSetRGB(0xFF, 0xFF, 0xFF);
-    SetBackground(views::CreateSolidBackground(bg));
-    title_label_->SetText(title);
-    title_label_->SetBackgroundColor(bg);
-    title_label_->SetEnabledColor(dark_ ? SkColorSetRGB(0xF2, 0xF2, 0xF7)
-                                        : SkColorSetRGB(0x1D, 0x1D, 0x1F));
-
-    auto set_btn = [&](HeaderIconButton* b, bool on, const std::u16string& name,
-                       const std::u16string& desc) {
-      b->SetEnabled(on);
-      b->SetAppearance(dark_, rail_on_right);
-      b->SetA11yAndTooltip(name, desc.empty() ? name : desc, desc);
-    };
-    const std::u16string pin_reason =
-        pin_state.enabled ? std::u16string()
-                          : PinDisabledReasonText(pin_state.reason, zh);
-    set_btn(pin_btn_, pin_state.enabled,
-            BiText(zh, "Pin to Split",
-                   "\xE5\x9B\xBA\xE5\xAE\x9A\xE5\x88\xB0\xE5\x88\x86\xE5\xB1"
-                   "\x8F"),
-            pin_reason);
-    set_btn(reload_btn_, has_contents,
-            BiText(zh, "Reload",
-                   "\xE9\x87\x8D\xE6\x96\xB0\xE5\x8A\xA0\xE8\xBD\xBD"),
-            {});
-    set_btn(open_tab_btn_, has_contents && !modal_locked,
-            BiText(zh, "Open as Tab",
-                   "\xE5\x9C\xA8\xE6\x96\xB0\xE6\xA0\x87\xE7\xAD\xBE\xE9\xA1"
-                   "\xB5\xE4\xB8\xAD\xE6\x89\x93\xE5\xBC\x80"),
-            {});
-    set_btn(close_btn_, !modal_locked,
-            BiText(zh, "Close", "\xE5\x85\xB3\xE9\x97\xAD"), {});
-    SchedulePaint();
-  }
-
-  void Layout(PassKey) override {
-    const int w = width();
-    const int h = height();
-    const int content_h =
-        LivePagesMaxInt(0, h - kLivePagesCardHeaderDividerHeightDip);
-    const int bw = kLivePagesCardHeaderButtonWidthDip;
-    const int bh = kLivePagesCardHeaderButtonHeightDip;
-    const int gap = kLivePagesCardHeaderButtonGapDip;
-    const int by = LivePagesMaxInt(0, (content_h - bh) / 2);
-    int right_x = w - 8;
-    auto place = [&](views::View* btn) {
-      right_x -= bw;
-      btn->SetBounds(right_x, by, bw, bh);
-      right_x -= gap;
-    };
-    place(close_btn_);
-    place(open_tab_btn_);
-    place(reload_btn_);
-    place(pin_btn_);
-    const int title_x = 12;
-    const int title_w = LivePagesMaxInt(0, right_x + gap - 8 - title_x);
-    title_label_->SetBounds(title_x, 0, title_w, content_h);
-  }
-
-  void OnPaint(gfx::Canvas* canvas) override {
-    views::View::OnPaint(canvas);
-    if (!canvas) return;
-    const SkColor bg = dark_ ? SkColorSetRGB(0x1E, 0x1E, 0x20)
-                             : SkColorSetRGB(0xFF, 0xFF, 0xFF);
-    canvas->FillRect(GetLocalBounds(), bg);
-    if (height() >= kLivePagesCardHeaderDividerHeightDip) {
-      const SkColor div = dark_ ? SkColorSetA(SK_ColorWHITE, 28)
-                                : SkColorSetA(SK_ColorBLACK, 24);
-      canvas->FillRect(
-          gfx::Rect(0, height() - kLivePagesCardHeaderDividerHeightDip, width(),
-                    kLivePagesCardHeaderDividerHeightDip),
-          div);
-    }
-  }
-
- private:
-  void OnPinPressed() { if (owner_) owner_->OnPinButtonPressed(); }
-  void OnReloadPressed() { if (owner_) owner_->OnReloadButtonPressed(); }
-  void OnOpenTabPressed() { if (owner_) owner_->OnOpenTabButtonPressed(); }
-  void OnClosePressed() { if (owner_) owner_->OnCloseButtonPressed(); }
-
-  raw_ptr<ZanLivePagesOverlay> owner_ = nullptr;
-  raw_ptr<views::Label> title_label_ = nullptr;
-  raw_ptr<HeaderIconButton> pin_btn_ = nullptr;
-  raw_ptr<HeaderIconButton> reload_btn_ = nullptr;
-  raw_ptr<HeaderIconButton> open_tab_btn_ = nullptr;
-  raw_ptr<HeaderIconButton> close_btn_ = nullptr;
-  bool dark_ = false;
-};
-
-BEGIN_METADATA(ZanLivePagesOverlay, HeaderView)
-END_METADATA
-
 class ZanLivePagesOverlay::ResizeHandleView final : public views::View {
   METADATA_HEADER(ResizeHandleView, views::View)
 
@@ -621,18 +298,9 @@ class ZanLivePagesOverlay::ResizeHandleView final : public views::View {
     dragging_ = false;
   }
 
-  void SetDarkMode(bool dark) {
-    if (dark_ == dark) return;
-    dark_ = dark;
-    SchedulePaint();
-  }
-
   ui::Cursor GetCursor(const ui::MouseEvent& event) override {
     return ui::Cursor(ui::mojom::CursorType::kEastWestResize);
   }
-
-  void OnMouseEntered(const ui::MouseEvent&) override { SetHover(true); }
-  void OnMouseExited(const ui::MouseEvent&) override { SetHover(false); }
 
   bool OnMousePressed(const ui::MouseEvent& event) override {
     if (!owner_ || !owner_->card_host_ || owner_->IsModalLocked() ||
@@ -643,7 +311,6 @@ class ZanLivePagesOverlay::ResizeHandleView final : public views::View {
     drag_start_screen_x_ =
         views::View::ConvertPointToScreen(this, event.location()).x();
     drag_start_width_dip_ = owner_->card_host_->width();
-    SchedulePaint();
     return true;
   }
 
@@ -656,33 +323,11 @@ class ZanLivePagesOverlay::ResizeHandleView final : public views::View {
     return true;
   }
 
-  void OnMouseReleased(const ui::MouseEvent&) override { EndDrag(); }
-  void OnMouseCaptureLost() override { EndDrag(); }
-
-  void OnPaint(gfx::Canvas* canvas) override {
-    views::View::OnPaint(canvas);
-    if (!canvas || (!hovered_ && !dragging_) || width() <= 0 || height() <= 0) {
-      return;
-    }
-    const float pill_w = 2.0f;
-    const float pill_h =
-        static_cast<float>(LivePagesMinInt(36, LivePagesMaxInt(0, height())));
-    const float x = (static_cast<float>(width()) - pill_w) * 0.5f;
-    const float y = (static_cast<float>(height()) - pill_h) * 0.5f;
-    cc::PaintFlags flags;
-    flags.setAntiAlias(true);
-    flags.setStyle(cc::PaintFlags::kFill_Style);
-    const U8CPU alpha = dragging_ ? 115 : 64;
-    flags.setColor(SkColorSetA(dark_ ? SK_ColorWHITE : SK_ColorBLACK, alpha));
-    canvas->DrawRoundRect(gfx::RectF(x, y, pill_w, pill_h), 1.0f, flags);
-  }
+  void OnMouseReleased(const ui::MouseEvent&) override { dragging_ = false; }
+  void OnMouseCaptureLost() override { dragging_ = false; }
 
  private:
-  void SetHover(bool v) { hovered_ = v; SchedulePaint(); }
-  void EndDrag() { if (dragging_) { dragging_ = false; SchedulePaint(); } }
   raw_ptr<ZanLivePagesOverlay> owner_ = nullptr;
-  bool dark_ = false;
-  bool hovered_ = false;
   bool dragging_ = false;
   int drag_start_screen_x_ = 0;
   int drag_start_width_dip_ = kLivePagesCardDefaultWidthDip;
@@ -759,7 +404,9 @@ class ZanLivePagesOverlay::ScrimView final : public views::View {
 
   void OnThemeChanged() override {
     views::View::OnThemeChanged();
-    if (owner_) owner_->RefreshHeaderState();
+    if (owner_ && owner_->IsOpen() && GetWidget() && GetWidget()->IsVisible()) {
+      owner_->RefreshHeaderState();
+    }
     SchedulePaint();
   }
 
@@ -938,14 +585,15 @@ std::string_view ZanLivePagesOverlay::OpenPin(const std::string& pin_id,
   pool->NoteMounted(pin_id, ZanLivePagesPool::MountKind::kOverlay, browser_,
                     contents_.get());
   Reposition();
-  RefreshHeaderState();
   widget_->Show();
+  Reposition();
   web_view_->RequestFocus();
   return {};
 }
 
 void ZanLivePagesOverlay::CloseOverlay(bool unload, bool restore_focus) {
   if (!contents_) {
+    ReleaseLivePageHeader(header_view_);
     if (widget_ && widget_->IsVisible()) widget_->Hide();
     return;
   }
@@ -1088,8 +736,7 @@ void ZanLivePagesOverlay::Reposition() {
       area.width(), area.height(), card_w, rail_on_right,
       CardTopInsetDip(browser_, area, rail_on_right));
   card_host_->SetBounds(card.x, card.y, card.width, card.height);
-  const int header_h =
-      LivePagesMinInt(kLivePagesCardHeaderHeightDip, card.height);
+  const int header_h = LivePagesMinInt(RefreshHeaderState(), card.height);
   const int web_h = LivePagesMaxInt(0, card.height - header_h);
   if (header_view_) header_view_->SetBounds(0, 0, card.width, header_h);
   if (web_view_) web_view_->SetBounds(0, header_h, card.width, web_h);
@@ -1102,7 +749,6 @@ void ZanLivePagesOverlay::Reposition() {
     scrim_->set_rail_on_right(rail_on_right);
     scrim_->SchedulePaint();
   }
-  RefreshHeaderState();
   standalone_host_.NotifyPositionRequiresUpdate();
 }
 
@@ -1479,7 +1125,14 @@ bool ZanLivePagesOverlay::EnsureWidget() {
   card->layer()->SetMasksToBounds(true);
   const float r = static_cast<float>(kLivePagesCardCornerRadiusDip);
   card->layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(r));
-  header_view_ = card->AddChildView(std::make_unique<HeaderView>(this));
+  header_view_ = card->AddChildView(CreateLivePageHeader(
+      browser_,
+      base::BindRepeating(
+          [](base::WeakPtr<ZanLivePagesOverlay> self,
+             SplitHeaderIntent intent) {
+            return self ? self->HandleHeaderIntent(intent) : false;
+          },
+          weak_.GetWeakPtr())));
   auto web_view = std::make_unique<views::WebView>(browser_->GetProfile());
   web_view->SetPaintToLayer();
   web_view->layer()->SetRoundedCornerRadius(
@@ -1503,7 +1156,6 @@ bool ZanLivePagesOverlay::EnsureWidget() {
 void ZanLivePagesOverlay::DestroyWidgetSafely() {
   contents_container_obs_.Reset();
   browser_widget_obs_.Reset();
-  if (header_view_) header_view_->DetachOwner();
   if (resize_handle_) resize_handle_->DetachOwner();
   if (scrim_) scrim_->DetachOwner();
   scrim_ = nullptr;
@@ -1528,6 +1180,7 @@ std::unique_ptr<content::WebContents> ZanLivePagesOverlay::DetachOwnedContents(
   if (widget_ && widget_->IsVisible()) widget_->Hide();
   std::unique_ptr<content::WebContents> owned = std::move(contents_);
   active_pin_id_.clear();
+  ReleaseLivePageHeader(header_view_);
   owned->SetDelegate(nullptr);
   return owned;
 }
@@ -1824,47 +1477,75 @@ LivePagesPinButtonState ZanLivePagesOverlay::ComputeCurrentPinButtonState()
       already_regular_split, GetNetSplitWidthDip());
 }
 
-std::u16string ZanLivePagesOverlay::ResolveHeaderTitle() const {
+std::string ZanLivePagesOverlay::ResolveHeaderTitle() const {
   if (contents_) {
-    std::u16string title = std::u16string(
+    const std::u16string title(
         base::TrimWhitespace(contents_->GetTitle(), base::TRIM_ALL));
-    if (!title.empty()) return title;
+    if (!title.empty()) return base::UTF16ToUTF8(title);
     const GURL& url = contents_->GetVisibleURL().is_valid()
                           ? contents_->GetVisibleURL()
                           : contents_->GetLastCommittedURL();
     if (url.is_valid()) {
-      if (!url.host().empty()) return base::UTF8ToUTF16(url.host());
-      return base::UTF8ToUTF16(url.spec());
+      return !url.host().empty() ? std::string(url.host()) : url.spec();
     }
   }
   if (auto* pool = browser_ ? ZanLivePagesPool::GetIfExists(
                                   browser_->GetProfile())
                             : nullptr) {
     if (auto t = pool->FindBoundPinTitle(active_pin_id_); t && !t->empty()) {
-      return base::UTF8ToUTF16(*t);
+      return std::string(*t);
     }
     if (auto u = pool->FindBoundPinUrl(active_pin_id_); u && !u->empty()) {
       const GURL url(*u);
-      if (url.is_valid() && !url.host().empty()) {
-        return base::UTF8ToUTF16(url.host());
-      }
-      return base::UTF8ToUTF16(*u);
+      return (url.is_valid() && !url.host().empty()) ? std::string(url.host())
+                                                     : std::string(*u);
     }
   }
-  return BiText(IsChineseUiLanguage(), "Live Page",
-                "\xE5\xAE\x9E\xE6\x97\xB6\xE9\xA1\xB5\xE9\x9D\xA2");
+  return {};
 }
 
-void ZanLivePagesOverlay::RefreshHeaderState() {
+int ZanLivePagesOverlay::RefreshHeaderState() {
+  if (!header_view_ || !contents_ || !widget_ || !widget_->IsVisible()) {
+    return 0;
+  }
   const bool dark = scrim_ && scrim_->IsDarkMode();
-  if (resize_handle_) resize_handle_->SetDarkMode(dark);
-  if (!header_view_) return;
   BrowserWindowInterface* host = ResolveHostBrowser(browser_);
   const bool rail_on_right = !IsSidebarSideRightActiveForBrowser(host);
-  header_view_->UpdateState(ResolveHeaderTitle(),
-                            ComputeCurrentPinButtonState(),
-                            contents_ != nullptr, IsModalLocked(), dark,
-                            rail_on_right, IsChineseUiLanguage());
+  const LivePagesPinButtonState pin_state = ComputeCurrentPinButtonState();
+  const bool has_contents = contents_ != nullptr;
+  const bool modal_locked = IsModalLocked();
+  LivePageHeaderLook look;
+  look.title = ResolveHeaderTitle();
+  look.dark = dark;
+  look.rail_on_right = rail_on_right;
+  look.can_split = pin_state.enabled;
+  look.pin_disabled_reason = pin_state.enabled
+      ? std::string()
+      : std::string(LivePagesPinDisabledReasonCode(pin_state.reason));
+  look.can_reload = has_contents;
+  look.can_open_as_tab = has_contents && !modal_locked;
+  look.can_close = !modal_locked;
+  look.corner_radius = static_cast<float>(kLivePagesCardCornerRadiusDip);
+  return UpdateLivePageHeader(header_view_, look);
+}
+
+bool ZanLivePagesOverlay::HandleHeaderIntent(SplitHeaderIntent intent) {
+  switch (intent) {
+    case SplitHeaderIntent::kSplit:
+      OnPinButtonPressed();
+      return true;
+    case SplitHeaderIntent::kReload:
+      OnReloadButtonPressed();
+      return true;
+    case SplitHeaderIntent::kOpenAsTab:
+      OnOpenTabButtonPressed();
+      return true;
+    case SplitHeaderIntent::kClose:
+      OnCloseButtonPressed();
+      return true;
+    default:
+      return false;
+  }
 }
 
 void ZanLivePagesOverlay::ApplyResizeDrag(int start_width_dip,
