@@ -38,6 +38,14 @@ pub enum PinsLoadPhase {
   Failed
 }
 
+// Keep filesystem details available to the host, never to Settings.
+enum TokenPersistError {
+  Read(String)
+  Invalid
+  Save(String)
+  Clear(String)
+}
+
 enum StartupOp {
   // (the last: the Space it was opened in, where a person had chosen one; else that of the saved state)
   OpenUrl(String, String, String, Int64, Option[String])
@@ -115,7 +123,7 @@ pub struct MobileAppState {
   priv inflight_pins_persist_spaces : Array[(Int, Array[mobile_core::DeferredSpaceEdit])]
   priv last_state_persist_error : signals::Ref[String]
   priv last_pins_persist_error : signals::Ref[String]
-  priv last_token_persist_error : signals::Ref[String]
+  priv last_token_persist_error : signals::Ref[Option[TokenPersistError]]
   priv sync_auth_notice : signals::Ref[String]
   priv about_open : signals::Signal[Bool]
   priv find_open_sig : signals::Signal[Bool]
@@ -196,7 +204,7 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     inflight_pins_persist_spaces: [],
     last_state_persist_error: signals::ref_new(""),
     last_pins_persist_error: signals::ref_new(""),
-    last_token_persist_error: signals::ref_new(""),
+    last_token_persist_error: signals::ref_new(None),
     sync_auth_notice: signals::ref_new(""),
     about_open: signals::signal(false),
     find_open_sig: signals::signal(false),
@@ -1326,7 +1334,14 @@ pub fn MobileAppState::state_load_phase(self : MobileAppState) -> StateLoadPhase
 pub fn MobileAppState::pins_load_phase(self : MobileAppState) -> PinsLoadPhase { let _ = self.sync_rev.get(); self.pins_load_phase.v }
 pub fn MobileAppState::state_persist_error(self : MobileAppState) -> String { let _ = self.load_rev.get(); self.last_state_persist_error.v }
 pub fn MobileAppState::pins_persist_error(self : MobileAppState) -> String { let _ = self.sync_rev.get(); self.last_pins_persist_error.v }
-pub fn MobileAppState::token_persist_error(self : MobileAppState) -> String { let _ = self.sync_rev.get(); self.last_token_persist_error.v }
+pub fn MobileAppState::token_persist_error(self : MobileAppState) -> String {
+  let _ = self.sync_rev.get()
+  match self.last_token_persist_error.v {
+    Some(.Read(e)) | Some(.Save(e)) | Some(.Clear(e)) => e
+    Some(.Invalid) => "invalid stored sign-in"
+    None => ""
+  }
+}
 pub fn MobileAppState::token_persist_seq(self : MobileAppState) -> Int { self.token_persist_seq.v }
 
 pub fn MobileAppState::last_persist_error(self : MobileAppState) -> String {
@@ -1334,8 +1349,8 @@ pub fn MobileAppState::last_persist_error(self : MobileAppState) -> String {
   let _ = self.sync_rev.get()
   if self.last_state_persist_error.v != "" {
     self.last_state_persist_error.v
-  } else if self.last_token_persist_error.v != "" {
-    self.last_token_persist_error.v
+  } else if self.last_token_persist_error.v.is_some() {
+    self.token_persist_error()
   } else {
     self.last_pins_persist_error.v
   }
@@ -1449,16 +1464,27 @@ fn MobileAppState::sync_settings_status(self : MobileAppState) -> String {
   state.message()
 }
 
-fn MobileAppState::sync_diagnostic_code(self : MobileAppState) -> String {
+pub fn MobileAppState::sync_diagnostic_code(self : MobileAppState) -> String {
   let _ = self.sync_rev.get()
-  guard self.sync_ctrl.v is Some(c) && c.sync_diagnostic() is Some(diag) else { return "" }
-  if c.is_sync_in_flight() { return "" }
-  diag.code()
+  if self.sync_ctrl.v is Some(c) && !c.is_sync_in_flight() && c.sync_diagnostic() is Some(diag) { return diag.code() }
+  match self.last_token_persist_error.v {
+    Some(.Read(_)) => return "SIGN-IN · READ"
+    Some(.Invalid) => return "SIGN-IN · PARSE"
+    Some(.Save(_)) => return "SIGN-IN · SAVE"
+    Some(.Clear(_)) => return "SIGN-IN · CLEAR"
+    None => ()
+  }
+  guard self.sync_ctrl.v is Some(c) else { return "" }
+  if c.platform == .IOS && c.oauth.phase is .SignedIn(_) && !c.has_refresh_token() { return "SIGN-IN · NO REFRESH TOKEN" }
+  ""
 }
 
-fn MobileAppState::request_sync_feedback(self : MobileAppState) -> String {
+pub fn MobileAppState::request_sync_feedback(self : MobileAppState) -> String {
   guard self.sync_ctrl.v is Some(ctrl) else { return "Could not start sync." }
-  if !ctrl.scheduler.is_online() { return "Waiting for a connection." }
+  if !ctrl.scheduler.is_online() {
+    if self.last_token_persist_error.v is Some(.Save(_)) { self.persist_sync_tokens() }
+    return "Waiting for a connection."
+  }
   let sent = self.request_sync()
   if ctrl.has_pending_sync_followup() || self.sync_requested_while_loading_pins.v > 0 { return "Sync queued." }
   if sent { return if ctrl.sync_diagnostic().is_some() { "Retrying sync…" } else { "Syncing…" } }
@@ -1493,7 +1519,20 @@ pub fn MobileAppState::set_android_play_auth_starter(
 
 pub fn MobileAppState::sync_auth_notice(self : MobileAppState) -> String {
   let _ = self.sync_rev.get()
-  self.sync_auth_notice.v
+  if self.sync_auth_notice.v != "" { return self.sync_auth_notice.v }
+  if self.sync_ctrl.v is Some(ctrl) && ctrl.store.ui_state == mobile_core::SyncUiState::PausedReauth { return "" }
+  match self.last_token_persist_error.v {
+    Some(.Read(_)) => return "Couldn’t read your saved sign-in. Try reopening Zan."
+    Some(.Invalid) => return "Your saved sign-in is incomplete. Please sign in again."
+    Some(.Save(_)) => return "Couldn’t save your sign-in. Tap Sync now to retry."
+    Some(.Clear(_)) => return "Couldn’t remove the previous sign-in. It may return when you reopen Zan."
+    None => ()
+  }
+  if self.sync_ctrl.v is Some(ctrl) && ctrl.platform == .IOS && ctrl.is_signed_in() {
+    if !ctrl.has_refresh_token() { return "You’ll need to sign in again when you reopen Zan." }
+    if ctrl.persistent_account_key().is_none() { return "Sign-in isn’t saved yet. Tap Sync now to verify your account." }
+  }
+  ""
 }
 
 pub fn MobileAppState::has_active_ios_web_auth(self : MobileAppState) -> Bool {
@@ -1766,7 +1805,8 @@ pub fn MobileAppState::attach_persist_worker(self : MobileAppState, w : ui::Work
     self.token_persist_seq.v += 1
     let seq = self.token_persist_seq.v
     if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v, seq)) {
-      self.last_token_persist_error.v = "persist worker closed"
+      self.last_token_persist_error.v = Some(.Clear("persist worker closed"))
+      self.bump_sync()
     }
   }
   if self.sync_ctrl.v is Some(ctrl) { self.flush_pending_envelope_clears(ctrl) }
@@ -1824,7 +1864,7 @@ pub fn MobileAppState::attach_sync_controller(self : MobileAppState, ctrl : Mobi
   self.mem_pre_token_space_edits.clear()
   self.tokens_load_in_flight_epoch.v = -1
   self.last_pins_persist_error.v = ""
-  self.last_token_persist_error.v = ""
+  self.last_token_persist_error.v = None
   let _ = self.ensure_sync_worker()
   self.bump_sync()
 }
@@ -1868,6 +1908,8 @@ pub fn MobileAppState::mark_persistence_unavailable(
   if self.state_load_phase.v != StateLoadPhase::Idle { return }
   self.state_load_phase.v = StateLoadPhase::Failed
   self.last_state_persist_error.v = reason
+  self.last_token_persist_error.v = Some(.Read(reason))
+  self.bump_sync()
   self.bump_load()
 }
 
@@ -2444,7 +2486,14 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
       if ctrl.session_epoch() != ep || ctrl.is_signed_in() || ctrl.oauth.phase != mobile_core::MobileAuthPhase::Idle { return }
       match res {
         Ok(Some(raw)) => {
-          if zan_sync_core::parse_stored_tokens(raw) is Ok(tokens) {
+          // The shared parser also accepts partial refresh responses. A mobile
+          // snapshot must be complete before we bind an account or replay edits.
+          if zan_sync_core::parse_stored_tokens(raw) is Ok(tokens) &&
+          zan_sync_core::trim_ws(tokens.access_token) != "" &&
+          zan_sync_core::trim_ws(tokens.refresh_token) != "" &&
+          zan_sync_core::trim_ws(tokens.account_email.unwrap_or("")) != "" {
+            self.last_token_persist_error.v = None
+            self.sync_auth_notice.v = ""
             let _ = ctrl.restore_stored_tokens(tokens, self.now())
             self.boot_auto_restored.v = true
             self.enqueued_deferred_unpins.clear()
@@ -2464,16 +2513,22 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
           } else {
             self.boot_auto_restored.v = false
             self.mem_pre_token_space_edits.clear()
+            self.last_token_persist_error.v = Some(.Invalid)
+            self.bump_sync()
           }
         }
         Ok(None) => {
           self.boot_auto_restored.v = false
           self.mem_pre_token_space_edits.clear()
+          if self.last_token_persist_error.v is Some(.Read(_)) {
+            self.last_token_persist_error.v = None
+            self.bump_sync()
+          }
         }
         Err(e) => {
           self.boot_auto_restored.v = false
           self.mem_pre_token_space_edits.clear()
-          self.last_token_persist_error.v = e
+          self.last_token_persist_error.v = Some(.Read(e))
           self.bump_sync()
         }
       }
@@ -2481,8 +2536,11 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
     SavedTokens(cg, seq, res) | ClearedTokens(cg, seq, res) => {
       guard cg == self.ctrl_gen.v && seq == self.token_persist_seq.v else { return }
       match res {
-        Ok(_) => if self.last_token_persist_error.v != "" { self.last_token_persist_error.v = ""; self.bump_sync() }
-        Err(e) => { self.last_token_persist_error.v = e; self.bump_sync() }
+        Ok(_) => if self.last_token_persist_error.v.is_some() { self.last_token_persist_error.v = None; self.bump_sync() }
+        Err(e) => {
+          self.last_token_persist_error.v = if ev is SavedTokens(_, _, _) { Some(.Save(e)) } else { Some(.Clear(e)) }
+          self.bump_sync()
+        }
       }
     }
   }
@@ -2498,6 +2556,8 @@ fn MobileAppState::ensure_sync_tokens_loaded(self : MobileAppState) -> Bool {
   if !w.send(PersistCmd::LoadTokens(self.ctrl_gen.v, ep)) {
     self.auto_restore_eligible.v = true
     self.tokens_load_in_flight_epoch.v = -1
+    self.last_token_persist_error.v = Some(.Read("persist worker closed"))
+    self.bump_sync()
     return false
   }
   true
@@ -3022,23 +3082,39 @@ pub fn MobileAppState::synced_history(self : MobileAppState) -> Array[mobile_cor
   match self.sync_ctrl.v { Some(c) => c.store.view.recent_history; None => [] }
 }
 
+fn MobileAppState::update_missing_worker_notice(self : MobileAppState, can_save : Bool) -> Unit {
+  match self.last_token_persist_error.v {
+    Some(.Read(_)) | Some(.Invalid) => self.last_token_persist_error.v = if can_save { Some(.Save("persistence unavailable")) } else { None }
+    Some(.Save(_)) if !can_save => self.last_token_persist_error.v = None
+    _ => ()
+  }
+}
+
 fn MobileAppState::persist_sync_tokens(self : MobileAppState, clear_if_unpersistable~ : Bool = false) -> Unit {
   if !self.manager.v.settings.sync_feature_enabled { return }
-  guard self.persist_worker.v is Some(w) && self.sync_ctrl.v is Some(ctrl) else { return }
-  match ctrl.stored_tokens_json() {
+  guard self.sync_ctrl.v is Some(ctrl) else { return }
+  let snapshot = ctrl.stored_tokens_json()
+  guard self.persist_worker.v is Some(w) else {
+    self.update_missing_worker_notice(snapshot.is_some())
+    self.bump_sync()
+    return
+  }
+  match snapshot {
     Some(raw) => {
       self.pending_clear_tokens_before_attach.v = false
       self.token_persist_seq.v += 1
       let seq = self.token_persist_seq.v
       if !w.send(PersistCmd::SaveTokens(self.ctrl_gen.v, seq, raw)) {
-        self.last_token_persist_error.v = "persist worker closed"
+        self.last_token_persist_error.v = Some(.Save("persist worker closed"))
+        self.bump_sync()
       }
     }
     None => if clear_if_unpersistable {
       self.token_persist_seq.v += 1
       let seq = self.token_persist_seq.v
       if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v, seq)) {
-        self.last_token_persist_error.v = "persist worker closed"
+        self.last_token_persist_error.v = Some(.Clear("persist worker closed"))
+        self.bump_sync()
       }
     }
   }
@@ -3177,6 +3253,7 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
       let _ = self.dispatch_pending_sync_followup()
     }
     AuthExpired => {
+      if self.last_token_persist_error.v is Some(.Save(_)) { self.last_token_persist_error.v = None }
       self.auto_restore_eligible.v = false
       self.tokens_load_in_flight_epoch.v = -1
       if self.pins_load_phase.v == PinsLoadPhase::Ready(prev_ep) {
@@ -3340,6 +3417,7 @@ fn MobileAppState::request_sync_internal(self : MobileAppState, is_auto~ : Bool 
 }
 
 pub fn MobileAppState::request_sync(self : MobileAppState) -> Bool {
+  if self.last_token_persist_error.v is Some(.Save(_)) { self.persist_sync_tokens() }
   self.request_sync_internal(is_auto=false)
 }
 
@@ -3386,10 +3464,11 @@ pub fn MobileAppState::sign_out_sync(self : MobileAppState) -> Unit {
     self.token_persist_seq.v += 1
     let seq = self.token_persist_seq.v
     if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v, seq)) {
-      self.last_token_persist_error.v = "persist worker closed"
+      self.last_token_persist_error.v = Some(.Clear("persist worker closed"))
     }
   } else {
     self.pending_clear_tokens_before_attach.v = true
+    self.update_missing_worker_notice(false)
   }
   self.bump_sync()
 }

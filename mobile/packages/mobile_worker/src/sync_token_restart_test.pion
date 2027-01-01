@@ -1,0 +1,117 @@
+import "mobile_core"
+import "ui"
+import "zan_mobile_app"
+import "zan_sync_core"
+
+fn restart_fixture() -> (zan_mobile_app::MobileAppState, zan_mobile_app::MobileAuthSyncController) {
+  let app = zan_mobile_app::MobileAppState::new()
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-restart", mobile_core::Platform::IOS)
+  app.attach_sync_controller(ctrl)
+  app.manager.v.settings.sync_feature_enabled = true
+  (app, ctrl)
+}
+
+test "restart: temporary iOS sign-in is visible even after clearing the previous account" {
+  let (app, ctrl) = restart_fixture()
+  let (worker, ctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  app.attach_persist_worker(worker)
+  ctrl.oauth.phase = .ExchangingCode(1)
+  let tokens = must_ok(zan_sync_core::parse_oauth_token_response("{\"access_token\":\"mock\",\"account_email\":\"lin@example.com\"}", 1000L))
+  app.handle_sync_event(.TokenExchanged(ctrl.worker_gen(), ctrl.session_epoch(), 1, Ok(tokens), None))
+  worker.close()
+  debug_assert(ctrl.is_signed_in() && ctx.recv() is Some(.ClearTokens(_, _)), "keep session-only login isolated")
+  app.handle_persist_event(.ClearedTokens(app.ctrl_gen(), app.token_persist_seq(), Ok(())))
+  debug_assert(app.sync_auth_notice().contains("sign in again"), "a successful clear did not save this login")
+  app.sign_out_sync()
+  debug_assert(!app.sync_auth_notice().contains("sign in again"), "session warning retired on sign-out")
+}
+
+test "restart: corrupt and incomplete credentials never look like a clean first launch" {
+  for raw in ["{", "{\"refresh_token\":\"mock\"}", "{\"access_token\":\"mock\"}", "{\"access_token\":\"mock\",\"refresh_token\":\"mock\"}"] {
+    let (app, ctrl) = restart_fixture()
+    app.handle_persist_event(.LoadedTokens(app.ctrl_gen(), ctrl.session_epoch(), Ok(Some(raw))))
+    debug_assert(!ctrl.is_signed_in() && app.token_persist_error() != "" && app.sync_auth_notice() != "", "reject incomplete local credentials with feedback")
+  }
+}
+
+test "restart: disk errors are visible without disclosing paths and clear on recovery" {
+  let (app, ctrl) = restart_fixture()
+  let gen = app.ctrl_gen()
+  let ep = ctrl.session_epoch()
+  app.handle_persist_event(.LoadedTokens(gen, ep, Ok(None)))
+  debug_assert(app.sync_auth_notice() == "", "no credentials is normal on first launch")
+  app.handle_persist_event(.LoadedTokens(gen, ep, Err("/private/example")))
+  debug_assert(app.sync_auth_notice() != "" && !app.sync_auth_notice().contains("/private"), "redacted read error")
+  let _ = ctrl.activate_session("mock", Some("lin@example.com"), refresh_token="mock-refresh")
+  let seq = app.token_persist_seq()
+  app.handle_persist_event(.SavedTokens(gen, seq, Err("/private/example")))
+  debug_assert(app.sync_auth_notice().contains("save") && !app.sync_auth_notice().contains("/private"), "redacted write error")
+  app.handle_persist_event(.SavedTokens(gen, seq, Ok(())))
+  debug_assert(app.sync_auth_notice() == "", "successful write restores confidence")
+}
+
+test "restart: Sync now retries a failed save and a fresh app restores the account" (w : World) {
+  let dir = make_tmp_dir(w, "token-retry")
+  let (app, ctrl) = restart_fixture()
+  let (worker, ctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  app.attach_persist_worker(worker)
+  let _ = ctrl.activate_session("mock", Some("lin@example.com"), refresh_token="mock-refresh")
+  app.handle_persist_event(.SavedTokens(app.ctrl_gen(), app.token_persist_seq(), Err("disk full")))
+  let _ = app.request_sync()
+  worker.close()
+  let retry = match ctx.recv() { Some(cmd) => cmd; None => panic("missing retry") }
+  debug_assert(retry is .SaveTokens(_, _, _), "retry the current account")
+  handle_persist_cmd(w, dir, retry, fn(ev) { app.handle_persist_event(ev) })
+  debug_assert(app.sync_auth_notice() == "" && file_exists(w, sync_tokens_path(dir)), "retry saved")
+  let (cold, restored) = restart_fixture()
+  handle_persist_cmd(w, dir, .LoadTokens(cold.ctrl_gen(), restored.session_epoch()), fn(ev) { cold.handle_persist_event(ev) })
+  debug_assert(restored.is_signed_in() && restored.persistent_account_key() == Some("lin@example.com"), "fresh app restored the saved account")
+  cleanup_tmp_dir(w, dir)
+}
+
+test "restart: missing Drive identity explains how to recover before closing the app" {
+  let (app, ctrl) = restart_fixture()
+  ctrl.oauth.phase = .ExchangingCode(1)
+  let tokens = must_ok(zan_sync_core::parse_oauth_token_response("{\"access_token\":\"mock\",\"refresh_token\":\"mock-refresh\"}", 1000L))
+  app.handle_sync_event(.TokenExchanged(ctrl.worker_gen(), ctrl.session_epoch(), 1, Ok(tokens), Some(.Http(503))))
+  debug_assert(ctrl.is_signed_in() && ctrl.stored_tokens_json() is None && app.sync_auth_notice().contains("Sync now"), "temporary identity failure is actionable")
+}
+
+test "restart: reauthentication takes priority over a failed save" {
+  let (app, ctrl) = restart_fixture()
+  let ep = ctrl.activate_session("mock", Some("lin@example.com"), refresh_token="mock-refresh")
+  app.handle_persist_event(.SavedTokens(app.ctrl_gen(), app.token_persist_seq(), Err("disk full")))
+  app.handle_sync_event(.SyncFailed(ctrl.worker_gen(), ep, 1, .TransportError("offline"), mobile_core::SyncDiag::new(.Write, .Tls)))
+  debug_assert(app.sync_diagnostic_code() == "WRITE · TLS" && app.sync_auth_notice().contains("Sync now"), "show current sync failure and local retry")
+  app.handle_sync_event(.SyncFailed(ctrl.worker_gen(), ep, 2, .AuthExpired, mobile_core::SyncDiag::new(.List, .Http(401))))
+  debug_assert(app.sync_ui_state() == .PausedReauth && app.sync_auth_notice() == "", "reauth banner must not offer Sync now")
+  debug_assert(app.sync_diagnostic_code() == "LIST · HTTP 401" && app.token_persist_error() == "", "retire the expired session's failed save")
+}
+
+test "restart: offline Sync now still saves credentials locally" (w : World) {
+  let (app, ctrl) = restart_fixture()
+  let (worker, ctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  app.attach_persist_worker(worker)
+  let _ = ctrl.activate_session("mock", Some("lin@example.com"), refresh_token="mock-refresh")
+  app.on_network_online_change(false)
+  app.handle_persist_event(.SavedTokens(app.ctrl_gen(), app.token_persist_seq(), Err("disk full")))
+  debug_assert(app.request_sync_feedback() == "Waiting for a connection.", "keep network feedback")
+  worker.close()
+  let retry = match ctx.recv() { Some(cmd) => cmd; None => panic("offline save not retried") }
+  debug_assert(retry is .SaveTokens(_, _, _) && ctx.recv() is None, "one local save")
+  let dir = make_tmp_dir(w, "offline-save")
+  handle_persist_cmd(w, dir, retry, fn(ev) { app.handle_persist_event(ev) })
+  debug_assert(file_exists(w, sync_tokens_path(dir)) && app.sync_auth_notice() == "", "saved without network")
+  cleanup_tmp_dir(w, dir)
+}
+
+test "restart: unavailable persistence follows the current sign-in" {
+  let (app, ctrl) = restart_fixture()
+  app.handle_persist_event(.LoadedTokens(app.ctrl_gen(), ctrl.session_epoch(), Err("cannot read")))
+  ctrl.oauth.phase = .ExchangingCode(1)
+  let tokens = must_ok(zan_sync_core::parse_oauth_token_response("{\"access_token\":\"mock\",\"refresh_token\":\"mock-refresh\",\"account_email\":\"lin@example.com\"}", 1000L))
+  app.handle_sync_event(.TokenExchanged(ctrl.worker_gen(), ctrl.session_epoch(), 1, Ok(tokens), None))
+  debug_assert(ctrl.is_signed_in() && app.sync_diagnostic_code() == "SIGN-IN · SAVE", "stale read error retired")
+  app.sign_out_sync()
+  debug_assert(app.sync_auth_notice() == "" && app.token_persist_error() == "", "no save to retry after logout")
+}

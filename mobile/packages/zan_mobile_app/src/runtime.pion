@@ -415,6 +415,7 @@ pub fn MobileAuthSyncController::session_epoch(self : MobileAuthSyncController) 
 pub fn MobileAuthSyncController::persistent_account_key(self : MobileAuthSyncController) -> Option[String] { self.persistent_account_key }
 pub fn MobileAuthSyncController::last_history_count(self : MobileAuthSyncController) -> Int { self.last_history_count }
 pub fn MobileAuthSyncController::is_signed_in(self : MobileAuthSyncController) -> Bool { self.access_token.is_some() }
+fn MobileAuthSyncController::has_refresh_token(self : MobileAuthSyncController) -> Bool { self.refresh_token != "" }
 pub fn MobileAuthSyncController::has_active_ios_web_auth(self : MobileAuthSyncController) -> Bool { self.ios_web_auth.is_some() }
 
 pub fn MobileAuthSyncController::can_dispatch_sync(self : MobileAuthSyncController) -> Bool {
@@ -538,7 +539,7 @@ pub fn MobileAuthSyncController::activate_session(
 ///| Encodes current OAuth tokens for isolated 0600 `sync_tokens.json` persistence (never `mobile_state.json`).
 pub fn MobileAuthSyncController::stored_tokens_json(self : MobileAuthSyncController) -> Option[String] {
   let tok = match self.access_token { Some(t) if t != "" => t; _ => return None }
-  if self.refresh_token == "" { return None }
+  if !self.has_refresh_token() { return None }
   let acc = match self.persistent_account_key { Some(a) if a != "" => a; _ => return None }
   Some(zan_sync_core::stringify_stored_tokens(zan_sync_core::OAuthTokens::{
     access_token: tok,
