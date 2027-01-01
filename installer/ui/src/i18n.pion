@@ -1,0 +1,321 @@
+///| Minimal, zero-dependency reactive i18n foundation for Zan Installer & Update Window (`zan_installer_ui`).
+///| Mirrors `ui/packages/shell_ui/i18n.pion` semantics (BCP-47/POSIX parsing with strict empty-subtag
+///| rejection, reactive `Locale` / `LanguagePref`, single-pass `tr`/`tr1`/`tr2`, and `ZAN_UI_LOCALE`
+///| + OS preferred UI language detection via `pipe_bridge.c`).
+
+import "signals"
+
+#derive(Eq)
+pub enum Locale {
+  En
+  ZhHans
+}
+
+#derive(Eq)
+pub enum LanguagePref {
+  Auto
+  En
+  ZhHans
+}
+
+// Default to `Locale::En` until `main` reports the OS locale via `init_system_locale`,
+// keeping all existing English unit tests and CI runs 100% deterministic.
+let system_locale_sig : signals::Signal[Locale] = signals::broadcast_signal(Locale::En)
+let language_pref_sig : signals::Signal[LanguagePref] = signals::broadcast_signal(LanguagePref::Auto)
+// Thread-safe mirror of `current_locale()` (0 = En, 1 = ZhHans) for background worker threads (`spawn`).
+let active_locale_atomic : AtomicInt = AtomicInt::new(0)
+
+fn sync_active_locale_atomic() -> Unit {
+  let effective = match language_pref_sig.untracked() {
+    LanguagePref::Auto => system_locale_sig.untracked()
+    LanguagePref::En => Locale::En
+    LanguagePref::ZhHans => Locale::ZhHans
+  }
+  active_locale_atomic.store(match effective {
+    Locale::En => 0
+    Locale::ZhHans => 1
+  })
+}
+
+///| Thread-safe locale snapshot for background worker threads (cannot access `!Send` UI signals).
+pub fn worker_locale() -> Locale {
+  if active_locale_atomic.load() == 1 {
+    Locale::ZhHans
+  } else {
+    Locale::En
+  }
+}
+
+let i18n_ascii_lower : String = "abcdefghijklmnopqrstuvwxyz"
+
+extern "C" fn c_zan_installer_system_locale() -> Ptr = "zan_installer_system_locale"
+
+///| Reads `ZAN_UI_LOCALE` override or the OS preferred UI language tag via `pipe_bridge.c`.
+pub fn detect_system_locale() -> String {
+  unsafe { cstr_to_str(c_zan_installer_system_locale()) }
+}
+
+fn ascii_lower_norm_tag(raw : String) -> String {
+  let trimmed = raw.trim()
+  let sb = StringBuilder::new()
+  let n = trimmed.length()
+  for i in 0..<n {
+    let b = trimmed.code_unit_at(i)
+    // Strip POSIX encoding (`.UTF-8`), modifier (`@euro`), or whitespace suffixes.
+    if b == 46 || b == 64 || b == 32 || b == 9 {
+      break
+    }
+    if b >= 65 && b <= 90 {
+      sb.write_string(i18n_ascii_lower.slice(b - 65, b - 64))
+    } else if b == 95 {
+      sb.write_string("-")
+    } else {
+      sb.write_string(trimmed.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+///| Parses a BCP-47 or POSIX locale tag (e.g. `zh-CN`, `zh-Hans-CN`, `zh_SG.UTF-8`, `en-US`)
+///| into a supported `Locale`. Rejects malformed empty subtags (`zh-`, `zh_`, `zh--CN`, `zh-CN-`).
+pub fn parse_locale_tag(tag : String) -> Locale {
+  let norm = ascii_lower_norm_tag(tag)
+  if norm == "zh" {
+    return Locale::ZhHans
+  }
+  if !norm.starts_with("zh-") {
+    return Locale::En
+  }
+  let n = norm.length()
+  if n <= 3 || norm.code_unit_at(n - 1) == 45 {
+    return Locale::En
+  }
+  for i in 2..<(n - 1) {
+    if norm.code_unit_at(i) == 45 && norm.code_unit_at(i + 1) == 45 {
+      return Locale::En
+    }
+  }
+  Locale::ZhHans
+}
+
+pub fn system_locale() -> Locale {
+  system_locale_sig.get()
+}
+
+pub fn language_pref() -> LanguagePref {
+  language_pref_sig.get()
+}
+
+pub fn current_locale() -> Locale {
+  match language_pref_sig.get() {
+    LanguagePref::Auto => system_locale_sig.get()
+    LanguagePref::En => Locale::En
+    LanguagePref::ZhHans => Locale::ZhHans
+  }
+}
+
+pub fn set_system_locale(tag : String) -> Unit {
+  let next = parse_locale_tag(tag)
+  if system_locale_sig.untracked() != next {
+    system_locale_sig.set(next)
+  }
+  sync_active_locale_atomic()
+}
+
+pub fn init_system_locale(tag : String) -> Unit {
+  set_system_locale(tag)
+}
+
+pub fn set_language_pref(pref : LanguagePref) -> Unit {
+  if language_pref_sig.untracked() != pref {
+    language_pref_sig.set(pref)
+  }
+  sync_active_locale_atomic()
+}
+
+pub fn set_locale(loc : Locale) -> Unit {
+  let pref = match loc {
+    Locale::En => LanguagePref::En
+    Locale::ZhHans => LanguagePref::ZhHans
+  }
+  set_language_pref(pref)
+}
+
+pub fn reset_locale_for_test() -> Unit {
+  system_locale_sig.set(Locale::En)
+  language_pref_sig.set(LanguagePref::Auto)
+  sync_active_locale_atomic()
+}
+
+pub fn tr_for(loc : Locale, en : String, zh : String) -> String {
+  match loc {
+    Locale::En => en
+    Locale::ZhHans => zh
+  }
+}
+
+pub fn tr(en : String, zh : String) -> String {
+  tr_for(current_locale(), en, zh)
+}
+
+fn format_args(template : String, a : String, b : Option[String]) -> String {
+  let sb = StringBuilder::new()
+  let n = template.length()
+  let mut i = 0
+  let mut run = 0
+  while i < n {
+    if i + 2 < n && template.code_unit_at(i) == 123 && template.code_unit_at(i + 2) == 125 {
+      let mid = template.code_unit_at(i + 1)
+      if mid == 48 {
+        if i > run { sb.write_string(template.slice(run, i)) }
+        sb.write_string(a)
+        i += 3
+        run = i
+        continue
+      }
+      if mid == 49 {
+        if b is Some(bv) {
+          if i > run { sb.write_string(template.slice(run, i)) }
+          sb.write_string(bv)
+          i += 3
+          run = i
+          continue
+        }
+      }
+    }
+    i += 1
+  }
+  if run < n { sb.write_string(template.slice(run, n)) }
+  sb.to_string()
+}
+
+pub fn tr1_for(loc : Locale, en : String, zh : String, a : String) -> String {
+  format_args(tr_for(loc, en, zh), a, None)
+}
+
+pub fn tr1(en : String, zh : String, a : String) -> String {
+  tr1_for(current_locale(), en, zh, a)
+}
+
+pub fn tr2_for(loc : Locale, en : String, zh : String, a : String, b : String) -> String {
+  format_args(tr_for(loc, en, zh), a, Some(b))
+}
+
+pub fn tr2(en : String, zh : String, a : String, b : String) -> String {
+  tr2_for(current_locale(), en, zh, a, b)
+}
+
+pub fn tr_worker(en : String, zh : String) -> String {
+  tr_for(worker_locale(), en, zh)
+}
+
+pub fn tr1_worker(en : String, zh : String, a : String) -> String {
+  tr1_for(worker_locale(), en, zh, a)
+}
+
+pub fn tr2_worker(en : String, zh : String, a : String, b : String) -> String {
+  tr2_for(worker_locale(), en, zh, a, b)
+}
+
+///| Translates standard English pipe stage/detail/error messages emitted by `zan-setup` and
+///| `zan-updater` when rendering in Simplified Chinese; unknown/custom messages pass through
+///| unchanged, and `Locale::En` always returns `raw` verbatim.
+pub fn localize_pipe_text(raw : String) -> String {
+  if current_locale() == Locale::En || raw == "" {
+    return raw
+  }
+  match raw {
+    // Update window stages
+    "Waiting for Zan to quit" => "正在等待 Zan 退出"
+    "Waiting for administrator approval" => "正在等待管理员批准"
+    "Installing update" => "正在安装更新"
+    "Finishing update" => "正在完成更新"
+    "Starting Zan" => "正在启动 Zan"
+    // Installer stages & details
+    "Preparing installation" => "正在准备安装"
+    "Fast, quiet install to your user folder." => "快速静默安装到你的用户文件夹。"
+    "Checking destination folder & disk space" => "正在检查目标文件夹与磁盘空间"
+    "Unpacking Zan engine" => "正在解压 Zan 引擎"
+    "Configuring Windows sandbox" => "正在配置 Windows 沙箱"
+    "Applying AppContainer RX permissions" => "正在配置 AppContainer 权限"
+    "Preparing launcher and uninstaller" => "正在准备启动器与卸载程序"
+    "Registering Windows integration" => "正在注册 Windows 集成"
+    "Shortcuts and registration" => "正在创建快捷方式并注册应用"
+    "Finishing up" => "正在收尾"
+    "Installation complete" => "安装完成"
+    "Zan is ready" => "Zan 已就绪"
+    // Updater relaunch direct ui.fail messages (curly and straight apostrophe variants)
+    "Zan didn’t quit in time. Quit Zan and open it again to finish updating." => "Zan 未能及时退出。请退出 Zan 后重新打开以完成更新。"
+    "Zan didn't quit in time. Quit Zan and open it again to finish updating." => "Zan 未能及时退出。请退出 Zan 后重新打开以完成更新。"
+    "Zan didn’t start after the update. Open Zan again." => "更新后未能启动 Zan，请重新打开 Zan。"
+    "Zan didn't start after the update. Open Zan again." => "更新后未能启动 Zan，请重新打开 Zan。"
+    // Updater relaunch failure messages
+    "Administrator approval was cancelled. Zan reopens on the version you had." => "管理员批准已取消。Zan 将重新打开原版本。"
+    "Another Zan window is still open. Zan reopens on the version you had." => "仍有其他 Zan 窗口处于打开状态。Zan 将重新打开原版本。"
+    "Zan couldn’t replace its files. Zan reopens on the version you had." => "Zan 无法替换文件。Zan 将重新打开原版本。"
+    "Security software blocked the update. Zan reopens on the version you had." => "安全软件阻止了本次更新。Zan 将重新打开原版本。"
+    "Installed files didn’t match. Zan reopens on the version you had." => "已安装文件校验不匹配。Zan 将重新打开原版本。"
+    "Update package couldn’t unpack. Zan reopens on the version you had." => "更新包无法解压。Zan 将重新打开原版本。"
+    "Zan Setup couldn’t finish. Zan reopens on the version you had." => "Zan 安装程序未能完成。Zan 将重新打开原版本。"
+    "Folder permissions blocked the update. Zan reopens on the version you had." => "文件夹权限阻止了本次更新。Zan 将重新打开原版本。"
+    "Install metadata failed to update. Zan reopens on the version you had." => "安装元数据更新失败。Zan 将重新打开原版本。"
+    "Update service failed to respond. Zan reopens on the version you had." => "更新服务未响应。Zan 将重新打开原版本。"
+    "Administrator permission is required. Zan reopens on the version you had." => "需要管理员权限才能继续。Zan 将重新打开原版本。"
+    "Another Zan installer is busy. Zan reopens on the version you had." => "另一个 Zan 安装程序正在运行。Zan 将重新打开原版本。"
+    "Update conflicts with this install. Zan reopens on the version you had." => "此更新与当前安装存在冲突。Zan 将重新打开原版本。"
+    // zan-setup --install-pipe SetupEvent::Error reasons
+    "Zan is running" => "Zan 正在运行，请先关闭所有 Zan 窗口后重试。"
+    "installer busy" => "另一个 Zan 安装程序正在运行，请稍后重试。"
+    "machine installer busy" => "另一个系统级 Zan 安装程序正在运行，请稍后重试。"
+    "conflicting machine installation" => "检测到冲突的系统级安装，请先卸载现有版本。"
+    "administrator privileges required" => "此操作需要管理员权限。"
+    "administrator privileges are required for Zan setup" => "此操作需要管理员权限。"
+    "installation cancelled" => "安装已取消。"
+    "cancelled" => "安装已取消。"
+    "update inbox is busy" => "更新目录正被占用，请稍后重试。"
+    "missing machine installation" => "未找到系统级 Zan 安装。"
+    "missing machine installation marker" => "缺少系统级安装标记文件。"
+    "missing user installation marker" => "缺少用户级安装标记文件。"
+    "unowned installation" => "目标安装目录不属于 Zan 安装程序。"
+    "unowned application directory" => "目标应用目录不属于 Zan，已拒绝覆盖。"
+    "unsafe installation lock" => "安装锁文件不安全，已中止安装。"
+    "missing chrome.exe" => "安装包缺少 chrome.exe。"
+    "payload version does not match Setup" => "安装包版本与安装程序不匹配。"
+    "embedded UI SHA-256 mismatch" => "内嵌界面文件校验失败（SHA-256 不匹配）。"
+    "invalid payload size or SHA-256" => "安装包大小或 SHA-256 校验失败。"
+    "incomplete payload file" => "安装包文件不完整，请重新下载。"
+    "payload exceeds declared size" => "安装包体积超出声明大小。"
+    "unsupported Setup archive entry" => "安装包包含不受支持的条目。"
+    "Setup staging directory exists" => "临时安装目录已存在，请稍后重试。"
+    "missing staging directory" => "缺少临时安装目录。"
+    "missing signed payload uninstaller" => "安装包缺少已签名的卸载程序。"
+    "unsigned payload uninstaller" => "安装包中的卸载程序未签名。"
+    _ => {
+      if raw.starts_with("Activating Zan ") {
+        "正在启用 Zan " + raw.slice(15, raw.length())
+      } else if raw.starts_with("Validating ") {
+        "正在校验 " + raw.slice(11, raw.length())
+      } else if raw.starts_with("machine installation requires ") {
+        "系统级安装必须位于 " + raw.slice(30, raw.length())
+      } else if raw.starts_with("unsafe permissions on ") {
+        "目录权限不安全：" + raw.slice(22, raw.length())
+      } else if raw.starts_with("invalid machine file ") {
+        "无效的系统安装文件：" + raw.slice(21, raw.length())
+      } else if raw.starts_with("invalid root file ") {
+        "无效的根目录文件：" + raw.slice(18, raw.length())
+      } else if raw.starts_with("missing payload ") {
+        "缺少安装包文件：" + raw.slice(16, raw.length())
+      } else if raw.starts_with("missing ") {
+        "缺少文件或目录：" + raw.slice(8, raw.length())
+      } else if raw.starts_with("duplicate Setup archive entry: ") {
+        "安装包存在重复条目：" + raw.slice(31, raw.length())
+      } else if raw.starts_with("active update download: ") {
+        "正在下载更新，请稍后重试：" + raw.slice(24, raw.length())
+      } else if raw.starts_with("unsafe file for removal: ") {
+        "不安全的删除目标：" + raw.slice(25, raw.length())
+      } else {
+        raw
+      }
+    }
+  }
+}

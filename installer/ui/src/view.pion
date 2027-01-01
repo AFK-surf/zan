@@ -116,7 +116,7 @@ pub fn build_installer_view(
 
   let primary_button = fn(
     parent : view::View,
-    label : String,
+    label_by : () -> String,
     on_press : () -> Unit,
   ) -> Unit {
     let _ = parent.box(fn(slot : view::View) -> Unit {
@@ -127,7 +127,7 @@ pub fn build_installer_view(
             in={inner}
             prominent
             tint={lg::prominent_accent_fill(lg::surface_for(d).accent, high_contrast=true, dark=d)}
-            label={label}
+            label_by={label_by}
             on_press={on_press}
           />
         },
@@ -141,12 +141,12 @@ pub fn build_installer_view(
   <ui::Col in={root} rigid pad_x={24.0} pad_y={16.0} gap={14.0} children={fn(shell : view::View) -> Unit {
     match on_height {
       Some(tell) =>
-        shell.reacts(fn() -> Double {
-          match shell.laid_size_told() {
-            Some((_, h)) => h
-            None => 0.0
-          }
-        }, fn(h : Double) -> Unit { if h > 0.0 { tell(h) } })
+      shell.reacts(fn() -> Double {
+        match shell.laid_size_told() {
+          Some((_, h)) => h
+          None => 0.0
+        }
+      }, fn(h : Double) -> Unit { if h > 0.0 { tell(h) } })
       None => ()
     }
 
@@ -154,7 +154,7 @@ pub fn build_installer_view(
     <ui::Row in={shell} align={.Middle} height={36.0} rigid>
       <ui::Row align={.Middle} gap={8.0} fill moves_window>
         <ui::Text
-          text="Zan Setup"
+          text_by=>{tr("Zan Setup", "Zan 安装程序")}
           size={12.0}
           weight={500}
           color_by=>{lg::surface_in(root).ink_secondary}
@@ -165,7 +165,7 @@ pub fn build_installer_view(
         ghost
         height={32.0}
         pad_x={8.0}
-        label="Close Installer"
+        label_by=>{tr("Close Installer", "关闭安装程序")}
         on_press=>{close_window()}
       >
         <SetupIcon name="close" size={14.0} />
@@ -178,16 +178,16 @@ pub fn build_installer_view(
 
       <ui::Col gap={3.0} fill>
         <ui::Text
-          text="Install Zan"
+          text_by=>{tr("Install Zan", "安装 Zan")}
           size={22.0}
           weight={600}
           color_by=>{lg::surface_in(root).ink}
         />
         <ui::Text
-          text={if cfg.machine_scope {
-            "v\{cfg.version} · \{cfg.engine_label} · For everyone on this PC"
+          text_by=>{if cfg.machine_scope {
+            tr2("v{0} · {1} · For everyone on this PC", "v{0} · {1} · 为此电脑上的所有用户安装", cfg.version, cfg.engine_label)
           } else {
-            "v\{cfg.version} · \{cfg.engine_label} · Single-window browser"
+            tr2("v{0} · {1} · Single-window browser", "v{0} · {1} · 单窗口浏览器", cfg.version, cfg.engine_label)
           }}
           size={12.0}
           weight={400}
@@ -198,191 +198,195 @@ pub fn build_installer_view(
 
     // 3. Phase-driven clean Apple Content Surface body
     <ui::Col in={shell} rigid children={fn(body : view::View) -> Unit {
-          body.pick(
-            fn() -> InstallPhase { phase.get() },
-            fn(slot : view::View, current : InstallPhase) -> Unit {
-              match current {
-                InstallPhase::Ready => {
-                  <ui::Col in={slot} gap={14.0}>
-                    <lg::SurfaceCard radius={16.0} pad={16.0} gap={12.0} label="Install Options">
-                      <ui::Row align={.Middle} gap={8.0} rigid>
-                        <ui::Text
-                          text="Destination"
-                          size={13.0}
-                          weight={500}
-                          color_by=>{lg::surface_in(root).ink_secondary}
-                        />
-                        <ui::Spacer />
-                        <ui::Text
-                          text_by=>{install_dir.get()}
-                          size={12.0}
-                          weight={500}
-                          color_by=>{lg::surface_in(root).ink}
-                        />
-                      </ui::Row>
+      body.pick(
+        fn() -> InstallPhase { phase.get() },
+        fn(slot : view::View, current : InstallPhase) -> Unit {
+          match current {
+            InstallPhase::Ready => {
+              <ui::Col in={slot} gap={14.0}>
+                <lg::SurfaceCard radius={16.0} pad={16.0} gap={12.0} label_by=>{tr("Install Options", "安装选项")}>
+                  <ui::Row align={.Middle} gap={8.0} rigid>
+                    <ui::Text
+                      text_by=>{tr("Destination", "安装位置")}
+                      size={13.0}
+                      weight={500}
+                      color_by=>{lg::surface_in(root).ink_secondary}
+                    />
+                    <ui::Spacer />
+                    <ui::Text
+                      text_by=>{install_dir.get()}
+                      size={12.0}
+                      weight={500}
+                      color_by=>{lg::surface_in(root).ink}
+                    />
+                  </ui::Row>
 
-                      <ui::Row height={0.5} bg_by=>{lg::surface_in(root).separator} rigid />
+                  <ui::Row height={0.5} bg_by=>{lg::surface_in(root).separator} rigid />
 
-                      <ui::Row align={.Middle} gap={10.0} rigid>
-                        <ui::Text
-                          text="Create Desktop shortcut"
-                          size={13.0}
-                          weight={400}
-                          color_by=>{lg::surface_in(root).ink}
-                        />
-                        <ui::Spacer />
-                        <lg::Toggle
-                          on={create_desktop}
-                          label="Create Desktop shortcut"
-                          on_change={fn(v : Bool) -> Unit { create_desktop.set(v) }}
-                        />
-                      </ui::Row>
+                  <ui::Row align={.Middle} gap={10.0} rigid>
+                    <ui::Text
+                      text_by=>{tr("Create Desktop shortcut", "创建桌面快捷方式")}
+                      size={13.0}
+                      weight={400}
+                      color_by=>{lg::surface_in(root).ink}
+                    />
+                    <ui::Spacer />
+                    <lg::Toggle
+                      on={create_desktop}
+                      label_by=>{tr("Create Desktop shortcut", "创建桌面快捷方式")}
+                      on_change={fn(v : Bool) -> Unit { create_desktop.set(v) }}
+                    />
+                  </ui::Row>
 
-                      <ui::Row align={.Middle} gap={10.0} rigid>
-                        <ui::Text
-                          text="Open Default Apps settings after install"
-                          size={13.0}
-                          weight={400}
-                          color_by=>{lg::surface_in(root).ink}
-                        />
-                        <ui::Spacer />
-                        <lg::Toggle
-                          on={set_default_browser}
-                          label="Open Default Apps settings after install"
-                          on_change={fn(v : Bool) -> Unit { set_default_browser.set(v) }}
-                        />
-                      </ui::Row>
-                    </lg::SurfaceCard>
+                  <ui::Row align={.Middle} gap={10.0} rigid>
+                    <ui::Text
+                      text_by=>{tr("Open Default Apps settings after install", "安装后打开默认应用设置")}
+                      size={13.0}
+                      weight={400}
+                      color_by=>{lg::surface_in(root).ink}
+                    />
+                    <ui::Spacer />
+                    <lg::Toggle
+                      on={set_default_browser}
+                      label_by=>{tr("Open Default Apps settings after install", "安装后打开默认应用设置")}
+                      on_change={fn(v : Bool) -> Unit { set_default_browser.set(v) }}
+                    />
+                  </ui::Row>
+                </lg::SurfaceCard>
 
-                    <ui::Row align={.Middle} gap={10.0} rigid children={fn(row : view::View) -> Unit {
-                      <ui::Spacer in={row} />
-                      <lg::Button
-                        in={row}
-                        flat
-                        label="Cancel"
-                        on_press=>{close_window()}
-                      />
-                      primary_button(row, "Install Zan", start_install)
-                    }} />
-                  </ui::Col>
-                }
-                InstallPhase::Installing => {
-                  <ui::Col in={slot} gap={14.0}>
-                    <lg::SurfaceCard radius={16.0} pad={18.0} gap={14.0} label="Install Progress">
-                      <ui::Row align={.Middle} gap={8.0} rigid>
-                        <ui::Text
-                          text_by=>{stage.get()}
-                          size={15.0}
-                          weight={600}
-                          color_by=>{lg::surface_in(root).ink}
-                        />
-                        <ui::Spacer />
-                        <lg::Badge
-                          label_by=>{"\{(progress.get() * 100.0).round().to_int()}%"}
-                          tone={.Accent}
-                        />
-                      </ui::Row>
+                <ui::Row align={.Middle} gap={10.0} rigid children={fn(row : view::View) -> Unit {
+                  <ui::Spacer in={row} />
+                  <lg::Button
+                    in={row}
+                    flat
+                    label_by=>{tr("Cancel", "取消")}
+                    on_press=>{close_window()}
+                  />
+                  primary_button(row, fn() -> String { tr("Install Zan", "安装 Zan") }, start_install)
+                }} />
+              </ui::Col>
+            }
+            InstallPhase::Installing => {
+              <ui::Col in={slot} gap={14.0}>
+                <lg::SurfaceCard radius={16.0} pad={18.0} gap={14.0} label_by=>{tr("Install Progress", "安装进度")}>
+                  <ui::Row align={.Middle} gap={8.0} rigid>
+                    <ui::Text
+                      text_by=>{localize_pipe_text(stage.get())}
+                      size={15.0}
+                      weight={600}
+                      color_by=>{lg::surface_in(root).ink}
+                    />
+                    <ui::Spacer />
+                    <lg::Badge
+                      label_by=>{"\{(progress.get() * 100.0).round().to_int()}%"}
+                      tone={.Accent}
+                    />
+                  </ui::Row>
 
-                      <lg::ProgressBar
-                        label="Installation progress"
-                        value_by=>{Some(progress.get())}
-                      />
+                  <lg::ProgressBar
+                    label_by=>{tr("Installation progress", "安装进度")}
+                    value_by=>{Some(progress.get())}
+                  />
 
-                      <ui::Text
-                        text_by=>{detail.get()}
-                        size={12.0}
-                        weight={400}
-                        color_by=>{lg::surface_in(root).ink_secondary}
-                        wrap
-                      />
-                    </lg::SurfaceCard>
+                  <ui::Text
+                    text_by=>{localize_pipe_text(detail.get())}
+                    size={12.0}
+                    weight={400}
+                    color_by=>{lg::surface_in(root).ink_secondary}
+                    wrap
+                  />
+                </lg::SurfaceCard>
 
-                    <ui::Row align={.Middle} rigid>
-                      <ui::Text
-                        text={if cfg.machine_scope { "Installing for everyone on this PC, in Program Files." } else { "Installing in your user folder — no UAC prompt needed." }}
-                        size={11.0}
-                        weight={400}
-                        color_by=>{lg::surface_in(root).ink_secondary}
-                      />
-                    </ui::Row>
-                  </ui::Col>
-                }
-                InstallPhase::Done => {
-                  <ui::Col in={slot} gap={14.0}>
-                    <lg::SurfaceCard radius={16.0} pad={18.0} gap={12.0} label="Install Complete">
-                      <ui::Row align={.Middle} gap={10.0} rigid>
-                        <SetupIcon name="check-circle-filled" size={18.0} color_by=>{lg::surface_in(root).positive} />
-                        <ui::Text
-                          text="Zan is installed and ready"
-                          size={15.0}
-                          weight={600}
-                          color_by=>{lg::surface_in(root).ink}
-                        />
-                      </ui::Row>
-                      <ui::Text
-                        text_by=>{"Installed to \{install_dir.get()}"}
-                        size={12.0}
-                        weight={400}
-                        color_by=>{lg::surface_in(root).ink_secondary}
-                        wrap
-                      />
-                    </lg::SurfaceCard>
+                <ui::Row align={.Middle} rigid>
+                  <ui::Text
+                    text_by=>{if cfg.machine_scope {
+                      tr("Installing for everyone on this PC, in Program Files.", "将安装到 Program Files，供此电脑上的所有用户使用。")
+                    } else {
+                      tr("Installing in your user folder — no UAC prompt needed.", "将安装到你的用户文件夹，无需管理员授权。")
+                    }}
+                    size={11.0}
+                    weight={400}
+                    color_by=>{lg::surface_in(root).ink_secondary}
+                  />
+                </ui::Row>
+              </ui::Col>
+            }
+            InstallPhase::Done => {
+              <ui::Col in={slot} gap={14.0}>
+                <lg::SurfaceCard radius={16.0} pad={18.0} gap={12.0} label_by=>{tr("Install Complete", "安装完成")}>
+                  <ui::Row align={.Middle} gap={10.0} rigid>
+                    <SetupIcon name="check-circle-filled" size={18.0} color_by=>{lg::surface_in(root).positive} />
+                    <ui::Text
+                      text_by=>{tr("Zan is installed and ready", "Zan 已安装就绪")}
+                      size={15.0}
+                      weight={600}
+                      color_by=>{lg::surface_in(root).ink}
+                    />
+                  </ui::Row>
+                  <ui::Text
+                    text_by=>{tr1("Installed to {0}", "已安装到 {0}", install_dir.get())}
+                    size={12.0}
+                    weight={400}
+                    color_by=>{lg::surface_in(root).ink_secondary}
+                    wrap
+                  />
+                </lg::SurfaceCard>
 
-                    <ui::Row align={.Middle} gap={10.0} rigid children={fn(row : view::View) -> Unit {
-                      <ui::Spacer in={row} />
-                      <lg::Button
-                        in={row}
-                        flat
-                        label="Close"
-                        on_press=>{close_window()}
-                      />
-                      primary_button(row, "Launch Zan", launch_zan)
-                    }} />
-                  </ui::Col>
-                }
-                InstallPhase::Failed => {
-                  <ui::Col in={slot} gap={14.0}>
-                    <lg::SurfaceCard radius={16.0} pad={16.0} gap={10.0} label="Install Error">
-                      <ui::Row align={.Middle} gap={8.0} rigid>
-                        <SetupIcon name="alert-circle-filled" size={16.0} color_by=>{lg::surface_in(root).danger} />
-                        <ui::Text
-                          text_by=>{if launch_failed.get() { "Could not launch Zan" } else { "Installation did not complete" }}
-                          size={15.0}
-                          weight={600}
-                          color_by=>{lg::surface_in(root).ink}
-                        />
-                      </ui::Row>
-                      <ui::Text
-                        text_by=>{error_msg.get()}
-                        size={12.0}
-                        weight={400}
-                        color_by=>{lg::surface_in(root).ink_secondary}
-                        wrap
-                      />
-                    </lg::SurfaceCard>
+                <ui::Row align={.Middle} gap={10.0} rigid children={fn(row : view::View) -> Unit {
+                  <ui::Spacer in={row} />
+                  <lg::Button
+                    in={row}
+                    flat
+                    label_by=>{tr("Close", "关闭")}
+                    on_press=>{close_window()}
+                  />
+                  primary_button(row, fn() -> String { tr("Launch Zan", "启动 Zan") }, launch_zan)
+                }} />
+              </ui::Col>
+            }
+            InstallPhase::Failed => {
+              <ui::Col in={slot} gap={14.0}>
+                <lg::SurfaceCard radius={16.0} pad={16.0} gap={10.0} label_by=>{tr("Install Error", "安装失败")}>
+                  <ui::Row align={.Middle} gap={8.0} rigid>
+                    <SetupIcon name="alert-circle-filled" size={16.0} color_by=>{lg::surface_in(root).danger} />
+                    <ui::Text
+                      text_by=>{if launch_failed.get() { tr("Could not launch Zan", "无法启动 Zan") } else { tr("Installation did not complete", "安装未能完成") }}
+                      size={15.0}
+                      weight={600}
+                      color_by=>{lg::surface_in(root).ink}
+                    />
+                  </ui::Row>
+                  <ui::Text
+                    text_by=>{localize_pipe_text(error_msg.get())}
+                    size={12.0}
+                    weight={400}
+                    color_by=>{lg::surface_in(root).ink_secondary}
+                    wrap
+                  />
+                </lg::SurfaceCard>
 
-                    <ui::Row align={.Middle} gap={10.0} rigid children={fn(row : view::View) -> Unit {
-                      <lg::Button
-                        in={row}
-                        flat
-                        label="Options"
-                        on_press=>{phase.set(InstallPhase::Ready)}
-                      />
-                      <ui::Spacer in={row} />
-                      <lg::Button
-                        in={row}
-                        flat
-                        label="Close"
-                        on_press=>{close_window()}
-                      />
-                      primary_button(row, "Try Again", retry_after_failure)
-                    }} />
-                  </ui::Col>
-                }
-              }
-            },
-            at_once=true,
-          )
-        }} />
+                <ui::Row align={.Middle} gap={10.0} rigid children={fn(row : view::View) -> Unit {
+                  <lg::Button
+                    in={row}
+                    flat
+                    label_by=>{tr("Options", "返回选项")}
+                    on_press=>{phase.set(InstallPhase::Ready)}
+                  />
+                  <ui::Spacer in={row} />
+                  <lg::Button
+                    in={row}
+                    flat
+                    label_by=>{tr("Close", "关闭")}
+                    on_press=>{close_window()}
+                  />
+                  primary_button(row, fn() -> String { tr("Try Again", "重试") }, retry_after_failure)
+                }} />
+              </ui::Col>
+            }
+          }
+        },
+        at_once=true,
+      )
+    }} />
   }} />
 }

@@ -376,3 +376,193 @@ test "U09 handle_cmd_native LaunchZan fails cleanly on missing install dir and f
   debug_assert(format_launch_error("C:\\Zan", -4).contains("unexpectedly"), "-4 message mentions unexpected exit")
   debug_assert(format_launch_error("C:\\Zan", 5).contains("5"), "generic error mentions status")
 }
+
+test "i18n: parse_locale_tag, tr/tr1/tr2, localize_pipe_text, and format_launch_error in ZhHans" {
+  reset_locale_for_test()
+  // Valid Simplified & Traditional fallback tags
+  debug_assert(parse_locale_tag("zh") == Locale::ZhHans, "bare zh")
+  debug_assert(parse_locale_tag("zh-CN") == Locale::ZhHans, "zh-CN")
+  debug_assert(parse_locale_tag("zh-Hans-CN") == Locale::ZhHans, "zh-Hans-CN")
+  debug_assert(parse_locale_tag("zh_SG.UTF-8") == Locale::ZhHans, "zh_SG.UTF-8")
+  debug_assert(parse_locale_tag("zh-CN@posix") == Locale::ZhHans, "zh-CN@posix")
+  debug_assert(parse_locale_tag("zh-TW") == Locale::ZhHans, "zh-TW fallback")
+  // Non-zh & malformed empty subtags rejected
+  debug_assert(parse_locale_tag("") == Locale::En, "empty")
+  debug_assert(parse_locale_tag("en-US") == Locale::En, "en-US")
+  debug_assert(parse_locale_tag("ja-JP") == Locale::En, "ja-JP")
+  debug_assert(parse_locale_tag("zhong") == Locale::En, "non-zh prefix")
+  debug_assert(parse_locale_tag("zh-") == Locale::En, "trailing hyphen zh-")
+  debug_assert(parse_locale_tag("zh_") == Locale::En, "trailing underscore zh_")
+  debug_assert(parse_locale_tag("zh--CN") == Locale::En, "empty subtag zh--CN")
+  debug_assert(parse_locale_tag("zh-CN-") == Locale::En, "trailing hyphen zh-CN-")
+
+  // Single-pass formatting & reordering
+  debug_assert(
+    tr2_for(Locale::ZhHans, "A={0} B={1}", "乙={1} 甲={0}", "literal {1}", "second") == "乙=second 甲=literal {1}",
+    "tr2 reordered single-pass",
+  )
+
+  // OS locale bridge is callable without crashing
+  let _ = detect_system_locale()
+
+  // Auto vs explicit override
+  init_system_locale("zh-Hans-CN")
+  debug_assert(current_locale() == Locale::ZhHans, "Auto follows system ZhHans")
+  debug_assert(localize_pipe_text("Unpacking Zan engine") == "正在解压 Zan 引擎", "pipe stage ZhHans")
+  debug_assert(localize_pipe_text("Activating Zan 0.5.8") == "正在启用 Zan 0.5.8", "pipe prefix ZhHans")
+  debug_assert(localize_pipe_text("Validating C:\\Zan") == "正在校验 C:\\Zan", "pipe validating ZhHans")
+  debug_assert(localize_pipe_text("Zan is running") == "Zan 正在运行，请先关闭所有 Zan 窗口后重试。", "setup running ZhHans")
+  debug_assert(localize_pipe_text("installer busy") == "另一个 Zan 安装程序正在运行，请稍后重试。", "setup busy ZhHans")
+  debug_assert(localize_pipe_text("machine installer busy") == "另一个系统级 Zan 安装程序正在运行，请稍后重试。", "setup machine busy ZhHans")
+  debug_assert(localize_pipe_text("conflicting machine installation") == "检测到冲突的系统级安装，请先卸载现有版本。", "setup conflict ZhHans")
+  debug_assert(localize_pipe_text("administrator privileges required") == "此操作需要管理员权限。", "setup admin ZhHans")
+  debug_assert(localize_pipe_text("installation cancelled") == "安装已取消。", "setup cancelled ZhHans")
+  debug_assert(localize_pipe_text("cancelled") == "安装已取消。", "setup short cancelled ZhHans")
+  debug_assert(
+    localize_pipe_text("machine installation requires C:\\Program Files\\Zan") == "系统级安装必须位于 C:\\Program Files\\Zan",
+    "setup machine requires prefix ZhHans",
+  )
+  debug_assert(
+    localize_pipe_text("unsafe permissions on C:\\Program Files\\Zan") == "目录权限不安全：C:\\Program Files\\Zan",
+    "setup unsafe acl prefix ZhHans",
+  )
+  debug_assert(localize_pipe_text("Custom error 42") == "Custom error 42", "unknown pipe text passthrough")
+
+  // Chinese launch diagnostics across all status codes
+  debug_assert(format_launch_error("C:\\Zan", -1).contains("无法在 C:\\Zan 中启动 ZanLauncher.exe。"), "-1 ZhHans")
+  debug_assert(format_launch_error("C:\\Zan", -2).contains("启动超时。"), "-2 ZhHans")
+  debug_assert(format_launch_error("C:\\Zan", -4).contains("意外退出。"), "-4 ZhHans")
+  debug_assert(format_launch_error("C:\\Zan", 127).contains("退出码 127"), "127 ZhHans")
+  debug_assert(format_launch_error("C:\\Zan", 126).contains("退出码 126"), "126 ZhHans")
+  debug_assert(format_launch_error("C:\\Zan", 5).contains("状态码 5"), "generic ZhHans")
+
+  set_locale(Locale::En)
+  debug_assert(current_locale() == Locale::En, "explicit En overrides system ZhHans")
+  debug_assert(localize_pipe_text("Unpacking Zan engine") == "Unpacking Zan engine", "pipe stage En")
+  reset_locale_for_test()
+}
+
+test "i18n: all installer phases in ZhHans (user/machine x light/dark) pass contrast, zero clipping, and zero English residue" {
+  reset_locale_for_test()
+  set_locale(Locale::ZhHans)
+  for machine in [false, true] {
+    let scope_name = if machine { "machine" } else { "user" }
+    let base = InstallerConfig::{
+      ..InstallerConfig::default(),
+      default_dir: if machine { "C:\\Program Files\\Zan" } else { InstallerConfig::default().default_dir },
+      machine_scope: machine,
+    }
+    let pages = [
+      ("ready", base),
+      ("installing", InstallerConfig::{
+        ..base,
+        initial_phase: InstallPhase::Installing,
+        initial_progress: 0.64,
+        initial_stage: "Unpacking Zan engine",
+        initial_detail: "Applying AppContainer RX permissions",
+      }),
+      ("done", InstallerConfig::{ ..base, initial_phase: InstallPhase::Done, initial_progress: 1.0 }),
+      ("failed", InstallerConfig::{
+        ..base,
+        initial_phase: InstallPhase::Failed,
+        initial_error: if machine { "conflicting machine installation" } else { "Zan is running" },
+      }),
+    ]
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let mode = if dark { "dark" } else { "light" }
+      let worker = ui::Worker::inline(handle_cmd_test_sim)
+      for page in pages {
+        let (phase_name, cfg) = page
+        let lbl = "installer_zh_\{scope_name}_\{mode}_\{phase_name}"
+        let mut asked = 0.0
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            build_installer_view(root, cfg, worker, on_height=fn(h : Double) -> Unit { asked = h })
+          },
+          w=480.0,
+          h=344.0,
+          theme=lg::ui_theme,
+        )
+        t.frame(ms=16.0)
+        debug_assert(asked > 150.0 && asked <= 344.0, "\{lbl}: height \{asked} fits within 344")
+        debug_assert(t.find("Zan 安装程序").is_some(), "\{lbl}: top strip ZhHans")
+        debug_assert(t.find("安装 Zan").is_some(), "\{lbl}: hero title ZhHans")
+        let mut found_close_zh = false
+        let mut found_close_en = false
+        for n in t.semantics() {
+          if n.role == view::Role::Button && n.label == "关闭安装程序" { found_close_zh = true }
+          if n.role == view::Role::Button && n.label == "Close Installer" { found_close_en = true }
+        }
+        debug_assert(found_close_zh, "\{lbl}: close a11y label ZhHans")
+        debug_assert(!found_close_en, "\{lbl}: no English Close Installer")
+        debug_assert(t.find("Zan Setup").is_none(), "\{lbl}: no English Zan Setup")
+        debug_assert(t.find("Install Zan").is_none(), "\{lbl}: no English Install Zan")
+        if phase_name == "ready" {
+          debug_assert(t.find("安装位置").is_some(), "\{lbl}: destination ZhHans")
+          debug_assert(t.find("创建桌面快捷方式").is_some(), "\{lbl}: desktop shortcut ZhHans")
+          debug_assert(t.find("安装后打开默认应用设置").is_some(), "\{lbl}: default apps ZhHans")
+          debug_assert(t.find("取消").is_some(), "\{lbl}: cancel ZhHans")
+          debug_assert(t.find("Destination").is_none(), "\{lbl}: no English Destination")
+          debug_assert(t.find("Cancel").is_none(), "\{lbl}: no English Cancel")
+        } else if phase_name == "installing" {
+          debug_assert(t.find("正在解压 Zan 引擎").is_some(), "\{lbl}: stage ZhHans")
+          debug_assert(t.find("正在配置 AppContainer 权限").is_some(), "\{lbl}: detail ZhHans")
+          debug_assert(t.find("Unpacking Zan engine").is_none(), "\{lbl}: no English stage")
+        } else if phase_name == "done" {
+          debug_assert(t.find("Zan 已安装就绪").is_some(), "\{lbl}: done headline ZhHans")
+          debug_assert(t.find("启动 Zan").is_some(), "\{lbl}: launch button ZhHans")
+          debug_assert(t.find("关闭").is_some(), "\{lbl}: close button ZhHans")
+          debug_assert(t.find("Launch Zan").is_none(), "\{lbl}: no English Launch Zan")
+        } else {
+          debug_assert(t.find("安装未能完成").is_some(), "\{lbl}: failed headline ZhHans")
+          debug_assert(t.find("返回选项").is_some(), "\{lbl}: options button ZhHans")
+          debug_assert(t.find("重试").is_some(), "\{lbl}: retry button ZhHans")
+          let expected_err = if machine {
+            "检测到冲突的系统级安装，请先卸载现有版本。"
+          } else {
+            "Zan 正在运行，请先关闭所有 Zan 窗口后重试。"
+          }
+          debug_assert(t.find(expected_err).is_some(), "\{lbl}: localized setup error")
+          debug_assert(t.find("Zan is running").is_none(), "\{lbl}: no raw English setup error")
+          debug_assert(t.find("conflicting machine installation").is_none(), "\{lbl}: no raw English conflict error")
+          debug_assert(t.find("Try Again").is_none(), "\{lbl}: no English Try Again")
+        }
+        t.assert_contrast(label=lbl)
+        lg::assert_apple_ui(t, label=lbl)
+        t.dispose()
+      }
+      worker.close()
+    }
+  }
+  lg::set_dark(None)
+  reset_locale_for_test()
+}
+
+test "i18n: installer hot-switches reactively between En and ZhHans while open" {
+  reset_locale_for_test()
+  let worker = ui::Worker::inline(handle_cmd_test_sim)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_installer_view(root, InstallerConfig::default(), worker) },
+    w=480.0,
+    h=344.0,
+    theme=lg::ui_theme,
+  )
+  debug_assert(t.find("Install Zan").is_some(), "starts in En")
+  debug_assert(t.find("Cancel").is_some(), "Cancel in En")
+
+  set_locale(Locale::ZhHans)
+  t.frame(ms=16.0)
+  debug_assert(t.find("安装 Zan").is_some(), "switched to ZhHans")
+  debug_assert(t.find("取消").is_some(), "Cancel switched to ZhHans")
+  debug_assert(t.find("Install Zan").is_none(), "no stale En title")
+
+  set_locale(Locale::En)
+  t.frame(ms=16.0)
+  debug_assert(t.find("Install Zan").is_some(), "switched back to En")
+  debug_assert(t.find("取消").is_none(), "no stale ZhHans button")
+
+  t.dispose()
+  worker.close()
+  reset_locale_for_test()
+}

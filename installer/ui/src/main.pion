@@ -10,6 +10,7 @@ import "view"
 
 pub fn main(world : World) -> Int {
   host::install()
+  init_system_locale(detect_system_locale())
   ui::enable_drive()
   if hostapi::env("ZAN_UPDATE_UI") == "1" {
     return run_update_window(world)
@@ -59,7 +60,7 @@ pub fn main(world : World) -> Int {
       }
     })
     ui::run(
-      "Install Zan",
+      tr("Install Zan", "安装 Zan"),
       fn(root : view::View) -> Unit {
         build_installer_view(root, cfg, worker, on_height=fn(h : Double) -> Unit {
           fit_window_height(h)
@@ -95,7 +96,7 @@ fn run_update_window(world : World) -> Int {
         handle_update_cmd_native(world, cmd, emit)
       })
     })
-    ui::run("Updating Zan", fn(root : view::View) -> Unit { build_update_view(root, cfg, worker) }, theme=lg::ui_theme)
+    ui::run(tr("Updating Zan", "正在更新 Zan"), fn(root : view::View) -> Unit { build_update_view(root, cfg, worker) }, theme=lg::ui_theme)
     worker.close()
   })
   0

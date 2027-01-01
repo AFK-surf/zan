@@ -221,7 +221,7 @@ pub fn build_update_view(
     <ui::Row in={shell} align={.Middle} height={36.0} rigid children={fn(top : view::View) -> Unit {
       <ui::Row in={top} height={36.0} fill moves_window />
       if ui::platform() != 0 {
-        <lg::Button in={top} flat ghost height={28.0} pad_x={7.0} label="Close" on_press=>{close()}>
+        <lg::Button in={top} flat ghost height={28.0} pad_x={7.0} label_by=>{tr("Close", "关闭")} on_press=>{close()}>
           <SetupIcon name="close" size={13.0} />
         </lg::Button>
       }
@@ -232,13 +232,13 @@ pub fn build_update_view(
       <SetupMark size={44.0} />
       <ui::Col gap={2.0} fill>
         <ui::Text
-          text_by=>{if phase.get() == UpdatePhase::Failed { "Update didn’t finish" } else { "Updating Zan" }}
+          text_by=>{if phase.get() == UpdatePhase::Failed { tr("Update didn’t finish", "更新未能完成") } else { tr("Updating Zan", "正在更新 Zan") }}
           size={15.0}
           weight={600}
           color_by=>{lg::surface_in(root).ink}
         />
         <ui::Text
-          text={if cfg.version != "" { "Version \{cfg.version}" } else { "Zan restarts when it’s done" }}
+          text_by=>{if cfg.version != "" { tr1("Version {0}", "版本 {0}", cfg.version) } else { tr("Zan restarts when it’s done", "完成后将自动重启 Zan") }}
           size={12.0}
           weight={400}
           color_by=>{lg::surface_in(root).ink_secondary}
@@ -254,7 +254,7 @@ pub fn build_update_view(
           if failed {
             <ui::Col in={slot} height={update_body_h} rigid>
               <ui::Text
-                text_by=>{error_msg.get()}
+                text_by=>{localize_pipe_text(error_msg.get())}
                 size={13.0}
                 weight={400}
                 color_by=>{lg::surface_in(root).ink}
@@ -264,7 +264,7 @@ pub fn build_update_view(
           } else {
             <ui::Col in={slot} height={update_body_h} rigid>
               <lg::ProgressBar
-                label_by=>{stage.get()}
+                label_by=>{localize_pipe_text(stage.get())}
                 value_by=>{if progress.get() < 0.0 { None } else { Some(progress.get()) }}
               />
             </ui::Col>

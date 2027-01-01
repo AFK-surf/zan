@@ -16,6 +16,7 @@ extern int32_t zan_launch_exe_wait(const char* exe_utf8, int exe_len,
 extern int32_t zan_launch_installed(const char* dir_utf8, int dir_len);
 extern void zan_launch_reset_pending(void);
 extern void zan_launch_fault_for_test(int fault);
+extern const char* zan_installer_system_locale(void);
 
 static int count_lines(const char* path) {
   FILE* f = NULL;
@@ -156,9 +157,32 @@ int main(int argc, char** argv) {
   }
 
   zan_launch_reset_pending();
+
+  // 9. OS locale detection + ZAN_UI_LOCALE override
+  SetEnvironmentVariableA("ZAN_UI_LOCALE", "zh-Hans-CN");
+  assert(strcmp(zan_installer_system_locale(), "zh-Hans-CN") == 0);
+  SetEnvironmentVariableA("ZAN_UI_LOCALE", NULL);
+  assert(zan_installer_system_locale() != NULL);
+
   printf("WIN_PIPE_BRIDGE_LAUNCH_MATRIX_PASS\n");
   return 0;
 }
 #else
-int main(void) { return 0; }
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern const char* zan_installer_system_locale(void);
+
+int main(void) {
+  assert(setenv("ZAN_UI_LOCALE", "zh-Hans-CN", 1) == 0);
+  assert(strcmp(zan_installer_system_locale(), "zh-Hans-CN") == 0);
+  assert(setenv("ZAN_UI_LOCALE", "en-US", 1) == 0);
+  assert(strcmp(zan_installer_system_locale(), "en-US") == 0);
+  assert(unsetenv("ZAN_UI_LOCALE") == 0);
+  assert(zan_installer_system_locale() != NULL);
+  printf("POSIX_PIPE_BRIDGE_LOCALE_PASS\n");
+  return 0;
+}
 #endif

@@ -847,6 +847,9 @@ int32_t zan_stdin_read(uint8_t* out_buf, int32_t cap) {
 }
 
 #else
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <signal.h>
 #include <sys/select.h>
@@ -1072,3 +1075,146 @@ int32_t zan_launch_installed(const char* dir_utf8, int dir_len) {
   return ZAN_LAUNCH_ERR_SPAWN;
 }
 #endif
+
+#if !defined(_WIN32)
+static const char* zan_getenv_quiet(const char* name) {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+  const char* val = getenv(name);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+  return val;
+}
+#endif
+
+static void zan_copy_locale_ascii(char* dst, size_t cap, const char* src) {
+  if (!dst || cap == 0u) return;
+  size_t pos = 0;
+  if (src) {
+    while (src[pos] != '\0' && pos + 1u < cap) {
+      dst[pos] = src[pos];
+      ++pos;
+    }
+  }
+  dst[pos] = '\0';
+}
+
+// Detects the OS preferred UI language (or `ZAN_UI_LOCALE` override).
+// macOS uses strict POSIX `dlopen(NULL, RTLD_LAZY)` + `dlsym` + paired `dlclose`
+// (never non-POSIX `RTLD_DEFAULT`) so `-std=c11 -D_POSIX_C_SOURCE=200809L` stays warning-free.
+const char* zan_installer_system_locale(void) {
+#if defined(_MSC_VER)
+  static __declspec(thread) char g_locale[64];
+#else
+  static _Thread_local char g_locale[64];
+#endif
+  g_locale[0] = '\0';
+
+#if defined(_WIN32)
+  char env_buf[128];
+  DWORD env_n = GetEnvironmentVariableA("ZAN_UI_LOCALE", env_buf,
+                                        (DWORD)sizeof(env_buf));
+  if (env_n > 0 && env_n < (DWORD)sizeof(env_buf) && env_buf[0] != '\0') {
+    zan_copy_locale_ascii(g_locale, sizeof(g_locale), env_buf);
+    return g_locale;
+  }
+#else
+  const char* override_tag = zan_getenv_quiet("ZAN_UI_LOCALE");
+  if (override_tag && override_tag[0] != '\0') {
+    zan_copy_locale_ascii(g_locale, sizeof(g_locale), override_tag);
+    return g_locale;
+  }
+#endif
+
+#if defined(_WIN32)
+#if defined(MUI_LANGUAGE_NAME)
+  ULONG num_langs = 0;
+  WCHAR wide_buf[256];
+  ULONG wide_len = (ULONG)(sizeof(wide_buf) / sizeof(wide_buf[0]));
+  if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num_langs, wide_buf,
+                                  &wide_len) &&
+      num_langs > 0 && wide_buf[0] != L'\0') {
+    size_t pos = 0;
+    while (wide_buf[pos] != L'\0' && pos + 1u < sizeof(g_locale)) {
+      WCHAR wc = wide_buf[pos];
+      g_locale[pos] = (wc >= 0x20 && wc < 0x7F) ? (char)wc : '-';
+      ++pos;
+    }
+    g_locale[pos] = '\0';
+  } else {
+    LANGID langid = GetUserDefaultUILanguage();
+    if (PRIMARYLANGID(langid) == LANG_CHINESE) {
+      zan_copy_locale_ascii(g_locale, sizeof(g_locale), "zh-Hans");
+    }
+  }
+#else
+  LANGID langid = GetUserDefaultUILanguage();
+  if (PRIMARYLANGID(langid) == LANG_CHINESE) {
+    zan_copy_locale_ascii(g_locale, sizeof(g_locale), "zh-Hans");
+  }
+#endif
+#elif defined(__APPLE__)
+  typedef const void* (*cf_copy_langs_fn)(void);
+  typedef long (*cf_array_count_fn)(const void*);
+  typedef const void* (*cf_array_value_fn)(const void*, long);
+  typedef unsigned char (*cf_string_cstr_fn)(const void*, char*, long, uint32_t);
+  typedef void (*cf_release_fn)(const void*);
+
+  void* self_handle = dlopen(NULL, RTLD_LAZY);
+  if (self_handle) {
+    cf_copy_langs_fn copy_langs = NULL;
+    cf_array_count_fn arr_count = NULL;
+    cf_array_value_fn arr_value = NULL;
+    cf_string_cstr_fn str_cstr = NULL;
+    cf_release_fn cf_release = NULL;
+    void* sym = NULL;
+
+    sym = dlsym(self_handle, "CFLocaleCopyPreferredLanguages");
+    memcpy(&copy_langs, &sym, sizeof(copy_langs));
+    sym = dlsym(self_handle, "CFArrayGetCount");
+    memcpy(&arr_count, &sym, sizeof(arr_count));
+    sym = dlsym(self_handle, "CFArrayGetValueAtIndex");
+    memcpy(&arr_value, &sym, sizeof(arr_value));
+    sym = dlsym(self_handle, "CFStringGetCString");
+    memcpy(&str_cstr, &sym, sizeof(str_cstr));
+    sym = dlsym(self_handle, "CFRelease");
+    memcpy(&cf_release, &sym, sizeof(cf_release));
+
+    if (copy_langs && arr_count && arr_value && str_cstr && cf_release) {
+      const void* langs = copy_langs();
+      if (langs) {
+        if (arr_count(langs) > 0) {
+          const void* first = arr_value(langs, 0);
+          // kCFStringEncodingUTF8 == 0x08000100u
+          if (first &&
+              !str_cstr(first, g_locale, (long)sizeof(g_locale), 0x08000100u)) {
+            g_locale[0] = '\0';
+          }
+        }
+        cf_release(langs);
+      }
+    }
+    dlclose(self_handle);
+  }
+#else
+  const char* env_tag = zan_getenv_quiet("LC_ALL");
+  if (!env_tag || env_tag[0] == '\0') {
+    env_tag = zan_getenv_quiet("LC_MESSAGES");
+  }
+  if (!env_tag || env_tag[0] == '\0') {
+    env_tag = zan_getenv_quiet("LANG");
+  }
+  if (env_tag && env_tag[0] != '\0') {
+    zan_copy_locale_ascii(g_locale, sizeof(g_locale), env_tag);
+  }
+#endif
+  return g_locale;
+}

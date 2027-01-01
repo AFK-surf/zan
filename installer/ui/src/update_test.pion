@@ -395,3 +395,105 @@ test "default show promotes the update window to Floating on slow update and fai
     w_fail.close()
   }
 }
+
+test "i18n: every update phase in ZhHans fits 380x168 with zero clipping, zero English residue, and passes contrast" {
+  reset_locale_for_test()
+  set_locale(Locale::ZhHans)
+  let base = UpdateConfig::{ ..UpdateConfig::default(), version: "0.5.8" }
+  let phases = [
+    ("waiting", base, "正在等待 Zan 退出"),
+    ("finishing", UpdateConfig::{ ..base, initial_progress: 0.85, initial_stage: "Finishing update" }, "正在完成更新"),
+    ("installing", UpdateConfig::{ ..base, initial_progress: 0.45, initial_stage: "Installing update" }, "正在安装更新"),
+    ("starting", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Done, initial_progress: 1.0, initial_stage: "Starting Zan" }, "正在启动 Zan"),
+    ("failed", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Failed, initial_error: longest_failure }, "文件夹权限阻止了本次更新。Zan 将重新打开原版本。"),
+    ("failed-sandbox", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Failed, initial_error: "Security software blocked the update. Zan reopens on the version you had." }, "安全软件阻止了本次更新。Zan 将重新打开原版本。"),
+    ("failed-uac", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Failed, initial_error: "Administrator approval was cancelled. Zan reopens on the version you had." }, "管理员批准已取消。Zan 将重新打开原版本。"),
+    ("failed-no-quit", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Failed, initial_error: "Zan didn’t quit in time. Quit Zan and open it again to finish updating." }, "Zan 未能及时退出。请退出 Zan 后重新打开以完成更新。"),
+    ("failed-no-start", UpdateConfig::{ ..base, initial_phase: UpdatePhase::Failed, initial_error: "Zan didn’t start after the update. Open Zan again." }, "更新后未能启动 Zan，请重新打开 Zan。"),
+    ("no-version", UpdateConfig::{ ..UpdateConfig::default(), initial_phase: UpdatePhase::Failed, initial_error: longest_failure }, "文件夹权限阻止了本次更新。Zan 将重新打开原版本。"),
+  ]
+  for platform in [0, 3] {
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let mut title_y = -1.0
+      for page in phases {
+        let (name, cfg, expected_body) = page
+        let mode = if dark { "dark" } else { "light" }
+        let label = "update_zh_\{name}_\{platform}_\{mode}"
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            build_update_view(root, cfg, quiet_update_worker(), on_show=fn() -> Unit { () }, on_close=fn() -> Unit { () })
+          },
+          w=update_window_w,
+          h=update_window_h,
+          platform=platform,
+          dark=dark,
+          theme=lg::ui_theme,
+        )
+        t.frame(ms=16.0)
+        let title = if cfg.initial_phase == UpdatePhase::Failed { "更新未能完成" } else { "正在更新 Zan" }
+        match t.rect_of(title) {
+          Some((_, y, _, _)) => {
+            if title_y < 0.0 { title_y = y }
+            debug_assert(y == title_y, "\{label}: title y stable (\{y} vs \{title_y})")
+          }
+          None => debug_assert(false, "\{label}: Chinese title shown")
+        }
+        debug_assert(t.find("Updating Zan").is_none(), "\{label}: no English Updating Zan")
+        debug_assert(t.find("Update didn’t finish").is_none(), "\{label}: no English failure title")
+        if cfg.version != "" {
+          debug_assert(t.find("版本 0.5.8").is_some(), "\{label}: Chinese version shown")
+          debug_assert(t.find("Version 0.5.8").is_none(), "\{label}: no English Version")
+        } else {
+          debug_assert(t.find("完成后将自动重启 Zan").is_some(), "\{label}: Chinese restart subtitle")
+        }
+        if platform == 3 {
+          let mut found_close_zh = false
+          let mut found_close_en = false
+          for n in t.semantics() {
+            if n.role == view::Role::Button && n.label == "关闭" { found_close_zh = true }
+            if n.role == view::Role::Button && n.label == "Close" { found_close_en = true }
+          }
+          debug_assert(found_close_zh, "\{label}: Windows close a11y label ZhHans")
+          debug_assert(!found_close_en, "\{label}: no English Close a11y label")
+        }
+        match t.rect_of(expected_body) {
+          Some((_, y, _, h)) => debug_assert(y + h <= update_window_h - 24.0, "\{label}: \{expected_body} ends at \{y + h}")
+          None => debug_assert(false, "\{label}: expected Chinese body \{expected_body} shown")
+        }
+        lg::assert_apple_ui(t, label=label)
+        t.assert_contrast(label=label)
+        t.dispose()
+      }
+    }
+  }
+  lg::set_dark(None)
+  reset_locale_for_test()
+}
+
+test "i18n: update window hot-switches reactively between En and ZhHans while open" {
+  reset_locale_for_test()
+  let cfg = UpdateConfig::{ ..UpdateConfig::default(), version: "0.5.8" }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_update_view(root, cfg, quiet_update_worker(), on_show=fn() -> Unit { () }, on_close=fn() -> Unit { () })
+    },
+    w=update_window_w,
+    h=update_window_h,
+    platform=3,
+    theme=lg::ui_theme,
+  )
+  debug_assert(t.find("Updating Zan").is_some(), "starts in En")
+  debug_assert(t.find("Version 0.5.8").is_some(), "version in En")
+  debug_assert(t.find("Waiting for Zan to quit").is_some(), "stage in En")
+
+  set_locale(Locale::ZhHans)
+  t.frame(ms=16.0)
+  debug_assert(t.find("正在更新 Zan").is_some(), "switched to ZhHans")
+  debug_assert(t.find("版本 0.5.8").is_some(), "version switched to ZhHans")
+  debug_assert(t.find("正在等待 Zan 退出").is_some(), "stage switched to ZhHans")
+  debug_assert(t.find("Updating Zan").is_none(), "no stale En title")
+
+  t.dispose()
+  reset_locale_for_test()
+}
