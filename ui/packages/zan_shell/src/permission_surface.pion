@@ -1,0 +1,300 @@
+///| Dedicated remote surface `"permission_prompt"` (`zan_shell/src/permission_surface.pion`).
+///| Decodes C++ host permission prompt snapshots (`zan_permission_prompt_policy.h` wire contract),
+///| hosts `build_permission_card` with `own_window = true` (macOS Liquid Glass / Win11 Acrylic),
+///| and forwards user decisions and device/preview interactions back to the host via `invoke`.
+
+import "json"
+import "lg"
+import "signals"
+import "strs"
+import "view"
+
+///| Wire-level state for a `"permission_prompt"` remote surface.
+#derive(Eq)
+pub struct PermissionSurfaceState {
+  prompt_id : Int64
+  dark : Bool
+  card_width : Double
+  cooldown_active : Bool
+  model : PermissionPromptModel
+}
+
+pub fn PermissionSurfaceState::empty() -> PermissionSurfaceState {
+  PermissionSurfaceState::{
+    prompt_id: 0L,
+    dark: false,
+    card_width: 0.0,
+    cooldown_active: false,
+    model: PermissionPromptModel::basic(PermissionKind::Notifications, ""),
+  }
+}
+
+fn permission_parse_device_array(arr_opt : Option[json::JsonValue]) -> Array[PermissionDevice] {
+  let out : Array[PermissionDevice] = []
+  match arr_opt {
+    Some(json::JsonValue::JArr(items)) => {
+      for it in items {
+        if it is json::JsonValue::JObj(_) {
+          let id = jv_str(it, "id", "")
+          let label = jv_str(it, "label", "")
+          if id != "" && label != "" {
+            out.push(PermissionDevice::{ id, label })
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn permission_parse_items(obj : json::JsonValue) -> Array[PermissionItem] {
+  let out : Array[PermissionItem] = []
+  match json::obj_get(obj, "items") {
+    Some(json::JsonValue::JArr(arr)) => {
+      for it in arr {
+        match it {
+          json::JsonValue::JStr(key) =>
+          if strs::trim_space(key) != "" {
+            out.push(PermissionItem::{ kind: permission_kind_from_key(key) })
+          }
+          json::JsonValue::JObj(_) => {
+            let key = jv_str(it, "kind", "")
+            let title = jv_str(it, "title", "")
+            if strs::trim_space(key) != "" || strs::trim_space(title) != "" {
+              out.push(PermissionItem::{ kind: permission_kind_from_key(key, fallback_title=title) })
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///| Parses a host JSON snapshot for `"permission_prompt"`.
+///| Fail-closed: malformed JSON, missing/non-positive `promptId`, or missing `origin` returns `None`
+///| (never crashes and never fabricates an allow decision). Explicit `promptId == 0` clears the card.
+pub fn parse_permission_prompt_json(raw : String) -> Option[PermissionSurfaceState] {
+  let root = match json::parse(raw) {
+    Ok(v) if v is json::JsonValue::JObj(_) => v
+    _ => return None
+  }
+  let obj = match json::obj_get(root, "permissionPrompt") {
+    Some(inner) if inner is json::JsonValue::JObj(_) => inner
+    _ => root
+  }
+  // Require explicit `promptId` field so unrelated snapshots are rejected fail-closed.
+  let prompt_id = match json::obj_get(obj, "promptId") {
+    Some(json::JsonValue::JInt(n)) => n
+    Some(json::JsonValue::JFloat(f)) => f.to_int64()
+    _ => return None
+  }
+  if prompt_id == 0L {
+    return Some(PermissionSurfaceState::empty())
+  }
+  if prompt_id < 0L {
+    return None
+  }
+  let origin = strs::trim_space(jv_str(obj, "origin", ""))
+  if origin == "" {
+    return None
+  }
+  let kind_key = jv_str(obj, "kind", "")
+  let title = jv_str(obj, "title", "")
+  let kind = permission_kind_from_key(kind_key, fallback_title=title)
+  let items = permission_parse_items(obj)
+
+  // Devices: support structured `devices: { cameras, mics, selectedCameraId, selectedMicId }`,
+  // flat top-level `cameras`/`mics`, or unified `devices: [{ id, label, kind, selected }]`.
+  let mut cameras : Array[PermissionDevice] = []
+  let mut mics : Array[PermissionDevice] = []
+  let mut sel_cam = jv_str(obj, "selectedCameraId", "")
+  let mut sel_mic = jv_str(obj, "selectedMicId", "")
+  match json::obj_get(obj, "devices") {
+    Some(dev_obj) if dev_obj is json::JsonValue::JObj(_) => {
+      cameras = permission_parse_device_array(json::obj_get(dev_obj, "cameras"))
+      mics = permission_parse_device_array(json::obj_get(dev_obj, "mics"))
+      if sel_cam == "" {
+        sel_cam = jv_str(dev_obj, "selectedCameraId", "")
+      }
+      if sel_mic == "" {
+        sel_mic = jv_str(dev_obj, "selectedMicId", "")
+      }
+    }
+    Some(json::JsonValue::JArr(arr)) => {
+      for it in arr {
+        if it is json::JsonValue::JObj(_) {
+          let id = jv_str(it, "id", "")
+          let label = jv_str(it, "label", "")
+          let dk = jv_str(it, "kind", "")
+          let sel = jv_bool(it, "selected", false)
+          if id != "" && label != "" {
+            if dk == "camera" {
+              cameras.push(PermissionDevice::{ id, label })
+              if sel { sel_cam = id }
+            } else {
+              mics.push(PermissionDevice::{ id, label })
+              if sel { sel_mic = id }
+            }
+          }
+        }
+      }
+    }
+    _ => {
+      cameras = permission_parse_device_array(json::obj_get(obj, "cameras"))
+      mics = permission_parse_device_array(json::obj_get(obj, "mics"))
+    }
+  }
+
+  let has_camera = kind == PermissionKind::Camera || kind == PermissionKind::CameraAndMic || !cameras.is_empty()
+  let has_mic = kind == PermissionKind::Microphone || kind == PermissionKind::CameraAndMic || !mics.is_empty()
+  let note_raw = jv_str(obj, "storageNote", "")
+  let note = if note_raw != "" { note_raw } else { jv_str(obj, "note", "") }
+  let mic_level = jv_double_or(obj, "micLevel", 0.0).max(0.0).min(1.0)
+  let card_width = jv_double_or(obj, "cardWidth", 0.0)
+  let dark = jv_bool(obj, "dark", false)
+  let cooldown_active = jv_bool(obj, "cooldownActive", false)
+
+  Some(PermissionSurfaceState::{
+    prompt_id,
+    dark,
+    card_width,
+    cooldown_active,
+    model: PermissionPromptModel::{
+      kind,
+      origin,
+      allow_once_enabled: jv_bool(obj, "allowOnceEnabled", false),
+      allow_label_override: jv_str(obj, "allowLabel", ""),
+      allow_once_label_override: jv_str(obj, "allowOnceLabel", ""),
+      block_label_override: jv_str(obj, "blockLabel", ""),
+      note,
+      items,
+      has_camera,
+      cameras,
+      selected_camera_id: sel_cam,
+      camera_preview_supported: jv_bool(obj, "cameraPreviewEnabled", false),
+      has_mic,
+      mics,
+      selected_mic_id: sel_mic,
+      mic_level,
+    },
+  })
+}
+
+fn permission_decision_wire_str(d : PermissionDecision) -> String {
+  match d {
+    PermissionDecision::Allow => "allow"
+    PermissionDecision::AllowOnce => "allow_once"
+    PermissionDecision::Block => "deny"
+    PermissionDecision::Dismiss => "dismiss"
+  }
+}
+
+fn permission_action_json(prompt_id : Int64, action : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"promptId\":")
+  sb.write_string(prompt_id.to_string())
+  sb.write_string(",\"action\":\"")
+  sb.write_string(action)
+  sb.write_string("\"}")
+  sb.to_string()
+}
+
+fn permission_select_device_json(prompt_id : Int64, is_camera : Bool, device_id : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"promptId\":")
+  sb.write_string(prompt_id.to_string())
+  sb.write_string(",\"kind\":\"")
+  sb.write_string(if is_camera { "camera" } else { "mic" })
+  sb.write_string("\",\"deviceId\":")
+  sb.write_string(json::to_string(device_id))
+  sb.write_string("}")
+  sb.to_string()
+}
+
+fn permission_toggle_bool_json(prompt_id : Int64, open : Bool) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"promptId\":")
+  sb.write_string(prompt_id.to_string())
+  sb.write_string(",\"open\":")
+  sb.write_string(if open { "true" } else { "false" })
+  sb.write_string("}")
+  sb.to_string()
+}
+
+fn permission_device_list_toggled_json(prompt_id : Int64, is_camera : Bool, open : Bool) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"promptId\":")
+  sb.write_string(prompt_id.to_string())
+  sb.write_string(",\"kind\":\"")
+  sb.write_string(if is_camera { "camera" } else { "mic" })
+  sb.write_string("\",\"open\":")
+  sb.write_string(if open { "true" } else { "false" })
+  sb.write_string("}")
+  sb.to_string()
+}
+
+///| Builds the dedicated `"permission_prompt"` surface inside `root`.
+///| Uses `own_window = true` so macOS Liquid Glass / Win11 Acrylic backdrop tracks the card rect.
+pub fn build_permission_prompt_surface(
+  root : view::View,
+  state : signals::Signal[PermissionSurfaceState],
+  send : (String, String) -> Unit,
+) -> Unit {
+  let dark_by = fn() -> Bool { state.get().dark }
+  let shown_by = fn() -> Bool { state.get().prompt_id > 0L }
+  lg::provide_dark_by(root, fn() { Some(dark_by()) })
+  let _ = root.padding((8.0, 8.0, 8.0, 8.0)).rigid()
+  root.show(shown_by, at_once=true, fn(host : view::View) -> Unit {
+    let _ = host.rigid()
+    let _ = build_permission_card(
+      host,
+      fn() { state.get().model },
+      fn(decision : PermissionDecision) -> Unit {
+        let cur = state.untracked()
+        if cur.prompt_id <= 0L {
+          return
+        }
+        send("permissionPromptAction", permission_action_json(cur.prompt_id, permission_decision_wire_str(decision)))
+      },
+      on_select_device=fn(is_camera : Bool, dev_id : String) -> Unit {
+        let cur = state.untracked()
+        if cur.prompt_id <= 0L {
+          return
+        }
+        send("permissionPromptSelectDevice", permission_select_device_json(cur.prompt_id, is_camera, dev_id))
+      },
+      on_toggle_device_list=fn(is_camera : Bool, open : Bool) -> Unit {
+        let cur = state.untracked()
+        if cur.prompt_id <= 0L {
+          return
+        }
+        send("permissionPromptDeviceListToggled", permission_device_list_toggled_json(cur.prompt_id, is_camera, open))
+      },
+      on_toggle_preview=fn(open : Bool) -> Unit {
+        let cur = state.untracked()
+        if cur.prompt_id <= 0L {
+          return
+        }
+        send("permissionPromptPreviewToggled", permission_toggle_bool_json(cur.prompt_id, open))
+      },
+      dark_by=dark_by,
+      avail_w_by=fn() -> Double {
+        let cw = state.get().card_width
+        if cw > 0.0 {
+          cw + 16.0
+        } else {
+          let ww = root.window_w()
+          if ww > 0.0 { ww } else { 0.0 }
+        }
+      },
+      own_window=true,
+      shown=shown_by,
+      reopen_key=fn() -> String { state.get().prompt_id.to_string() },
+      shadow_room=8.0,
+    )
+  })
+}

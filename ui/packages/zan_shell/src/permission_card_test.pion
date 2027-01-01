@@ -10,6 +10,7 @@
 ///| - Win11 Acrylic (`own_window=true, platform=3`) >= 4.5:1 contrast over pure black & pure white
 ///| - Zero `contrast_faults()`, `assert_shadow_clip(sigma=2.5, include_viewport=true)`, and 0Hz idle after settle
 
+import "hostapi"
 import "lg"
 import "shell_ui"
 import "signals"
@@ -564,6 +565,9 @@ test "permission_card: Win11 Acrylic (own_window=true, platform=3) holds >= 4.5:
         }
         let t = ui::Tester::tree(
           fn(root : view::View) -> Unit {
+            let h = hostapi::host()
+            h.set_window_backdrop_rect = Some(fn(_, _, _, _, _) { true })
+            hostapi::set_host(h)
             lg::provide_dark_by(root, fn() { Some(dark) })
             let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(page_bg)
             let _ = build_permission_card(
@@ -582,6 +586,14 @@ test "permission_card: Win11 Acrylic (own_window=true, platform=3) holds >= 4.5:
         )
         t.run_for(200.0)
         t.draw()
+        // Verify the Win11 Acrylic translucent tint (not solid fallback) is actually painted.
+        let mut saw_acrylic = false
+        for d in t.drawn() {
+          if d.radius == CTX_CARD_R && d.ground == zan_menu_acrylic_tint(dark) {
+            saw_acrylic = true
+          }
+        }
+        debug_assert(saw_acrylic, "Win11 Acrylic test must exercise real acrylic tint path (dark=\{dark})")
         let faults = t.contrast_faults()
         debug_assert(faults.is_empty(), "Win11 Acrylic rest contrast dark=\{dark} bg=\{page_bg}: " + faults.join("; "))
         // Hover the Preview toggle button to verify double-composited hover wash contrast >= 4.5:1.

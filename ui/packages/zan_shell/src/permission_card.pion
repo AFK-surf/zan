@@ -367,6 +367,7 @@ fn permission_media_row(
   preview_open : signals::Signal[Bool],
   card_w_by : () -> Double,
   on_select_device : (Bool, String) -> Unit,
+  on_toggle_device_list : (Bool, Bool) -> Unit,
   on_toggle_preview : (Bool) -> Unit,
   dark_by~ : () -> Bool,
 ) -> Unit {
@@ -394,6 +395,7 @@ fn permission_media_row(
           let next = !dropdown_open.get()
           if next { other_dropdown_open.set(false) }
           dropdown_open.set(next)
+          on_toggle_device_list(is_camera, next)
           if !v.focus_within() {
             v.ask_focus(visible=false) |> ignore
           }
@@ -534,6 +536,7 @@ fn permission_media_row(
       let _ = dd_slot.rigid()
       permission_device_dropdown(dd_slot, devices_by, selected_id_by, fn(dev_id : String, vis : Bool) {
         dropdown_open.set(false)
+        on_toggle_device_list(is_camera, false)
         on_select_device(is_camera, dev_id)
         permission_restore_focus(sec, combo_ref, vis)
       }, dark_by=dark_by)
@@ -578,6 +581,7 @@ pub fn build_permission_card(
   model_by : () -> PermissionPromptModel,
   on_decision : (PermissionDecision) -> Unit,
   on_select_device~ : (Bool, String) -> Unit = fn(_, _) { () },
+  on_toggle_device_list~ : (Bool, Bool) -> Unit = fn(_, _) { () },
   on_toggle_preview~ : (Bool) -> Unit = fn(_) { () },
   dark_by~ : () -> Bool,
   avail_w_by~ : () -> Double = fn() { 0.0 },
@@ -654,8 +658,10 @@ pub fn build_permission_card(
           camera_dd_open.set(false)
           mic_dd_open.set(false)
           if was_cam {
+            on_toggle_device_list(true, false)
             permission_restore_focus(card, cam_combo_ref, vis)
           } else {
+            on_toggle_device_list(false, false)
             permission_restore_focus(card, mic_combo_ref, vis)
           }
           return true
@@ -749,6 +755,7 @@ pub fn build_permission_card(
             sel_camera.set(id)
             on_select_device(is_cam, id)
           },
+          on_toggle_device_list,
           on_toggle_preview,
           dark_by=dark_by,
         )
@@ -772,6 +779,7 @@ pub fn build_permission_card(
             sel_mic.set(id)
             on_select_device(is_cam, id)
           },
+          on_toggle_device_list,
           on_toggle_preview,
           dark_by=dark_by,
         )
@@ -886,7 +894,8 @@ pub fn build_permission_card(
       shell_ui::shell_press(b, fn() { btn.pressed() })
       let _ = shell_ui::shell_icon(b, shell_ui::ICON_CLOSE, size=shell_ui::IC_SM, color_by=fn() {
         let d = dark_by()
-        shell_ui::shell_mix(shell_ui::shell_frame_ink_tertiary(d), shell_ui::shell_frame_ink(d), hover_t())
+        let rest = if zan_menu_is_win() { zan_menu_off_ink(d) } else { shell_ui::shell_frame_ink_tertiary(d) }
+        shell_ui::shell_mix(rest, shell_ui::shell_frame_ink(d), hover_t())
       })
     })
   })
