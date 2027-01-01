@@ -37,6 +37,16 @@ let ZAN_LIB_FOOT_H : Double = 44.0
 /// sidebar's resize edge and the page's gap lie between).
 pub let ZAN_LIB_PAGE_PEEK : Double = 56.0
 
+/// Localized display label for a Library section id.
+fn zan_lib_section_label(sec : String) -> String {
+  if sec == "downloads" { shell_ui::tr("Downloads", "下载") }
+  else if sec == "spaces" { shell_ui::tr("Spaces", "空间") }
+  else if sec == "boosts" { shell_ui::tr("Boosts", "增强") }
+  else if sec == "archive" { shell_ui::tr("Archived Tabs", "已归档标签页") }
+  else if sec == "devices" { shell_ui::tr("Other Devices", "其他设备") }
+  else { shell_ui::tr("Downloads", "下载") }
+}
+
 /// The sections, in the rail's order: (id, name, glyph; drawn filled while it is the one shown).
 fn zan_lib_sections() -> Array[(String, String, String)] {
   [
@@ -210,11 +220,12 @@ pub fn zan_library_close(store : SidebarStore, root : view::View, opener : signa
 /// A rail item: its glyph over its name (the glyph alone in a narrow sidebar), on the selected tab's card and drawn
 /// filled while its section is the one shown.
 fn zan_lib_rail_item(rail : view::View, root : view::View, store : SidebarStore, model : shell_ui::ShellModel, sec : (String, String, String), shown : signals::Signal[String], pick : (String) -> Unit) -> Unit {
-  let (id, name, glyph) = sec
+  let (id, _name, glyph) = sec
+  let name_by = fn() { zan_lib_section_label(id) }
   let on = fn() { shown.get() == id }
   let sb_w = fn() { zan_lib_w(store, root) }
   let wide = fn() { zan_lib_rail_w(sb_w()) > 60.0 }
-  let _ = headless::button(rail, fn() { name }, fn(_v) { pick(id) }, value=fn() { if on() { "Selected" } else { "" } }, fn(b : view::View, btn : headless::Button) -> Unit {
+  let _ = headless::button(rail, name_by, fn(_v) { pick(id) }, value=fn() { if on() { shell_ui::tr("Selected", "已选中") } else { "" } }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
     let on_t = shell_ui::shell_fade(b, on)
     let _ = b
@@ -247,7 +258,7 @@ fn zan_lib_rail_item(rail : view::View, root : view::View, store : SidebarStore,
     let _ = shell_ui::shell_icon_by(b, fn() { if on() { shell_ui::shell_icon_filled(glyph) } else { glyph } }, size=shell_ui::IC_MD, color_by=ink)
     b.show(wide, at_once=true, fn(lb : view::View) -> Unit {
       let _ = lb.rigid().points(view::Live::Is(false))
-      let _ = <ui::Text in={lb} size={9.0} weight={600} lines={1} color_by=>{ink()} text={name} />
+      let _ = <ui::Text in={lb} size={9.0} weight={600} lines={1} color_by=>{ink()} text_by=>{name_by()} />
     })
   })
 }
@@ -463,8 +474,8 @@ fn zan_lib_space_editor(host : view::View, layer : view::View, store : SidebarSt
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .padding(view::Live::Is((12.0, 6.0, 6.0, 6.0)))
     .gap(view::Live::Is(8.0))
-    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label="Edit Space " + store.space_signal(key_by()).get().name)) }))
-    zan_lib_tile_btn(row, fn() { "Space Icon" }, fn(v) {
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=shell_ui::tr1("Edit Space {0}", "编辑空间 {0}", store.space_signal(key_by()).get().name))) }))
+    zan_lib_tile_btn(row, fn() { shell_ui::tr("Space Icon", "空间图标") }, fn(v) {
       cs_hang(layer, v, se.menu_at, fn() { se.picker.set(if se.picker.get() == 0 { 1 } else { 0 }) }, up_h=CS_PICKER_H, arrow=true)
     }, face=match face {
       Some(f) => f
@@ -473,7 +484,7 @@ fn zan_lib_space_editor(host : view::View, layer : view::View, store : SidebarSt
     let _ = row.box(fn(fw : view::View) -> Unit {
       cs_row_look(fw, strong=true)
       let _ = fw.height(28.0).padding((8.0, 0.0, 8.0, 0.0)).radius(8.0).grow(1.0).basis(Some(0.0)).min_width(Some(0.0))
-      let f = ui::field(fw, se.name, placeholder="Space name…", font_size=13.0, max_lines=1, enter_sends=true, label="Space Name",
+      let f = ui::field(fw, se.name, placeholder="Space name…", placeholder_by=fn() { shell_ui::tr("Space name…", "空间名称…") }, font_size=13.0, max_lines=1, enter_sends=true, label="Space Name", label_by=fn() { shell_ui::tr("Space Name", "空间名称") },
         colors_by=fn() { let s = lg::surface_in(fw); (s.ink, shell_ui::shell_frame_ink_secondary(lg::is_dark_in(fw)), s.accent) },
         submitted=fn(_v : String) -> Unit { zan_space_edit_submit(store) })
       f.on_focused_key_first(fn(k : view::Key) -> Bool {
@@ -482,8 +493,8 @@ fn zan_lib_space_editor(host : view::View, layer : view::View, store : SidebarSt
     })
     row.show(wide, at_once=true, fn(bs : view::View) -> Unit {
       let _ = bs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0)).rigid()
-      zan_dl_icon_btn(bs, fn() { "Save Space" }, fn() { shell_ui::ICON_CHECK }, fn() { zan_space_edit_submit(store) })
-      zan_dl_icon_btn(bs, fn() { "Cancel Editing Space" }, fn() { shell_ui::ICON_CLOSE }, fn() { zan_space_edit_close(store) })
+      zan_dl_icon_btn(bs, fn() { shell_ui::tr("Save Space", "保存空间") }, fn() { shell_ui::ICON_CHECK }, fn() { zan_space_edit_submit(store) })
+      zan_dl_icon_btn(bs, fn() { shell_ui::tr("Cancel Editing Space", "取消编辑空间") }, fn() { shell_ui::ICON_CLOSE }, fn() { zan_space_edit_close(store) })
     })
   })
 }
@@ -506,12 +517,12 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
         a.pick(fn() { if it().hold == "" { it().state } else { "" } }, at_once=true, fn(acts : view::View, state : String) -> Unit {
           let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
           if state == "in_progress" {
-            zan_dl_icon_btn(acts, fn() { (if it().is_paused { "Resume " } else { "Pause " }) + it().filename },
+            zan_dl_icon_btn(acts, fn() { if it().is_paused { shell_ui::tr1("Resume {0}", "继续下载 {0}", it().filename) } else { shell_ui::tr1("Pause {0}", "暂停下载 {0}", it().filename) } },
               fn() { if it().is_paused { shell_ui::ICON_PLAY } else { shell_ui::ICON_PAUSE } },
               fn() { send(if it().is_paused { "resumeDownload" } else { "pauseDownload" }) })
-            zan_dl_icon_btn(acts, fn() { "Cancel " + it().filename }, fn() { shell_ui::ICON_CLOSE }, fn() { send("cancelDownload") })
+            zan_dl_icon_btn(acts, fn() { shell_ui::tr1("Cancel {0}", "取消下载 {0}", it().filename) }, fn() { shell_ui::ICON_CLOSE }, fn() { send("cancelDownload") })
           } else if state == "complete" {
-            zan_dl_icon_btn(acts, fn() { "Show " + it().filename + " in Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() { send("showDownloadInFolder") })
+            zan_dl_icon_btn(acts, fn() { shell_ui::tr1("Show {0} in Folder", "在文件夹中显示 {0}", it().filename) }, fn() { shell_ui::ICON_FOLDER }, fn() { send("showDownloadInFolder") })
           }
         })
       },
@@ -542,7 +553,7 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
       let pid = sp().profile_id
       let pr = store.profile_signal(pid).get()
       let profile = if pr.name != "" { pr.name } else { pid }
-      if current() { "Current · " + profile } else { profile }
+      if current() { shell_ui::tr1("Current · {0}", "当前 · {0}", profile) } else { profile }
     }
     // (its name and icon edited in place: its pen, or a press on its icon for the icon alone)
     let se = store.space_edit
@@ -552,7 +563,7 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
         zan_lib_space_editor(h, layer, store, key_by, fn() { zan_lib_w(store, h) >= 240.0 })
         return
       }
-      zan_lib_row(h, store, key_by, lit, fn() { "Space " + sp().name }, act,
+      zan_lib_row(h, store, key_by, lit, fn() { shell_ui::tr1("Space {0}", "空间 {0}", sp().name) }, act,
         fn(b) { zan_lib_space_tile(b, fn() { zan_space_theme_of(store, key_by()) }, fn() { sp().icon }) }, fn() { sp().name }, line,
         acts_w=fn() {
           // (22pt buttons touching: the current Space's line whole beside both from 260pt)
@@ -562,15 +573,15 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
         acts=fn(a) {
           let _ = a.gap(view::Live::Is(0.0))
           a.show(fn() { zan_space_can_edit(store, key_by()) }, at_once=true, fn(e : view::View) -> Unit {
-            zan_dl_icon_btn(e, fn() { "Edit Space " + sp().name }, fn() { "pen" }, fn() { zan_space_edit_open(store, "library", key_by(), SPACE_EDIT_ROW) }, size=22.0)
+            zan_dl_icon_btn(e, fn() { shell_ui::tr1("Edit Space {0}", "编辑空间 {0}", sp().name) }, fn() { "pen" }, fn() { zan_space_edit_open(store, "library", key_by(), SPACE_EDIT_ROW) }, size=22.0)
           })
           a.show(themed, at_once=true, fn(e : view::View) -> Unit {
-            zan_dl_icon_btn(e, fn() { "Edit Theme of Space " + sp().name }, fn() { shell_ui::ICON_THEME }, fn() { zan_open_space_theme(store) }, size=22.0)
+            zan_dl_icon_btn(e, fn() { shell_ui::tr1("Edit Theme of Space {0}", "编辑空间 {0} 的主题", sp().name) }, fn() { shell_ui::ICON_THEME }, fn() { zan_open_space_theme(store) }, size=22.0)
           })
         },
         lead=fn(l) {
           l.show(fn() { zan_space_can_edit(store, key_by()) }, at_once=true, fn(ib : view::View) -> Unit {
-            zan_lib_tile_btn(ib, fn() { "Change Icon of Space " + sp().name }, fn(v) {
+            zan_lib_tile_btn(ib, fn() { shell_ui::tr1("Change Icon of Space {0}", "更改空间 {0} 的图标", sp().name) }, fn(v) {
               let sid = key_by()
               cs_hang(layer, v, se.menu_at, fn() { zan_space_edit_open(store, "library", sid, SPACE_EDIT_ICON) }, up_h=CS_PICKER_H, arrow=true)
             })
@@ -583,17 +594,17 @@ fn zan_lib_row_for(host : view::View, layer : view::View, store : SidebarStore, 
     let boost = signals::signal(signals::untracked(find))
     host.reacts(find, fn(v) { boost.set(v) }, at_start=false)
     let bo = fn() { boost.get() }
-    let line = fn() { let b = bo(); if b.enabled { boost_summary(b) } else { "Off · " + boost_summary(b) } }
+    let line = fn() { let b = bo(); if b.enabled { boost_summary(b) } else { shell_ui::tr1("Off · {0}", "已关闭 · {0}", boost_summary(b)) } }
     zan_lib_row(host, store, key_by, lit, fn() { key_by() + ", " + line() }, act,
       fn(b) { let _ = shell_ui::shell_favicon_tile(b, key_by, size=ZAN_LIB_TILE, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() }) },
       key_by, line, acts_w=fn() { 42.0 },
-      acts=fn(a) { let _ = a.padding(view::Live::Is((0.0, 0.0, 4.0, 0.0))); let _ = shell_ui::sk_switch(a, fn() { bo().enabled }, fn(on) { boost_turn(store, signals::untracked(key_by), on) }, fn() { "Boost " + key_by() }) },
+      acts=fn(a) { let _ = a.padding(view::Live::Is((0.0, 0.0, 4.0, 0.0))); let _ = shell_ui::sk_switch(a, fn() { bo().enabled }, fn(on) { boost_turn(store, signals::untracked(key_by), on) }, fn() { shell_ui::tr1("Boost {0}", "增强 {0}", key_by()) }) },
     )
   } else if sec == "devices" {
     zan_lib_device_row_for(host, store, key_by, lit)
   } else {
     let ar = fn() { store.archived_signal(key_by()).get() }
-    zan_lib_row(host, store, key_by, lit, fn() { "Restore " + ar().title }, act,
+    zan_lib_row(host, store, key_by, lit, fn() { shell_ui::tr1("Restore {0}", "恢复 {0}", ar().title) }, act,
       fn(b) { let _ = shell_ui::shell_favicon_tile(b, fn() { ar().url }, size=ZAN_LIB_TILE, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() }) },
       fn() { ar().title }, fn() { shell_ui::shell_url_parts(ar().url).0 },
     )
@@ -610,11 +621,11 @@ fn zan_lib_empty(page : view::View, store : SidebarStore, sec : String, glyph : 
   let _ = shell_ui::shell_icon(page, glyph, size=shell_ui::IC_LG, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page)) })
   let _ = <ui::Text in={page} size={12.0} lines={2} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page))} text_by=>{
     let s = q()
-    if s != "" { "No results for “" + s + "”" }
-    else if sec == "downloads" { "No downloads yet" }
-    else if sec == "boosts" { "No Boosts yet" }
-    else if sec == "archive" { "No archived tabs" }
-    else { "No Spaces" }
+    if s != "" { shell_ui::tr1("No results for “{0}”", "没有找到“{0}”的相关结果", s) }
+    else if sec == "downloads" { shell_ui::tr("No downloads yet", "暂无下载内容") }
+    else if sec == "boosts" { shell_ui::tr("No Boosts yet", "暂无页面增强") }
+    else if sec == "archive" { shell_ui::tr("No archived tabs", "暂无已归档标签页") }
+    else { shell_ui::tr("No Spaces", "暂无空间") }
   } />
 }
 
@@ -623,6 +634,13 @@ fn zan_lib_empty(page : view::View, store : SidebarStore, sec : String, glyph : 
 /// None from the downloads (the Downloads page is what a press on one not finished opens) or the archived tabs.
 pub fn zan_lib_leads_on(sec : String) -> Option[String] {
   if sec == "spaces" { Some("Settings") } else if sec == "boosts" { Some("Manage Boosts") } else { None }
+}
+
+/// Reactive localized label for `zan_lib_leads_on(sec)`.
+pub fn zan_lib_leads_on_label(sec : String) -> String {
+  if sec == "spaces" { shell_ui::tr("Settings", "设置") }
+  else if sec == "boosts" { shell_ui::tr("Manage Boosts", "管理增强") }
+  else { "" }
 }
 
 /// Goes where `zan_lib_leads_on(sec)` says.
@@ -773,7 +791,7 @@ pub fn build_zan_library(
     .padding(view::Live::By(fn() { (0.0, 0.0, trailing(), 0.0) }))
     .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
     .on_press(fn() -> Unit { () })
-    .says(view::Live::Is(Some(view::said(view::Role::Group, label="Library"))))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=shell_ui::tr("Library", "资料库"))) }))
     // (gone at once, a Space gone to from it or the Icon Rail taking the sidebar: what it covered is back with it,
     // never left unseen under nothing)
     lv.owns(fn() { gone.put(0.0) }) |> ignore
@@ -921,7 +939,7 @@ pub fn build_zan_library(
           // (its ends over those of the rows' words and tiles, as a row insets them)
           (dmath::max(12.0, lights), top, 10.0, 0.0)
         }))
-        shell_ui::shell_search_bar(hd, ff, fn() { "Search " + zan_lib_section(shown.get()).1 + "…" }, "Search Library", on_field=fn(f : view::View) {
+        shell_ui::shell_search_bar(hd, ff, fn() { shell_ui::tr1("Search {0}…", "搜索{0}…", zan_lib_section_label(shown.get())) }, "Search Library", label_by=fn() { shell_ui::tr("Search Library", "搜索资料库") }, on_field=fn(f : view::View) {
           field_v.v = Some(f)
           f.on_focused_key_first(on_key) |> ignore
         })
@@ -937,7 +955,7 @@ pub fn build_zan_library(
           let _ = page.fill()
           .alpha(view::Live::By(fn() { way.shown(page) }))
           .offset(view::Live::By(fn() { (0.0, if moves() { 6.0 * (1.0 - way.shown(page)) } else { 0.0 }) }))
-          .says(view::Live::Is(Some(view::said(view::Role::Group, label=zan_lib_section(sec).1))))
+          .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=zan_lib_section_label(sec))) }))
           let glyph = zan_lib_section(sec).2
           page.show(fn() { keys.get().length() == 0 }, at_once=true, fn(e : view::View) -> Unit {
             zan_lib_empty(e, store, sec, glyph, fn() { ff.text().trim() })
@@ -965,12 +983,12 @@ pub fn build_zan_library(
       col.show(fn() { err_msg() != "" }, at_once=true, fn(note : view::View) -> Unit {
         // (on the Space's own ground: the frame's ink, its mark beside it)
         let _ = note.rigid().row(view::Live::Is(true)).gap(view::Live::Is(6.0)).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
-        .says(view::Live::Is(Some(view::said(view::Role::Status, label="Edit Space"))))
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=shell_ui::tr("Edit Space", "编辑空间"))) }))
         let ink = fn() { shell_ui::shell_frame_ink(lg::is_dark_in(note)) }
         let _ = shell_ui::shell_icon(note, "alert-circle", size=shell_ui::IC_COMPACT, color_by=ink)
         let _ = note.box(fn(tw : view::View) -> Unit {
           let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
-          let _ = <ui::Text in={tw} size={11.0} lines={2} wrap color_by=>{ink()} text_by=>{err_msg()} />
+          let _ = <ui::Text in={tw} size={11.0} lines={2} wrap color_by=>{ink()} text_by=>{zan_tr_notice(err_msg())} />
         })
       })
     })

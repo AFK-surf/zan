@@ -400,7 +400,7 @@ fn rail_folder_tile(
   let open = fn() { match folder.get() { Some(f) => !f.collapsed; None => false } }
   let _ = headless::button(
     parent,
-    fn() { match folder.get() { Some(f) => "Folder " + f.name; None => "Folder" } },
+    fn() { match folder.get() { Some(f) => tr1("Folder {0}", "文件夹 {0}", f.name); None => tr("Folder", "文件夹") } },
     fn(_e) -> Unit { emit(ShellIntent::ToggleFolder(fid)) },
     fn(tile : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_fade_asym(tile, fn() { btn.hovered() || btn.pressed() })
@@ -491,7 +491,7 @@ fn rail_tab_list(
         }
       }))
       .shadow_outside(view::Live::Is(true))
-      .says(view::Live::By(fn() { if split() { Some(view::said(view::Role::Group, label="Split View")) } else { None } }))
+      .says(view::Live::By(fn() { if split() { Some(view::said(view::Role::Group, label=tr("Split View", "分屏视图"))) } else { None } }))
       row.each_of(
         fn() { g.get().ids },
         fn(slot : view::View, id : String) -> Unit {
@@ -538,7 +538,7 @@ pub fn build_icon_rail(
     .padding(view::Live::By(fn() { (SP_0, top(), SP_0, SP_6) }))
     .gap(view::Live::Is(SP_0))
     .min_height(view::Live::Is(Some(0.0)))
-    .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Sidebar"))))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Navigation, label=tr("Sidebar", "侧栏"))) }))
     match report_drag {
       // Clear any previous Arc top-row drag strip: the full-width Top Address Toolbar owns window dragging above the rail.
       Some(report) => rb.reacts(fn() { (root.window_w(), top()) }, fn(_s : (Double, Double)) -> Unit {
@@ -548,7 +548,7 @@ pub fn build_icon_rail(
     }
     let _ = rb.box(fn(head : view::View) -> Unit {
       let _ = head.rigid().gap(view::Live::Is(SP_0)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((SP_0, SP_2, SP_0, SP_2)))
-      let _ = shell_frame_icon_btn(head, model, "Expand Sidebar", ICON_SIDEBAR, fn() { (rail.expand)() })
+      let _ = shell_frame_icon_btn(head, model, "Expand Sidebar", ICON_SIDEBAR, fn() { (rail.expand)() }, label_by=fn() { tr("Expand Sidebar", "展开侧栏") })
       match rail.app_menu {
         Some(build_menu) => {
           let _ = head.box(fn(slot : view::View) -> Unit {
@@ -608,7 +608,7 @@ pub fn build_icon_rail(
     // Zen's collapsed foot: its buttons in one column, New Tab first, then the Spaces.
     let _ = rb.box(fn(foot : view::View) -> Unit {
       let _ = foot.rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((SP_0, SP_4, SP_0, SP_0)))
-      let _ = shell_frame_icon_btn(foot, model, "New Tab", ICON_PLUS, fn() { emit(ShellIntent::NewTab) })
+      let _ = shell_frame_icon_btn(foot, model, "New Tab", ICON_PLUS, fn() { emit(ShellIntent::NewTab) }, label_by=fn() { tr("New Tab", "新建标签页") })
       // (the Spaces' icons, a column of 32 x SPACE_ICON_RAIL_PITCH buttons scrolling past five; no tips,
       // as the rail has none: the page is beside it, where the sidebar draws nothing)
       space_rail(foot, model, emit, reorder=match hooks { Some(h) => h.space_reorder; None => None })

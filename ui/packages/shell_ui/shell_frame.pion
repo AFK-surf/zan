@@ -6398,7 +6398,7 @@ fn build_address_capsule(
     .gap(view::Live::Is(SP_0))
     // (36pt said, its width the row's: the page's actions coming and going lay out the field alone)
     .lays_out_alone()
-    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Address Bar Host"))))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=tr("Address Bar Host", "地址栏容器"))) }))
     let _ = cap.box(fn(wash : view::View) -> Unit {
       let _ = wash
       .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
@@ -6437,7 +6437,7 @@ fn build_address_capsule(
     }
     let _ = headless::button(
       cap,
-      fn() { "Address Bar" },
+      fn() { tr("Address Bar", "地址栏") },
       fn(_e) -> Unit { emit(ShellIntent::OmniboxFocus) },
       fn(btn_v : view::View, btn : headless::Button) -> Unit {
         // The ring goes round the whole capsule (what a person sees as the address field).
@@ -6548,7 +6548,7 @@ fn build_address_capsule(
               color_by=>{if placeholder { sidebar_dimmed_ink(model.dark(), sidebar_paper()) } else { shell_frame_ink(model.dark()) }}
               text_by=>{
                 if placeholder {
-                  "Search..."
+                  tr("Search...", "搜索…")
                 } else {
                   let (h, rest) = shell_url_parts(model.active_url())
                   if h == "" { rest } else { h }
@@ -9359,14 +9359,14 @@ fn omnibox_row_action(row : ShellOmniboxRow, selected : Bool) -> String {
   match row.kind {
     proto::OmniSuggestCategory::SwitchTab => {
       let b = row.badge_label.trim()
-      if b != "" && b != "Tab" && b != "Switch to tab" { b } else { "Switch to Tab" }
+      if b != "" && b != "Tab" && b != "Switch to tab" { b } else { tr("Switch to Tab", "切换到标签页") }
     }
     proto::OmniSuggestCategory::Action => ""
     _ if !selected => ""
-    proto::OmniSuggestCategory::Calc => "Copy"
+    proto::OmniSuggestCategory::Calc => tr("Copy", "复制")
     proto::OmniSuggestCategory::Search | proto::OmniSuggestCategory::SiteSearch |
-    proto::OmniSuggestCategory::SearchSuggest => "Search"
-    _ => "Open"
+    proto::OmniSuggestCategory::SearchSuggest => tr("Search", "搜索")
+    _ => tr("Open", "打开")
   }
 }
 

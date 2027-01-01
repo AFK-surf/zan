@@ -242,7 +242,7 @@ pub fn drag_card_target_name(s : DragCardState) -> String {
 ///| an ellipsis where the card is too narrow for it.
 pub fn drag_card_target_words(s : DragCardState) -> String {
   let name = drag_card_target_name(s)
-  if name == "" { "Move to Other Window" } else { "Move to \u{201C}" + name + "\u{201D}" }
+  if name == "" { tr("Move to Other Window", "移至其他窗口") } else { tr1("Move to \u{201C}{0}\u{201D}", "移至“{0}”", name) }
 }
 
 pub fn drag_card_target_fill(s : DragCardState) -> Int64 {

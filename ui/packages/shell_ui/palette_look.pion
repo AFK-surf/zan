@@ -142,13 +142,13 @@ pub fn shell_palette_field_row(
       .radius(view::Live::Is(SP_6))
       .center()
       .ground(view::Live::By(eff_pill_bg))
-      .says(view::Live::Is(Some(view::said(view::Role::Text, label="Switch to tab:"))))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Text, label=tr("Switch to tab:", "切换到标签页："))) }))
       let _ = <ui::Text
         in={pill_wrap}
         size={12.0}
         weight={600}
         color_by=>{0xFFFFFFFFL}
-        text_by=>{"Switch to tab:"}
+        text_by=>{tr("Switch to tab:", "切换到标签页：")}
       />
     })
     let _ = in_row.box(fn(fw : view::View) -> Unit {
@@ -166,11 +166,17 @@ pub fn shell_palette_field_row(
         fw,
         field,
         placeholder=placeholder,
+        placeholder_by=fn() {
+          if placeholder == PALETTE_PLACEHOLDER { tr("Search or Enter URL…", "搜索或输入网址…") } else { placeholder }
+        },
         font_size=if compact { TX_CALLOUT } else { TX_HEADLINE },
         weight=shell_palette_field_weight(compact),
         max_lines=1,
         enter_sends=true,
         label=label,
+        label_by=fn() {
+          if label == "Address Bar" { tr("Address Bar", "地址栏") } else { label }
+        },
         colors_by=fn() {
           let d = eff_dark()
           let s = lg::surface_for(d)
@@ -185,7 +191,7 @@ pub fn shell_palette_field_row(
     if show_info {
       let _ = headless::button(
         in_row,
-        fn() { if info_open() { "Hide Keyboard Hints" } else { "Keyboard Hints" } },
+        fn() { if info_open() { tr("Hide Keyboard Hints", "隐藏快捷键提示") } else { tr("Keyboard Hints", "快捷键提示") } },
         fn(_e) -> Unit {
           on_info()
           field.focus()
@@ -464,6 +470,12 @@ pub fn shell_palette_hints(
     let _ = ft.rigid().padding(view::Live::Is((SP_6, SP_4, SP_6, SP_0)))
     // (the hints keep their hairline, aligned with the 16pt list inset: SP_6 container padding + SP_10 margin)
     palette_hairline(ft, inset=SP_10, dark_by=eff_dark)
-    cmd_footer(ft, [(["up", "down"], "Navigate"), (["Enter"], run_label)], (["Esc"], "Close"), dark_by=eff_dark)
+    let run_by = fn() -> String {
+      if run_label == "Open" { tr("Open", "打开") }
+      else if run_label == "Run" { tr("Run", "执行") }
+      else if run_label == "Switch or reopen" { tr("Switch or reopen", "切换或重新打开") }
+      else { run_label }
+    }
+    cmd_footer(ft, [(["up", "down"], fn() { tr("Navigate", "导航") }), (["Enter"], run_by)], (["Esc"], fn() { tr("Close", "关闭") }), dark_by=eff_dark)
   })
 }

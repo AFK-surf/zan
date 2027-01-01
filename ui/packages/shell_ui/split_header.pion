@@ -234,7 +234,7 @@ pub fn split_header_url_display(s : SplitHeaderState) -> (String, Bool) {
   let raw = s.url.trim()
   if raw == "" || raw == "about:blank" || raw == "chrome://newtab/" || raw == "chrome://newtab" {
     let t = s.title.trim()
-    return (if t != "" && t != "New Tab" { t } else { "New Tab" }, true)
+    return (if t != "" && t != "New Tab" { t } else { tr("New Tab", "新标签页") }, true)
   }
   let (h, p) = shell_url_parts(raw)
   if h != "" { (h, false) } else if p != "" { (p, false) } else { (raw, false) }
@@ -349,7 +349,7 @@ fn split_header_grip(
       }
     }
     let _ = grip.width(SPLIT_HEADER_GRIP_W).height(SPLIT_HEADER_H - SPLIT_HEADER_DIVIDER_H).rigid().center()
-      .says(Some(view::said(view::Role::Group, label="Move Split Pane")))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=tr("Move Split Pane", "移动分屏窗格"))) }))
       .cursor(view::Live::By(fn() { Some(if held.get() { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
       .gesture(
         SPLIT_HEADER_GRIP_SLOP,
@@ -470,7 +470,7 @@ pub fn build_split_header(
   lg::provide_dark_by(root, fn() { Some(dark_by()) })
   let _ = root.fill().height(SPLIT_HEADER_H).ground(0x00000000L).clips(true)
     .says(view::Live::By(fn() {
-      Some(view::said(view::Role::Toolbar, label=if state.get().peek { "Peek Header" } else { "Split View Header" }))
+      Some(view::said(view::Role::Toolbar, label=if state.get().peek { tr("Peek Header", "速览标题栏") } else { tr("Split View Header", "分屏标题栏") }))
     }))
 
   // Top-only rounded header surface: extends `r` below root so root's clip cuts bottom corners square.
@@ -495,14 +495,14 @@ pub fn build_split_header(
       split_header_slot(left, fn() { layout_c.get().show_grip }, is_pane, SPLIT_HEADER_GRIP_W, mode_goes, as_pane, fn(slot : view::View) {
         split_header_grip(slot, look_c, emit)
       })
-      let _ = split_header_icon_btn(left, look_c, fn() { "Back" }, fn() { ICON_BACK }, fn(_) { emit(SplitHeaderIntent::GoBack) }, disabled=fn() { !state.get().can_go_back })
+      let _ = split_header_icon_btn(left, look_c, fn() { tr("Back", "后退") }, fn() { ICON_BACK }, fn(_) { emit(SplitHeaderIntent::GoBack) }, disabled=fn() { !state.get().can_go_back })
       let _ = left.box(fn(sp : view::View) { sp.width(SPLIT_HEADER_GAP).rigid().points(false) })
-      let _ = split_header_icon_btn(left, look_c, fn() { "Forward" }, fn() { ICON_FORWARD }, fn(_) { emit(SplitHeaderIntent::GoForward) }, disabled=fn() { !state.get().can_go_forward })
+      let _ = split_header_icon_btn(left, look_c, fn() { tr("Forward", "前进") }, fn() { ICON_FORWARD }, fn(_) { emit(SplitHeaderIntent::GoForward) }, disabled=fn() { !state.get().can_go_forward })
       left.show(fn() { layout_c.get().show_reload }, at_once=true, fn(slot : view::View) {
         let _ = slot.rigid().padding((SPLIT_HEADER_GAP, 0.0, 0.0, 0.0))
         held_back(slot, fn(b : view::View) {
           let _ = split_header_icon_btn(b, look_c,
-            fn() { if stops_loading() { "Stop Loading" } else { "Reload" } },
+            fn() { if stops_loading() { tr("Stop Loading", "停止加载") } else { tr("Reload", "刷新") } },
             fn() { if stops_loading() { ICON_CLOSE } else { ICON_RELOAD } },
             fn(_) { if stops_loading() { emit(SplitHeaderIntent::StopLoading) } else { reload_spin.spin(); emit(SplitHeaderIntent::Reload) } },
             spin=reload_spin)
@@ -516,7 +516,7 @@ pub fn build_split_header(
         let _ = mid.box(fn(sp : view::View) {
           let _ = sp.grow(1.0).min_width(0.0).height(bar_h)
             .presses(fn() { !state.get().active })
-            .says(view::Live::By(fn() { if state.get().active { None } else { Some(view::said(view::Role::Group, label="Activate Split Pane")) } }))
+            .says(view::Live::By(fn() { if state.get().active { None } else { Some(view::said(view::Role::Group, label=tr("Activate Split Pane", "激活分屏窗格"))) } }))
             .on_press(fn() { if !state.get().active { emit(SplitHeaderIntent::ActivatePane) } })
         })
       }
@@ -525,7 +525,7 @@ pub fn build_split_header(
       mid.show(fn() { layout_c.get().show_copy_icon }, at_once=true, fn(copy_slot : view::View) {
         let _ = copy_slot.rigid()
         let copy_disabled = fn() { !split_header_url_copyable(state.get()) }
-        let _ = headless::button(copy_slot, fn() { if copied.get() { "Copied" } else { "Copy Link" } }, fn(_) {
+        let _ = headless::button(copy_slot, fn() { if copied.get() { tr("Copied", "已复制") } else { tr("Copy Link", "复制链接") } }, fn(_) {
           if !copy_disabled() {
             emit(SplitHeaderIntent::CopyUrl)
             copy_seq.v += 1
@@ -572,7 +572,7 @@ pub fn build_split_header(
         )
       })
 
-      let _ = headless::button(mid, fn() { "Address Bar" }, fn(v : view::View) {
+      let _ = headless::button(mid, fn() { tr("Address Bar", "地址栏") }, fn(v : view::View) {
         let (x, y, w, h) = v.placed_window_now()
         emit(SplitHeaderIntent::FocusAddressBar(x, y, w, h))
       }, fn(b : view::View, btn : headless::Button) {
@@ -589,7 +589,7 @@ pub fn build_split_header(
         })
         let _ = b.box(fn(tw : view::View) {
           let _ = tw.shrink(1.0).min_width(0.0).points(false)
-            .words(fn() { if copied.get() { "Copied" } else { split_header_url_display(state.get()).0 } }, look=view::WordsLook::of(12.5, weight=500, wrap=true, max_lines=1))
+            .words(fn() { if copied.get() { tr("Copied", "已复制") } else { split_header_url_display(state.get()).0 } }, look=view::WordsLook::of(12.5, weight=500, wrap=true, max_lines=1))
             .ink(fn() {
               let s = state.get()
               if copied.get() { return split_header_copied_ink(s) }
@@ -619,7 +619,7 @@ pub fn build_split_header(
       let _ = right.row(true).rigid().lines_up(Some(view::Along::Middle))
       split_header_slot(right, fn() { layout_c.get().show_site_controls }, is_pane, SPLIT_HEADER_BTN_W, mode_goes, as_pane, fn(slot : view::View) {
         held_back(slot, fn(b : view::View) {
-          let _ = split_header_icon_btn(b, look_c, fn() { "Site Controls" }, fn() { ICON_DRAWER }, fn(v) {
+          let _ = split_header_icon_btn(b, look_c, fn() { tr("Site Controls", "站点控制") }, fn() { ICON_DRAWER }, fn(v) {
             let (x, y, w, h) = v.placed_window_now()
             emit(SplitHeaderIntent::OpenSiteControls(x, y, w, h))
           })
@@ -628,7 +628,7 @@ pub fn build_split_header(
       split_header_slot(right, fn() { let s = state.get(); (s.peek || s.can_peek) && layout_c.get().show_swap }, fn() { true }, SPLIT_HEADER_BTN_W, mode_goes, always, fn(slot : view::View) {
         held_back(slot, fn(b : view::View) {
           let _ = split_header_icon_btn(b, look_c,
-            fn() { if state.get().peek { "Open as Tab" } else { "Open in Peek" } }, fn() { ICON_PIP },
+            fn() { if state.get().peek { tr("Open as Tab", "在标签页中打开") } else { tr("Open in Peek", "在速览中打开") } }, fn() { ICON_PIP },
             fn(_) { emit(if state.get().peek { SplitHeaderIntent::OpenAsTab } else { SplitHeaderIntent::ReturnToPeek }) },
             other=(ICON_FULLSCREEN, as_peek))
         })
@@ -636,11 +636,11 @@ pub fn build_split_header(
       split_header_slot(right, fn() { layout_c.get().show_split_toggle }, fn() { true }, SPLIT_HEADER_BTN_W, mode_goes, always, fn(slot : view::View) {
         held_back(slot, fn(b : view::View) {
           let _ = split_header_icon_btn(b, look_c,
-            fn() { if state.get().peek { "Open in Split View" } else { "Split View" } }, fn() { ICON_SPLIT },
+            fn() { if state.get().peek { tr("Open in Split View", "在分屏中打开") } else { tr("Split View", "分屏视图") } }, fn() { ICON_SPLIT },
             fn(_) { emit(SplitHeaderIntent::ToggleSplitView) }, disabled=fn() { let s = state.get(); s.peek && !s.can_split })
         })
       })
-      let _ = split_header_icon_btn(right, look_c, fn() { if state.get().peek { "Close Peek" } else { "Close Split Pane" } }, fn() { ICON_CLOSE }, fn(_) { emit(SplitHeaderIntent::ClosePane) })
+      let _ = split_header_icon_btn(right, look_c, fn() { if state.get().peek { tr("Close Peek", "关闭速览") } else { tr("Close Split Pane", "关闭分屏窗格") } }, fn() { ICON_CLOSE }, fn(_) { emit(SplitHeaderIntent::ClosePane) })
     })
   })
 

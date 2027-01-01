@@ -269,47 +269,62 @@ fn ov_is_boost(store : SidebarStore) -> Bool {
   store.overlay_open.get() && store.overlay_intent.get() == "boost"
 }
 
-let ov_builtin_actions_mac_base : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])
-let ov_builtin_actions_other_base : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])
-let ov_builtin_actions_mac_ready : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])
-let ov_builtin_actions_other_ready : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])
+let ov_builtin_actions_mac_base : signals::Ref[Array[(String, String, String, String)]] = signals::ref_new([])
+let ov_builtin_actions_other_base : signals::Ref[Array[(String, String, String, String)]] = signals::ref_new([])
+let ov_builtin_actions_mac_ready : signals::Ref[Array[(String, String, String, String)]] = signals::ref_new([])
+let ov_builtin_actions_other_ready : signals::Ref[Array[(String, String, String, String)]] = signals::ref_new([])
 
-fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, String)] {
+fn ov_build_static_actions_bilingual(mac : Bool, ready : Bool) -> Array[(String, String, String, String)] {
   let mod_k = fn(k : String) -> String { proto::shortcut_mod_label(mac, k) }
   let smod_k = fn(k : String) -> String { proto::shortcut_shift_mod_label(mac, k) }
-  let actions : Array[(String, String, String)] = [
-    ("new_tab", "New Tab", mod_k("T")),
-    ("reload", "Reload", mod_k("R")),
-    ("toggle_sidebar", "Toggle Sidebar", proto::shortcut_toggle_sidebar(mac)),
-    ("open_settings", "Settings", if mac { mod_k(",") } else { "" }),
-    ("open_chromium_settings", "Chromium Settings", ""),
-    ("open_extensions", "Extensions", ""),
-    ("reopen_tab", "Reopen Closed Tab", smod_k("T")),
-    ("new_window", "New Window", mod_k("N")),
-    ("new_incognito_window", "New Private Window", smod_k("N")),
-    ("pin_tab", "Pin / Unpin Current Tab", ""),
-    ("duplicate_tab", "Duplicate Current Tab", ""),
-    ("toggle_mute_audio", "Mute / Unmute Current Tab", ""),
-    ("toggle_split_view", "Toggle Split View", ""),
-    ("swap_split_panes", "Swap Split Panes", ""),
-    ("today_clear", "Archive Current Tab", ""),
-    ("favorite_tab", "Add Current Tab to Favorites", ""),
-    ("boost_edit", "Boost This Site…", ""),
-    ("boost_toggle", "Turn Boost On / Off", ""),
-    ("boost_zap", "Zap Elements on This Page", ""),
-    ("manage_boosts", "Manage Boosts…", ""),
-    ("space_theme", "Edit Space Theme…", ""),
-    ("save_page", "Save Page…", proto::shortcut_save_page(mac)),
-    ("check_for_updates", "Check for Updates", ""),
-    ("import_arc", "Import from Another Browser…", ""),
+  let actions : Array[(String, String, String, String)] = [
+    ("new_tab", "New Tab", "新建标签页", mod_k("T")),
+    ("reload", "Reload", "刷新", mod_k("R")),
+    ("toggle_sidebar", "Toggle Sidebar", "切换侧栏", proto::shortcut_toggle_sidebar(mac)),
+    ("open_settings", "Settings", "设置", if mac { mod_k(",") } else { "" }),
+    ("open_chromium_settings", "Chromium Settings", "Chromium 设置", ""),
+    ("open_extensions", "Extensions", "扩展程序", ""),
+    ("reopen_tab", "Reopen Closed Tab", "重新打开已关闭的标签页", smod_k("T")),
+    ("new_window", "New Window", "新建窗口", mod_k("N")),
+    ("new_incognito_window", "New Private Window", "新建无痕窗口", smod_k("N")),
+    ("pin_tab", "Pin / Unpin Current Tab", "固定 / 取消固定当前标签页", ""),
+    ("duplicate_tab", "Duplicate Current Tab", "复制当前标签页", ""),
+    ("toggle_mute_audio", "Mute / Unmute Current Tab", "静音 / 取消静音当前标签页", ""),
+    ("toggle_split_view", "Toggle Split View", "切换分屏视图", ""),
+    ("swap_split_panes", "Swap Split Panes", "交换分屏窗格", ""),
+    ("today_clear", "Archive Current Tab", "归档当前标签页", ""),
+    ("favorite_tab", "Add Current Tab to Favorites", "将当前标签页添加到收藏", ""),
+    ("boost_edit", "Boost This Site…", "增强此站点…", ""),
+    ("boost_toggle", "Turn Boost On / Off", "开启 / 关闭增强", ""),
+    ("boost_zap", "Zap Elements on This Page", "移除页面元素", ""),
+    ("manage_boosts", "Manage Boosts…", "管理增强…", ""),
+    ("space_theme", "Edit Space Theme…", "编辑空间主题…", ""),
+    ("save_page", "Save Page…", "保存页面…", proto::shortcut_save_page(mac)),
+    ("check_for_updates", "Check for Updates", "检查更新", ""),
+    ("import_arc", "Import from Another Browser…", "从其他浏览器导入…", ""),
   ]
   if ready {
-    actions.push(("restart_to_update", "Restart to Update Zan", ""))
+    actions.push(("restart_to_update", "Restart to Update Zan", "重启以更新 Zan", ""))
   }
   actions
 }
 
-fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
+fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  for a in ov_build_static_actions_bilingual(mac, ready) {
+    out.push((a.0, shell_ui::tr(a.1, a.2), a.3))
+  }
+  out
+}
+
+fn ov_has_cjk(s : String) -> Bool {
+  for cp in strs::scalars(s) {
+    if cp.to_int() >= 0x2E80 { return true }
+  }
+  false
+}
+
+fn ov_builtin_actions_bilingual(store : SidebarStore) -> Array[(String, String, String, String)] {
   let mac = proto::keys_are_macos(ui::platform())
   let ready = store.update_status.get().state == "ready"
   let slot = if mac {
@@ -318,7 +333,7 @@ fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
     if ready { ov_builtin_actions_other_ready } else { ov_builtin_actions_other_base }
   }
   if slot.v.length() == 0 {
-    slot.v = ov_build_static_actions(mac, ready)
+    slot.v = ov_build_static_actions_bilingual(mac, ready)
   }
   // (a private window keeps no Space themes and pins nothing: the bar offers neither; nor a window the host does not
   // open: an older host, neither)
@@ -326,11 +341,19 @@ fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
   let can_window = store.can_open_window.get()
   let can_incognito = store.can_open_incognito.get()
   if !otr && can_window && can_incognito { return slot.v }
-  let out : Array[(String, String, String)] = []
+  let out : Array[(String, String, String, String)] = []
   for a in slot.v {
     let off = (otr && (a.0 == "space_theme" || a.0 == "import_arc" || a.0 == "pin_tab")) ||
     (!can_window && a.0 == "new_window") || (!can_incognito && a.0 == "new_incognito_window")
     if !off { out.push(a) }
+  }
+  out
+}
+
+fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  for a in ov_builtin_actions_bilingual(store) {
+    out.push((a.0, shell_ui::tr(a.1, a.2), a.3))
   }
   out
 }
@@ -619,8 +642,8 @@ fn ov_build_omnibox_base_for_query(
       title,
       url: t.url,
       subtitle: t.url,
-      badge_label: if other_space != "" { other_space } else { "Switch to Tab" },
-      section_title: "Open Tabs",
+      badge_label: if other_space != "" { other_space } else { shell_ui::tr("Switch to Tab", "切换到标签页") },
+      section_title: shell_ui::tr("Open Tabs", "已打开的标签页"),
       tab_id: tid_s,
       visits: 1,
       score: 100.0,
@@ -732,9 +755,9 @@ fn ov_build_omnibox_base_for_query(
         category: proto::OmniSuggestCategory::Action,
         title: sp.name,
         url: "space:" + sp.id,
-        subtitle: (if is_cur { "Current Space · " } else { "Switch Space · " }) + prof_label,
-        badge_label: if is_cur { "Active" } else { "Switch Space" },
-        section_title: "Spaces",
+        subtitle: if is_cur { shell_ui::tr1("Current Space · {0}", "当前空间 · {0}", prof_label) } else { shell_ui::tr1("Switch Space · {0}", "切换空间 · {0}", prof_label) },
+        badge_label: if is_cur { shell_ui::tr("Active", "当前") } else { shell_ui::tr("Switch Space", "切换空间") },
+        section_title: shell_ui::tr("Spaces", "空间"),
         tab_id: "",
         visits: 0,
         score: entry.0.to_double(),
@@ -792,16 +815,20 @@ fn ov_build_omnibox_base_for_query(
   }
 
   let push_matching_commands = fn(local_budget : Int) -> Int {
-    if char_len < 3 || looks_url {
+    let min_cmd_len = if ov_has_cjk(trimmed) { 2 } else { 3 }
+    if char_len < min_cmd_len || looks_url {
       return 0
     }
-    let actions = ov_builtin_actions(store)
+    let actions = ov_builtin_actions_bilingual(store)
     let scored : Array[(Int, String, String, String)] = []
     for act in actions {
-      let (aid, title, sc_label) = act
-      // Match strictly against visible title (never internal action_id).
-      let score = omni_fuzzy_score(title, trimmed)
+      let (aid, en_title, zh_title, sc_label) = act
+      // Match strictly against visible EN/ZH titles (never internal action_id).
+      let s_en = omni_fuzzy_score(en_title, trimmed)
+      let s_zh = omni_fuzzy_score(zh_title, trimmed)
+      let score = if s_zh > s_en { s_zh } else { s_en }
       if score > OMNI_FUZZY_MIN_SCORE {
+        let title = shell_ui::tr(en_title, zh_title)
         scored.push((score, aid, title, sc_label))
       }
     }
@@ -828,8 +855,8 @@ fn ov_build_omnibox_base_for_query(
         title,
         url: act_url,
         subtitle: sc_label,
-        badge_label: "Command",
-        section_title: "Commands",
+        badge_label: shell_ui::tr("Command", "命令"),
+        section_title: shell_ui::tr("Commands", "命令"),
         tab_id: "",
         visits: 0,
         score: score.to_double(),
@@ -874,8 +901,8 @@ fn ov_build_omnibox_base_for_query(
         title: trimmed,
         url: u,
         subtitle: "",
-        badge_label: "Visit",
-        section_title: "Top Hit",
+        badge_label: shell_ui::tr("Visit", "访问"),
+        section_title: shell_ui::tr("Top Hit", "最佳匹配"),
         tab_id: "",
         visits: 0,
         score: 1000.0,
@@ -912,8 +939,8 @@ fn ov_build_omnibox_base_for_query(
         title: trimmed,
         url: trimmed,
         subtitle: "",
-        badge_label: "Visit",
-        section_title: "Top Hit",
+        badge_label: shell_ui::tr("Visit", "访问"),
+        section_title: shell_ui::tr("Top Hit", "最佳匹配"),
         tab_id: "",
         visits: 0,
         score: 1000.0,
@@ -979,9 +1006,9 @@ fn ov_project_omni_state(
         category: proto::OmniSuggestCategory::DirectUrl,
         title: si.preview_text,
         url: si.target,
-        subtitle: "Visit",
-        badge_label: "Visit",
-        section_title: "Top Hit",
+        subtitle: shell_ui::tr("Visit", "访问"),
+        badge_label: shell_ui::tr("Visit", "访问"),
+        section_title: shell_ui::tr("Top Hit", "最佳匹配"),
         tab_id: "",
         visits: 1,
         score: 1000.0,
@@ -1249,7 +1276,7 @@ fn ov_build_tab_search_results(store : SidebarStore) -> proto::TabSearchResult {
         url: ar.url,
         display_host: ov_host_of(ar.url),
         space_id: "",
-        space_name: if show_closed_space { "Archived" } else { "" },
+        space_name: if show_closed_space { shell_ui::tr("Archived", "已归档") } else { "" },
         space_accent: "",
         space_accent_rgba: if show_closed_space { 0x8E8E93FFL } else { 0L },
         is_active: false,
@@ -2350,11 +2377,11 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
     "",
     fn() {
       if store.is_off_the_record.get() {
-        "Profile switching, renaming, and deletion are unavailable in Guest or Incognito windows."
+        shell_ui::tr("Profile switching, renaming, and deletion are unavailable in Guest or Incognito windows.", "访客或无痕窗口中无法切换、重命名或删除个人资料。")
       } else if store.confirm_delete_profile_id.get() != "" && sync_is_signed_in(store.sync_status.get()) && store.sync_status.get().multi_profile_capable {
-        "Other devices stop syncing this profile and keep their copy."
+        shell_ui::tr("Other devices stop syncing this profile and keep their copy.", "其他设备将停止同步此个人资料并保留本地副本。")
       } else {
-        "Each profile keeps its own cookies, history, bookmarks and Favorites."
+        shell_ui::tr("Each profile keeps its own cookies, history, bookmarks and Favorites.", "每个个人资料各自保存 Cookie、历史记录、书签和收藏。")
       }
     },
     fn() { matches(ov_kw_profiles) },
@@ -2372,13 +2399,13 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
           size={13.0}
           weight={500}
           color_by=>{lg::surface_in(otr_row).ink}
-          text={"Guest / Incognito window"}
+          text_by=>{shell_ui::tr("Guest / Incognito window", "访客 / 无痕窗口")}
         />
         let _ = <ui::Text
           in={otr_row}
           size={12.0}
           color_by=>{lg::surface_in(otr_row).ink_secondary}
-          text={"Read-only"}
+          text_by=>{shell_ui::tr("Read-only", "只读")}
         />
       })
       g.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(list : view::View) -> Unit {
@@ -2451,10 +2478,12 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
                       (store.invoke)("renameProfile", json_obj_str2("id", pid_sig.untracked(), "name", trimmed))
                     }
                   },
+                  placeholder_by=fn() { shell_ui::tr("Profile name…", "个人资料名称…") },
+                  label_by=fn() { shell_ui::tr("Rename Profile", "重命名个人资料") },
                 )
                 let _ = shell_ui::shell_settings_primary(
                   ren_wrap,
-                  fn() { "Save Rename Profile " + pr_now().name },
+                  fn() { shell_ui::tr1("Save Rename Profile {0}", "保存重命名个人资料 {0}", pr_now().name) },
                   fn() {
                     let trimmed = store.rename_profile_field.text().trim()
                     if trimmed == "" {
@@ -2464,17 +2493,17 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
                       (store.invoke)("renameProfile", json_obj_str2("id", pid_sig.untracked(), "name", trimmed))
                     }
                   },
-                  text_by=fn() { "Save" },
+                  text_by=fn() { shell_ui::tr("Save", "保存") },
                 )
                 let _ = shell_ui::shell_settings_action(
                   ren_wrap,
-                  fn() { "Cancel Rename Profile" },
+                  fn() { shell_ui::tr("Cancel Rename Profile", "取消重命名个人资料") },
                   fn() {
                     store.rename_profile_id.set("")
                     store.rename_profile_field.set("")
                     store.status_notice.set("")
                   },
-                  text_by=fn() { "Cancel" },
+                  text_by=fn() { shell_ui::tr("Cancel", "取消") },
                 )
               })
 
@@ -2487,18 +2516,19 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
                 acts.show(fn() { !is_active() && !is_confirming() }, at_once=true, fn(sw : view::View) -> Unit {
                   let _ = shell_ui::shell_settings_icon_action(
                     sw,
-                    fn() { "Switch to Profile " + pr_now().name },
+                    fn() { shell_ui::tr1("Switch to Profile {0}", "切换到个人资料 {0}", pr_now().name) },
                     fn() {
                       (store.invoke)("showProfileInWindow", json_obj_str("id", pid_sig.untracked()))
                     },
                     "arrow-right",
                     "Use this profile",
+                    tip_by=fn() { shell_ui::tr("Use this profile", "使用此个人资料") },
                   )
                 })
                 acts.show(fn() { !is_confirming() }, at_once=true, fn(rn : view::View) -> Unit {
                   let _ = shell_ui::shell_settings_icon_action(
                     rn,
-                    fn() { "Rename Profile " + pr_now().name },
+                    fn() { shell_ui::tr1("Rename Profile {0}", "重命名个人资料 {0}", pr_now().name) },
                     fn() {
                       let cur = store.profile_signal(pid_sig.untracked()).untracked()
                       // (one Field, one editor: one open on another row is closed first, and this one opened once
@@ -2514,6 +2544,7 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
                     },
                     "pen",
                     "Rename",
+                    tip_by=fn() { shell_ui::tr("Rename", "重命名") },
                   )
                 })
                 acts.show(fn() { !can_delete() && !is_confirming() }, at_once=true, fn(dl : view::View) -> Unit {
@@ -2522,7 +2553,7 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
                 acts.show(fn() { can_delete() && !is_confirming() }, at_once=true, fn(dl : view::View) -> Unit {
                   let _ = shell_ui::shell_settings_icon_action(
                     dl,
-                    fn() { "Delete Profile " + pr_now().name },
+                    fn() { shell_ui::tr1("Delete Profile {0}", "删除个人资料 {0}", pr_now().name) },
                     fn() {
                       ov_clear_settings_submodes(store)
                       store.confirm_delete_profile_id.set(pid_sig.untracked())
@@ -2530,25 +2561,26 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
                     "trash",
                     "Delete",
                     danger=true,
+                    tip_by=fn() { shell_ui::tr("Delete", "删除") },
                   )
                 })
                 acts.show(is_confirming, at_once=true, fn(cf : view::View) -> Unit {
                   let _ = cf.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
                   let _ = shell_ui::shell_settings_danger(
                     cf,
-                    fn() { "Confirm Delete Profile " + pr_now().name },
+                    fn() { shell_ui::tr1("Confirm Delete Profile {0}", "确认删除个人资料 {0}", pr_now().name) },
                     fn() {
                       let target = pid_sig.untracked()
                       store.confirm_delete_profile_id.set("")
                       (store.invoke)("deleteProfile", json_obj_str("id", target))
                     },
-                    text_by=fn() { "Delete" },
+                    text_by=fn() { shell_ui::tr("Delete", "删除") },
                   )
                   let _ = shell_ui::shell_settings_action(
                     cf,
-                    fn() { "Cancel Delete Profile" },
+                    fn() { shell_ui::tr("Cancel Delete Profile", "取消删除个人资料") },
                     fn() { store.confirm_delete_profile_id.set("") },
-                    text_by=fn() { "Cancel" },
+                    text_by=fn() { shell_ui::tr("Cancel", "取消") },
                   )
                 })
               })
@@ -2574,6 +2606,8 @@ fn build_zan_settings_profiles(parent : view::View, store : SidebarStore, filter
                 (store.invoke)("createProfile", json_obj_str("name", trimmed))
               }
             },
+            placeholder_by=fn() { shell_ui::tr("Add a profile", "添加个人资料") },
+            label_by=fn() { shell_ui::tr("New Profile Name", "新个人资料名称") },
           )
         })
       })
@@ -2648,7 +2682,7 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
               }
               // (as edited, the icon picked so far and the name typed so far; the icon alone, while its picker is open or
               // its pick on its way: once refused, the Space's own again, and a press opens the picker anew)
-              ov_space_icon_btn(lead, fn() { if renaming() { "Space Icon" } else { "Change Icon of Space " + sp_now().name } }, fn() {
+              ov_space_icon_btn(lead, fn() { if renaming() { shell_ui::tr("Space Icon", "空间图标") } else { shell_ui::tr1("Change Icon of Space {0}", "更改空间 {0} 的图标", sp_now().name) } }, fn() {
                 if renaming() {
                   se.picker.set(if se.picker.get() == 0 { 1 } else { 0 })
                 } else if editing() && se.picker.get() != 0 {
@@ -2671,9 +2705,9 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
               .row(view::Live::Is(true))
               .lines_up(view::Live::Is(Some(view::Along::Middle)))
               .gap(view::Live::Is(6.0))
-              ov_flat_settings_input(ed, se.name, "Space name…", "Space Name", fn(_v : String) -> Unit { zan_space_edit_submit(store) })
-              let _ = shell_ui::shell_settings_primary(ed, fn() { "Save Space " + sp_now().name }, fn() { zan_space_edit_submit(store) }, text_by=fn() { "Save" })
-              let _ = shell_ui::shell_settings_action(ed, fn() { "Cancel Editing Space" }, fn() { zan_space_edit_close(store) }, text_by=fn() { "Cancel" })
+              ov_flat_settings_input(ed, se.name, "Space name…", "Space Name", fn(_v : String) -> Unit { zan_space_edit_submit(store) }, placeholder_by=fn() { shell_ui::tr("Space name…", "空间名称…") }, label_by=fn() { shell_ui::tr("Space Name", "空间名称") })
+              let _ = shell_ui::shell_settings_primary(ed, fn() { shell_ui::tr1("Save Space {0}", "保存空间 {0}", sp_now().name) }, fn() { zan_space_edit_submit(store) }, text_by=fn() { shell_ui::tr("Save", "保存") })
+              let _ = shell_ui::shell_settings_action(ed, fn() { shell_ui::tr("Cancel Editing Space", "取消编辑空间") }, fn() { zan_space_edit_close(store) }, text_by=fn() { shell_ui::tr("Cancel", "取消") })
             })
             row.show(fn() { !renaming() }, at_once=true, fn(lbl_wrap : view::View) -> Unit {
               let _ = lbl_wrap
@@ -2709,13 +2743,14 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
                 acts.show(fn() { zan_space_can_edit(store, sid_now()) && !is_confirming_space() }, at_once=true, fn(ed : view::View) -> Unit {
                   let _ = shell_ui::shell_settings_icon_action(
                     ed,
-                    fn() { "Edit Space " + sp_now().name },
+                    fn() { shell_ui::tr1("Edit Space {0}", "编辑空间 {0}", sp_now().name) },
                     fn() {
                       ov_clear_settings_submodes(store)
                       zan_space_edit_open(store, "settings", sid_sig.untracked(), SPACE_EDIT_ROW)
                     },
                     "pen",
                     "Edit name and icon",
+                    tip_by=fn() { shell_ui::tr("Edit name and icon", "编辑名称与图标") },
                   )
                 })
                 acts.show(fn() { is_active_space() && !is_confirming_space() && store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
@@ -2724,16 +2759,17 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
                 acts.show(fn() { is_active_space() && !is_confirming_space() && !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
                   let _ = shell_ui::shell_settings_icon_action(
                     sw,
-                    fn() { "Edit Theme of Space " + sp_now().name },
+                    fn() { shell_ui::tr1("Edit Theme of Space {0}", "编辑空间 {0} 的主题", sp_now().name) },
                     fn() { zan_open_space_theme(store) },
                     shell_ui::ICON_THEME,
                     "Edit Theme",
+                    tip_by=fn() { shell_ui::tr("Edit Theme", "编辑主题") },
                   )
                 })
                 acts.show(fn() { !is_active_space() && !is_confirming_space() }, at_once=true, fn(sw : view::View) -> Unit {
                   let _ = shell_ui::shell_settings_icon_action(
                     sw,
-                    fn() { "Switch to Space " + sp_now().name },
+                    fn() { shell_ui::tr1("Switch to Space {0}", "切换到空间 {0}", sp_now().name) },
                     fn() {
                       let sp = store.space_signal(sid_sig.untracked()).untracked()
                       let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
@@ -2741,6 +2777,7 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
                     },
                     "arrow-right",
                     "Switch to this space",
+                    tip_by=fn() { shell_ui::tr("Switch to this space", "切换到此空间") },
                   )
                 })
                 acts.show(fn() { !can_delete() && !is_confirming_space() }, at_once=true, fn(dl : view::View) -> Unit {
@@ -2749,7 +2786,7 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
                 acts.show(fn() { can_delete() && !is_confirming_space() }, at_once=true, fn(dl : view::View) -> Unit {
                   let _ = shell_ui::shell_settings_icon_action(
                     dl,
-                    fn() { "Delete Space " + sp_now().name },
+                    fn() { shell_ui::tr1("Delete Space {0}", "删除空间 {0}", sp_now().name) },
                     fn() {
                       ov_clear_settings_submodes(store)
                       store.confirm_delete_space_id.set(sid_sig.untracked())
@@ -2757,25 +2794,26 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
                     "trash",
                     "Delete",
                     danger=true,
+                    tip_by=fn() { shell_ui::tr("Delete", "删除") },
                   )
                 })
                 acts.show(is_confirming_space, at_once=true, fn(cf : view::View) -> Unit {
                   let _ = cf.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
                   let _ = shell_ui::shell_settings_danger(
                     cf,
-                    fn() { "Confirm Delete Space " + sp_now().name },
+                    fn() { shell_ui::tr1("Confirm Delete Space {0}", "确认删除空间 {0}", sp_now().name) },
                     fn() {
                       let target = sid_sig.untracked()
                       store.confirm_delete_space_id.set("")
                       (store.invoke)("deleteSpace", json_obj_str("id", target))
                     },
-                    text_by=fn() { "Delete" },
+                    text_by=fn() { shell_ui::tr("Delete", "删除") },
                   )
                   let _ = shell_ui::shell_settings_action(
                     cf,
-                    fn() { "Cancel Delete Space" },
+                    fn() { shell_ui::tr("Cancel Delete Space", "取消删除空间") },
                     fn() { store.confirm_delete_space_id.set("") },
-                    text_by=fn() { "Cancel" },
+                    text_by=fn() { shell_ui::tr("Cancel", "取消") },
                   )
                 })
               })
@@ -2788,13 +2826,13 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
               let _ = card.width(CS_PANEL_W).rigid().padding((8.0, 8.0, 8.0, 8.0)).gap(6.0).radius(12.0)
               .ground(fn() { lg::surface_in(card).card_secondary })
               .edge(fn() { (lg::hairline_w, lg::surface_in(card).separator) })
-              .says(Some(view::said(view::Role::Group, label="Space Icon")))
+              .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=shell_ui::tr("Space Icon", "空间图标"))) }))
               cs_icon_pages(card, se.picker, se.emoji_query, fn() { se.icon.get() }, fn(icon : String) { zan_space_edit_pick(store, icon) })
             })
           })
           slot.show(fn() { editing() && se.error.get() != "" }, at_once=true, fn(note : view::View) -> Unit {
-            let _ = note.rigid().padding(view::Live::Is((52.0, 0.0, 12.0, 8.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label="Edit Space"))))
-            let _ = <ui::Text in={note} size={12.0} wrap color_by=>{lg::surface_in(note).warning} text_by=>{se.error.get()} />
+            let _ = note.rigid().padding(view::Live::Is((52.0, 0.0, 12.0, 8.0))).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=shell_ui::tr("Edit Space", "编辑空间"))) }))
+            let _ = <ui::Text in={note} size={12.0} wrap color_by=>{lg::surface_in(note).warning} text_by=>{zan_tr_notice(se.error.get())} />
           })
           shell_ui::shell_settings_rule(slot)
         },
@@ -2818,6 +2856,8 @@ fn build_zan_settings_spaces(parent : view::View, store : SidebarStore, filter_q
               (store.invoke)("createSpace", json_obj_str2("name", trimmed, "profileId", eff_pid))
             }
           },
+          placeholder_by=fn() { shell_ui::tr("Add a space", "添加空间") },
+          label_by=fn() { shell_ui::tr("New Space Name", "新空间名称") },
         )
       })
     },
@@ -3314,32 +3354,32 @@ fn ov_format_update_bytes(bytes : Int64) -> String {
 /// must stay whole in a 360pt window (the version and sizes go in the footnote).
 fn ov_update_status_label(u : UpdateStatusState) -> String {
   if u.state == "ready" {
-    if u.available_version != "" { "v" + u.available_version + " ready" } else { "Update ready" }
+    if u.available_version != "" { shell_ui::tr1("v{0} ready", "v{0} 已就绪", u.available_version) } else { shell_ui::tr("Update ready", "更新已就绪") }
   } else if u.state == "checking" {
-    "Checking…"
+    shell_ui::tr("Checking…", "正在检查…")
   } else if u.state == "downloading" {
     if u.total_bytes > 0L && u.downloaded_bytes >= 0L {
       let done = if u.downloaded_bytes > u.total_bytes { u.total_bytes } else { u.downloaded_bytes }
       // (the bar beside it says it is a download; the version and size are in the footnote)
       ((done * 100L) / u.total_bytes).to_string() + "%"
     } else {
-      "Downloading…"
+      shell_ui::tr("Downloading…", "正在下载…")
     }
   } else if u.state == "installing" {
-    "Preparing update…"
+    shell_ui::tr("Preparing update…", "正在准备更新…")
   } else if u.state == "up-to-date" {
-    "Up to date"
+    shell_ui::tr("Up to date", "已是最新")
   } else if u.state == "error" {
-    "Failed"
+    shell_ui::tr("Failed", "失败")
   } else if u.state == "unsupported" {
-    "Dev build"
+    shell_ui::tr("Dev build", "开发版本")
   } else {
-    "Automatic"
+    shell_ui::tr("Automatic", "自动")
   }
 }
 
-let ov_kw_about_update : String = "local diagnostics; preview export; diagnostics diagnostic export slow frames about software update updates check restart download version chromium changelog release notes what's new whats new"
-let ov_kw_about_onboarding : String = "onboarding welcome replay"
+let ov_kw_about_update : String = "local diagnostics; preview export; diagnostics diagnostic export slow frames about software update updates check restart download version chromium changelog release notes what's new whats new 本地诊断 预览导出 诊断 关于 软件更新 检查更新 重启 下载 版本 更新日志 新功能"
+let ov_kw_about_onboarding : String = "onboarding welcome replay 欢迎 引导 重播"
 
 fn ov_about_update_matches(q : String) -> Bool {
   shell_ui::shell_settings_matches_filter(q, ov_kw_about_update) ||
@@ -3374,26 +3414,28 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
     if u.state == "ready" {
       let ver = if u.available_version != "" { "v" + u.available_version + " " } else { "" }
       if u.layer == "delta" && u.savings_percent > 0 && u.downloaded_bytes > 0L {
-        "Update " + ver + "ready (" + ov_format_update_bytes(u.downloaded_bytes) + ", " + u.savings_percent.to_string() + "% smaller). Restart to apply."
+        let ver_zh = if u.available_version != "" { " v" + u.available_version + " " } else { "" }
+        shell_ui::tr2("Update " + ver + "ready ({0}, {1}% smaller). Restart to apply.", "更新" + ver_zh + "已就绪（{0}，体积减少 {1}%）。重启即可应用。", ov_format_update_bytes(u.downloaded_bytes), u.savings_percent.to_string())
       } else {
-        "Update " + ver + "ready. Restart to apply."
+        let ver_zh = if u.available_version != "" { " v" + u.available_version + " " } else { "" }
+        shell_ui::tr("Update " + ver + "ready. Restart to apply.", "更新" + ver_zh + "已就绪。重启即可应用。")
       }
     } else if u.state == "error" {
       ""
     } else if u.state == "downloading" {
       let ver = if u.available_version != "" { " v" + u.available_version } else { "" }
       if u.total_bytes > 0L {
-        "Downloading Zan" + ver + " (" + ov_format_update_bytes(u.total_bytes) + ")."
+        shell_ui::tr1("Downloading Zan" + ver + " ({0}).", "正在下载 Zan" + ver + "（{0}）。", ov_format_update_bytes(u.total_bytes))
       } else {
-        "Downloading Zan" + ver + "."
+        shell_ui::tr("Downloading Zan" + ver + ".", "正在下载 Zan" + ver + "。")
       }
     } else if u.state == "installing" {
       let ver = if u.available_version != "" { " v" + u.available_version } else { "" }
-      "Preparing Zan" + ver + ". You can keep browsing."
+      shell_ui::tr("Preparing Zan" + ver + ". You can keep browsing.", "正在准备 Zan" + ver + "，你可以继续浏览。")
     } else if u.state == "unsupported" {
-      "Updates are available in installed builds of Zan."
+      shell_ui::tr("Updates are available in installed builds of Zan.", "仅在已安装的 Zan 版本中提供更新。")
     } else {
-      "Zan keeps itself up to date in the background."
+      shell_ui::tr("Zan keeps itself up to date in the background.", "Zan 会在后台自动保持最新。")
     }
   }
   let stack_chromium = fn() -> Bool {
@@ -3411,6 +3453,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
     footnote_by,
     fn() { ov_about_update_matches(q()) },
     single_line=true,
+    caption_by=fn() { shell_ui::tr("Software Update", "软件更新") },
     fn(g : view::View) -> Unit {
       shell_ui::shell_settings_row(
         g,
@@ -3424,7 +3467,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
             color_by=>{lg::surface_in(tr).ink_secondary}
             text_by=>{
               let u = store.update_status.get()
-              let base = if u.current_version != "" { "v" + u.current_version } else { "Development" }
+              let base = if u.current_version != "" { "v" + u.current_version } else { shell_ui::tr("Development", "开发版") }
               if !stack_chromium() && u.chromium_version != "" {
                 base + " (Chromium " + u.chromium_version + ")"
               } else {
@@ -3434,6 +3477,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
           />
         },
         group=0,
+        label_by=fn() { shell_ui::tr("Version", "版本") },
       )
       g.show(fn() { stack_chromium() && store.update_status.get().chromium_version != "" }, at_once=true, fn(cr_wrap : view::View) -> Unit {
         let _ = cr_wrap.gap(view::Live::Is(0.0))
@@ -3524,7 +3568,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
             })
             ctrl.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(btn_wrap : view::View) -> Unit {
               let restart_label = fn() -> String {
-                if store.update_restarting.get() { "Restarting…" } else { "Restart to Update" }
+                if store.update_restarting.get() { shell_ui::tr("Restarting…", "正在重启…") } else { shell_ui::tr("Restart to Update", "重启以更新") }
               }
               let _ = shell_ui::shell_settings_primary(
                 btn_wrap,
@@ -3542,9 +3586,9 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
               fn(btn_wrap : view::View) -> Unit {
                 let _ = shell_ui::shell_settings_secondary(
                   btn_wrap,
-                  fn() { "Check for Updates" },
+                  fn() { shell_ui::tr("Check for Updates", "检查更新") },
                   fn() { (store.invoke)("checkForUpdates", "{}") },
-                  text_by=fn() { if store.update_status.get().state == "error" { "Retry" } else { "Check" } },
+                  text_by=fn() { if store.update_status.get().state == "error" { shell_ui::tr("Retry", "重试") } else { shell_ui::tr("Check", "检查") } },
                 )
               },
             )
@@ -3552,6 +3596,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
         },
         group=1,
         whole=true,
+        label_by=fn() { shell_ui::tr("Updates", "更新") },
       )
       g.show(has_reason, at_once=true, fn(reason : view::View) -> Unit {
         // Align with the row label after its 16pt inset, 24pt icon and 12pt gap.
@@ -3581,16 +3626,17 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
         fn(tr : view::View) -> Unit {
           let _ = shell_ui::shell_settings_secondary(
             tr,
-            fn() { "What's New" },
+            fn() { shell_ui::tr("What's New", "新功能") },
             fn() {
               (store.invoke)("createTab", json_obj_str("url", "https://zan.bz/changelog"))
               ov_close(store)
             },
-            text_by=fn() { "What's New" },
+            text_by=fn() { shell_ui::tr("What's New", "新功能") },
           )
         },
         group=1,
         whole=true,
+        label_by=fn() { shell_ui::tr("Release Notes", "更新日志") },
       )
       shell_ui::shell_settings_rule(g)
       shell_ui::shell_settings_row(
@@ -3600,15 +3646,16 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
         fn(tr : view::View) -> Unit {
           let _ = shell_ui::shell_settings_secondary(
             tr,
-            fn() { "Replay" },
+            fn() { shell_ui::tr("Replay", "重播") },
             fn() {
               (store.invoke)("openCommandOverlay", json_obj_overlay("welcome", "all"))
             },
-            text_by=fn() { "Replay" },
+            text_by=fn() { shell_ui::tr("Replay", "重播") },
           )
         },
         group=1,
         whole=true,
+        label_by=fn() { shell_ui::tr("Onboarding", "欢迎引导") },
       )
     },
   )
@@ -3969,11 +4016,12 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
         store.overlay_query_field.text()
       }
       let rev = store.snapshot_rev.get()
+      let loc_tag = if shell_ui::current_locale() is shell_ui::Locale::ZhHans { 1 } else { 0 }
       let omni_seq = if is_omni { store.omnibox_result_seq.get() } else { 0 }
       let omni_q = if is_omni { store.omnibox_result_query.get() } else { "" }
       let omni_hash = if is_omni { ov_omnibox_matches_hash(store.omnibox_matches.get()) } else { 0L }
       let omni_comp = if is_omni { store.overlay_query_field.composing() } else { false }
-      ((open, intent, sc, ov_seq, prof_id), (q_active, rev, omni_seq, omni_q, omni_hash, omni_comp))
+      ((open, intent, sc, ov_seq, prof_id), (q_active, rev * 2 + loc_tag, omni_seq, omni_q, omni_hash, omni_comp))
     },
     fn(state : ((Bool, String, String, Int, String), (String, Int, Int, String, Int64, Bool))) -> Unit {
       let (hdr, _body) = state
@@ -4412,7 +4460,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
         }
         let s = store.status_notice.get()
         if s != "" {
-          return s
+          return zan_tr_notice(s)
         }
         if tab == shell_ui::SETTINGS_TAB_SYNC { store.sync_action_notice.get() } else { "" }
       }
@@ -4676,7 +4724,7 @@ fn build_zan_auto_archive_menu(root : view::View, store : SidebarStore, dark : (
   }, fn(m : view::View) -> Unit {
     let _ = m.box(fn(scrim : view::View) -> Unit {
       let _ = scrim.over(true).on_press(fn() { view::transition(close) }).hides(true)
-      .says(Some(view::said(view::Role::Button, label="Dismiss Auto-Archive Menu")))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=shell_ui::tr("Dismiss Auto-Archive Menu", "关闭自动归档菜单"))) }))
     })
     let _ = m.box(fn(card : view::View) -> Unit {
       let place = fn() -> (Double, Double, Bool, Double) {

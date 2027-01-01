@@ -1221,6 +1221,24 @@ pub struct SpaceThemeEditorProps {
   pub on_close : () -> Unit
 }
 
+fn st_preset_label(p : proto::SpaceThemePreset) -> String {
+  if p.key == "paper" { tr("Paper", "纸白") }
+  else if p.key == "blossom" { tr("Blossom", "樱粉") }
+  else if p.key == "plum" { tr("Plum", "梅紫") }
+  else if p.key == "coral" { tr("Coral", "珊瑚") }
+  else if p.key == "tangerine" { tr("Tangerine", "柑橘") }
+  else if p.key == "sunlight" { tr("Sunlight", "暖阳") }
+  else if p.key == "mint" { tr("Mint", "薄荷") }
+  else if p.key == "sky" { tr("Sky", "晴空") }
+  else if p.key == "dusk" { tr("Dusk", "暮蓝") }
+  else if p.key == "sunset" { tr("Sunset", "晚霞") }
+  else if p.key == "aurora" { tr("Aurora", "极光") }
+  else if p.key == "lagoon" { tr("Lagoon", "潟湖") }
+  else if p.key == "peach" { tr("Peach", "蜜桃") }
+  else if p.key == "midnight" { tr("Midnight", "午夜") }
+  else { p.label }
+}
+
 fn st_pct(v : Double) -> String {
   (v * 100.0 + 0.5).floor().to_int().to_string() + "%"
 }
@@ -1276,7 +1294,7 @@ fn st_mesh(v : view::View, w : Double, h : Double, stops : () -> Array[Int64]) -
 ///| A 32pt flat icon button (a wash on hover, dimmed while it cannot act).
 fn st_icon_btn(
   parent : view::View,
-  label : String,
+  label_by : () -> String,
   icon : String,
   dark : () -> Bool,
   on_press : () -> Unit,
@@ -1284,7 +1302,7 @@ fn st_icon_btn(
 ) -> Unit {
   let _ = headless::button(
     parent,
-    fn() { label },
+    label_by,
     fn(_e) -> Unit { if !disabled() { on_press() } },
     fn(b : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
@@ -1301,7 +1319,7 @@ fn st_icon_btn(
 }
 
 ///| One of the three appearance buttons (a radio): the chosen one sits on a wash.
-fn st_mode_btn(parent : view::View, label : String, icon : String, dark : () -> Bool, chosen : () -> Bool, pick : () -> Unit) -> view::View {
+fn st_mode_btn(parent : view::View, label_by : () -> String, icon : String, dark : () -> Bool, chosen : () -> Bool, pick : () -> Unit) -> view::View {
   parent.box(fn(b : view::View) -> Unit {
     let hover_t = shell_fade(b, fn() { b.pointed() && !chosen() })
     let chosen_t = shell_fade(b, chosen)
@@ -1309,7 +1327,7 @@ fn st_mode_btn(parent : view::View, label : String, icon : String, dark : () -> 
     let _ = b.width(ST_BTN).height(ST_BTN).rigid().radius(SP_8).center()
     .presses(true).focusable(true).on_press(pick)
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) }).ring_inset(true)
-    .says(fn() { Some(view::said(view::Role::Radio, label~, selected=chosen())) })
+    .says(fn() { Some(view::said(view::Role::Radio, label=label_by(), selected=chosen())) })
     .ground(fn() {
       let wash = if dark() { 0xFFFFFF00L } else { 0x00000000L }
       lg::over(lg::alpha(shell_wash_hover(dark()), hover_t() * (1.0 - chosen_t())), lg::alpha(wash | 0x14L, chosen_t()))
@@ -1407,7 +1425,7 @@ fn st_intensity_slider(parent : view::View, dark : () -> Bool, value : () -> Dou
     st_step_haptic(signals::untracked(value), next, ST_INTENSITY_TICKS)
     change(next)
   }
-  let _ = headless::slider(parent, fn() { "Intensity" }, value, min=0.0, max=1.0, step=0.01, on_change, fn(v : view::View, s : headless::Slider) -> Unit {
+  let _ = headless::slider(parent, fn() { tr("Intensity", "色彩强度") }, value, min=0.0, max=1.0, step=0.01, on_change, fn(v : view::View, s : headless::Slider) -> Unit {
     let _ = v.width(ST_WAVE_W).height(ST_ROW_H).rigid().radius(SP_8)
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) })
     st_attach_wheel_adjust(v, value, on_change, commit, ST_INTENSITY_WHEEL_SPAN)
@@ -1461,7 +1479,7 @@ fn st_grain_dial(parent : view::View, dark : () -> Bool, value : () -> Double, c
     st_step_haptic(signals::untracked(value), next, ST_DIAL_TICKS)
     change(next)
   }
-  let _ = headless::slider(parent, fn() { "Grain" }, value, min=0.0, max=1.0, step=0.01, on_change, fn(v : view::View, s : headless::Slider) -> Unit {
+  let _ = headless::slider(parent, fn() { tr("Grain", "颗粒质感") }, value, min=0.0, max=1.0, step=0.01, on_change, fn(v : view::View, s : headless::Slider) -> Unit {
     let _ = v.width(ST_DIAL).height(ST_DIAL).rigid().radius(c)
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_for(dark()).accent)) })
     st_attach_wheel_adjust(v, value, on_change, commit, ST_DIAL_WHEEL_SPAN)
@@ -1805,7 +1823,7 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
     lg::provide_dark_by(layer, fn() { Some(dark()) })
     let _ = layer.over(true)
     let place = fn() { space_theme_editor_place(layer.window_w(), layer.window_h(), (props.anchor)()) }
-    let _ = headless::dialog(layer, fn() { "Space Theme" }, props.open, close_now, fn(panel : view::View, _d : headless::Dialog) -> Unit {
+    let _ = headless::dialog(layer, fn() { tr("Space Theme", "空间主题") }, props.open, close_now, fn(panel : view::View, _d : headless::Dialog) -> Unit {
       let (ox, oy) = signals::untracked(fn() { if (props.anchor)() is Some(_) { (0.0, 0.0) } else { (0.5, 0.5) } })
       reveal.grows(panel, ox~, oy~)
       let _ = panel.over_at(fn() { let (x, y) = place(); (Some(x), Some(y), None, None) })
@@ -1898,9 +1916,13 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
           let _ = modes.over(true, edges=(Some((ST_CANVAS - ST_MODES_W) / 2.0), Some(SP_16), None, None))
           .width(ST_MODES_W).height(ST_BTN).rigid().row(true)
           .lies_along(view::Lies::Middle).gap(SP_8)
-          .says(Some(view::said(view::Role::RadioGroup, label="Appearance")))
+          .says(view::Live::By(fn() { Some(view::said(view::Role::RadioGroup, label=tr("Appearance", "外观"))) }))
           let all = [proto::SpaceThemeMode::Auto, proto::SpaceThemeMode::Light, proto::SpaceThemeMode::Dark]
-          let names = [("Automatic Appearance", "sparkles-filled"), ("Light Appearance", "sun-filled"), ("Dark Appearance", "moon-filled")]
+          let names = [
+            (fn() { tr("Automatic Appearance", "自动外观") }, "sparkles-filled"),
+            (fn() { tr("Light Appearance", "浅色外观") }, "sun-filled"),
+            (fn() { tr("Dark Appearance", "深色外观") }, "moon-filled"),
+          ]
           let pick = fn(m : proto::SpaceThemeMode) -> Unit {
             if !cur_now().mode.same(m) { commit(proto::space_theme_with_mode(cur_now(), m)) }
           }
@@ -1926,7 +1948,7 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
         let _ = cv.box(fn(pm : view::View) -> Unit {
           let _ = pm.over(true, edges=(Some((ST_CANVAS - ST_PM_W) / 2.0), None, None, Some(SP_16)))
           .width(ST_PM_W).height(ST_BTN).rigid().row(true).lies_along(view::Lies::Middle).gap(SP_8)
-          st_icon_btn(pm, "Remove Color", "minus", dark, fn() {
+          st_icon_btn(pm, fn() { tr("Remove Color", "移除颜色") }, "minus", dark, fn() {
             let t = cur_now()
             if t.points.length() > 1 {
               let nt = proto::space_theme_remove_point(t, t.points.length() - 1)
@@ -1934,7 +1956,7 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
               commit(nt)
             }
           }, disabled=fn() { cur().points.length() <= 1 })
-          st_icon_btn(pm, "Add Color", ICON_PLUS, dark, fn() {
+          st_icon_btn(pm, fn() { tr("Add Color", "添加颜色") }, ICON_PLUS, dark, fn() {
             let nt = proto::space_theme_add_point(cur_now())
             harmony_offsets.v = proto::space_theme_harmony_for(nt)
             commit(nt)
@@ -1976,7 +1998,7 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
               let (ang, r) = proto::space_theme_to_polar(wx, wy)
               let mut hue = ang / ST_DIAL_TWO_PI
               if hue < 0.0 { hue = hue + 1.0 }
-              Some(view::said(view::Role::Slider, label="Color \{idx + 1}", value="Hue \{st_pct(hue)}, depth \{st_pct(r)}"))
+              Some(view::said(view::Role::Slider, label=tr1("Color {0}", "颜色 {0}", "\{idx + 1}"), value=tr2("Hue {0}, depth {1}", "色相 {0}，深度 {1}", st_pct(hue), st_pct(r))))
             })
             let _ = h.on_focused_key(fn(k : view::Key) -> Bool {
               if k.mods != 0 { return false }
@@ -2031,7 +2053,7 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
             swipe_flipped.v = true
           }
         })
-        st_icon_btn(row, "Previous Themes", ICON_CHEVRON_LEFT, dark, fn() { page.set(page.untracked() - 1) }, disabled=fn() { page.get() <= 0 })
+        st_icon_btn(row, fn() { tr("Previous Themes", "上一页主题") }, ICON_CHEVRON_LEFT, dark, fn() { page.set(page.untracked() - 1) }, disabled=fn() { page.get() <= 0 })
         let _ = row.box(fn(sw : view::View) -> Unit {
           let _ = sw.row(true).lines_up(Some(view::Along::Middle))
           for k in 0..<ST_PER_PAGE {
@@ -2051,7 +2073,7 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
              let _ = slot_v.width(ST_SWATCH_SLOT).height(ST_BTN).rigid()
              slot_v.show(fn() { preset_at().is_some() }, at_once=true, fn(host : view::View) -> Unit {
               let _ = host.over(true)
-            let _ = headless::button(host, fn() { match preset_at() { Some(p) => "Theme " + p.label; None => "" } }, fn(_e) -> Unit {
+            let _ = headless::button(host, fn() { match preset_at() { Some(p) => tr1("Theme {0}", "主题 {0}", st_preset_label(p)); None => "" } }, fn(_e) -> Unit {
               if preset_at() is Some(p) && !st_same_points(cur_now().points, p.theme.points) {
                 let nt = proto::SpaceTheme::{ ..cur_now(), points: p.theme.points }
                 harmony_offsets.v = proto::space_theme_harmony_for(nt)
@@ -2075,7 +2097,7 @@ pub fn build_space_theme_editor(root : view::View, props : SpaceThemeEditorProps
             })
           }
         })
-        st_icon_btn(row, "More Themes", ICON_CHEVRON_RIGHT, dark, fn() { page.set(page.untracked() + 1) }, disabled=fn() { page.get() >= pages - 1 })
+        st_icon_btn(row, fn() { tr("More Themes", "更多主题") }, ICON_CHEVRON_RIGHT, dark, fn() { page.set(page.untracked() + 1) }, disabled=fn() { page.get() >= pages - 1 })
       })
       // 3. Intensity (the wave) and grain (the dial).
       let _ = panel.box(fn(row : view::View) -> Unit {
