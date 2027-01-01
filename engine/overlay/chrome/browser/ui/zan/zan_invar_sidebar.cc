@@ -112,6 +112,7 @@
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_live_folders.h"
+#include "chrome/browser/ui/zan/zan_live_pages_pool.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_pane_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
@@ -1924,7 +1925,8 @@ void ZanInvarSidebar::SyncPins() {
     content::WebContents* wc = model->GetWebContentsAt(i);
     const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
     TabPlacement* pl = FindTabPlacement(pid, tab_id);
-    if (!pl || IsEmptyPlaceholderTab(wc)) {
+    if (!pl || IsEmptyPlaceholderTab(wc) ||
+        IsLivePageCompanionWebContents(wc)) {
       continue;
     }
     if (IsTabProtectedByPinRestoreSM(pid, tab_id)) {
@@ -2545,10 +2547,14 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       }
     }
     BrowserWindowInterface* shown = GetActiveBrowser();
-    if (auto* live =
-            ZanLiveFolders::Get(shown ? shown->GetProfile() : nullptr)) {
+    Profile* shown_profile = shown ? shown->GetProfile() : nullptr;
+    if (auto* live = ZanLiveFolders::Get(shown_profile)) {
       live->Sync(cached_folders_);
     }
+    SyncLivePagesFromStoreIfReady(
+        shown_profile, folders_loaded_for_profile_,
+        shown_profile && ProfileIdForProfile(shown_profile) == profile_id,
+        cached_folders_, cached_pins_);
 
     GlobalProfileMigrationGate().OnStoreRead(profile_id, global_status,
                                              profile_status);
@@ -4598,7 +4604,9 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       if (!inserted.contents) {
         continue;
       }
-      if (IsEmptyPlaceholderTab(inserted.contents)) {
+      if (IsEmptyPlaceholderTab(inserted.contents) ||
+          HandleLivePageCompanionInserted(GetActiveBrowser(), tab_strip_model,
+                                          inserted.contents)) {
         continue;
       }
       inserted_real = true;
@@ -4748,7 +4756,9 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     if (replace->old_contents) {
       ForgetFaviconSource(replace->old_contents);
       tab_audio_bits_.erase(reinterpret_cast<uintptr_t>(replace->old_contents.get()));
-      if (replace->new_contents && replace->new_contents->GetBrowserContext() ==
+      if (!TransferLivePageCompanionOnReplace(
+              GetActiveBrowser(), replace->old_contents, replace->new_contents) &&
+          replace->new_contents && replace->new_contents->GetBrowserContext() ==
                                        replace->old_contents->GetBrowserContext()) {
         const int old_id =
             sessions::SessionTabHelper::IdForTab(replace->old_contents).id();
@@ -5162,6 +5172,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
   }
   const base::DictValue empty_params;
+  if (HandleLivePageCompanionInvoke(method, parsed ? &*parsed : nullptr,
+                                    active_browser, model)) {
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
   const base::DictValue& params = parsed ? *parsed : empty_params;
 
   if (method == "drmPromptDecision" || method == "drmSwitchToChromium" ||
@@ -6173,7 +6188,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           active_wc && IsTabBoundToEssential(
                            GetActiveProfileId(),
                            sessions::SessionTabHelper::IdForTab(active_wc).id());
-      if (model->IsTabPinned(active_idx) || is_essential) {
+      if (model->IsTabPinned(active_idx) || is_essential ||
+          IsLivePageCompanionWebContents(active_wc)) {
         base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
         HandleCloseTabWithPolicy(active_browser, model, active_idx,
                                  PinnedCloseTrigger::kShortcut);
@@ -8235,7 +8251,8 @@ void ZanInvarSidebar::RunAutoArchivePass() {
     const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
     AutoArchiveTabCandidate c;
     c.tab_id = tid;
-    c.is_placeholder = IsEmptyPlaceholderTab(wc);
+    c.is_placeholder =
+        IsEmptyPlaceholderTab(wc) || IsLivePageCompanionWebContents(wc);
     c.is_archive_pending = pending_archives_.contains(tid);
     c.is_pinned = model->IsTabPinned(i);
     c.is_active = (i == active_index);
@@ -8292,17 +8309,13 @@ void ZanInvarSidebar::RunAutoArchivePass() {
     }
     content::WebContents* wc = model->GetWebContentsAt(*idx);
     if (!wc || IsEmptyPlaceholderTab(wc) ||
+        IsLivePageCompanionWebContents(wc) ||
         (!IsTabDiscarded(wc) && wc->NeedToFireBeforeUnload())) {
       continue;
     }
-    std::string space_id = active_space_id_;
-    if (auto pit_prof = tab_placements_by_profile_.find(pid);
-        pit_prof != tab_placements_by_profile_.end()) {
-      if (auto pit = pit_prof->second.find(tid);
-          pit != pit_prof->second.end() && !pit->second.space_id.empty()) {
-        space_id = pit->second.space_id;
-      }
-    }
+    const TabPlacement* pl = FindTabPlacement(pid, tid);
+    std::string space_id =
+        (pl && !pl->space_id.empty()) ? pl->space_id : active_space_id_;
     PendingArchive pending;
     pending.tab_id = tid;
     pending.profile_id = pid;
@@ -9081,7 +9094,8 @@ void ZanInvarSidebar::CloseTabsForDeletedSpace(
       }
       DeletedSpaceTabInfo info;
       info.index = i;
-      info.is_placeholder = IsEmptyPlaceholderTab(wc);
+      info.is_placeholder =
+          IsEmptyPlaceholderTab(wc) || IsLivePageCompanionWebContents(wc);
       if (!info.is_placeholder) {
         const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
         info.is_essential = IsTabBoundToEssential(pid, tid);
@@ -9569,7 +9583,7 @@ void ZanInvarSidebar::OnTabWillBeRemoved(tabs::TabInterface* tab, int index) {
     return;
   }
   content::WebContents* wc = tab->GetContents();
-  if (!wc || IsEmptyPlaceholderTab(wc)) {
+  if (!wc || IsEmptyPlaceholderTab(wc) || IsLivePageCompanionWebContents(wc)) {
     return;
   }
   const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
@@ -9605,18 +9619,14 @@ void ZanInvarSidebar::OnTabWillBeRemoved(tabs::TabInterface* tab, int index) {
     }
   }
   rec.space_id = active_space_id_;
-  if (auto p_it = tab_placements_by_profile_.find(active_pid);
-      p_it != tab_placements_by_profile_.end()) {
-    if (auto pit = p_it->second.find(tid); pit != p_it->second.end()) {
-      if (!pit->second.space_id.empty()) {
-        rec.space_id = pit->second.space_id;
-      }
-      rec.folder_id = pit->second.folder_id;
-      rec.pin_id = pit->second.pin_id;
-      rec.user_moved_unsynced = !pit->second.pin_id.empty() &&
-                                !pit->second.pin_synced &&
-                                pit->second.loc_edit_gen != 0;
+  if (const TabPlacement* pl = FindTabPlacement(active_pid, tid)) {
+    if (!pl->space_id.empty()) {
+      rec.space_id = pl->space_id;
     }
+    rec.folder_id = pl->folder_id;
+    rec.pin_id = pl->pin_id;
+    rec.user_moved_unsynced = !pl->pin_id.empty() && !pl->pin_synced &&
+                              pl->loc_edit_gen != 0;
   }
   pending_close_undo_by_tid_[tid] = std::move(rec);
 }
@@ -10068,13 +10078,8 @@ void ZanInvarSidebar::RecordTabForSpaceIfValid(const std::string& profile_id,
   }
   std::set<std::string> profile_spaces;
   (void)EffectiveSpaceId(&profile_spaces);
-  std::string tab_space;
-  if (auto pit = tab_placements_by_profile_.find(profile_id);
-      pit != tab_placements_by_profile_.end()) {
-    if (auto tit = pit->second.find(tid); tit != pit->second.end()) {
-      tab_space = tit->second.space_id;
-    }
-  }
+  const TabPlacement* pl = FindTabPlacement(profile_id, tid);
+  const std::string tab_space = pl ? pl->space_id : std::string();
   zan::SpaceTabEntry entry;
   entry.tab_id = tid;
   entry.space_id = tab_space;
@@ -10123,13 +10128,8 @@ bool ZanInvarSidebar::SyncSpaceToActivatedTab(BrowserWindowInterface* browser,
   }
   std::set<std::string> profile_spaces;
   const std::string current_space = EffectiveSpaceId(&profile_spaces);
-  std::string tab_space;
-  if (auto pit = tab_placements_by_profile_.find(pid);
-      pit != tab_placements_by_profile_.end()) {
-    if (auto tit = pit->second.find(tab_id); tit != pit->second.end()) {
-      tab_space = tit->second.space_id;
-    }
-  }
+  const TabPlacement* pl = FindTabPlacement(pid, tab_id);
+  const std::string tab_space = pl ? pl->space_id : std::string();
   const bool is_essential = IsTabBoundToEssential(pid, tab_id);
   const bool tab_space_valid =
       profile_spaces.empty() || profile_spaces.contains(tab_space);
@@ -11349,7 +11349,7 @@ void ZanInvarSidebar::SyncPinnedUrlForTab(TabStripModel* model,
     return;
   }
   content::WebContents* wc = model->GetWebContentsAt(index);
-  if (!wc || IsEmptyPlaceholderTab(wc)) {
+  if (!wc || IsEmptyPlaceholderTab(wc) || IsLivePageCompanionWebContents(wc)) {
     return;
   }
   const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
@@ -11574,6 +11574,7 @@ bool ZanInvarSidebar::UnloadTabAtIndex(BrowserWindowInterface* active_browser,
   if (!wc || IsEmptyPlaceholderTab(wc)) {
     return false;
   }
+  if (CloseLivePageCompanionTab(active_browser, model, index, true)) return true;
   if (IsTabDiscarded(wc)) {
     return true;
   }
@@ -11680,6 +11681,7 @@ bool ZanInvarSidebar::HandleCloseTabWithPolicy(
   if (!wc || IsEmptyPlaceholderTab(wc)) {
     return false;
   }
+  if (CloseLivePageCompanionTab(active_browser, model, index)) return true;
   const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
   const std::string pid = GetActiveProfileId();
   const bool is_essential = IsTabBoundToEssential(pid, tab_id);
@@ -12060,7 +12062,8 @@ bool ZanInvarSidebar::HandleClosePinnedTabShortcut() {
       active_wc && IsTabBoundToEssential(
                        GetActiveProfileId(),
                        sessions::SessionTabHelper::IdForTab(active_wc).id());
-  if (!model->IsTabPinned(active_idx) && !is_essential) {
+  if (!model->IsTabPinned(active_idx) && !is_essential &&
+      !IsLivePageCompanionWebContents(active_wc)) {
     return false;
   }
   HandleCloseTabWithPolicy(active_browser, model, active_idx,
@@ -12135,7 +12138,7 @@ void ZanInvarSidebar::BindTabToEssential(TabStripModel* model,
     return;
   }
   content::WebContents* wc = model->GetWebContentsAt(index);
-  if (!wc || IsEmptyPlaceholderTab(wc)) {
+  if (!wc || IsEmptyPlaceholderTab(wc) || IsLivePageCompanionWebContents(wc)) {
     return;
   }
   const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
@@ -13861,6 +13864,7 @@ void ZanInvarSidebar::HandleUnsplitTab(TabStripModel* model,
 }
 
 void ZanInvarSidebar::CloseTabForUser(TabStripModel* model, int index) {
+  if (CloseLivePageCompanionTab(GetActiveBrowser(), model, index)) return;
   model->CloseWebContentsAt(index,
                             TabCloseTypes::CLOSE_USER_GESTURE |
                                 TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);

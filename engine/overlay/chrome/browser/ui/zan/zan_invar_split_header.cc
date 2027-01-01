@@ -29,6 +29,7 @@
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_live_pages_pool.h"
 #include "chrome/browser/ui/zan/zan_pane_drag.h"
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
@@ -784,6 +785,9 @@ class ZanInvarSplitHeader final
         return true;
       }
       case SplitHeaderIntent::kClose:
+        if (CloseLivePageCompanionTab(browser_.get(), model, idx)) {
+          return true;
+        }
         model->CloseWebContentsAt(idx, TabCloseTypes::CLOSE_USER_GESTURE |
                                            TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
         return true;
