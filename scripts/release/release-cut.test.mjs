@@ -2888,4 +2888,98 @@ describe("release-cut publish and freeze parsing", () => {
     assert.equal(isVersionCutFreeze("Cutting Zan 0.5.30 hosts; manual hold", "0.5.30"), false);
     assert.equal(isVersionCutFreeze("Cutting Zan 0.5.29 hosts; allow=1406", "0.5.30"), false);
   });
+
+  it("release.yml Resolve & validate version fails closed when publish_release=true without reuse_run_id unless single-line allow_fresh_publish_reason is provided", async () => {
+    const releaseYmlPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../.github/workflows/release.yml");
+    const lines = fs.readFileSync(releaseYmlPath, "utf8").split(/\r?\n/);
+
+    // Extract `Resolve & validate version` step env and run script from release.yml
+    const stepIdx = lines.findIndex((l) => /^\s+- name:\s*Resolve & validate version\s*$/.test(l));
+    assert.ok(stepIdx >= 0, "Resolve & validate version step not found in release.yml");
+    const stepIndent = lines[stepIdx].match(/^(\s*)/)[1].length;
+    const stepLines = [];
+    for (let i = stepIdx + 1; i < lines.length; i++) {
+      if (/^\s*-\s+name:/.test(lines[i]) && lines[i].match(/^(\s*)/)[1].length <= stepIndent) break;
+      stepLines.push(lines[i]);
+    }
+    const envIdx = stepLines.findIndex((l) => /^\s+env:\s*$/.test(l));
+    const runIdx = stepLines.findIndex((l) => /^\s+run:\s*\|\s*$/.test(l));
+    assert.ok(envIdx >= 0 && runIdx > envIdx, "expected env: and run: | blocks in Resolve & validate version step");
+
+    const envMap = {};
+    for (let i = envIdx + 1; i < runIdx; i++) {
+      const m = /^\s+([A-Z0-9_]+):\s*(.+?)\s*$/.exec(stepLines[i]);
+      if (m) envMap[m[1]] = m[2];
+    }
+    assert.equal(envMap.INPUT_ALLOW_FRESH_PUBLISH_REASON, "${{ inputs.allow_fresh_publish_reason }}");
+
+    const rawRunLines = stepLines.slice(runIdx + 1);
+    const nonEmptyIndents = rawRunLines.filter((l) => l.trim().length > 0).map((l) => l.match(/^(\s*)/)[1].length);
+    const minIndent = Math.min(...nonEmptyIndents);
+    const stepScript = rawRunLines.map((l) => (l.length >= minIndent ? l.slice(minIndent) : "")).join("\n");
+
+    const runCase = ({ publish, reuseRunId = "", reason = "" }) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-release-yml-guard-"));
+      try {
+        const ghOut = path.join(tmp, "gh_out");
+        const stubBin = path.join(tmp, "bin");
+        fs.mkdirSync(stubBin, { recursive: true });
+        fs.writeFileSync(path.join(tmp, "engine-manifest.json"), JSON.stringify({ appVersion: "0.6.5" }), "utf8");
+        const ghStub = path.join(stubBin, "gh");
+        fs.writeFileSync(ghStub, `#!/bin/sh\necho '${"a".repeat(40)}'\n`, { mode: 0o755 });
+        const res = spawnSync("bash", ["-c", stepScript], {
+          cwd: tmp,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            PATH: `${stubBin}${path.delimiter}${process.env.PATH || ""}`,
+            GITHUB_EVENT_NAME: "workflow_dispatch",
+            GITHUB_REPOSITORY: "AFK-surf/zan",
+            GITHUB_OUTPUT: ghOut,
+            INPUT_VERSION: "0.6.5",
+            INPUT_PUBLISH: publish ? "true" : "false",
+            INPUT_REUSE_RUN_ID: reuseRunId,
+            INPUT_ALLOW_FRESH_PUBLISH_REASON: reason,
+            INPUT_EXPECTED_SHA: "",
+            INPUT_ROLLOUT_PERCENT: "100",
+            CURRENT_SHA: "a".repeat(40),
+          },
+        });
+        const outputs = fs.existsSync(ghOut) ? fs.readFileSync(ghOut, "utf8") : "";
+        return { status: res.status, stdout: res.stdout || "", stderr: res.stderr || "", outputs };
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    };
+
+    // Fail-closed: publish_release=true without reuse_run_id and empty/whitespace reason
+    for (const [label, reason] of [
+      ["empty", ""],
+      ["whitespace-only", "   \t  "],
+      ["newline-multiline", "line1\nline2"],
+      ["cr-multiline", "line1\rline2"],
+      ["leading-newline", "\nemergency hotfix"],
+    ]) {
+      const r = runCase({ publish: true, reuseRunId: "", reason });
+      assert.equal(r.status, 1, `expected failure for ${label}, got status=${r.status} stderr=${r.stderr}`);
+      assert.match(r.stderr, /release-cut\.mjs publish --run-id/, `${label} stderr should hint release-cut.mjs`);
+      assert.match(r.stderr, /allow_fresh_publish_reason/, `${label} stderr should mention allow_fresh_publish_reason`);
+    }
+
+    // Pass: publish_release=true without reuse_run_id + valid single-line emergency reason
+    const freshPass = runCase({ publish: true, reuseRunId: "", reason: "Emergency hotfix: dry-run artifacts expired" });
+    assert.equal(freshPass.status, 0, `expected single-line reason to pass, stderr=${freshPass.stderr}`);
+    assert.match(freshPass.outputs, /version=0\.6\.5/);
+    assert.match(freshPass.outputs, /reuse_run_id=\n/);
+
+    // Pass: publish_release=true with valid numeric reuse_run_id and empty reason
+    const reusePass = runCase({ publish: true, reuseRunId: "123456789", reason: "" });
+    assert.equal(reusePass.status, 0, `expected valid reuse_run_id to pass, stderr=${reusePass.stderr}`);
+    assert.match(reusePass.outputs, /reuse_run_id=123456789/);
+
+    // Pass: publish_release=false dry-run with empty reuse_run_id and empty reason
+    const dryRunPass = runCase({ publish: false, reuseRunId: "", reason: "" });
+    assert.equal(dryRunPass.status, 0, `expected dry-run to pass, stderr=${dryRunPass.stderr}`);
+    assert.match(dryRunPass.outputs, /version=0\.6\.5/);
+  });
 });
