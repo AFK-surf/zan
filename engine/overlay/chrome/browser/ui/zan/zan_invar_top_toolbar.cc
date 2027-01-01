@@ -178,6 +178,25 @@ class ZanInvarTopToolbar final : public views::View {
   bool mounted() const { return surface_ > 0; }
   views::View* anchor() const { return anchor_; }
 
+  std::optional<TopToolbarBubbleAnchorInfo> BubbleAnchorInfo() const {
+    if (!mounted() || !IsDrawn() || !browser_) {
+      return std::nullopt;
+    }
+    const gfx::Rect bounds = GetBoundsInScreen();
+    if (bounds.IsEmpty()) {
+      return std::nullopt;
+    }
+    TopToolbarBubbleAnchorInfo info;
+    info.toolbar_bounds_in_screen = bounds;
+    info.leading_caption_inset = insets_.left;
+    info.trailing_caption_inset = insets_.right;
+    info.leading_seam_inset = DockedSidebarClaimedGapForBrowser(browser_.get());
+    info.sidebar_visible = state_.FindBool("sidebarVisible").value_or(false);
+    info.spans_window = state_.FindBool("spansWindow").value_or(false);
+    info.is_mac = state_.FindBool("isMac").value_or(!!BUILDFLAG(IS_MAC));
+    return info;
+  }
+
   void Update(base::WeakPtr<ZanInvarSidebar> sidebar,
               const base::DictValue& src) {
     const bool bound = !!sidebar_;
@@ -590,6 +609,12 @@ void RefreshTopToolbar(BrowserWindowInterface* browser) {
 views::View* TopToolbarPopupAnchor(BrowserWindowInterface* browser) {
   auto* bar = ForBrowser(browser);
   return bar && bar->mounted() ? bar->anchor() : nullptr;
+}
+
+std::optional<TopToolbarBubbleAnchorInfo> TopToolbarBubbleAnchor(
+    BrowserWindowInterface* browser) {
+  auto* bar = ForBrowser(browser);
+  return bar ? bar->BubbleAnchorInfo() : std::nullopt;
 }
 
 }  // namespace zan

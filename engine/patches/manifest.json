@@ -22,7 +22,8 @@
       "engine/patches/0017-mac-window-reveal.patch",
       "engine/patches/0018-drm-eme-signal.patch",
       "engine/patches/0019-standalone-tabs-query.patch",
-      "engine/patches/0020-web-view-accessible-parent.patch"
+      "engine/patches/0020-web-view-accessible-parent.patch",
+      "engine/patches/0021-bubble-anchor-zan-address.patch"
     ]
   },
   "upstreamPatches": [
@@ -186,7 +187,8 @@
     "content/browser/media/media_interface_proxy.h",
     "media/mojo/services/media_metrics_provider.cc",
     "media/mojo/services/media_metrics_provider.h",
-    "ui/views/controls/webview/webview.cc"
+    "ui/views/controls/webview/webview.cc",
+    "chrome/browser/ui/views/bubble_anchor_util_views.cc"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",

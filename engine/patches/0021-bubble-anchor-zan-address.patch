@@ -1,0 +1,118 @@
+diff --git a/chrome/browser/ui/views/bubble_anchor_util_views.cc b/chrome/browser/ui/views/bubble_anchor_util_views.cc
+index 97995fe36d6860cf9cacb5667ad5398185afc167..d8c0dd8dfdb151a0d08ca49a1dbd4b17439f41de 100644
+--- a/chrome/browser/ui/views/bubble_anchor_util_views.cc
++++ b/chrome/browser/ui/views/bubble_anchor_util_views.cc
+@@ -36,6 +36,17 @@
+ #include "ui/views/bubble/bubble_border.h"
+ #include "ui/views/interaction/element_tracker_views.h"
+ 
++// ZAN_BUBBLE_ANCHOR_V1: defined in chrome/browser/ui/zan/zan_bubble_anchor.cc.
++namespace zan {
++std::optional<gfx::Rect> ResolveZanPageInfoAnchorRect(
++    BrowserWindowInterface* browser);
++std::optional<gfx::Rect> ResolveZanPermissionAnchorRect(
++    BrowserWindowInterface* browser,
++    content::WebContents* web_contents);
++bool ShouldUseZanTrailingBubbleArrow(BrowserWindowInterface* browser,
++                                     content::WebContents* web_contents);
++}  // namespace zan
++
+ // This file contains the bubble_anchor_util implementation for a Views
+ // browser window (BrowserView).
+ 
+@@ -160,6 +171,9 @@ AnchorConfiguration GetPageInfoAnchorConfiguration(
+   // bubble falls back to a default corner position instead of floating at
+   // (0,0).
+   if (!app_menu_control || !app_menu_control->IsDrawn()) {
++    if (zan::ShouldUseZanTrailingBubbleArrow(browser, nullptr)) {
++      return {{}, std::nullopt, views::BubbleBorder::TOP_RIGHT};
++    }
+     return {};
+   }
+ 
+@@ -213,7 +227,14 @@ AnchorConfiguration GetPermissionPromptBubbleAnchorConfiguration(
+     // TODO(crbug.com/565828687): Clean up location bar anchor resolution so
+     // there is a single source of truth between this and
+     // `GetPageInfoAnchorConfiguration()`.
+-    return GetPageInfoAnchorConfiguration(browser);
++    AnchorConfiguration config = GetPageInfoAnchorConfiguration(browser);
++    if (config.anchor.IsNull()) {
++      config.bubble_arrow =
++          zan::ShouldUseZanTrailingBubbleArrow(browser, web_contents)
++              ? views::BubbleBorder::TOP_RIGHT
++              : views::BubbleBorder::TOP_LEFT;
++    }
++    return config;
+   }
+ 
+   // For for non-Browser hosted PiP windows anchor to the location icon.
+@@ -247,6 +268,28 @@ AnchorConfiguration GetPermissionPromptBubbleAnchorConfiguration(
+   return {};
+ }
+ 
++namespace {
++
++gfx::Rect GetChromiumPageInfoAnchorRect(BrowserWindowInterface* browser) {
++  // GetPageInfoAnchorConfiguration()'s anchor should be preferred if
++  // available.
++  CHECK(GetPageInfoAnchorConfiguration(browser).anchor.IsNull(),
++        base::NotFatalUntil::M162);
++
++  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
++  // Get position in view (taking RTL UI into account).
++  int x_within_browser_view = browser_view->GetMirroredXInView(
++      bubble_anchor_util::kNoToolbarLeftOffset);
++  // Get position in screen, taking browser view origin into account. This is
++  // 0,0 in fullscreen on the primary display, but not on secondary displays, or
++  // in Hosted App windows.
++  gfx::Point browser_view_origin = browser_view->GetBoundsInScreen().origin();
++  browser_view_origin += gfx::Vector2d(x_within_browser_view, 0);
++  return gfx::Rect(browser_view_origin, gfx::Size());
++}
++
++}  // namespace
++
+ gfx::Rect GetPermissionPromptBubbleAnchorRect(
+     content::WebContents* web_contents) {
+   CHECK(web_contents);
+@@ -262,10 +305,16 @@ gfx::Rect GetPermissionPromptBubbleAnchorRect(
+   // isn't hosted in one (e.g. Omnibox Everywhere while the profile has no
+   // browser window) is positioned relative to its own bounds instead.
+   BrowserWindowInterface* browser = GetBrowserForWebContents(web_contents);
++  if (std::optional<gfx::Rect> zan_rect =
++          zan::ResolveZanPermissionAnchorRect(browser, web_contents)) {
++    return *zan_rect;
++  }
+   if (!browser) {
+     return GetContentsTopLeadingRect(web_contents);
+   }
+-  return GetPageInfoAnchorRect(browser);
++  // Do not re-enter `GetPageInfoAnchorRect(browser)`, which drops
++  // `web_contents` and would anchor non-tab WebUI to the active tab.
++  return GetChromiumPageInfoAnchorRect(browser);
+ }
+ 
+ AnchorConfiguration GetAppMenuAnchorConfiguration(
+@@ -279,16 +328,12 @@ gfx::Rect GetPageInfoAnchorRect(BrowserWindowInterface* browser) {
+   CHECK(GetPageInfoAnchorConfiguration(browser).anchor.IsNull(),
+         base::NotFatalUntil::M162);
+ 
+-  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
+-  // Get position in view (taking RTL UI into account).
+-  int x_within_browser_view = browser_view->GetMirroredXInView(
+-      bubble_anchor_util::kNoToolbarLeftOffset);
+-  // Get position in screen, taking browser view origin into account. This is
+-  // 0,0 in fullscreen on the primary display, but not on secondary displays, or
+-  // in Hosted App windows.
+-  gfx::Point browser_view_origin = browser_view->GetBoundsInScreen().origin();
+-  browser_view_origin += gfx::Vector2d(x_within_browser_view, 0);
+-  return gfx::Rect(browser_view_origin, gfx::Size());
++  if (std::optional<gfx::Rect> zan_rect =
++          zan::ResolveZanPageInfoAnchorRect(browser)) {
++    return *zan_rect;
++  }
++
++  return GetChromiumPageInfoAnchorRect(browser);
+ }
+ 
+ // Returns true if the given anchor can be used as a highlight.
