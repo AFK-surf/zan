@@ -122,6 +122,11 @@ class ZanPromptWidget : public views::WidgetObserver,
 
   ZanPromptPayload payload_;
   ZanPromptAnchorSnapshot last_anchor_;
+  std::optional<PermissionRect> last_placed_card_rect_;
+  std::optional<PermissionRect> last_widget_bounds_;
+  std::optional<PermissionRect> last_settled_actual_bounds_;
+  std::optional<PermissionRect> last_parent_bounds_;
+  std::optional<PermissionRect> last_prompt_bounds_;
   PermissionPromptDecisionGate gate_;
   PromptFamilyActivationTracker activation_tracker_;
   PermissionDeviceListState device_list_state_;
