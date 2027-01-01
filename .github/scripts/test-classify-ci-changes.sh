@@ -244,7 +244,7 @@ engine-gpu-api             | pr,mg     | linux ui browser browser_full          
 engine-session-placement   | pr        | linux ui                                         | engine/overlay/chrome/browser/ui/zan/zan_session_placement.cc
 engine-crash-recovery      | push      | linux ui                                         | engine/overlay/chrome/browser/ui/zan/zan_crash_recovery.cc
 engine-sync-engine         | pr,push,mg| linux ui browser                                 | engine/scripts/sync-engine.mjs
-engine-manifest            | pr,mg     | linux ui browser browser_full                    | engine-manifest.json
+engine-manifest            | pr,mg     | linux ui browser browser_full run_extended_smoke | engine-manifest.json
 engine-version             | pr,push,mg| linux ui browser                                 | engine/VERSION
 engine-src-with-offline    | pr        | linux ui ui_win_pr                               | engine/overlay/chrome/browser/ui/zan/BUILD.gn engine/overlay/chrome/browser/ui/zan/zan_inset_corner_masks.cc engine/patches/0004-sidebar-and-frame.patch engine/scripts/patch-manifest.mjs ui/scripts/compact_header_policy_test.py
 engine-src-and-e2e         | pr,mg     | linux ui browser browser_full                    | engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc engine/scripts/e2e-real-engine.mjs

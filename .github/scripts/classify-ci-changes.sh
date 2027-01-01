@@ -27,8 +27,8 @@
 # ui_win_pr narrows pull_request runs of native-ui-win to dep pins, UI manifests/locks, and Windows-specific UI/reach-cache/overlay/CI paths.
 # browser is the real browser cases on two desktops after each native UI job; browser_full escalates merge_group
 # real browser runs from smoke to full when high-impact real-browser test/host-contract/dep-pin paths change;
-# run_extended_smoke also enables the extended_smoke desktop job in merge_group for dep-pin and real-browser
-# harness changes (pull_request continues skipping heavy browser jobs). patch_cold runs
+# run_extended_smoke also enables the extended_smoke desktop job in merge_group for dep-pin, real-browser
+# harness, and engine-manifest.json host-cut changes (pull_request continues skipping heavy browser jobs). patch_cold runs
 # patch-manifest.mjs cold-check on the pinned Chromium commit for what the patch applier reads. mobile runs the fast
 # mobile/ Pion+Invar workspace check on Linux.
 set -euo pipefail
@@ -345,9 +345,10 @@ while :; do
   case "${p}" in
     ui/deps.env|\
     ui/packages/zan_shell/pion.lock|\
-    ui/scripts/real_browser/*)
-      # Dependency pin bumps, zan_shell lockfile updates, and real-browser harness changes:
-      # run extended_smoke on both desktops in merge_group.
+    ui/scripts/real_browser/*|\
+    engine-manifest.json)
+      # Dependency pin bumps, zan_shell lockfile updates, real-browser harness changes, and
+      # host-cut manifest updates: run extended_smoke on both desktops in merge_group.
       run_extended_smoke=true
       ;;
   esac
