@@ -11,6 +11,7 @@
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/timer/timer.h"
 #include "build/build_config.h"
 #include "chrome/browser/picture_in_picture/picture_in_picture_occlusion_observer.h"
 #include "chrome/browser/picture_in_picture/scoped_picture_in_picture_occlusion_observation.h"
@@ -111,6 +112,10 @@ class ZanPromptWidget : public views::WidgetObserver,
   bool Reposition(const ZanPromptAnchorSnapshot& anchor, bool reset_cooldown);
   bool SyncSurfaceBounds();
   bool PushSnapshot();
+  void RecomputePipOcclusion();
+#if BUILDFLAG(IS_MAC)
+  void SyncMacPointerGate();
+#endif
   void DetachSurfaceAndObservers();
   void TearDownSurfaceAndWidget();
   void TriggerFallbackToNative();
@@ -122,6 +127,8 @@ class ZanPromptWidget : public views::WidgetObserver,
   std::unique_ptr<ZanPromptMedia> media_;
   views::InputEventActivationProtector activation_protector_;
   std::optional<ScopedPictureInPictureOcclusionObservation> pip_occlusion_;
+  base::RepeatingTimer pip_occlusion_poll_timer_;
+  bool outer_widget_pip_occluded_ = false;
   uint64_t prompt_id_ = 0u;
   uint64_t next_input_event_id_ = 0u;
   int current_card_width_ = kPermissionCardDefaultWidthDip;

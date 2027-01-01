@@ -14,6 +14,7 @@
 #include "base/time/time.h"
 #include "base/values.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -32,6 +33,8 @@
 #include "chrome/browser/ui/zan/zan_remote_gpu_mac.h"
 #elif BUILDFLAG(IS_WIN)
 #include "chrome/browser/ui/zan/zan_remote_gpu_win.h"
+#include "ui/aura/window.h"
+#include "ui/aura/window_targeter.h"
 #endif
 
 namespace zan {
@@ -66,9 +69,33 @@ PermissionCardPlacementInput MakePlacement(const ZanPromptAnchorSnapshot& a,
           a.anchor_kind, a.align_trailing, h};
 }
 
+PermissionRect ToPermissionRect(const gfx::Rect& r) {
+  return {r.x(), r.y(), r.width(), r.height()};
+}
+
 }  // namespace
 
 #if BUILDFLAG(IS_WIN)
+class PromptCardWindowTargeter final : public aura::WindowTargeter {
+ public:
+  bool GetHitTestRects(aura::Window* target,
+                       gfx::Rect* hit_test_rect_mouse,
+                       gfx::Rect* hit_test_rect_touch) const override {
+    if (target) {
+      const PermissionRect card = ComputePermissionCardBoundsFromWidgetBounds(
+          ToPermissionRect(target->bounds()));
+      if (!card.IsEmpty()) {
+        const gfx::Rect hit_rect(card.x, card.y, card.w, card.h);
+        if (hit_test_rect_mouse) *hit_test_rect_mouse = hit_rect;
+        if (hit_test_rect_touch) *hit_test_rect_touch = hit_rect;
+        return true;
+      }
+    }
+    return aura::WindowTargeter::GetHitTestRects(target, hit_test_rect_mouse,
+                                                 hit_test_rect_touch);
+  }
+};
+
 class ZanPromptWidget::WinInputPreTargetHandler final : public ui::EventHandler {
  public:
   explicit WinInputPreTargetHandler(ZanPromptWidget* o) : owner_(o) {}
@@ -141,6 +168,12 @@ bool ZanPromptWidget::Show(const ZanPromptAnchorSnapshot& anchor,
   p.shadow_type = views::Widget::InitParams::ShadowType::kNone;
   p.name = "ZanPermissionPromptWidget";
   widget_->Init(std::move(p));
+#if BUILDFLAG(IS_WIN)
+  if (aura::Window* native_window = widget_->GetNativeView()) {
+    native_window->SetEventTargeter(
+        std::make_unique<PromptCardWindowTargeter>());
+  }
+#endif
   widget_->AddObserver(this);
   invar_host_ = widget_->SetContentsView(std::make_unique<views::NativeViewHost>());
 
@@ -165,6 +198,8 @@ bool ZanPromptWidget::Show(const ZanPromptAnchorSnapshot& anchor,
   }
   invar_attached_ = true;
 
+  outer_widget_pip_occluded_ = false;
+  pip_occlusion_poll_timer_.Stop();
   pip_occlusion_.emplace(this);
   pip_occlusion_->Observe(widget_.get());  // S4
 #if BUILDFLAG(IS_MAC)
@@ -202,6 +237,9 @@ bool ZanPromptWidget::Show(const ZanPromptAnchorSnapshot& anchor,
     TearDownSurfaceAndWidget();
     return false;
   }
+#if BUILDFLAG(IS_MAC)
+  SyncMacPointerGate();
+#endif
   shown_ = true;
   return true;
 }
@@ -227,9 +265,11 @@ void ZanPromptWidget::Close() {
 }
 
 std::optional<gfx::Rect> ZanPromptWidget::GetBoundsInScreen() const {
-  return (widget_ && !widget_->IsClosed())
-             ? std::optional<gfx::Rect>(widget_->GetWindowBoundsInScreen())
-             : std::nullopt;
+  if (!widget_ || widget_->IsClosed()) return std::nullopt;
+  const PermissionRect card = ComputePermissionCardBoundsFromWidgetBounds(
+      ToPermissionRect(widget_->GetWindowBoundsInScreen()));
+  if (card.IsEmpty()) return std::nullopt;
+  return gfx::Rect(card.x, card.y, card.w, card.h);
 }
 
 void ZanPromptWidget::OnWidgetDestroying(views::Widget* widget) {
@@ -251,6 +291,10 @@ void ZanPromptWidget::OnWidgetBoundsChanged(views::Widget* widget, const gfx::Re
   if (widget_ && widget_->IsVisible() && (widget == parent_widget_ || widget == widget_.get())) {
     gate_.ResetCooldown(NowUs());
     activation_protector_.VisibilityChanged(true);
+    if (outer_widget_pip_occluded_) RecomputePipOcclusion();
+#if BUILDFLAG(IS_MAC)
+    if (widget == widget_.get()) SyncMacPointerGate();
+#endif
   }
 }
 
@@ -263,7 +307,15 @@ void ZanPromptWidget::OnWidgetActivationChanged(views::Widget* widget, bool acti
 
 void ZanPromptWidget::OnWidgetVisibilityChanged(views::Widget* widget,
                                                 bool visible) {
-  if (!shown_ || widget != widget_.get() || !media_) return;
+  if (widget != widget_.get()) return;
+#if BUILDFLAG(IS_MAC)
+  if (!visible) {
+    SetWindowPointerGatePlatform(widget_.get(), nullptr, 0, 0, 0, 0);
+  } else if (shown_) {
+    SyncMacPointerGate();
+  }
+#endif
+  if (!shown_ || !media_) return;
   if (!visible) {
     media_->StopCapture();
   } else if (!gate_.decided() && !fallback_triggered_) {
@@ -273,6 +325,39 @@ void ZanPromptWidget::OnWidgetVisibilityChanged(views::Widget* widget,
 }
 
 void ZanPromptWidget::OnOcclusionStateChanged(bool occluded) {
+  outer_widget_pip_occluded_ = occluded;
+  if (occluded) {
+    if (!pip_occlusion_poll_timer_.IsRunning()) {
+      pip_occlusion_poll_timer_.Start(
+          FROM_HERE, base::Milliseconds(50),
+          base::BindRepeating(&ZanPromptWidget::RecomputePipOcclusion,
+                              weak_factory_.GetWeakPtr()));
+    }
+  } else {
+    pip_occlusion_poll_timer_.Stop();
+  }
+  RecomputePipOcclusion();
+}
+
+void ZanPromptWidget::RecomputePipOcclusion() {
+  if (!widget_ || widget_->IsClosed()) {
+    pip_occlusion_poll_timer_.Stop();
+    outer_widget_pip_occluded_ = false;
+    return;
+  }
+  std::optional<PermissionRect> pip_rect;
+  if (outer_widget_pip_occluded_) {
+    if (auto* mgr = PictureInPictureWindowManager::GetInstance()) {
+      if (auto b = mgr->GetPictureInPictureWindowBoundsInScreen();
+          b.has_value()) {
+        pip_rect = ToPermissionRect(*b);
+      }
+    }
+  }
+  const bool occluded = ComputePermissionCardOccludedByPip(
+      outer_widget_pip_occluded_,
+      ToPermissionRect(widget_->GetWindowBoundsInScreen()), pip_rect);
+  if (occluded == gate_.pip_occluded()) return;
   gate_.SetPipOccluded(occluded, NowUs());
   if (!PushSnapshot() && shown_) TriggerFallbackToNative();
 }
@@ -344,6 +429,7 @@ void ZanPromptWidget::HandleInvokeJson(std::string method,
   if (method != w::kActionMethod) return;
   const std::string* act = dict ? dict->FindString(w::kAction) : nullptr;
   if (!act) return;
+  if (outer_widget_pip_occluded_) RecomputePipOcclusion();
   const auto eval = gate_.EvaluateDecision(wire_id, *act, NowUs());
   if (!eval.accepted || !on_decision_) return;
   if (media_) {
@@ -415,8 +501,28 @@ bool ZanPromptWidget::Reposition(const ZanPromptAnchorSnapshot& anchor,
   }
   const PermissionRect wb = ComputePermissionPromptWidgetBounds(place.card_rect);
   widget_->SetBounds({wb.x, wb.y, wb.w, wb.h});
+#if BUILDFLAG(IS_MAC)
+  if (widget_->IsVisible()) SyncMacPointerGate();
+#endif
   return SyncSurfaceBounds();
 }
+
+#if BUILDFLAG(IS_MAC)
+void ZanPromptWidget::SyncMacPointerGate() {
+  if (!widget_) return;
+  if (widget_->IsClosed() || !widget_->IsVisible()) {
+    SetWindowPointerGatePlatform(widget_.get(), nullptr, 0, 0, 0, 0);
+    return;
+  }
+  const std::optional<gfx::Rect> card = GetBoundsInScreen();
+  if (!card.has_value() || card->IsEmpty()) {
+    SetWindowPointerGatePlatform(widget_.get(), nullptr, 0, 0, 0, 0);
+    return;
+  }
+  SetWindowPointerGatePlatform(widget_.get(), nullptr, card->x(), card->y(),
+                               card->width(), card->height());
+}
+#endif
 
 bool ZanPromptWidget::SyncSurfaceBounds() {
   if (!invar_attached_ || !invar_host_) return false;
@@ -520,8 +626,11 @@ void ZanPromptWidget::DetachSurfaceAndObservers() {
     invar_surface_id_ = -1;
   }
   owner_ = nullptr;
+  pip_occlusion_poll_timer_.Stop();
+  outer_widget_pip_occluded_ = false;
   pip_occlusion_.reset();
 #if BUILDFLAG(IS_MAC)
+  if (widget_) SetWindowPointerGatePlatform(widget_.get(), nullptr, 0, 0, 0, 0);
   remote_fallback_sub_ = {};
   mac_input_observer_.reset();
 #elif BUILDFLAG(IS_WIN)
@@ -540,6 +649,9 @@ void ZanPromptWidget::DetachSurfaceAndObservers() {
 void ZanPromptWidget::TearDownSurfaceAndWidget() {
   DetachSurfaceAndObservers();
   if (widget_) {
+#if BUILDFLAG(IS_MAC)
+    SetWindowPointerGatePlatform(widget_.get(), nullptr, 0, 0, 0, 0);
+#endif
     widget_->RemoveObserver(this);
     if (!widget_->IsClosed()) widget_->CloseNow();
     widget_.reset();

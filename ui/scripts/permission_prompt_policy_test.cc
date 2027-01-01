@@ -824,11 +824,47 @@ void TestDynamicCardHeightAndShadowBounds() {
     assert(!ParseStrictPromptIdDouble(std::numeric_limits<double>::infinity())
                 .has_value());
   }
-  // 8 DIP shadow room outer widget bounds on all 4 sides.
+  // 52 DIP shadow room outer widget bounds on all 4 sides (matching POPUP_MENU_SHADOW_D)
+  // without shrinking visible card placement or triggering false S10 fallbacks.
   {
+    static_assert(zan::kPermissionCardShadowRoomDip == 52);
     const PermissionRect card{100, 200, 316, 304};
     const PermissionRect widget = ComputePermissionPromptWidgetBounds(card);
-    assert(widget == (PermissionRect{92, 192, 332, 320}));
+    assert(widget == (PermissionRect{48, 148, 420, 408}));
+
+    // Full-hidden page corner keeps visible card inset at (8, 8) while the
+    // outer transparent popup window extends 52 DIP past the card edges.
+    PermissionCardPlacementInput corner;
+    corner.viewport_bounds = {0, 0, 1280, 800};
+    corner.page_bounds = {0, 0, 1280, 800};
+    corner.anchor_kind = PermissionAnchorKind::kPageCorner;
+    corner.card_height = 112;
+    const auto p = ComputePermissionCardPlacement(corner);
+    assert(p.placed);
+    assert(p.card_rect == (PermissionRect{8, 8, 316, 112}));
+    const PermissionRect wb = ComputePermissionPromptWidgetBounds(p.card_rect);
+    assert(wb == (PermissionRect{-44, -44, 420, 216}));
+    assert(zan::ComputePermissionCardBoundsFromWidgetBounds(wb) == p.card_rect);
+
+    // Local outer window bounds (Windows PromptCardWindowTargeter) inset to
+    // (52, 52, 316, H); screen outer bounds (macOS pointer gate &
+    // GetBoundsInScreen) inset to exact visible card screen rect.
+    assert(zan::ComputePermissionCardBoundsFromWidgetBounds({0, 0, 420, 264}) ==
+           (PermissionRect{52, 52, 316, 160}));
+    assert(zan::ComputePermissionCardBoundsFromWidgetBounds({48, 148, 420, 264}) ==
+           (PermissionRect{100, 200, 316, 160}));
+    // Narrow 240pt card local bounds inset cleanly.
+    assert(zan::ComputePermissionCardBoundsFromWidgetBounds({0, 0, 344, 224}) ==
+           (PermissionRect{52, 52, 240, 120}));
+    // Fail-safe on tiny / degenerate outer bounds (<= 2 * 52 DIP on either axis).
+    assert(zan::ComputePermissionCardBoundsFromWidgetBounds({0, 0, 104, 104})
+               .IsEmpty());
+    assert(zan::ComputePermissionCardBoundsFromWidgetBounds({0, 0, 104, 200})
+               .IsEmpty());
+    assert(zan::ComputePermissionCardBoundsFromWidgetBounds({0, 0, 200, 104})
+               .IsEmpty());
+    assert(zan::ComputePermissionCardBoundsFromWidgetBounds({0, 0, 0, 0})
+               .IsEmpty());
   }
   // Single-slot mutual exclusion for device dropdowns (#1898 P2-1).
   {
@@ -925,6 +961,126 @@ void TestDeviceIdAllowlistAndMicLevelTracker() {
   }
 }
 
+void TestPipOcclusionIgnoresShadowRoomAndKeepsCooldown() {
+  using zan::ComputePermissionCardBoundsFromWidgetBounds;
+  using zan::ComputePermissionCardOccludedByPip;
+  using zan::ComputePermissionPromptWidgetBounds;
+  using zan::kPermissionCooldownUs;
+  using zan::PermissionButtonsSpec;
+  using zan::PermissionDelegateOutcome;
+  using zan::PermissionGateRejectReason;
+  using zan::PermissionPromptDecisionGate;
+  using zan::PermissionRect;
+  using zan::PermissionRectsIntersect;
+
+  const PermissionRect card{100, 200, 316, 160};
+  const PermissionRect outer_widget = ComputePermissionPromptWidgetBounds(card);
+  assert(outer_widget == (PermissionRect{48, 148, 420, 264}));
+  assert(ComputePermissionCardBoundsFromWidgetBounds(outer_widget) == card);
+
+  // Stage 1: PiP sits 24 DIP right of visible card (x = 100 + 316 + 24 = 440).
+  // It intersects the outer 52 DIP shadow halo by 28 DIP (440 < 468), so
+  // Chromium's tracker reports outer_widget_occluded=true, yet the visible card
+  // is NOT occluded and allow / deny / dismiss must all pass.
+  const PermissionRect pip_shadow_only{card.right() + 24, card.y, 200, 120};
+  assert(PermissionRectsIntersect(outer_widget, pip_shadow_only));
+  assert(!PermissionRectsIntersect(card, pip_shadow_only));
+  assert(!ComputePermissionCardOccludedByPip(
+      /*outer_widget_occluded=*/true, outer_widget, pip_shadow_only));
+
+  for (const std::string_view act : {"allow", "deny", "dismiss"}) {
+    PermissionPromptDecisionGate g;
+    const uint64_t pid = g.BeginPrompt(1'000'000, PermissionButtonsSpec{});
+    g.SetPipOccluded(
+        ComputePermissionCardOccludedByPip(true, outer_widget, pip_shadow_only),
+        1'600'000);
+    g.RecordOsInputEvent(1, 1'600'000, false, false);
+    const auto r = g.EvaluateDecision(pid, act, 1'600'000);
+    assert(r.accepted);
+  }
+
+  // Stage 2 -> Stage 3: While outer_widget_occluded stays true throughout, PiP
+  // moves over the visible card (blocked as kOccludedByPip), then retreats back
+  // to 24 DIP away (immediately starts 500ms S4 cooldown; blocked during
+  // cooldown and accepted once >= 500ms elapses).
+  {
+    PermissionPromptDecisionGate g;
+    const uint64_t pid = g.BeginPrompt(1'000'000, PermissionButtonsSpec{});
+
+    // Stage 1: shadow-only at t = 1.6s -> not occluded.
+    g.SetPipOccluded(
+        ComputePermissionCardOccludedByPip(true, outer_widget, pip_shadow_only),
+        1'600'000);
+    assert(!g.pip_occluded());
+
+    // Stage 2: PiP slides left to cover the visible card at t = 2.0s.
+    const PermissionRect pip_over_card{card.right() - 20, card.y, 200, 120};
+    assert(PermissionRectsIntersect(outer_widget, pip_over_card));
+    assert(PermissionRectsIntersect(card, pip_over_card));
+    const bool occ_stage2 =
+        ComputePermissionCardOccludedByPip(true, outer_widget, pip_over_card);
+    assert(occ_stage2);
+    g.SetPipOccluded(occ_stage2, 2'000'000);
+    assert(g.pip_occluded());
+    g.RecordOsInputEvent(2, 2'100'000, false, false);
+    const auto blocked = g.EvaluateDecision(pid, "allow", 2'100'000);
+    assert(!blocked.accepted);
+    assert(blocked.reason == PermissionGateRejectReason::kOccludedByPip);
+
+    // Stage 3: PiP retreats back to 24 DIP away at t = 3.0s (still intersects
+    // outer 52 DIP shadow room, so tracker stays true, but visible card clears).
+    const bool occ_stage3 =
+        ComputePermissionCardOccludedByPip(true, outer_widget, pip_shadow_only);
+    assert(!occ_stage3);
+    g.SetPipOccluded(occ_stage3, 3'000'000);
+    assert(!g.pip_occluded());
+
+    // Inside 500ms cooldown (t = 3.499999s): cooldown active and click is
+    // rejected by kCooldownActive (S1 also resets cooldown to t = 3.499999s).
+    const int64_t t_in_cd = 3'000'000 + kPermissionCooldownUs - 1;
+    assert(g.IsCooldownActive(t_in_cd));
+    assert(!g.IsCooldownActive(3'000'000 + kPermissionCooldownUs));
+    g.RecordOsInputEvent(3, t_in_cd, false, false);
+    const auto in_cd = g.EvaluateDecision(pid, "allow", t_in_cd);
+    assert(!in_cd.accepted);
+    assert(in_cd.reason == PermissionGateRejectReason::kCooldownActive);
+
+    // Full 500ms after the S1 cooldown reset -> accepted.
+    const int64_t t_after_cd = t_in_cd + kPermissionCooldownUs;
+    g.RecordOsInputEvent(4, t_after_cd, false, false);
+    const auto after_cd = g.EvaluateDecision(pid, "allow", t_after_cd);
+    assert(after_cd.accepted);
+    assert(after_cd.outcome == PermissionDelegateOutcome::kAccept);
+  }
+
+  // Stage 3 without premature click: accepted at exact 500ms after PiP clears.
+  {
+    PermissionPromptDecisionGate g;
+    const uint64_t pid = g.BeginPrompt(1'000'000, PermissionButtonsSpec{});
+    const PermissionRect pip_over_card{card.right() - 20, card.y, 200, 120};
+    g.SetPipOccluded(
+        ComputePermissionCardOccludedByPip(true, outer_widget, pip_over_card),
+        2'000'000);
+    g.SetPipOccluded(
+        ComputePermissionCardOccludedByPip(true, outer_widget, pip_shadow_only),
+        3'000'000);
+    g.RecordOsInputEvent(1, 3'000'000 + kPermissionCooldownUs, false, false);
+    const auto ok =
+        g.EvaluateDecision(pid, "allow", 3'000'000 + kPermissionCooldownUs);
+    assert(ok.accepted);
+    assert(ok.outcome == PermissionDelegateOutcome::kAccept);
+  }
+
+  // Defensive fail-closed / fast-path checks:
+  // - outer_widget_occluded=false -> always unoccluded even with overlapping rect.
+  assert(!ComputePermissionCardOccludedByPip(
+      false, outer_widget, PermissionRect{card.x, card.y, 100, 100}));
+  // - outer_widget_occluded=true with missing/empty PiP bounds -> fail closed.
+  assert(ComputePermissionCardOccludedByPip(true, outer_widget, std::nullopt));
+  assert(ComputePermissionCardOccludedByPip(true, outer_widget,
+                                            PermissionRect{0, 0, 0, 0}));
+}
+
 }  // namespace
 
 int main() {
@@ -935,6 +1091,7 @@ int main() {
   TestCardPlacementAllSurfacesAndInvariants();
   TestDynamicCardHeightAndShadowBounds();
   TestDeviceIdAllowlistAndMicLevelTracker();
+  TestPipOcclusionIgnoresShadowRoomAndKeepsCooldown();
   std::cout << "permission_prompt_policy_test: OK\n";
   return 0;
 }
