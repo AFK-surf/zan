@@ -100,6 +100,10 @@ extern "C" {
 // The library builds `kind = "permission_prompt"` surfaces (native Pion+Invar
 // permission prompt cards). Older hosts ignore this bit silently.
 #define ZAN_INVAR_CAP_PERMISSION_PROMPT (1u << 28)
+// The library builds `kind = "live_pages_rail"` surfaces (PDR-018 Live Pages
+// opposite-side companion rail). Reserved in PR 1a; runtime advertisement is
+// enabled in PR 1c once pool + overlay + rail + frameless windowing are ready.
+#define ZAN_INVAR_CAP_LIVE_PAGES (1u << 29)
 
 typedef struct ZanInvarRect {
   float x;
