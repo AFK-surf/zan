@@ -1285,6 +1285,88 @@ def read_profile_store_prefs(user_data_dir: Path, profile_id: str) -> dict[str, 
     return prefs if isinstance(prefs, dict) else {}
 
 
+def _read_json_if_exists(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _control_enabled(ctrl) -> bool:
+    if sys.platform == "darwin":
+        import ApplicationServices as AX  # noqa: PLC0415
+
+        err, val = AX.AXUIElementCopyAttributeValue(ctrl, "AXEnabled", None)
+        return False if err != 0 or val is None else bool(val)
+    is_en = getattr(ctrl, "is_enabled", None)
+    if not callable(is_en):
+        raise AssertionError(f"Control lacks is_enabled capability: {ctrl!r}")
+    try:
+        return bool(is_en())
+    except Exception:
+        return False
+
+
+def _stage_account_switch_via_cli(
+    helper_bin: Path,
+    mock_base_url: str,
+    mock_state,
+    mock_mod,
+    data_dir: Path,
+    email: str,
+) -> dict[str, Any]:
+    """Stage an install-wide account switch against loopback mock Google (aligned with INV8)."""
+    keyring_file = data_dir / "sync" / "loopback-keyring-install.json"
+    keyring_file.parent.mkdir(parents=True, exist_ok=True)
+    orig_email = mock_state.about_email
+    try:
+        mock_state.about_email = email
+        rc, status, out, _, err, _ = mock_mod.do_login(
+            str(helper_bin),
+            mock_base_url,
+            str(data_dir),
+            str(keyring_file),
+            profile=PROFILE_SLUG,
+            state=mock_state,
+            extra_args=["--install-dir", str(data_dir), "--stage-switch"],
+        )
+        if rc != 0 or status != 200:
+            raise RuntimeError(
+                f"mock staged login failed for {email}: rc={rc} status={status} out={out!r} err={err!r}"
+            )
+    finally:
+        mock_state.about_email = orig_email
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            return json.loads(line)
+    raise AssertionError(f"staged login did not emit JSON summary: out={out!r} err={err!r}")
+
+
+def _wait_switch_dialog_probe_ready(browser, profiles_gate, tabs_mod, stage: str) -> None:
+    """Wait until the switch confirmation dialog is open and its probe has settled."""
+
+    def _ready() -> bool:
+        if tabs_mod.find_control(browser.desktop, "Try Again", "Button"):
+            raise AssertionError(f"{stage}: switch probe failed (Try Again button visible)")
+        btns = tabs_mod.find_control(browser.desktop, "Combine and Sync", "Button")
+        if not btns:
+            return False
+        if not _control_enabled(btns[0]):
+            return False
+        return bool(tabs_mod.find_control(browser.desktop, "Cancel", "Button"))
+
+    profiles_gate.until(
+        f"{stage}: pendingSwitch dialog visible and probe settled",
+        _ready,
+        browser.proc,
+        seconds=35,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Real Chromium Bookmarks & History WebUI CDP operations
 # ---------------------------------------------------------------------------
@@ -2459,49 +2541,126 @@ def run_stage2_and_stage3(
                         f"Stage 3 sign-out did not clear space tombstone {space_a_del_id} from global.json"
                     )
 
-                # When multi-profile sync is active, reset install-wide auth state
-                # before CLI-seeding Bob into the same profile so Bob migrates cleanly
-                # while keeping all local history/bookmarks/store files intact for leak checks.
-                inst_state_a = dev_a_dir / "sync" / "install_state.json"
-                if inst_state_a.is_file():
-                    inst_state_a.unlink()
-                    global_path_a = dev_a_dir / "Zan" / "global.json"
-                    if global_path_a.is_file():
-                        gdata_a = json.loads(global_path_a.read_text(encoding="utf-8"))
-                        if isinstance(gdata_a, dict) and "installSync" in gdata_a:
-                            del gdata_a["installSync"]
-                            global_path_a.write_text(json.dumps(gdata_a, indent=2), encoding="utf-8")
+                # Multi-profile sync uses the real staged-switch confirmation gate
+                # (`--install-dir` + `--stage-switch` + Settings `Combine and Sync`,
+                # aligned with `multi_profile_sync_e2e.py` INV8); legacy single-profile
+                # hosts without `sync/install_state.json` keep the direct CLI login path.
+                use_multi_profile_switch = (dev_a_dir / "sync" / "install_state.json").is_file()
+                if use_multi_profile_switch:
+                    _stage_account_switch_via_cli(
+                        helper_bin,
+                        mock_base_url,
+                        mock_state,
+                        mock_mod,
+                        dev_a_dir,
+                        BOB_EMAIL,
+                    )
+                    # Enable all 5 scopes (including extensions) while keeping `enabled=False`
+                    # so clicking `Combine and Sync` performs the real enable + commit + sync gate.
+                    write_profile_sync_prefs(
+                        dev_a_dir,
+                        PROFILE_ID,
+                        feature_enabled=True,
+                        enabled=False,
+                        tabs=True,
+                        spaces=True,
+                        history=True,
+                        bookmarks=True,
+                        extensions=True,
+                    )
+                    with profiles_gate.launch(
+                        browser_exe,
+                        dev_a_dir,
+                        override,
+                        profile_id=PROFILE_ID,
+                        title="Device A Bob Isolation",
+                        **launch_extra,
+                    ) as br_a:
+                        br_a.open_settings()
+                        _wait_switch_dialog_probe_ready(
+                            br_a, profiles_gate, tabs_mod, "Stage 3 Bob switch"
+                        )
+                        br_a.click("Combine and Sync", control_type="Button", invoke=True)
 
-                p2p.sign_in_profile_to_mock_google(
-                    str(helper_bin),
-                    mock_base_url,
-                    mock_state,
-                    mock_mod,
-                    dev_a_dir,
-                    PROFILE_SLUG,
-                    BOB_EMAIL,
-                )
-                write_profile_sync_prefs(
-                    dev_a_dir,
-                    PROFILE_ID,
-                    feature_enabled=True,
-                    enabled=True,
-                    tabs=True,
-                    spaces=True,
-                    history=True,
-                    bookmarks=True,
-                    extensions=True,
-                )
-                with profiles_gate.launch(
-                    browser_exe,
-                    dev_a_dir,
-                    override,
-                    profile_id=PROFILE_ID,
-                    title="Device A Bob Isolation",
-                    **launch_extra,
-                ) as br_a:
-                    trigger_real_sync_now(br_a, profiles_gate, dev_a_dir)
-                    br_a.check("Stage 3 Device A synced as Bob")
+                        def _bob_switch_confirmed_and_synced() -> str | None:
+                            ist = _read_json_if_exists(dev_a_dir / "sync" / "install_state.json")
+                            if ist.get("signed_out") or "staged_switch" in ist:
+                                return None
+                            if str(ist.get("account_email", "")).lower() != BOB_EMAIL:
+                                return None
+                            bob_dev = str(ist.get("device_id") or "")
+                            if not bob_dev:
+                                return None
+                            gdata = _read_json_if_exists(dev_a_dir / "Zan" / "global.json")
+                            gsync = gdata.get("installSync") if isinstance(gdata, dict) else None
+                            if (
+                                not isinstance(gsync, dict)
+                                or not gsync.get("enabled")
+                                or str(gsync.get("accountEmail", "")).lower() != BOB_EMAIL
+                            ):
+                                return None
+                            st = read_status_json(dev_a_dir)
+                            if (
+                                st.get("state") != "synced"
+                                or str(st.get("account_email", "")).lower() != BOB_EMAIL
+                                or str(st.get("device_id") or "") != bob_dev
+                                or int(st.get("last_sync_ms", 0) or 0) <= 0
+                            ):
+                                return None
+                            if not mock_state.account_files(BOB_EMAIL):
+                                return None
+                            return bob_dev
+
+                        bob_dev_id = profiles_gate.until(
+                            "Stage 3 Bob Combine and Sync committed and synced",
+                            _bob_switch_confirmed_and_synced,
+                            br_a.proc,
+                            seconds=45,
+                        )
+                        if bob_dev_id == dev_a_id:
+                            raise AssertionError(
+                                f"Stage 3 failed: Bob reused Alice device_id {dev_a_id!r}"
+                            )
+                        if find_control(br_a.desktop, "Filter Settings", "Edit"):
+                            profiles_gate.close_settings(
+                                br_a, "Settings closed after Stage 3 Bob Combine and Sync"
+                            )
+                        br_a.check("Stage 3 Device A synced as Bob")
+                else:
+                    bob_dev_id = p2p.sign_in_profile_to_mock_google(
+                        str(helper_bin),
+                        mock_base_url,
+                        mock_state,
+                        mock_mod,
+                        dev_a_dir,
+                        PROFILE_SLUG,
+                        BOB_EMAIL,
+                    )
+                    if bob_dev_id == dev_a_id:
+                        raise AssertionError(
+                            f"Stage 3 failed: Bob reused Alice device_id {dev_a_id!r}"
+                        )
+                    write_profile_sync_prefs(
+                        dev_a_dir,
+                        PROFILE_ID,
+                        feature_enabled=True,
+                        enabled=True,
+                        tabs=True,
+                        spaces=True,
+                        history=True,
+                        bookmarks=True,
+                        extensions=True,
+                    )
+                    with profiles_gate.launch(
+                        browser_exe,
+                        dev_a_dir,
+                        override,
+                        profile_id=PROFILE_ID,
+                        title="Device A Bob Isolation",
+                        **launch_extra,
+                    ) as br_a:
+                        trigger_real_sync_now(br_a, profiles_gate, dev_a_dir)
+                        br_a.check("Stage 3 Device A synced as Bob")
 
                 # Signing out intentionally preserves local Chromium profile data (open tabs &
                 # local History SQLite), so when Bob signs into the same local profile those
