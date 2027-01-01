@@ -383,6 +383,7 @@ pub struct SidebarSnapshot {
   pub sidebar_width : Int
   pub sidebar_presentation : String
   pub sidebar_docking : Bool
+  pub sidebar_slide : String
   ///| PDR-008 collapsed 52 DIP icon rail user preference and effective width (0 when inactive).
   pub collapsed_icon_rail_pref : Bool
   pub collapsed_icon_rail_width : Int
@@ -488,6 +489,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_width: 240,
     sidebar_presentation: "",
     sidebar_docking: false,
+    sidebar_slide: "",
     collapsed_icon_rail_pref: false,
     collapsed_icon_rail_width: 0,
     rail_in_place_capable: false,
@@ -1674,6 +1676,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut split_active = false
   let mut sidebar_presentation = ""
   let mut sidebar_docking = false
+  let mut sidebar_slide = ""
   let mut sidebar_width = 240
   let mut collapsed_icon_rail_pref = false
   let mut collapsed_icon_rail_width = 0
@@ -1779,6 +1782,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "splitActive") { split_active = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarPresentation") { sidebar_presentation = sj_read_str(j, "") }
     else if sj_key_eq(j, "sidebarDocking") { sidebar_docking = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "sidebarSlide") { sidebar_slide = sj_read_str(j, "") }
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
     else if sj_key_eq(j, "collapsedIconRailPref") { collapsed_icon_rail_pref = sj_read_bool(j, false) }
     else if sj_key_eq(j, "collapsedIconRailWidth") { collapsed_icon_rail_width = sj_read_int(j, 0) }
@@ -1920,7 +1924,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
     top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links,
     crash_reporting_enabled, ui_language, window_close_tab_policy, auto_archive_tabs_after, default_browser_state,
-    auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking,
+    auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking, sidebar_slide,
     collapsed_icon_rail_pref, collapsed_icon_rail_width,
     rail_in_place_capable, rail_in_place, sidebar_expanded_width,
     sidebar_side_capable, sidebar_side_right,
@@ -2676,6 +2680,7 @@ pub struct SidebarStore {
   pub sidebar_origin_y : signals::Signal[Int]
   sidebar_pinned : signals::Signal[Bool]
   sidebar_docking : signals::Signal[Bool]
+  pub sidebar_slide : signals::Signal[String]
   pub unpin_expect_dock : signals::Signal[Bool]
   pub overlay_open : signals::Signal[Bool]
   pub overlay_seq : signals::Signal[Int]
@@ -3168,6 +3173,7 @@ pub fn SidebarStore::new(
     sidebar_origin_y: signals::signal(0),
     sidebar_pinned: signals::signal(true),
     sidebar_docking: signals::signal(false),
+    sidebar_slide: signals::signal(""),
     unpin_expect_dock: signals::signal(false),
     overlay_open: signals::signal(false),
     overlay_seq: signals::signal(0),
@@ -6206,6 +6212,7 @@ fn SidebarStore::apply_snapshot_inner(
     _ => if snap.sidebar_width >= 0 { self.sidebar_pinned.set(snap.sidebar_width > 0) }
   }
   self.sidebar_docking.set(snap.sidebar_docking)
+  if self.sidebar_slide.untracked() != snap.sidebar_slide { self.sidebar_slide.set(snap.sidebar_slide) }
   // (the section the Profile last showed, taken while the Library is shut: the one it shows is never changed under it)
   if snap.library_section != "" && (snap.library_section != "devices" || sync_snap_other_devices_visible(snap)) && !self.library_open.untracked() && self.library_section.untracked() != snap.library_section {
     self.library_section.set(snap.library_section)

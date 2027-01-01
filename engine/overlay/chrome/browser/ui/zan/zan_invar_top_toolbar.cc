@@ -23,6 +23,7 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
+#include "chrome/browser/ui/zan/zan_sidebar_slide_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
@@ -222,10 +223,8 @@ class ZanInvarTopToolbar final : public views::View {
       return false;
     }
     if (mounted()) {
-      if (!defer_insets &&
-          (insets_.left != insets.left || insets_.right != insets.right)) {
-        insets_ = insets;
-        Sync();
+      if (!defer_insets) {
+        UpdateInsets(insets);
       }
       return true;
     }
@@ -288,7 +287,11 @@ class ZanInvarTopToolbar final : public views::View {
       return;
     if (insets_.left != insets.left || insets_.right != insets.right) {
       insets_ = insets;
-      Sync();
+      if (ShouldDeferPush()) {
+        ScheduleDeferredSync();
+      } else {
+        Sync();
+      }
     }
   }
 
@@ -368,6 +371,7 @@ class ZanInvarTopToolbar final : public views::View {
     if (!mounted())
       return;
     const int id = std::exchange(surface_, -1);
+    deferred_sync_pending_ = false;
     weak_.InvalidateWeakPtrs();
     drag_ = {};
     last_.clear();
@@ -394,12 +398,41 @@ class ZanInvarTopToolbar final : public views::View {
     }
   }
 
+  bool ShouldDeferPush() const {
+    if (!GetWidget())
+      return false;
+    gfx::Point origin;
+    gfx::Size size;
+    GetViewWindowCoordinates(this, &origin, &size);
+    return ShouldDeferTopToolbarInsetPush(insets_.left, origin.x());
+  }
+
+  void ScheduleDeferredSync() {
+    if (deferred_sync_pending_)
+      return;
+    deferred_sync_pending_ = true;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&ZanInvarTopToolbar::FlushDeferredSync,
+                                  weak_.GetWeakPtr()));
+  }
+
+  void FlushDeferredSync() {
+    deferred_sync_pending_ = false;
+    if (!mounted() || ShouldDeferPush())
+      return;
+    Sync();
+  }
+
   void Push() {
     if (!mounted() || !browser_ || !GetWidget() || state_.empty())
       return;
     gfx::Point origin;
     gfx::Size size;
     GetViewWindowCoordinates(this, &origin, &size);
+    if (ShouldDeferTopToolbarInsetPush(insets_.left, origin.x())) {
+      ScheduleDeferredSync();
+      return;
+    }
     auto snapshot = state_.Clone();
     snapshot.Set("originX", origin.x());
     snapshot.Set("originY", origin.y());
@@ -411,6 +444,14 @@ class ZanInvarTopToolbar final : public views::View {
                  DockedSidebarClaimedGapForBrowser(browser_.get()));
     snapshot.Set("windowTranslucent",
                  IsWindowBackdropTranslucent(browser_.get()));
+    const auto slide_state = GetSidebarSlideStateForBrowser(browser_.get());
+    if (!slide_state.slide.empty()) {
+      snapshot.Set("sidebarSlide", slide_state.slide);
+      snapshot.Set("sidebarEdgeX", slide_state.edge_x_dip);
+    } else {
+      snapshot.Remove("sidebarSlide");
+      snapshot.Remove("sidebarEdgeX");
+    }
     if (auto theme = GetFrameThemeForBrowser(browser_.get()))
       ApplyFrameTheme(snapshot, *theme);
     auto json = base::WriteJson(snapshot);
@@ -520,6 +561,7 @@ class ZanInvarTopToolbar final : public views::View {
   base::CallbackListSubscription remote_fallback_sub_;
 #endif
   int surface_ = -1;
+  bool deferred_sync_pending_ = false;
   ToolbarInsets insets_;
   ToolbarDragRects drag_{};
   base::DictValue state_;

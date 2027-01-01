@@ -118,6 +118,14 @@ std::map<const BrowserWindowInterface*, FrameThemeSpec>& FrameThemeMap() {
   return *map;
 }
 
+std::map<const BrowserWindowInterface*, SidebarSlideState>&
+SidebarSlideStateMap() {
+  static base::NoDestructor<
+      std::map<const BrowserWindowInterface*, SidebarSlideState>>
+      map;
+  return *map;
+}
+
 std::map<const BrowserWindowInterface*, std::set<const void*>>&
 WinChildHwndTopObstructions() {
   static base::NoDestructor<
@@ -405,6 +413,29 @@ int DockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser) {
   return it != DockedSidebarClaimedGapMap().end() ? it->second : 0;
 }
 
+void SetSidebarSlideStateForBrowser(const BrowserWindowInterface* browser,
+                                    std::string_view slide,
+                                    int edge_x_dip) {
+  if (!browser) {
+    return;
+  }
+  if (slide.empty()) {
+    SidebarSlideStateMap().erase(browser);
+  } else {
+    SidebarSlideStateMap()[browser] =
+        SidebarSlideState{std::string(slide), edge_x_dip};
+  }
+}
+
+SidebarSlideState GetSidebarSlideStateForBrowser(
+    const BrowserWindowInterface* browser) {
+  if (!browser || !IsShellEnabled()) {
+    return {};
+  }
+  auto it = SidebarSlideStateMap().find(browser);
+  return it != SidebarSlideStateMap().end() ? it->second : SidebarSlideState{};
+}
+
 void SetDropTargetVisibleQueryForBrowser(
     const BrowserWindowInterface* browser,
     base::RepeatingCallback<bool()> query) {
@@ -439,6 +470,7 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   ToolbarHiddenMap().erase(browser);
   ToolbarPreferredVisibleMap().erase(browser);
   DockedSidebarClaimedGapMap().erase(browser);
+  SidebarSlideStateMap().erase(browser);
   DropTargetVisibleQueryMap().erase(browser);
   MemberHostMap().erase(browser);
   for (auto it = MemberHostMap().begin(); it != MemberHostMap().end();) {

@@ -71,6 +71,8 @@ pub struct TopToolbarState {
   pub window_h : Double
   pub origin_x : Double
   pub origin_y : Double
+  pub sidebar_slide : String
+  pub sidebar_edge_x : Double
   pub favicon_scope : String
   pub extensions : Array[TopToolbarExtension]
   pub split_active : Bool
@@ -88,6 +90,7 @@ pub fn TopToolbarState::empty() -> TopToolbarState {
     space_theme: proto::space_theme_unset(), frame_resolved: false, frame_bg: 0L,
     paper_noise: true, is_paper: true, is_private: false, window_translucent: false,
     window_w: 0.0, window_h: 0.0, origin_x: 0.0, origin_y: 0.0,
+    sidebar_slide: "", sidebar_edge_x: -1.0,
     favicon_scope: "", extensions: [], split_active: false, split_count: 0,
     drm: DrmBadgeState::empty(),
     update_ready: false,
@@ -113,6 +116,7 @@ pub enum TopToolbarIntent {
 pub struct TopToolbarLayout {
   pub lead : Double
   pub trail : Double
+  pub slide_nav_gap : Double
   pub btn_w : Double
   pub gap_l : Double
   pub spacer_min : Double
@@ -216,10 +220,20 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   let base_lead = dmath::max(0.0, SP_8 - seam)
   let lead = dmath::max(base_lead, if s.leading_caption_inset > 0.0 { s.leading_caption_inset } else { 0.0 })
   let trail = dmath::max(SP_8, if s.trailing_caption_inset > 0.0 { s.trailing_caption_inset } else { 0.0 })
-  let show_sidebar_toggle = !s.sidebar_visible || s.spans_window
+  let sliding = !s.spans_window && (s.sidebar_slide == "out" || s.sidebar_slide == "in")
+  let slide_handoff = sliding && s.origin_x <= 0.5
+  let show_sidebar_toggle = !s.sidebar_visible || s.spans_window || slide_handoff
   let show_app_menu = s.spans_window && !s.is_mac
   let left_n = (if show_sidebar_toggle { 1 } else { 0 }) + (if show_app_menu { 1 } else { 0 }) + 3
-  let inner = dmath::max(0.0, w - lead - trail)
+  let slide_nav_gap = if slide_handoff {
+    let edge = if s.sidebar_edge_x >= 0.0 { s.sidebar_edge_x } else { s.origin_x }
+    let raw_gap = dmath::max(0.0, (edge + base_lead) - (lead + TOP_TOOLBAR_BTN_W))
+    let max_gap = dmath::max(0.0, w - lead - trail - (left_n + 1).to_double() * TOP_TOOLBAR_BTN_FACE)
+    dmath::min(raw_gap, max_gap)
+  } else {
+    0.0
+  }
+  let inner = dmath::max(0.0, w - lead - slide_nav_gap - trail)
   let need_std = (left_n + 1).to_double() * TOP_TOOLBAR_BTN_W + SP_6 + SP_8 + 40.0
   let compact = inner < need_std
   let btn_w = if compact { TOP_TOOLBAR_BTN_FACE } else { TOP_TOOLBAR_BTN_W }
@@ -259,7 +273,7 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   let eff_url_budget = if allow_drm_pill && drm_may_expand { dmath::min(url_budget, avail_mid - DRM_BADGE_PILL_LABEL_W) } else { url_budget }
   let url_max_w = if !show_addr { 0.0 } else { dmath::clamp(eff_url_budget, url_min_w, TOP_TOOLBAR_URL_MAX_W) }
   TopToolbarLayout::{
-    lead, trail, btn_w, gap_l, spacer_min, url_min_w, show_addr,
+    lead, trail, slide_nav_gap, btn_w, gap_l, spacer_min, url_min_w, show_addr,
     show_sidebar_toggle, show_app_menu, show_copy, show_copy_word, show_split,
     visible_ext_count, overflow_ext_count: ext_total - visible_ext_count, url_max_w,
     show_drm_badge, allow_drm_pill,
@@ -750,10 +764,13 @@ pub fn build_top_toolbar(
   let drm_s = signals::signal(s0.drm)
   let spans_s = signals::signal(s0.spans_window)
   let update_ready_s = signals::signal(s0.update_ready)
+  let slide_gap_init = !s0.spans_window && (s0.sidebar_slide == "out" || s0.sidebar_slide == "in") && s0.origin_x <= 0.5
   let layout_inputs_s = signals::signal((
     s0.sidebar_visible, s0.leading_caption_inset, s0.trailing_caption_inset,
     s0.leading_seam_inset, s0.extensions.length(),
     s0.split_active || s0.split_count > 1, drm_badge_visual(s0.drm),
+    if slide_gap_init { s0.sidebar_slide } else { "" },
+    if slide_gap_init { s0.sidebar_edge_x } else { -1.0 },
   ))
 
   root.reacts(fn() { state.get() }, fn(s : TopToolbarState) -> Unit {
@@ -779,10 +796,13 @@ pub fn build_top_toolbar(
     if drm_s.untracked() != s.drm { drm_s.set(s.drm) }
     if spans_s.untracked() != s.spans_window { spans_s.set(s.spans_window) }
     if update_ready_s.untracked() != s.update_ready { update_ready_s.set(s.update_ready) }
+    let slide_gap_active = !s.spans_window && (s.sidebar_slide == "out" || s.sidebar_slide == "in") && s.origin_x <= 0.5
     let li = (
       s.sidebar_visible, s.leading_caption_inset, s.trailing_caption_inset,
       s.leading_seam_inset, s.extensions.length(),
       s.split_active || s.split_count > 1, drm_badge_visual(s.drm),
+      if slide_gap_active { s.sidebar_slide } else { "" },
+      if slide_gap_active { s.sidebar_edge_x } else { -1.0 },
     )
     if layout_inputs_s.untracked() != li { layout_inputs_s.set(li) }
   }, at_start=false)
@@ -792,7 +812,7 @@ pub fn build_top_toolbar(
   build_top_toolbar_ground(root, stops_s, paper_s, th.dark, paper_noise_s, grain_alpha_s, frame_geom_s, translucent=fn() { translucent_s.get() })
 
   let layout_c = signals::computed(fn(_prev) -> TopToolbarLayout {
-    let (sb_vis, lead, trail, seam, ext_len, in_split, drm_vis) = layout_inputs_s.get()
+    let (sb_vis, lead, trail, seam, ext_len, in_split, drm_vis, sb_slide, sb_edge) = layout_inputs_s.get()
     let probe_drm = match drm_vis {
       "activating" => DrmBadgeState::{ ..DrmBadgeState::empty(), activating: true }
       "playing" => DrmBadgeState::{ ..DrmBadgeState::empty(), in_container: true }
@@ -804,6 +824,7 @@ pub fn build_top_toolbar(
       ..TopToolbarState::empty(),
       sidebar_visible: sb_vis, spans_window: spans_s.get(), is_mac: s0.is_mac, leading_caption_inset: lead, trailing_caption_inset: trail,
       leading_seam_inset: seam,
+      sidebar_slide: sb_slide, sidebar_edge_x: sb_edge,
       split_active: in_split,
       drm: probe_drm,
       extensions: if ext_len == 0 { [] } else { exts_s.untracked() },
@@ -856,6 +877,9 @@ pub fn build_top_toolbar(
       nav.show(fn() { layout_c.get().show_sidebar_toggle }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = slot.rigid().moves_window(false)
         let _ = top_toolbar_icon_btn(slot, th, btn_w_c, fn() { tr("Toggle Sidebar", "切换侧边栏") }, fn() { ICON_SIDEBAR }, fn(_v) { emit(TopToolbarIntent::ToggleSidebar) })
+      })
+      nav.show(fn() { layout_c.get().slide_nav_gap > 0.5 }, at_once=true, fn(gap : view::View) -> Unit {
+        let _ = gap.rigid().width(fn() { Some(layout_c.get().slide_nav_gap) }).height(TOP_TOOLBAR_H).points(false)
       })
       let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { tr("Back", "后退") }, fn() { ICON_BACK }, fn(_v) { emit(TopToolbarIntent::GoBack) }, disabled=fn() { !can_back_s.get() })
       let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { tr("Forward", "前进") }, fn() { ICON_FORWARD }, fn(_v) { emit(TopToolbarIntent::GoForward) }, disabled=fn() { !can_forward_s.get() })

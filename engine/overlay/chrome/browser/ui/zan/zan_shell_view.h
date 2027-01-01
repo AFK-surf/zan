@@ -137,6 +137,8 @@ class ZanShellView : public views::View,
   bool IsRightSideHostCapEnabled() const;
   bool IsRailInPlaceActive() const;
   bool IsRightSideActive() const;
+  std::string_view ComputeSidebarSlideWire() const;
+  void ApplySidebarSlideSnapshot(base::DictValue& snap) const;
   void SetLaidOutExpandedSurfaceWidthDip(int width_dip);
   int laid_out_expanded_surface_width_dip() const {
     return laid_out_expanded_surface_width_dip_;
@@ -321,6 +323,7 @@ class ZanShellView : public views::View,
   gfx::Size last_root_view_size_;
   gfx::Point last_sidebar_origin_;
   bool has_sidebar_origin_ = false;
+  std::string_view last_sidebar_slide_wire_;
   base::WeakPtrFactory<ZanShellView> weak_factory_{this};
 };
 

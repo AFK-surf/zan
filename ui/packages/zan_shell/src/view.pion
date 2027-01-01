@@ -3185,7 +3185,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     let ww = store.window_width.get()
     let wh = store.window_height.get()
     if ww > 0 && wh > 0 {
-      let mut ox = store.sidebar_origin_x.get().to_double()
+      let mut ox = if store.sidebar_slide.get() != "" { 0.0 } else { store.sidebar_origin_x.get().to_double() }
       if store.rail_in_place.get() && store.sidebar_side_right.get() {
         let _ = root.laid_size_told()
         let sw = root.laid_size().0
@@ -3358,6 +3358,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     model,
     fn(intent : shell_ui::ShellIntent) -> Unit { handle_sidebar_intent(store, intent) },
     hooks=Some(hooks),
+    sidebar_slide=Some(fn() { (store.sidebar_slide.get(), store.sidebar_origin_x.get().to_double()) }),
     window_id=fn() { store.snapshot.untracked().window_id },
     leading_inset=Some(fn() { store.leading_inset.get().to_double() }),
     top_inset=Some(fn() { store.top_inset.get().to_double() }),

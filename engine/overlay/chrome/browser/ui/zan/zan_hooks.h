@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/functional/callback.h"
@@ -74,6 +75,19 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser);
 void SetDockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser,
                                           int gap_dip);
 int DockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser);
+
+// Live slide direction ("out"/"in" or empty) and visible right edge (window
+// DIP, -1 when inactive) of the docked left sidebar, shared with the top
+// toolbar so its nav controls glide seamlessly without jumping at 25% or rest.
+struct SidebarSlideState {
+  std::string slide;
+  int edge_x_dip = -1;
+};
+void SetSidebarSlideStateForBrowser(const BrowserWindowInterface* browser,
+                                    std::string_view slide,
+                                    int edge_x_dip);
+SidebarSlideState GetSidebarSlideStateForBrowser(
+    const BrowserWindowInterface* browser);
 // Live query into MultiContentsView::drop_target_view_->GetVisible() (no cached
 // visibility flag). Cleared when MultiContentsView or the browser tears down.
 void SetDropTargetVisibleQueryForBrowser(

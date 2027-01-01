@@ -1,0 +1,430 @@
+// Motion, 120/240Hz budget (`laid == 0`, `idle_2s == 0`), anchored zero-flicker macOS toggle
+// handoff + continuous top-toolbar glide (1200 / 900 / 600 DIP, short & long URLs, zero overlap),
+// hidden-toolbar 33ms fade-out + 25ms mid-fade reversal, four-quadrant Mac/Win x Left/Right,
+// reduced-motion, and legacy-host compatibility tests.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn stfm_sidebar_snap(
+  leading~ : Int = 74,
+  width~ : Int = 245,
+  origin_x~ : Int = 0,
+  slide~ : String = "",
+  toolbar~ : Bool = true,
+  presentation~ : String = "pinned",
+  sidebar_side~ : String = "left",
+) -> SidebarSnapshot {
+  let slide_kv = if slide != "" { ",\"sidebarSlide\":\"\{slide}\"" } else { "" }
+  let side_kv = if sidebar_side != "left" { ",\"sidebarSide\":\"\{sidebar_side}\"" } else { "" }
+  parse_snapshot_json(
+    "{\"windowId\":\"w-stfm\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"leadingInset\":\{leading},\"topInset\":0,\"sidebarWidth\":\{width},\"sidebarOriginX\":\{origin_x},\"sidebarOriginY\":0,\"windowWidth\":1200,\"windowHeight\":720,\"sidebarPresentation\":\"\{presentation}\",\"topToolbarVisible\":\{toolbar},\"canGoBack\":true,\"canGoForward\":true\{slide_kv}\{side_kv},\"spaces\":[{\"id\":\"s0\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Zan\",\"url\":\"https://zan.bz/\",\"spaceId\":\"s0\"}]}",
+  )
+}
+
+fn stfm_tt_state(
+  is_mac~ : Bool = true,
+  sidebar_visible~ : Bool = true,
+  spans_window~ : Bool = false,
+  lead~ : Double = 0.0,
+  trail~ : Double = 8.0,
+  origin_x~ : Double = 240.0,
+  win_w~ : Double = 1200.0,
+  slide~ : String = "",
+  edge_x~ : Double = -1.0,
+  url~ : String = "https://zan.bz/",
+) -> shell_ui::TopToolbarState {
+  shell_ui::TopToolbarState::{
+    ..shell_ui::TopToolbarState::empty(),
+    active_tab_id: "1",
+    url,
+    can_go_back: true,
+    can_go_forward: true,
+    sidebar_visible,
+    spans_window,
+    is_mac,
+    leading_caption_inset: lead,
+    trailing_caption_inset: trail,
+    window_w: win_w,
+    window_h: 720.0,
+    origin_x,
+    sidebar_slide: slide,
+    sidebar_edge_x: edge_x,
+  }
+}
+
+fn stfm_assert_zero_laid(t : ui::Tester, label : String) -> Unit {
+  let frames = t.tree_frames()
+  debug_assert(frames.length() > 0, "\{label}: expected at least one animation frame")
+  for i in 0..<frames.length() {
+    debug_assert(frames[i].laid == 0, "\{label}: frame \{i} relaid (\{frames[i].laid}), want 0")
+  }
+}
+
+fn stfm_rect_overlaps_x(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  a.2 > 0.5 && b.2 > 0.5 && a.0 < b.0 + b.2 - 0.5 && b.0 < a.0 + a.2 - 0.5
+}
+
+fn stfm_assert_toolbar_no_overlap(
+  t : ui::Tester,
+  drags : Array[(Double, Double, Double, Double)],
+  label : String,
+) -> ((Double, Double, Double, Double), (Double, Double, Double, Double)) {
+  let back = t.get(view::Role::Button, label="Back").rect
+  let fwd = t.get(view::Role::Button, label="Forward").rect
+  let rel = t.get(view::Role::Button, label="Reload").rect
+  let site = t.get(view::Role::Button, label="Site Controls").rect
+  let mut addr : Option[(Double, Double, Double, Double)] = None
+  for node in t.all(view::Role::Button) {
+    if node.label.contains("Address Bar") || node.label.contains("zan.bz") || node.label.contains("docs.example.com") {
+      addr = Some(node.rect)
+      break
+    }
+  }
+  let addr_r = match addr {
+    Some(r) => r
+    None => { debug_assert(false, "\{label}: address bar button missing"); (0.0, 0.0, 0.0, 0.0) }
+  }
+  debug_assert(addr_r.2 >= 24.0, "\{label}: address bar clipped too narrow (w=\{addr_r.2})")
+
+  let controls : Array[(String, (Double, Double, Double, Double))] = [
+    ("Back", back), ("Forward", fwd), ("Reload", rel), ("Addr", addr_r), ("Site", site),
+  ]
+  match t.query(view::Role::Button, label="Toggle Sidebar") {
+    Some(n) => controls.push(("Toggle", n.rect))
+    None => ()
+  }
+  match t.query(view::Role::Button, label="Copy Link") {
+    Some(n) => controls.push(("Copy", n.rect))
+    None => ()
+  }
+  match t.query(view::Role::Button, label="Split View") {
+    Some(n) => controls.push(("Split", n.rect))
+    None => ()
+  }
+  for i in 0..<controls.length() {
+    for j in (i + 1)..<controls.length() {
+      let (na, ra) = controls[i]
+      let (nb, rb) = controls[j]
+      debug_assert(!stfm_rect_overlaps_x(ra, rb), "\{label}: \{na} (\{ra.0}..\{ra.0 + ra.2}) overlaps \{nb} (\{rb.0}..\{rb.0 + rb.2})")
+    }
+  }
+  for dr in drags {
+    for item in controls {
+      let (nc, rc) = item
+      debug_assert(!stfm_rect_overlaps_x(dr, rc), "\{label}: drag rect (\{dr.0}..\{dr.0 + dr.2}) overlaps \{nc} (\{rc.0}..\{rc.0 + rc.2})")
+    }
+  }
+  (back, addr_r)
+}
+
+test "sidebar toggle motion: macOS topToolbarVisible=true keeps toggle anchored at alpha 1.0 with laid==0" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5600, fn(m, _p) { calls.push(m) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=400.0, h=720.0, platform=0, keys=0, theme=lg::ui_theme)
+    store.apply_snapshot(stfm_sidebar_snap(leading=80, width=400, origin_x=0, slide="", toolbar=true))
+    t.draw()
+    let r0 = t.get(view::Role::Button, label="Toggle Sidebar").rect
+    debug_assert((r0.0 - 80.0).abs() <= 1.0, "macOS resting toggle x=\{r0.0}")
+
+    t.tree_frames_from_now()
+    for ox in [-3, -17, -60, -140] {
+      store.apply_snapshot(stfm_sidebar_snap(leading=80, width=400, origin_x=ox, slide="out", toolbar=true))
+      debug_assert(store.sidebar_origin_x.untracked() == ox, "store received sidebarOriginX=\{ox}")
+      t.frame(ms=8.33)
+      let r = t.get(view::Role::Button, label="Toggle Sidebar").rect
+      let win_x = r.0 + ox.to_double()
+      debug_assert((win_x - r0.0).abs() <= 0.5, "collapse ox=\{ox}: toggle stays anchored at window x=\{r0.0} (got \{win_x})")
+    }
+    for ox in [-140, -60, -17, -1] {
+      store.apply_snapshot(stfm_sidebar_snap(leading=80, width=400, origin_x=ox, slide="in", toolbar=true))
+      t.frame(ms=8.33)
+      let r = t.get(view::Role::Button, label="Toggle Sidebar").rect
+      let win_x = r.0 + ox.to_double()
+      debug_assert((win_x - r0.0).abs() <= 0.5, "expand ox=\{ox}: toggle stays anchored at window x=\{r0.0} (got \{win_x})")
+    }
+    store.apply_snapshot(stfm_sidebar_snap(leading=80, width=400, origin_x=0, slide="", toolbar=true))
+    t.frame(ms=8.33)
+    stfm_assert_zero_laid(t, "macOS topToolbarVisible=true anchored slide")
+
+    let before_idle = t.host_frames().length()
+    t.run_as_host(2000.0)
+    debug_assert(t.host_frames().length() == before_idle, "idle_2s == 0 after anchored slide")
+    t.dispose()
+  })
+}
+
+test "top toolbar glide: macOS 1200/900/600 DIP (short & long URL) has 0pt 25%/rest jump, full addr visibility, and 0 overlap" {
+  with_zan_test_globals(fn() {
+    let cases : Array[(Double, String)] = [
+      (1200.0, "https://zan.bz/"),
+      (900.0, "https://docs.example.com/very/long/path/to/documentation/page"),
+      (600.0, "https://zan.bz/"),
+      (600.0, "https://docs.example.com/very/long/path/to/documentation/page"),
+    ]
+    for item in cases {
+      let (win_w, url) = item
+      let state = signals::signal(stfm_tt_state(is_mac=true, sidebar_visible=true, lead=0.0, origin_x=240.0, win_w=win_w, slide="", edge_x=-1.0, url=url))
+      let last_drags : signals::Ref[Array[(Double, Double, Double, Double)]] = signals::ref_new([])
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        build_top_toolbar_surface(root, state, fn(_, _) { () }, on_drag_rects=Some(fn(rs) { last_drags.v = rs }))
+      }, w=win_w - 240.0, h=40.0, platform=0, keys=0, theme=lg::ui_theme)
+      t.draw()
+      let (back_exp, _) = stfm_assert_toolbar_no_overlap(t, last_drags.v, "mac w=\{win_w} expanded")
+      let back_exp_win = back_exp.0 + 240.0
+
+      // Pre-25% collapse: sidebar edge at 188, toolbar originX = 188, width = W - 188.
+      state.set(stfm_tt_state(is_mac=true, sidebar_visible=true, lead=0.0, origin_x=188.0, win_w=win_w, slide="out", edge_x=188.0, url=url))
+      t.resize(win_w - 188.0, 40.0)
+      t.draw()
+      let (back_pre25, _) = stfm_assert_toolbar_no_overlap(t, last_drags.v, "mac w=\{win_w} pre25")
+      let back_pre25_win = back_pre25.0 + 188.0
+      debug_assert(back_pre25_win < back_exp_win, "mac w=\{win_w}: Back glided left before 25%")
+
+      // Crossing 25%: toolbar expands to originX = 0, width = W, lead = 80, edge still 188 -> 0.0pt jump!
+      state.set(stfm_tt_state(is_mac=true, sidebar_visible=true, lead=80.0, origin_x=0.0, win_w=win_w, slide="out", edge_x=188.0, url=url))
+      t.resize(win_w, 40.0)
+      t.draw()
+      let tog_25 = t.get(view::Role::Button, label="Toggle Sidebar").rect
+      debug_assert((tog_25.0 - 80.0).abs() <= 0.5, "mac w=\{win_w} post25: toggle anchored at 80 (got \{tog_25.0})")
+      let (back_post25, _) = stfm_assert_toolbar_no_overlap(t, last_drags.v, "mac w=\{win_w} post25")
+      debug_assert((back_post25.0 - back_pre25_win).abs() <= 0.5, "mac w=\{win_w}: 0pt jump across 25% (pre=\{back_pre25_win}, post=\{back_post25.0})")
+
+      // Smooth glide from edge 148 -> 120 -> 104 -> 80 -> 0.
+      let mut prev_back = back_post25.0
+      for edge in [148.0, 120.0, 104.0, 80.0, 0.0] {
+        state.set(stfm_tt_state(is_mac=true, sidebar_visible=true, lead=80.0, origin_x=0.0, win_w=win_w, slide="out", edge_x=edge, url=url))
+        t.draw()
+        let tog = t.get(view::Role::Button, label="Toggle Sidebar").rect
+        debug_assert((tog.0 - 80.0).abs() <= 0.5, "mac w=\{win_w} edge=\{edge}: toggle anchored at 80")
+        let (b, _) = stfm_assert_toolbar_no_overlap(t, last_drags.v, "mac w=\{win_w} edge=\{edge}")
+        debug_assert(b.0 <= prev_back + 0.5, "mac w=\{win_w} edge=\{edge}: Back monotonic left (\{b.0} <= \{prev_back})")
+        prev_back = b.0
+      }
+
+      // Final settled collapsed state: 0.0pt jump on final frame!
+      state.set(stfm_tt_state(is_mac=true, sidebar_visible=false, lead=80.0, origin_x=0.0, win_w=win_w, slide="", edge_x=-1.0, url=url))
+      t.draw()
+      let (back_rest, _) = stfm_assert_toolbar_no_overlap(t, last_drags.v, "mac w=\{win_w} settled")
+      debug_assert((back_rest.0 - prev_back).abs() <= 0.5, "mac w=\{win_w}: 0pt jump on final frame (edge0=\{prev_back}, settled=\{back_rest.0})")
+      debug_assert((back_rest.0 - 112.0).abs() <= 0.5, "mac w=\{win_w}: Back docks at 112 (got \{back_rest.0})")
+
+      // Expand reversal back through 104 -> 148 -> 188 -> expanded.
+      for edge in [0.0, 80.0, 104.0, 148.0, 188.0] {
+        state.set(stfm_tt_state(is_mac=true, sidebar_visible=true, lead=80.0, origin_x=0.0, win_w=win_w, slide="in", edge_x=edge, url=url))
+        t.draw()
+        let _ = stfm_assert_toolbar_no_overlap(t, last_drags.v, "mac w=\{win_w} expand edge=\{edge}")
+      }
+      t.dispose()
+    }
+  })
+}
+
+test "top toolbar glide: Windows left (0pt jump), right-side spansWindow, and legacy host JSON" {
+  with_zan_test_globals(fn() {
+    // 1) Windows left (is_mac=false, lead=0, trail=138): smooth glide across 25% and dock at 40 (8+32).
+    let state_w = signals::signal(stfm_tt_state(is_mac=false, sidebar_visible=true, lead=0.0, trail=138.0, origin_x=188.0, win_w=1200.0, slide="out", edge_x=188.0))
+    let drags_w : signals::Ref[Array[(Double, Double, Double, Double)]] = signals::ref_new([])
+    let tw = ui::Tester::tree(fn(root : view::View) -> Unit {
+      build_top_toolbar_surface(root, state_w, fn(_, _) { () }, on_drag_rects=Some(fn(rs) { drags_w.v = rs }))
+    }, w=1012.0, h=40.0, platform=3, keys=3, theme=lg::ui_theme)
+    tw.draw()
+    let (b_pre, _) = stfm_assert_toolbar_no_overlap(tw, drags_w.v, "win pre25")
+    let b_pre_win = b_pre.0 + 188.0
+
+    state_w.set(stfm_tt_state(is_mac=false, sidebar_visible=true, lead=0.0, trail=138.0, origin_x=0.0, win_w=1200.0, slide="out", edge_x=188.0))
+    tw.resize(1200.0, 40.0)
+    tw.draw()
+    let (b_post, _) = stfm_assert_toolbar_no_overlap(tw, drags_w.v, "win post25")
+    debug_assert((b_post.0 - b_pre_win).abs() <= 0.5, "win: 0pt jump across 25% (pre=\{b_pre_win}, post=\{b_post.0})")
+
+    state_w.set(stfm_tt_state(is_mac=false, sidebar_visible=true, lead=0.0, trail=138.0, origin_x=0.0, win_w=1200.0, slide="out", edge_x=0.0))
+    tw.draw()
+    let (b_end, _) = stfm_assert_toolbar_no_overlap(tw, drags_w.v, "win edge0")
+    debug_assert((b_end.0 - 40.0).abs() <= 0.5, "win: Back docks at 40 right next to toggle (got \{b_end.0})")
+
+    state_w.set(stfm_tt_state(is_mac=false, sidebar_visible=false, lead=0.0, trail=138.0, origin_x=0.0, win_w=1200.0, slide="", edge_x=-1.0))
+    tw.draw()
+    let (b_rest, _) = stfm_assert_toolbar_no_overlap(tw, drags_w.v, "win settled")
+    debug_assert((b_rest.0 - b_end.0).abs() <= 0.5, "win: 0pt jump on final frame")
+    tw.dispose()
+
+    // 2) Legacy host JSON omitting sidebarSlide / sidebarEdgeX parses cleanly and keeps layout unchanged.
+    let parsed = match parse_top_toolbar_json("{\"url\":\"https://zan.bz/\",\"sidebarVisible\":false,\"isMac\":true,\"leadingCaptionInset\":80,\"originX\":0}") {
+      Some(s) => s
+      None => { debug_assert(false, "legacy top_toolbar JSON failed to parse"); shell_ui::TopToolbarState::empty() }
+    }
+    debug_assert(parsed.sidebar_slide == "" && parsed.sidebar_edge_x < 0.0, "legacy top_toolbar JSON defaults slide empty")
+    let lay = shell_ui::top_toolbar_layout(parsed, 1200.0)
+    debug_assert(lay.slide_nav_gap == 0.0 && lay.show_sidebar_toggle, "legacy top_toolbar layout unchanged")
+
+    // 3) Right-side / Icon Rail (`spansWindow=true`): never adds slide_nav_gap.
+    let sp_state = stfm_tt_state(is_mac=true, sidebar_visible=true, spans_window=true, lead=80.0, origin_x=0.0, win_w=1200.0, slide="out", edge_x=188.0)
+    let sp_lay = shell_ui::top_toolbar_layout(sp_state, 1200.0)
+    debug_assert(sp_lay.slide_nav_gap == 0.0 && sp_lay.show_sidebar_toggle, "spans_window ignores slide_nav_gap")
+  })
+}
+
+test "sidebar toggle fade motion: macOS topToolbarVisible=false 33ms fade-out (400 DIP + 25ms mid-fade reverse), 100ms reveal, laid==0 & idle_2s==0" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let drags : Array[(Double, Double, Double, Double)] = []
+    let store = SidebarStore::new(5601, fn(m, _p) { calls.push(m) }, fn(x, y, w, h) { drags.push((x, y, w, h)) })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=400.0, h=720.0, platform=0, keys=0, theme=lg::ui_theme)
+    store.apply_snapshot(stfm_sidebar_snap(leading=74, width=400, origin_x=0, slide="", toolbar=false))
+    t.draw()
+    t.run_for(250.0)
+    debug_assert(store.sidebar_origin_x.untracked() == 0, "resting sidebarOriginX == 0")
+
+    let r0 = t.get(view::Role::Button, label="Toggle Sidebar").rect
+    debug_assert(r0.0 >= 74.0 && r0.0 <= 85.0, "macOS resting toggle x=\{r0.0}")
+    let d0 = drags[drags.length() - 1]
+    debug_assert(d0.0 >= r0.0 + r0.2 - 1.0, "drag strip starts after toggle (rx=\{d0.0}, toggle_right=\{r0.0 + r0.2})")
+
+    t.tree_frames_from_now()
+    store.apply_snapshot(stfm_sidebar_snap(leading=74, width=400, origin_x=0, slide="out", toolbar=false))
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is None, "frame 0 of collapse fade-out is inert/unclickable")
+    let before_clicks = calls.length()
+    t.tap(r0.0 + r0.2 / 2.0, r0.1 + r0.3 / 2.0)
+    t.draw()
+    debug_assert(calls.length() == before_clicks, "tapping fading toggle emits zero toggleSidebar RPCs")
+    t.move_to(-10.0, -10.0)
+    t.draw()
+    let d_out = drags[drags.length() - 1]
+    debug_assert(d_out.0 >= r0.0 + r0.2 - 1.0, "drag strip never reclaims toggle area while sliding out")
+
+    for ox in [-3, -9, -17] {
+      store.apply_snapshot(stfm_sidebar_snap(leading=74, width=400, origin_x=ox, slide="out", toolbar=false))
+      debug_assert(store.sidebar_origin_x.untracked() == ox, "store actually received negative sidebarOriginX=\{ox}")
+      t.frame(ms=8.33)
+      debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is None, "wide sidebar toggle stays inert at sidebarOriginX=\{ox}")
+    }
+    for ox in [-17, -12, -1] {
+      store.apply_snapshot(stfm_sidebar_snap(leading=74, width=400, origin_x=ox, slide="in", toolbar=false))
+      debug_assert(store.sidebar_origin_x.untracked() == ox, "store tracks sidebarOriginX=\{ox} during 25ms mid-fade reverse")
+      t.frame(ms=8.33)
+      debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is None, "mid-fade reverse keeps toggle inert at sidebarOriginX=\{ox}")
+    }
+    stfm_assert_zero_laid(t, "macOS 400 DIP collapse + 25ms mid-fade reverse")
+
+    t.tree_frames_from_now()
+    store.apply_snapshot(stfm_sidebar_snap(leading=74, width=400, origin_x=0, slide="", toolbar=false))
+    t.draw()
+    let r_rev = t.get(view::Role::Button, label="Toggle Sidebar").rect
+    debug_assert((r_rev.0 - r0.0).abs() <= 0.5, "settled reveal restores exact resting x (got \{r_rev.0}, want \{r0.0})")
+    t.frame(ms=16.67)
+    t.frame(ms=33.33)
+    t.frame(ms=50.0)
+    t.frame(ms=20.0)
+    stfm_assert_zero_laid(t, "macOS sidebar expand 100ms settled fade-in")
+
+    t.run_for(50.0)
+    let before_idle = t.host_frames().length()
+    t.run_as_host(2000.0)
+    debug_assert(t.host_frames().length() == before_idle, "idle_2s == 0 after macOS sidebar reveal")
+    t.dispose()
+  })
+}
+
+test "sidebar toggle fade motion: four-quadrant Mac/Win x Left/Right, macOS fullscreen, and narrow wrapped row" {
+  with_zan_test_globals(fn() {
+    let store_win = SidebarStore::new(5602, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_win = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store_win) }, w=245.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store_win.apply_snapshot(stfm_sidebar_snap(leading=0, width=245, slide=""))
+    t_win.draw()
+    t_win.tree_frames_from_now()
+    store_win.apply_snapshot(stfm_sidebar_snap(leading=0, width=245, origin_x=-40, slide="out"))
+    t_win.frame(ms=16.67)
+    debug_assert(t_win.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "Windows left collapse keeps toggle visible/active")
+    store_win.apply_snapshot(stfm_sidebar_snap(leading=0, width=245, origin_x=-40, slide="in"))
+    t_win.frame(ms=16.67)
+    debug_assert(t_win.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "Windows left expand keeps toggle visible/active")
+    stfm_assert_zero_laid(t_win, "Windows left sidebar slide")
+    t_win.dispose()
+
+    for plat in [0, 3] {
+      let store_r = SidebarStore::new(5607 + plat, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t_r = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store_r) }, w=245.0, h=720.0, platform=plat, keys=plat, theme=lg::ui_theme)
+      store_r.apply_snapshot(stfm_sidebar_snap(leading=0, width=245, slide="", sidebar_side="right"))
+      t_r.draw()
+      t_r.tree_frames_from_now()
+      store_r.apply_snapshot(stfm_sidebar_snap(leading=0, width=245, origin_x=955, slide="out", sidebar_side="right"))
+      t_r.frame(ms=16.67)
+      debug_assert(t_r.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "right-side sidebar (platform=\{plat}) keeps toggle active")
+      stfm_assert_zero_laid(t_r, "right-side sidebar (platform=\{plat})")
+      t_r.dispose()
+    }
+
+    let store_fs = SidebarStore::new(5603, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_fs = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store_fs) }, w=245.0, h=720.0, platform=0, keys=0, theme=lg::ui_theme)
+    store_fs.apply_snapshot(stfm_sidebar_snap(leading=0, width=245, origin_x=-40, slide="out"))
+    t_fs.draw()
+    debug_assert(t_fs.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "macOS fullscreen keeps toggle active")
+    t_fs.dispose()
+
+    let store_wrap = SidebarStore::new(5604, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_wrap = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store_wrap) }, w=160.0, h=720.0, platform=0, keys=0, theme=lg::ui_theme)
+    store_wrap.apply_snapshot(stfm_sidebar_snap(leading=74, width=160, slide="", toolbar=false))
+    t_wrap.draw()
+    t_wrap.run_for(220.0)
+    let r_wrap = t_wrap.get(view::Role::Button, label="Toggle Sidebar").rect
+    debug_assert(r_wrap.1 >= 35.0, "narrow sidebar wraps toggle onto row 2 (y=\{r_wrap.1})")
+    store_wrap.apply_snapshot(stfm_sidebar_snap(leading=74, width=160, origin_x=-20, slide="out", toolbar=false))
+    t_wrap.draw()
+    debug_assert(t_wrap.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "wrapped row-2 toggle does not fade")
+    t_wrap.dispose()
+  })
+}
+
+test "sidebar toggle fade motion: reduced_motion hides immediately and legacy host without sidebarSlide fails open" {
+  with_zan_test_globals(fn() {
+    let saved_rm = ui::reduced_motion_override()
+    ui::set_reduced_motion(Some(true))
+
+    let store_rm = SidebarStore::new(5605, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_rm = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store_rm) }, w=245.0, h=720.0, platform=0, keys=0, theme=lg::ui_theme)
+    store_rm.apply_snapshot(stfm_sidebar_snap(leading=74, width=245, slide="", toolbar=false))
+    t_rm.draw()
+    store_rm.apply_snapshot(stfm_sidebar_snap(leading=74, width=245, slide="out", toolbar=false))
+    t_rm.draw()
+    debug_assert(t_rm.query(view::Role::Button, label="Toggle Sidebar") is None, "reduced_motion hides toggle immediately on collapse")
+    store_rm.apply_snapshot(stfm_sidebar_snap(leading=74, width=245, slide="in", toolbar=false))
+    t_rm.draw()
+    store_rm.apply_snapshot(stfm_sidebar_snap(leading=74, width=245, slide="", toolbar=false))
+    t_rm.draw()
+    t_rm.run_for(150.0)
+    debug_assert(t_rm.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "reduced_motion reveals within 150ms")
+    let before_idle_rm = t_rm.host_frames().length()
+    t_rm.run_as_host(2000.0)
+    debug_assert(t_rm.host_frames().length() == before_idle_rm, "reduced_motion idle_2s == 0")
+    t_rm.dispose()
+    ui::set_reduced_motion(saved_rm)
+
+    let sb_calls : Array[String] = []
+    let store_leg = SidebarStore::new(5606, fn(m, _p) { sb_calls.push(m) }, fn(_, _, _, _) { () })
+    let t_leg = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store_leg) }, w=245.0, h=720.0, platform=0, keys=0, theme=lg::ui_theme)
+    store_leg.apply_snapshot(stfm_sidebar_snap(leading=74, width=245, slide="", toolbar=false))
+    t_leg.draw()
+    sb_calls.clear()
+    t_leg.act(view::Role::Button, view::Action::Activate, label="Toggle Sidebar")
+    t_leg.draw()
+    debug_assert(sb_calls.length() == 1 && sb_calls[0] == "toggleSidebar", "legacy host sidebar click emits exact [toggleSidebar] (got " + sb_calls.join(",") + ")")
+    debug_assert(t_leg.query(view::Role::Button, label="Toggle Sidebar") is None, "legacy host local fade makes toggle inert immediately")
+    t_leg.run_for(550.0)
+    debug_assert(t_leg.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "legacy host fail-open restores toggle after 500ms")
+    sb_calls.clear()
+    t_leg.act(view::Role::Button, view::Action::Activate, label="Toggle Sidebar")
+    t_leg.draw()
+    store_leg.apply_snapshot(stfm_sidebar_snap(leading=74, width=245, slide="", presentation="hidden", toolbar=false))
+    t_leg.draw()
+    store_leg.apply_snapshot(stfm_sidebar_snap(leading=74, width=245, slide="", presentation="pinned", toolbar=false))
+    t_leg.draw()
+    debug_assert(t_leg.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "legacy host collapse->expand restores clickable toggle immediately")
+    t_leg.dispose()
+  })
+}

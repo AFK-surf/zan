@@ -9740,6 +9740,7 @@ pub fn build_embedded_sidebar(
   model : ShellModel,
   emit : (ShellIntent) -> Unit,
   hooks~ : Option[ShellHostHooks] = None,
+  sidebar_slide~ : Option[() -> (String, Double)] = None,
   leading_inset~ : Option[() -> Double] = None,
   top_inset~ : Option[() -> Double] = None,
   trailing_inset~ : Option[() -> Double] = None,
@@ -10303,17 +10304,141 @@ pub fn build_embedded_sidebar(
             (x0, y0, SP_32, th)
           }
         }
+        let toggle_pins_c = signals::computed(fn(_) { top_lead_pad() > 0.0 && !wrap_on.get() })
+        // When the top toolbar is hidden (`nav_visible()` is true), there is no top-toolbar toggle at the
+        // same window x, so fade the sidebar toggle in place over 33 ms before it reaches the traffic lights.
+        // When the top toolbar is visible (`!nav_visible()`), both surfaces share the exact same window x
+        // right of the traffic lights, so keep the toggle anchored at alpha 1.0 with zero flicker.
+        let toggle_fades_c = signals::computed(fn(_) { toggle_pins_c.get() && nav_visible() })
+        let read_toggle_slide = fn() -> (String, Double) {
+          match sidebar_slide {
+            Some(f) => f()
+            None => ("", 0.0)
+          }
+        }
+        let toggle_alpha_way = motion::NodeWay::new(1.0)
+        let toggle_inert = signals::signal(false)
+        let toggle_prev_slide : signals::Ref[String] = signals::ref_new("")
+        // LEGACY-HOST: fallback local fade when an older host omits `sidebarSlide` on direct toggle press.
+        let toggle_legacy_active = signals::signal(false)
+        let toggle_legacy_gen = signals::ref_new(0)
+        let toggle_legacy_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+        let clear_toggle_legacy = fn() -> Unit {
+          toggle_legacy_gen.v += 1
+          let stop = toggle_legacy_cancel.v
+          toggle_legacy_cancel.v = fn() { () }
+          stop()
+          if toggle_legacy_active.untracked() { toggle_legacy_active.set(false) }
+        }
+        let _ = top.owns(fn() { clear_toggle_legacy() })
+        let toggle_fade_out = fn() -> Unit {
+          if !toggle_inert.untracked() { toggle_inert.set(true) }
+          if ui::reduced_motion() {
+            toggle_alpha_way.put(0.0)
+          } else {
+            toggle_alpha_way.go(top, 0.0, motion::tween_to(duration=33.0, ease=fn(x) { x }), reduced_fade_ms=0.0)
+          }
+        }
+        top.reacts(fn() {
+          let (slide, _) = read_toggle_slide()
+          let open = if toggle_legacy_active.get() {
+            (model.dock)().sidebar_open
+          } else {
+            signals::untracked(fn() { (model.dock)().sidebar_open })
+          }
+          (slide, toggle_fades_c.get(), open)
+        }, fn(st : (String, Bool, Bool)) -> Unit {
+          let (slide, fades, open) = st
+          let prev = toggle_prev_slide.v
+          toggle_prev_slide.v = slide
+          if slide == "out" {
+            clear_toggle_legacy()
+            if fades {
+              toggle_fade_out()
+            } else {
+              if toggle_inert.untracked() { toggle_inert.set(false) }
+              toggle_alpha_way.put(1.0)
+            }
+          } else if slide == "in" {
+            clear_toggle_legacy()
+            if fades {
+              if !toggle_inert.untracked() { toggle_inert.set(true) }
+              // Zero alpha immediately on any `"in"` (including mid-fade `"out" -> "in"` reversal)
+              // so a partially visible toggle can never cross the traffic-light region.
+              toggle_alpha_way.put(0.0)
+            } else {
+              if toggle_inert.untracked() { toggle_inert.set(false) }
+              toggle_alpha_way.put(1.0)
+            }
+          } else {
+            if !fades {
+              clear_toggle_legacy()
+              if toggle_inert.untracked() { toggle_inert.set(false) }
+              toggle_alpha_way.put(1.0)
+            } else if prev == "in" || (prev == "out" && open) {
+              clear_toggle_legacy()
+              if toggle_inert.untracked() { toggle_inert.set(false) }
+              if open {
+                shell_go(toggle_alpha_way, top, 1.0, 100.0, ease=shell_ease_out())
+              } else {
+                toggle_alpha_way.put(1.0)
+              }
+            } else if !open {
+              clear_toggle_legacy()
+              if toggle_inert.untracked() { toggle_inert.set(false) }
+              toggle_alpha_way.put(1.0)
+            } else if prev == "out" {
+              clear_toggle_legacy()
+              if toggle_inert.untracked() { toggle_inert.set(false) }
+              toggle_alpha_way.put(1.0)
+            }
+          }
+        }, at_start=false)
         let _ = shell_frame_icon_btn(
           top,
           model,
           "Toggle Sidebar",
           ICON_SIDEBAR,
-          fn() { emit(ShellIntent::ToggleSidebar) },
+          fn() {
+            if toggle_inert.untracked() { return }
+            let cur_slide = signals::untracked(fn() { read_toggle_slide().0 })
+            if signals::untracked(fn() { toggle_fades_c.get() }) && cur_slide == "" {
+              clear_toggle_legacy()
+              toggle_legacy_active.set(true)
+              let gen = toggle_legacy_gen.v
+              toggle_fade_out()
+              toggle_legacy_cancel.v = top.at_moment(top.cause_at() + 500.0, fn() {
+                if toggle_legacy_gen.v == gen && toggle_legacy_active.untracked() {
+                  toggle_legacy_cancel.v = fn() { () }
+                  toggle_legacy_active.set(false)
+                  if signals::untracked(fn() { read_toggle_slide().0 == "" }) {
+                    if toggle_inert.untracked() { toggle_inert.set(false) }
+                    toggle_alpha_way.put(1.0)
+                  }
+                }
+              })
+            }
+            emit(ShellIntent::ToggleSidebar)
+          },
           width_by=fn() { toggle_geom().2 },
           height_by=fn() { toggle_geom().3 },
         )
         .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
-        .offset(view::Live::By(fn() { let g = toggle_geom(); (g.0, g.1) }))
+        .offset(view::Live::By(fn() {
+          let g = toggle_geom()
+          let (slide, ox) = read_toggle_slide()
+          let pin_dx = if toggle_pins_c.get() && (slide == "out" || slide == "in") && ox < 0.0 {
+            -ox
+          } else {
+            0.0
+          }
+          (g.0 + pin_dx, g.1)
+        }))
+        .alpha(view::Live::By(fn() { if toggle_fades_c.get() { toggle_alpha_way.shown(top) } else { 1.0 } }))
+        .presses(view::Live::By(fn() { !toggle_inert.get() }))
+        .in_use(view::Live::By(fn() { !toggle_inert.get() }))
+        .hides(view::Live::By(fn() { toggle_inert.get() }))
+        .moves_window(view::Live::Is(false))
 
         let reload_spin = ShellSpin::new()
         let stops = fn() { model.loading() && !reload_spin.turning() }

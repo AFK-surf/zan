@@ -10727,9 +10727,6 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     if (rail_in_place) {
       snap.Set("railInPlace", true);
       snap.Set("spansWindow", true);
-      // Horizontal-only page-facing shadow margin (`y`, height, top, bottom,
-      // and window-edge side unchanged; right side shifts surface origin toward
-      // the webpage by `shadowRoom`).
       snap.Set("shadowRoom", shell_view_->shadow_room_dip());
     }
     const bool is_collapsed =
@@ -10748,6 +10745,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
                                     shell_view_->rail_in_place_motion_state())) {
       snap.Set("sidebarDocking", true);
     }
+    shell_view_->ApplySidebarSlideSnapshot(snap);
     gfx::Point sidebar_origin;
     gfx::Size window_size;
     GetViewWindowCoordinates(shell_view_, &sidebar_origin, &window_size);

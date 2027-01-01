@@ -48,6 +48,7 @@
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
+#include "chrome/browser/ui/zan/zan_sidebar_slide_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
@@ -670,6 +671,82 @@ bool ZanShellView::IsRightSideActive() const {
   return zan::IsRightSideActive(IsRailInPlaceActive(), right, fullscreen_flyout);
 }
 
+std::string_view ZanShellView::ComputeSidebarSlideWire() const {
+  if (!state_controller_) {
+    return {};
+  }
+  SidebarSlideCollapseState state = SidebarSlideCollapseState::kExpanded;
+  switch (state_controller_->GetCollapseState()) {
+    case tabs::VerticalTabStripCollapseState::kCollapsed:
+      state = SidebarSlideCollapseState::kCollapsed;
+      break;
+    case tabs::VerticalTabStripCollapseState::kCollapsing:
+      state = SidebarSlideCollapseState::kCollapsing;
+      break;
+    case tabs::VerticalTabStripCollapseState::kExpanded:
+      state = SidebarSlideCollapseState::kExpanded;
+      break;
+  }
+  gfx::Point origin;
+  gfx::Size win_size;
+  GetViewWindowCoordinates(this, &origin, &win_size);
+  return zan::ComputeSidebarSlideWire(SidebarSlideInput{
+      .collapse_state = state,
+      .rail_in_place = IsRailInPlaceActive(),
+      .sidebar_right = IsRightSideActive(),
+      .flyout_active = flyout_layout_active_,
+      .docking_flyout = docking_flyout_active_,
+      .shell_visible = GetVisible() && width() > 0,
+      .window_laid_out = win_size.width() > 0 ||
+                         last_root_view_size_.width() > 0 ||
+                         has_sidebar_origin_,
+      .shell_x_dip = origin.x(),
+      .shell_width_dip = width(),
+      .uncollapsed_width_dip = state_controller_->GetUncollapsedWidth(),
+  });
+}
+
+void ZanShellView::ApplySidebarSlideSnapshot(base::DictValue& snap) const {
+  if (!state_controller_) {
+    return;
+  }
+  SidebarSlideCollapseState state = SidebarSlideCollapseState::kExpanded;
+  switch (state_controller_->GetCollapseState()) {
+    case tabs::VerticalTabStripCollapseState::kCollapsed:
+      state = SidebarSlideCollapseState::kCollapsed;
+      break;
+    case tabs::VerticalTabStripCollapseState::kCollapsing:
+      state = SidebarSlideCollapseState::kCollapsing;
+      break;
+    case tabs::VerticalTabStripCollapseState::kExpanded:
+      state = SidebarSlideCollapseState::kExpanded;
+      break;
+  }
+  gfx::Point origin;
+  gfx::Size win_size;
+  GetViewWindowCoordinates(this, &origin, &win_size);
+  const SidebarSlideInput input{
+      .collapse_state = state,
+      .rail_in_place = IsRailInPlaceActive(),
+      .sidebar_right = IsRightSideActive(),
+      .flyout_active = flyout_layout_active_,
+      .docking_flyout = docking_flyout_active_,
+      .shell_visible = GetVisible() && width() > 0,
+      .window_laid_out = win_size.width() > 0 ||
+                         last_root_view_size_.width() > 0 ||
+                         has_sidebar_origin_,
+      .shell_x_dip = origin.x(),
+      .shell_width_dip = width(),
+      .uncollapsed_width_dip = state_controller_->GetUncollapsedWidth(),
+  };
+  const auto slide = zan::ComputeSidebarSlideWire(input);
+  SetSidebarSlideStateForBrowser(browser_, slide,
+                                 zan::ComputeSidebarEdgeXDip(input));
+  if (!slide.empty()) {
+    snap.Set("sidebarSlide", std::string(slide));
+  }
+}
+
 void ZanShellView::SetLaidOutExpandedSurfaceWidthDip(int width_dip) {
   const int safe = width_dip > 0 ? width_dip : 0;
   if (laid_out_expanded_surface_width_dip_ == safe) {
@@ -954,12 +1031,38 @@ void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
     gfx::Point origin;
     gfx::Size win_size;
     GetViewWindowCoordinates(this, &origin, &win_size);
+    const std::string_view slide = ComputeSidebarSlideWire();
+    const bool slide_changed = slide != last_sidebar_slide_wire_;
+    if (slide_changed) {
+      last_sidebar_slide_wire_ = slide;
+    }
+    const int edge_x = slide.empty()
+                           ? -1
+                           : ((GetVisible() && width() > 0)
+                                  ? (origin.x() + width() > 0
+                                         ? origin.x() + width()
+                                         : 0)
+                                  : 0);
+    SetSidebarSlideStateForBrowser(browser_, slide, edge_x);
     if (win_size.width() > 0 &&
         (!has_sidebar_origin_ || origin != last_sidebar_origin_)) {
       last_sidebar_origin_ = origin;
       has_sidebar_origin_ = true;
-      invar_sidebar_->ScheduleCoalescedSnapshot();
+      if (slide_changed ||
+          zan::ShouldPushSidebarSlideSync(slide, origin.x(), width())) {
+        invar_sidebar_->PushSnapshot();
+      } else {
+        invar_sidebar_->ScheduleCoalescedSnapshot();
+      }
+      if (!slide.empty() || slide_changed) {
+        RefreshTopToolbar(browser_);
+      }
       ScheduleThemeBoundsNotification();
+    } else if (slide_changed) {
+      invar_sidebar_->PushSnapshot();
+      RefreshTopToolbar(browser_);
+    } else if (!slide.empty()) {
+      RefreshTopToolbar(browser_);
     }
   }
 }
