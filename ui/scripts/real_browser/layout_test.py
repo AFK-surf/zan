@@ -361,6 +361,50 @@ class LayoutSwitchAndToolbarTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, r"Ambiguous visible native control: Filter Settings"):
                     browser._wait_for_settled_settings()
 
+    def test_stored_spaces_handles_install_sync_only_global_json(self):
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+
+        optional_stubs = {}
+        for mod_name in ("websocket", "psutil"):
+            if mod_name not in sys.modules:
+                optional_stubs[mod_name] = types.ModuleType(mod_name)
+        with mock.patch.dict(sys.modules, optional_stubs):
+            import profiles
+
+            with tempfile.TemporaryDirectory() as tmp:
+                profile = Path(tmp)
+                browser = types.SimpleNamespace(profile=profile)
+                global_json = profile / "Zan" / "global.json"
+                global_json.parent.mkdir(parents=True)
+                global_json.write_text(
+                    json.dumps({"installSync": {"migrated": True, "featureEnabled": False}}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(profiles.stored_spaces(browser), {})
+
+                global_json.write_text(json.dumps({"spaces": None}), encoding="utf-8")
+                self.assertEqual(profiles.stored_spaces(browser), {})
+
+                global_json.write_text(
+                    json.dumps({
+                        "spaces": [
+                            {"id": "s1", "name": "Work"},
+                            {"id": []},
+                            {"id": {}},
+                            {"id": ""},
+                            "not-a-dict",
+                        ]
+                    }),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    profiles.stored_spaces(browser),
+                    {"s1": {"id": "s1", "name": "Work"}},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
