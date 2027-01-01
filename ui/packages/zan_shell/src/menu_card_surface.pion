@@ -30,8 +30,12 @@ fn zan_menu_mac_backdrop_tint(_dark : Bool) -> Int64 {
   0x00000000L
 }
 
-fn zan_menu_backdrop_tint(dark : Bool) -> Int64 {
-  if proto::keys_are_macos(ui::platform()) { zan_menu_mac_backdrop_tint(dark) } else { zan_menu_acrylic_tint(dark) }
+fn zan_menu_backdrop_tint(dark : Bool, mac_dark_tint~ : Int64 = 0L) -> Int64 {
+  if proto::keys_are_macos(ui::platform()) {
+    if dark && mac_dark_tint != 0L { mac_dark_tint } else { zan_menu_mac_backdrop_tint(dark) }
+  } else {
+    zan_menu_acrylic_tint(dark)
+  }
 }
 
 /// The rect the host lays acrylic under: none.
@@ -72,6 +76,7 @@ fn zan_menu_card_surface(
   reopen_key~ : () -> String = fn() { "" },
   shadow_room~ : Double = 8.0,
   side~ : Int = 0,
+  mac_dark_tint~ : Int64 = 0L,
 ) -> Unit {
   if !own_window || side >= ZAN_MENU_RECTS || (ui::platform() != 3 && !proto::keys_are_macos(ui::platform())) {
     card
@@ -88,7 +93,7 @@ fn zan_menu_card_surface(
   card
   .radius(view::Live::Is(CTX_CARD_R))
   .clips(view::Live::Is(true))
-  .ground(view::Live::By(fn() { if backed.get() { zan_menu_backdrop_tint(dark()) } else { sidebar_menu_ground_for(dark()) } }))
+  .ground(view::Live::By(fn() { if backed.get() { zan_menu_backdrop_tint(dark(), mac_dark_tint~) } else { sidebar_menu_ground_for(dark()) } }))
   .edge(view::Live::By(fn() {
     // On macOS 26+, NSGlassEffectView renders its own native Liquid Glass specular rim; skip the
     // duplicate Invar hairline border while backed so the glass edge matches system NSMenu.

@@ -501,7 +501,7 @@ inline constexpr int kPermissionCardMinWidthDip = 240;
 inline constexpr int kPermissionCardAnchorGapDip = 4;
 inline constexpr int kPermissionCardViewportMarginDip = 8;
 inline constexpr int kPermissionCardPageCornerInsetDip = 8;
-inline constexpr int kPermissionCardShadowRoomDip = 8;
+inline constexpr int kPermissionCardShadowRoomDip = 52;
 inline constexpr int kPermissionDeviceDropdownMaxVisibleRows = 5;
 inline constexpr int kPermissionDeviceDropdownRowHeightDip = 28;
 inline constexpr int kPermissionDeviceDropdownChromeDip = 8;
@@ -514,13 +514,27 @@ struct PermissionRect {
   constexpr bool operator==(const PermissionRect&) const = default;
 };
 
-// Expands card_rect by 8 DIP shadow room on all 4 sides for the outer Widget.
+// Expands card_rect by kPermissionCardShadowRoomDip (52 DIP, matching
+// POPUP_MENU_SHADOW_D) on all 4 sides for the outer transparent popup Widget
+// so native NSGlassEffectView / Acrylic shadows decay smoothly to 0 alpha.
 constexpr PermissionRect ComputePermissionPromptWidgetBounds(
     const PermissionRect& card_rect) {
   return {card_rect.x - kPermissionCardShadowRoomDip,
           card_rect.y - kPermissionCardShadowRoomDip,
           card_rect.w + 2 * kPermissionCardShadowRoomDip,
           card_rect.h + 2 * kPermissionCardShadowRoomDip};
+}
+
+// Insets outer transparent popup Widget bounds back by
+// kPermissionCardShadowRoomDip (52 DIP) on all 4 sides to recover the visible
+// card body rect (empty if outer bounds are too small to contain a card).
+constexpr PermissionRect ComputePermissionCardBoundsFromWidgetBounds(
+    const PermissionRect& widget_bounds) {
+  const int w = widget_bounds.w - 2 * kPermissionCardShadowRoomDip;
+  const int h = widget_bounds.h - 2 * kPermissionCardShadowRoomDip;
+  if (w <= 0 || h <= 0) return {};
+  return {widget_bounds.x + kPermissionCardShadowRoomDip,
+          widget_bounds.y + kPermissionCardShadowRoomDip, w, h};
 }
 
 // Single-slot mutual exclusion for camera/mic device dropdowns (#1898 P2-1).
@@ -739,6 +753,26 @@ constexpr bool PermissionRectsIntersect(const PermissionRect& a,
   if (a.IsEmpty() || b.IsEmpty()) return false;
   return a.x < b.right() && a.right() > b.x && a.y < b.bottom() &&
          a.bottom() > b.y;
+}
+
+// S4 PiP occlusion policy for the visible card body:
+// - If Chromium's PictureInPictureOcclusionTracker reports the outer widget
+//   unoccluded, the inner visible card is guaranteed unoccluded (false).
+// - When the outer widget (card + 52 DIP shadow halo) is occluded, intersect
+//   only the visible card body with the PiP window bounds; if PiP bounds are
+//   unavailable or empty, fail closed (true).
+constexpr bool ComputePermissionCardOccludedByPip(
+    bool outer_widget_occluded,
+    const PermissionRect& outer_widget_bounds,
+    std::optional<PermissionRect> pip_window_bounds) {
+  if (!outer_widget_occluded) return false;
+  if (!pip_window_bounds.has_value() || pip_window_bounds->IsEmpty()) {
+    return true;
+  }
+  const PermissionRect card =
+      ComputePermissionCardBoundsFromWidgetBounds(outer_widget_bounds);
+  if (card.IsEmpty()) return true;
+  return PermissionRectsIntersect(card, *pip_window_bounds);
 }
 
 enum class PermissionAnchorKind : uint8_t {

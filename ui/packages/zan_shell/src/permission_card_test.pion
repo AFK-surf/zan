@@ -609,6 +609,80 @@ test "permission_card: Win11 Acrylic (own_window=true, platform=3) holds >= 4.5:
   })
 }
 
+test "permission_card: macOS dark Liquid Glass uses PERM_CARD_MAC_DARK_TINT (>= 4.5:1 over white/black) while other menus keep 0L" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    // 1. Default `zan_menu_backdrop_tint` (without mac_dark_tint) remains 0L on macOS (0 pixel change for other menus).
+    debug_assert(zan_menu_mac_backdrop_tint(true) == 0L, "other macOS dark menus keep 0L tint")
+    debug_assert(zan_menu_mac_backdrop_tint(false) == 0L, "other macOS light menus keep 0L tint")
+
+    // 2. Permission card on macOS (`platform=0`, `own_window=true`): dark mode uses PERM_CARD_MAC_DARK_TINT
+    //    and holds >= 4.5:1 contrast over pure #FFFFFF and #000000 (rest + Block/Preview/Dismiss hover).
+    for page_bg in [0x000000FFL, 0xFFFFFFFFL] {
+      let empty_cam_mic = PermissionPromptModel::{
+        ..PermissionPromptModel::basic(
+          PermissionKind::CameraAndMic,
+          "example.com",
+          note="This embedded site wants to use cookies and site data.",
+        ),
+        has_camera: true,
+        cameras: perm_test_cam_devices(),
+        selected_camera_id: "cam-1",
+        camera_preview_supported: true,
+        has_mic: true,
+        mics: [],
+      }
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          let h = hostapi::host()
+          h.set_window_backdrop_rect = Some(fn(_, _, _, _, _) { true })
+          hostapi::set_host(h)
+          lg::provide_dark_by(root, fn() { Some(true) })
+          let _ = root
+          .padding((POPUP_MENU_SHADOW_D, POPUP_MENU_SHADOW_D, POPUP_MENU_SHADOW_D, POPUP_MENU_SHADOW_D))
+          .ground(page_bg)
+          let _ = build_permission_card(
+            root,
+            fn() { empty_cam_mic },
+            fn(_) { () },
+            dark_by=fn() { true },
+            own_window=true,
+            shadow_room=POPUP_MENU_SHADOW_D,
+          )
+        },
+        w=460.0,
+        h=520.0,
+        dark=true,
+        platform=0,
+        theme=lg::ui_theme,
+      )
+      t.run_for(200.0)
+      t.draw()
+      let mut saw_mac_tint = false
+      for d in t.drawn() {
+        if d.radius == CTX_CARD_R && d.ground == PERM_CARD_MAC_DARK_TINT {
+          saw_mac_tint = true
+        }
+      }
+      debug_assert(saw_mac_tint, "macOS dark permission card must paint PERM_CARD_MAC_DARK_TINT over bg=\{page_bg}")
+      let faults = t.contrast_faults()
+      debug_assert(faults.is_empty(), "macOS dark glass rest contrast bg=\{page_bg}: " + faults.join("; "))
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="macOS dark glass bg=\{page_bg}")
+
+      // Hover secondary button `Block`, `Preview`, and `Dismiss` (`×`) to verify hover contrast >= 4.5:1.
+      for lbl in ["Block", "Preview", "Dismiss"] {
+        let btn = t.get(view::Role::Button, label=lbl)
+        t.move_to(btn.rect.0 + btn.rect.2 / 2.0, btn.rect.1 + btn.rect.3 / 2.0)
+        t.run_for(120.0)
+        t.draw()
+        let hf = t.contrast_faults()
+        debug_assert(hf.is_empty(), "macOS dark glass hover '\{lbl}' bg=\{page_bg}: " + hf.join("; "))
+      }
+      t.dispose()
+    }
+  })
+}
+
 test "permission_card: single device has no combobox, empty device shows muted notice, and custom button overrides stack vertically" {
   with_zan_test_globals(fn() {
     shell_ui::reset_locale_for_test()

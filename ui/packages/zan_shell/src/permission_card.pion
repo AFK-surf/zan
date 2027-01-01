@@ -35,6 +35,9 @@ pub let PERM_MIC_METER_W : Double = 48.0
 pub let PERM_MIC_METER_H : Double = 3.0
 pub let PERM_PREVIEW_BASE_W : Double = 288.0
 pub let PERM_PREVIEW_BASE_H : Double = 162.0
+///| Dark-mode macOS Liquid Glass backdrop tint (~80% charcoal): preserves native NSGlassEffectView blur and
+///| specular rim while blocking bright white webpage bleed-through and keeping all inks >= 4.5:1 over #FFFFFF/#000000.
+pub let PERM_CARD_MAC_DARK_TINT : Int64 = 0x18181CCCL
 
 ///| User decision emitted by the permission prompt card.
 #derive(Eq)
@@ -157,12 +160,12 @@ fn permission_secondary_ink(dark : Bool) -> Int64 {
   }
 }
 
-///| Neutral muted ink for empty-device status text, aligned with `zan_menu_off_ink` on Windows Acrylic (>= 4.5:1).
+///| Neutral muted ink for empty-device status text and dismiss `×` rest icon (>= 4.5:1 over light/dark glass & Acrylic).
 fn permission_muted_text_ink(dark : Bool) -> Int64 {
   if zan_menu_is_win() {
     zan_menu_off_ink(dark)
   } else if dark {
-    0x9A9AA0FFL
+    0xC8C8CEFFL
   } else {
     0x626368FFL
   }
@@ -263,7 +266,7 @@ fn permission_secondary_btn(
       size={shell_ui::TX_BODY}
       weight={500}
       lines={1}
-      color_by=>{shell_ui::shell_frame_ink(dark_by())}
+      color_by=>{if dark_by() { 0xF2F3F5FFL } else { shell_ui::shell_frame_ink(false) }}
       text_by=>{label()}
     />
   })
@@ -588,7 +591,7 @@ pub fn build_permission_card(
   own_window~ : Bool = false,
   shown~ : () -> Bool = fn() { true },
   reopen_key~ : () -> String = fn() { "" },
-  shadow_room~ : Double = 8.0,
+  shadow_room~ : Double = POPUP_MENU_SHADOW_D,
   initial_mic_open~ : Bool = false,
   initial_camera_open~ : Bool = false,
   initial_preview_open~ : Bool = false,
@@ -614,7 +617,7 @@ pub fn build_permission_card(
   let title_by = fn() -> String { permission_title(model_by().kind) }
 
   let card = parent.box(fn(card : view::View) -> Unit {
-    zan_menu_card_surface(card, dark_by, own_window~, shown~, reopen_key~, shadow_room~)
+    zan_menu_card_surface(card, dark_by, own_window~, shown~, reopen_key~, shadow_room~, mac_dark_tint=PERM_CARD_MAC_DARK_TINT)
     let _ = card
     .width(fn() { Some(card_w_by()) })
     .padding((PERM_CARD_PAD, PERM_CARD_PAD, PERM_CARD_PAD, PERM_CARD_PAD))
@@ -894,8 +897,7 @@ pub fn build_permission_card(
       shell_ui::shell_press(b, fn() { btn.pressed() })
       let _ = shell_ui::shell_icon(b, shell_ui::ICON_CLOSE, size=shell_ui::IC_SM, color_by=fn() {
         let d = dark_by()
-        let rest = if zan_menu_is_win() { zan_menu_off_ink(d) } else { shell_ui::shell_frame_ink_tertiary(d) }
-        shell_ui::shell_mix(rest, shell_ui::shell_frame_ink(d), hover_t())
+        shell_ui::shell_mix(permission_muted_text_ink(d), shell_ui::shell_frame_ink(d), hover_t())
       })
     })
   })

@@ -87,7 +87,7 @@ test "permission_surface: resolve_surface_builder mounts permission_card (never 
         hostapi::set_host(h)
         build_permission_prompt_surface(root, state, fn(m, p) { sent.push((m, p)) })
       },
-      w=380.0,
+      w=440.0,
       h=640.0,
       platform=3,
       theme=lg::ui_theme,
@@ -106,11 +106,21 @@ test "permission_surface: resolve_surface_builder mounts permission_card (never 
     t.run_for(200.0)
     t.draw()
 
-    // Card is mounted, owns a system backdrop rect, and has 0 contrast faults.
+    // Card is mounted at (52, 52) shadow room, owns a system backdrop rect, passes shadow clip, and has 0 contrast faults.
     debug_assert(t.find("Use your camera and mic?") is Some(_), "title mounted")
     debug_assert(t.find("meet.example.com") is Some(_), "origin mounted")
     debug_assert(asked_rects.length() > 0, "own_window=true requests system backdrop rect")
+    let dlg = t.get(view::Role::Dialog, label="meet.example.com — Use your camera and mic?")
+    debug_assert((dlg.rect.0 - POPUP_MENU_SHADOW_D).abs() < 1.0 && (dlg.rect.1 - POPUP_MENU_SHADOW_D).abs() < 1.0,
+      "permission surface card sits at (52, 52) shadow room, got (\{dlg.rect.0}, \{dlg.rect.1})")
     debug_assert(t.contrast_faults().is_empty(), "surface contrast faults: " + t.contrast_faults().join("; "))
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="permission_surface 52pt shadow room")
+
+    // Clicking inside the 52pt transparent outer shadow margin must be a safe no-op (0 RPCs emitted).
+    t.tap(10.0, 10.0)
+    t.tap(dlg.rect.0 + dlg.rect.2 + 20.0, dlg.rect.1 + 20.0)
+    t.draw()
+    debug_assert(sent.is_empty(), "clicks in 52pt transparent shadow room must not trigger any card action")
 
     // Exercise all 4 decision RPCs (`allow`, `allow_once`, `deny`, `dismiss`).
     t.act(view::Role::Button, view::Action::Activate, label="Allow")
@@ -155,7 +165,7 @@ test "permission_surface: live EN -> ZH -> EN hot-switch updates default buttons
       fn(root : view::View) -> Unit {
         build_permission_prompt_surface(root, state, fn(_m, _p) { () })
       },
-      w=380.0,
+      w=440.0,
       h=640.0,
       platform=0,
       theme=lg::ui_theme,
