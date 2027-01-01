@@ -158,12 +158,35 @@ jobs:
 
       - name: Enforce APPROVE <sha> on engine and deps PRs
         if: github.event_name == 'merge_group'
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         run: |
-          node engine/scripts/verify-engine-pr-approval.mjs \
+          set -euo pipefail
+          if [ -z "${MERGE_GROUP_BASE_SHA:-}" ] || [ -z "${MERGE_GROUP_HEAD_SHA:-}" ]; then
+            echo "ERROR: MERGE_GROUP_BASE_SHA or MERGE_GROUP_HEAD_SHA is empty (fail-closed)" >&2
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "${MERGE_GROUP_BASE_SHA}^{commit}" >/dev/null 2>&1; then
+            echo "ERROR: MERGE_GROUP_BASE_SHA '${MERGE_GROUP_BASE_SHA}' is not a valid commit in local git history (fail-closed)" >&2
+            exit 1
+          fi
+          APPROVAL_GATE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${APPROVAL_GATE_DIR}"' EXIT
+          for rel in \
+            engine/scripts/verify-engine-pr-approval.mjs \
+            engine/scripts/engine-build-id.mjs \
+            engine/scripts/gen-args.mjs; do
+            if ! obj_type="$(git cat-file -t "${MERGE_GROUP_BASE_SHA}:${rel}" 2>/dev/null)" || [ "${obj_type}" != "blob" ]; then
+              echo "ERROR: trusted merge_group base ${MERGE_GROUP_BASE_SHA} is missing ${rel} (fail-closed)" >&2
+              exit 1
+            fi
+            mkdir -p "${APPROVAL_GATE_DIR}/$(dirname "${rel}")"
+            git show "${MERGE_GROUP_BASE_SHA}:${rel}" > "${APPROVAL_GATE_DIR}/${rel}"
+          done
+          node "${APPROVAL_GATE_DIR}/engine/scripts/verify-engine-pr-approval.mjs" \
             --repo . \
             --base "${MERGE_GROUP_BASE_SHA}" \
             --head "${MERGE_GROUP_HEAD_SHA}" \

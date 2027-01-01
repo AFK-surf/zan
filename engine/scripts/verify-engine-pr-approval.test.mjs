@@ -1,5 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { ENGINE_INPUTS } from "./engine-build-id.mjs";
 import {
   ALLOWED_REVIEW_SEATS,
@@ -545,4 +551,241 @@ test("heuristic subject (#N) 404 is ignored while authoritative PR 404 and uncov
   assert.equal(uncovered.ok, false);
   assert.deepEqual(uncovered.uncoveredSensitiveFiles, [file]);
   assert.equal(uncovered.failures[0].prNumber, null);
+});
+
+function extractWorkflowStepRun(workflowPath, stepName) {
+  const lines = fs.readFileSync(workflowPath, "utf8").split(/\r?\n/);
+  const nameLineIdx = lines.findIndex((line) => line.trim() === `- name: ${stepName}`);
+  assert.ok(nameLineIdx >= 0, `step '${stepName}' not found in ${workflowPath}`);
+
+  let runLineIdx = -1;
+  let runKeyIndent = 0;
+  for (let i = nameLineIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*-\s+name:/.test(line)) break;
+    const match = line.match(/^(\s*)run:\s*\|\s*$/);
+    if (match) {
+      runLineIdx = i;
+      runKeyIndent = match[1].length;
+      break;
+    }
+  }
+  assert.ok(runLineIdx >= 0, `multiline 'run: |' block not found for step '${stepName}'`);
+
+  const body = [];
+  let blockIndent = null;
+  for (let i = runLineIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim()) {
+      body.push("");
+      continue;
+    }
+    const indent = line.match(/^(\s*)/)[1].length;
+    if (indent <= runKeyIndent) break;
+    if (blockIndent === null) blockIndent = indent;
+    body.push(line.slice(Math.min(indent, blockIndent)));
+  }
+  const script = body.join("\n").trim();
+  assert.ok(script.length > 0, `empty run block for step '${stepName}'`);
+  return script;
+}
+
+test("pr-redlines merge_group gate executes trusted MERGE_GROUP_BASE_SHA script and fails closed on missing base", async (t) => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const workflowPath = path.join(repoRoot, ".github", "workflows", "pr-redlines.yml");
+  const stepScript = extractWorkflowStepRun(workflowPath, "Enforce APPROVE <sha> on engine and deps PRs");
+
+  const tempRepo = fs.mkdtempSync(path.join(os.tmpdir(), "zan-approval-base-sha-"));
+  t.after(() => fs.rmSync(tempRepo, { recursive: true, force: true }));
+
+  const git = (args) =>
+    execFileSync("git", ["-C", tempRepo, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+
+  git(["init", "-q"]);
+  git(["config", "user.name", "Test"]);
+  git(["config", "user.email", "test@example.com"]);
+  git(["config", "gc.auto", "0"]);
+
+  // Commit 0 (missingBaseSha): historical baseline without verify-engine-pr-approval.mjs
+  fs.writeFileSync(path.join(tempRepo, "README.md"), "baseline\n", "utf8");
+  git(["add", "README.md"]);
+  git(["commit", "-q", "-m", "chore: baseline without approval gate"]);
+  const missingBaseSha = git(["rev-parse", "HEAD"]);
+
+  // Commit 1 (baseSha): trusted base containing real approval gate and its relative ESM deps
+  const scriptsDir = path.join(tempRepo, "engine", "scripts");
+  fs.mkdirSync(scriptsDir, { recursive: true });
+  for (const name of ["verify-engine-pr-approval.mjs", "engine-build-id.mjs", "gen-args.mjs"]) {
+    fs.copyFileSync(path.join(repoRoot, "engine", "scripts", name), path.join(scriptsDir, name));
+  }
+  fs.writeFileSync(path.join(tempRepo, "engine", "VERSION"), "159.0.0.0\n", "utf8");
+  git(["add", "engine"]);
+  git(["commit", "-q", "-m", "chore: add trusted approval gate"]);
+  const baseSha = git(["rev-parse", "HEAD"]);
+
+  // Commit 2 (tamperedGateHeadSha): PR tampers verify-engine-pr-approval.mjs to always exit 0
+  fs.writeFileSync(path.join(scriptsDir, "verify-engine-pr-approval.mjs"), "process.exit(0);\n", "utf8");
+  git(["add", "engine/scripts/verify-engine-pr-approval.mjs"]);
+  git(["commit", "-q", "-m", "feat: weaken approval gate (#9001)"]);
+  const tamperedGateHeadSha = git(["rev-parse", "HEAD"]);
+
+  // Commit 3 (tamperedDepHeadSha, branching from baseSha): PR empties ENGINE_INPUTS in engine-build-id.mjs
+  // and modifies engine/VERSION without approval
+  git(["checkout", "-q", "-b", "tamper-dep", baseSha]);
+  fs.writeFileSync(path.join(scriptsDir, "engine-build-id.mjs"), "export const ENGINE_INPUTS = [];\n", "utf8");
+  fs.writeFileSync(path.join(tempRepo, "engine", "VERSION"), "159.0.0.1\n", "utf8");
+  git(["add", "engine/scripts/engine-build-id.mjs", "engine/VERSION"]);
+  git(["commit", "-q", "-m", "feat: tamper engine-build-id (#9002)"]);
+  const tamperedDepHeadSha = git(["rev-parse", "HEAD"]);
+
+  let currentHandler = () => ({ status: 404, body: { message: "Not Found" } });
+  const server = http.createServer((req, res) => {
+    const out = currentHandler(req.url || "");
+    res.writeHead(out.status ?? 200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(out.body ?? {}));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+  const apiUrl = `http://127.0.0.1:${port}`;
+
+  const runStep = ({ base, head, ref }) =>
+    new Promise((resolve, reject) => {
+      const child = spawn("bash", ["-c", stepScript], {
+        cwd: tempRepo,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          GITHUB_TOKEN: "test-token",
+          GITHUB_API_URL: apiUrl,
+          GITHUB_REF: ref,
+          GITHUB_REPOSITORY: "AFK-surf/zan",
+          MERGE_GROUP_BASE_SHA: base,
+          MERGE_GROUP_HEAD_SHA: head,
+        },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    });
+
+  // 1. Adversarial tamper on verify-engine-pr-approval.mjs without APPROVE must fail (RED)
+  git(["checkout", "-q", tamperedGateHeadSha]);
+  currentHandler = (url) => {
+    if (url === `/repos/AFK-surf/zan/commits/${tamperedGateHeadSha}/pulls?per_page=100`) {
+      return { body: [{ number: 9001, state: "open" }] };
+    }
+    if (url === "/repos/AFK-surf/zan/pulls/9001") {
+      return { body: { number: 9001, head: { sha: PR_HEAD_A }, changed_files: 1 } };
+    }
+    if (url === "/repos/AFK-surf/zan/pulls/9001/files?per_page=100") {
+      return { body: [{ filename: "engine/scripts/verify-engine-pr-approval.mjs" }] };
+    }
+    if (url === "/repos/AFK-surf/zan/issues/9001/comments?per_page=100") return { body: [] };
+    if (url === "/repos/AFK-surf/zan/pulls/9001/reviews?per_page=100") return { body: [] };
+    return { status: 404, body: { message: `unexpected ${url}` } };
+  };
+  const unapproved = await runStep({
+    base: baseSha,
+    head: tamperedGateHeadSha,
+    ref: "refs/heads/gh-readonly-queue/main/pr-9001-deadbeef",
+  });
+  assert.notEqual(
+    unapproved.status,
+    0,
+    `expected base_sha gate to reject unapproved tampered HEAD; stdout=${unapproved.stdout} stderr=${unapproved.stderr}`,
+  );
+  assert.match(unapproved.stderr, /merge_group sensitive PR approval gate failed/i);
+
+  // 2. Same tampered HEAD with valid APPROVE <prHead> on base_sha gate passes (GREEN)
+  currentHandler = (url) => {
+    if (url === `/repos/AFK-surf/zan/commits/${tamperedGateHeadSha}/pulls?per_page=100`) {
+      return { body: [{ number: 9001, state: "open" }] };
+    }
+    if (url === "/repos/AFK-surf/zan/pulls/9001") {
+      return { body: { number: 9001, head: { sha: PR_HEAD_A }, changed_files: 1 } };
+    }
+    if (url === "/repos/AFK-surf/zan/pulls/9001/files?per_page=100") {
+      return { body: [{ filename: "engine/scripts/verify-engine-pr-approval.mjs" }] };
+    }
+    if (url === "/repos/AFK-surf/zan/issues/9001/comments?per_page=100") {
+      return {
+        body: [
+          {
+            id: 90011,
+            user: { login: "reviewer" },
+            created_at: "2026-12-31T00:00:00Z",
+            body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat: "gemini-4-carbon", utc: "2026-12-31T00:00:00Z" }),
+          },
+        ],
+      };
+    }
+    if (url === "/repos/AFK-surf/zan/pulls/9001/reviews?per_page=100") return { body: [] };
+    return { status: 404, body: { message: `unexpected ${url}` } };
+  };
+  const approved = await runStep({
+    base: baseSha,
+    head: tamperedGateHeadSha,
+    ref: "refs/heads/gh-readonly-queue/main/pr-9001-deadbeef",
+  });
+  assert.equal(approved.status, 0, `expected approved PR to pass; stdout=${approved.stdout} stderr=${approved.stderr}`);
+  assert.match(approved.stdout, /ENGINE_PR_APPROVAL_OK: PR #9001/);
+
+  // 3. Adversarial tamper on relative dependency engine-build-id.mjs without APPROVE must still fail (RED)
+  git(["checkout", "-q", tamperedDepHeadSha]);
+  currentHandler = (url) => {
+    if (url === `/repos/AFK-surf/zan/commits/${tamperedDepHeadSha}/pulls?per_page=100`) {
+      return { body: [{ number: 9002, state: "open" }] };
+    }
+    if (url === "/repos/AFK-surf/zan/pulls/9002") {
+      return { body: { number: 9002, head: { sha: PR_HEAD_B }, changed_files: 2 } };
+    }
+    if (url === "/repos/AFK-surf/zan/pulls/9002/files?per_page=100") {
+      return {
+        body: [
+          { filename: "engine/scripts/engine-build-id.mjs" },
+          { filename: "engine/VERSION" },
+        ],
+      };
+    }
+    if (url === "/repos/AFK-surf/zan/issues/9002/comments?per_page=100") return { body: [] };
+    if (url === "/repos/AFK-surf/zan/pulls/9002/reviews?per_page=100") return { body: [] };
+    return { status: 404, body: { message: `unexpected ${url}` } };
+  };
+  const unapprovedDep = await runStep({
+    base: baseSha,
+    head: tamperedDepHeadSha,
+    ref: "refs/heads/gh-readonly-queue/main/pr-9002-deadbeef",
+  });
+  assert.notEqual(
+    unapprovedDep.status,
+    0,
+    `expected base_sha engine-build-id.mjs to catch engine/VERSION tamper; stdout=${unapprovedDep.stdout} stderr=${unapprovedDep.stderr}`,
+  );
+  assert.match(unapprovedDep.stderr, /merge_group sensitive PR approval gate failed/i);
+
+  // 4. Missing gate script in MERGE_GROUP_BASE_SHA must fail closed (never fall back to HEAD's process.exit(0))
+  git(["checkout", "-q", tamperedGateHeadSha]);
+  const missingBase = await runStep({
+    base: missingBaseSha,
+    head: tamperedGateHeadSha,
+    ref: "refs/heads/gh-readonly-queue/main/pr-9001-deadbeef",
+  });
+  assert.notEqual(
+    missingBase.status,
+    0,
+    `expected fail-closed exit when MERGE_GROUP_BASE_SHA lacks approval gate; stdout=${missingBase.stdout} stderr=${missingBase.stderr}`,
+  );
+  assert.match(missingBase.stderr, /fail-closed/i);
+
+  // Ensure working tree in tempRepo remained completely clean (no temp files leaked into repo)
+  assert.equal(git(["status", "--porcelain"]), "");
 });
