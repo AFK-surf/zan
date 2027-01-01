@@ -9,6 +9,7 @@ import "view"
 
 #render_thread
 fn family_page(v : view::View, s : FamilyState, title : String, children : (view::View) -> Unit, scrolls~ : Bool = true) -> Unit {
+  family_canvas(v)
   // (its own way back: in two panes the stack shows none on the first page beside Spaces, and this one is over the page)
   let _ = mobile_ui::NavPage(v, title=fn() { title }, scrolls~, children~, leading=fn(at) {
     let _ = mobile_ui::IconButton(at, icon=invar_icons::chevron_left(), label=fn() { "Back" }, on_press=fn() { let _ = s.stack.pop() })
