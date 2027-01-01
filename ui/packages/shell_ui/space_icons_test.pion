@@ -660,3 +660,35 @@ test "space bar drag: a row of dots, one that scrolls and the rail's column are 
     t.dispose()
   })
 }
+
+test "space_foot_gear_fits: thresholds for n=0..8 docked & floating with 2pt hysteresis, and center shift" {
+  // Docked thresholds: 118 + 23*n (reappear +2pt)
+  let docked = [(1, 141.0), (2, 164.0), (3, 187.0), (4, 210.0), (5, 233.0), (6, 256.0), (7, 279.0), (8, 302.0)]
+  for pair in docked {
+    let (n, need) = pair
+    debug_assert(space_foot_gear_fits(n, need, true), "docked n=\{n} fits at \{need}")
+    debug_assert(!space_foot_gear_fits(n, need - 1.0, true), "docked n=\{n} yields at \{need - 1.0}")
+    debug_assert(!space_foot_gear_fits(n, need + 1.0, false), "docked n=\{n} hysteresis holds off at \{need + 1.0}")
+    debug_assert(space_foot_gear_fits(n, need + 2.0, false), "docked n=\{n} reappears at \{need + 2.0}")
+  }
+  // Floating uses trailing_inset=8pt (+6pt overhead vs docked)
+  debug_assert(space_foot_gear_fits(5, 235.0, true, trailing_inset=SHELL_DOCKED_TRAILING_INSET), "5 Spaces @235 docked shows gear")
+  debug_assert(!space_foot_gear_fits(5, 235.0, true, trailing_inset=SHELL_FLYOUT_TRAILING_INSET), "5 Spaces @235 floating yields gear so Spaces stay full icons")
+  debug_assert(space_foot_gear_fits(5, 239.0, true, trailing_inset=SHELL_FLYOUT_TRAILING_INSET), "5 Spaces @239 floating fits gear")
+  // OTR / n=0
+  debug_assert(space_foot_gear_fits(0, 235.0, true), "OTR @235 shows gear")
+  debug_assert(!space_foot_gear_fits(0, 100.0, true), "OTR @100 hides gear")
+  // Center shift clamps to min(lead_extra/2, slack) and is 0 in compact mode
+  debug_assert(space_icons_center_shift(1, 128.0, 32.0) == 16.0, "1 Space slack 47 -> full 16pt shift")
+  debug_assert(space_icons_center_shift(3, 122.0, 32.0) == 10.0, "3 Spaces slack 10 -> clamped 10pt shift")
+  debug_assert(space_icons_center_shift(6, 122.0, 32.0) == 0.0, "compact mode -> 0pt shift")
+  // Shortcut normalization on current platform
+  let mac = proto::keys_are_macos(ui::platform())
+  if mac {
+    debug_assert(shell_shortcut_caps("Cmd+,").join("") == "⌘,", "mac Cmd+, normalizes to ⌘,")
+    debug_assert(shell_shortcut_caps("Shift+Cmd+k").join("") == "⇧⌘K", "mac Shift+Cmd+k normalizes to ⇧⌘K")
+    debug_assert(shell_shortcut_caps("Cmd+Alt+Ctrl+e").join("") == "⌃⌥⌘E", "mac modifier order ⌃⌥⇧⌘")
+  } else {
+    debug_assert(shell_shortcut_caps("Ctrl+,").join("+") == "Ctrl+,", "win Ctrl+, preserved")
+  }
+}

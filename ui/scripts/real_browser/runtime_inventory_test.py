@@ -215,5 +215,60 @@ class ReceiptsTest(unittest.TestCase):
                                                "createProfile")})
 
 
+    def test_launch_require_sidebar_drag_gate(self):
+        import sys
+        from unittest import mock
+
+        fake_ws = SimpleNamespace(create_connection=lambda *_a, **_k: SimpleNamespace(close=lambda: None))
+        with mock.patch.dict(sys.modules, {"websocket": sys.modules.get("websocket") or fake_ws, "psutil": sys.modules.get("psutil") or SimpleNamespace()}):
+            import profiles
+
+        eng_ver = Path("engine/VERSION").read_text(encoding="utf8").strip()
+
+        def run_once(require_sidebar_drag):
+            with TemporaryDirectory() as tmp:
+                profile = Path(tmp)
+                class FakeProc:
+                    pid = 12345
+                    stdin = None
+                    def poll(self): return 0
+                    def wait(self, timeout=12): return 0
+                    def __enter__(self): return self
+                    def __exit__(self, *_a): return False
+                proc = FakeProc()
+                browser = SimpleNamespace(
+                    profile=profile,
+                    proc=proc,
+                    drag_interval=None,
+                    cdp=lambda method, *_a, **_k: {"product": "Chrome/" + eng_ver} if method == "Browser.getVersion" else {},
+                    control=lambda *_a, **_k: None,
+                    check=lambda *_a, **_k: None,
+                    desktop=SimpleNamespace(
+                        focus=lambda: None,
+                        sidebar_buttons=lambda _l: [object()],
+                    ),
+                )
+                with mock.patch.object(profiles.sys, "platform", "darwin"), \
+                        mock.patch.object(profiles.TRACE, "enabled", True), \
+                        mock.patch.object(profiles, "read", lambda _p: "12345\n/devtools/browser/test\n"), \
+                        mock.patch.object(profiles, "reap_stale_handlers", lambda *_a, **_k: None), \
+                        mock.patch.object(profiles, "wind_down", lambda *_a, **_k: None), \
+                        mock.patch.object(profiles, "no_dumps", lambda *_a, **_k: None), \
+                        mock.patch.object(profiles, "environment", lambda *_a, **_k: {}), \
+                        mock.patch.object(profiles, "verify_handler", lambda *_a, **_k: None), \
+                        mock.patch.object(profiles, "until", lambda _d, f, *_a: f()), \
+                        mock.patch.object(profiles, "Browser", lambda *_a, **_k: browser), \
+                        mock.patch.object(profiles.subprocess, "Popen", lambda *_a, **_k: proc), \
+                        mock.patch.object(profiles, "websocket", fake_ws), \
+                        mock.patch.dict(profiles.sys.modules, {"mac": SimpleNamespace(DesktopInput=lambda _p: browser.desktop)}), \
+                        mock.patch.object(profiles.frame_intervals, "check", wraps=profiles.frame_intervals.check) as fi_check:
+                    with profiles.launch(Path("/bin/true"), profile, Path("/tmp/lib"), require_sidebar_drag=require_sidebar_drag):
+                        pass
+                    return fi_check.call_count
+
+        with self.assertRaisesRegex(AssertionError, "Missing sidebar drag interval"):
+            run_once(True)
+        self.assertEqual(run_once(False), 1)
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ gap:historical	app-menu	MenuItem/History	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Open a New Tab	0	activate	openCommandOverlay
 gap:historical	app-menu	MenuItem/Reopen Closed Tab	0	activate	executeCommand
 gap:historical	app-menu	MenuItem/Settings	0	activate	openCommandOverlay
+case_app_menu_settings	app-menu	Button/Settings	0	activate	openCommandOverlay
 gap:historical	page-menu	Button/Back	0	activate	pageMenuActivate
 gap:historical	page-menu	Button/Inspect	0	activate	pageMenuActivate
 gap:historical	page-menu	MenuItem/1Password	0	activate	pageMenuPath,pageMenuRow
@@ -31,6 +32,7 @@ case_sidebar_address	sidebar	Button/Address Bar	0	activate	openCommandOverlay
 gap:historical	sidebar	Tab/Alpha	0	activate	activateTab
 gap:historical	sidebar	Button/New Tab	0	activate	openCommandOverlay
 case_sidebar_reload	sidebar	Button/Reload	0	activate	executeCommand
+case_sidebar_settings	sidebar	Button/Settings	0	activate	openCommandOverlay
 gap:historical	sidebar	Button/Space Work	0	activate	showProfileInWindow
 gap:historical	sidebar	Button/Toggle Sidebar	0	activate	toggleSidebar
 gap:historical	site-controls	Button/Add Favorite	0	activate	addFavorite
@@ -75,11 +77,13 @@ gap:historical	tab-menu	Button/Pin Tab	0	activate	setTabPinned
 gap:historical	tab-menu	Button/Reload	0	activate	executeCommand
 gap:historical	tab-menu	Button/Reload Tab	0	activate	executeCommand
 gap:historical	tab-menu	Button/Reopen Closed Tab	0	activate	executeCommand
+case_tab_menu_settings	tab-menu	Button/Settings	0	activate	openCommandOverlay
 gap:historical	tab-menu	Button/Space Work	0	activate	showProfileInWindow
 gap:historical	tab-menu	Button/Toggle Sidebar	0	activate	toggleSidebar
 gap:historical	toast	Button/Switch to tab	0	activate	toastAction
 gap:historical	virtual-bottom	Button/Address Bar	0	activate	openCommandOverlay
 gap:historical	virtual-bottom	Button/Reload	0	activate	executeCommand
+case_virtual_bottom_settings	virtual-bottom	Button/Settings	0	activate	openCommandOverlay
 gap:historical	virtual-bottom	Tab/Row 49	0	activate	activateTab
 gap:historical	virtual-bottom	Tab/Row 50	0	activate	activateTab
 gap:historical	virtual-bottom	Tab/Row 51	0	activate	activateTab
@@ -111,6 +115,7 @@ gap:historical	virtual-top	Tab/Row 15	0	activate	activateTab
 gap:historical	virtual-top	Tab/Row 16	0	activate	activateTab
 gap:historical	virtual-top	Tab/Row 2	0	activate	activateTab
 case_drag_before	virtual-top	Tab/Row 2	0	drag-before:Row 1	moveTab
+case_virtual_top_settings	virtual-top	Button/Settings	0	activate	openCommandOverlay
 gap:historical	virtual-top	Tab/Row 3	0	activate	activateTab
 gap:historical	virtual-top	Tab/Row 4	0	activate	activateTab
 gap:historical	virtual-top	Tab/Row 5	0	activate	activateTab

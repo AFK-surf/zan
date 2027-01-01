@@ -33,6 +33,7 @@ from runtime_inventory import ActionTrace
 from window_actions import exercise as check_windows
 from userdata import read, scratch, settle
 from sidebar_navigation import exercise as check_navigation, only_page
+from tabs import find_many, menu_item as tab_menu_item, open_tab_context_menu
 from tabs import check_tabs, choose, find_control, find_many
 
 TRACE = ActionTrace()
@@ -718,7 +719,7 @@ def case_delete_space(browser, new_spaces):
 @contextmanager
 def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=None, title="Profile smoke",
            dedicated_pgid=False, verify_residuals=False, stderr_path=None, extra_args=None,
-           reap_stale_crashpad=False):
+           reap_stale_crashpad=False, require_sidebar_drag=True):
     global _last_launch_closed_at
     t_enter = time.monotonic()
     gap_ms = None if _last_launch_closed_at is None else (t_enter - _last_launch_closed_at) * 1000
@@ -895,7 +896,7 @@ def launch(exe, profile, lib, extension=None, *, search_base=None, profile_id=No
                 no_dumps(profile)
                 if sys.platform == "darwin" and browser is not None:
                     frame_intervals.check(profile, browser.drag_interval if TRACE.enabled else None,
-                                          require_drag=TRACE.enabled and not failed)
+                                          require_drag=TRACE.enabled and not failed and require_sidebar_drag)
 
             def reap_crashpad():
                 if reap_stale_crashpad and not verify_residuals and sys.platform == "win32":
@@ -1390,6 +1391,125 @@ def close_settings(browser, description="Settings closed"):
     )
 
 
+def check_sidebar_settings_entries(exe, lib):
+    """Exercise the persistent sidebar Settings gear in an isolated 1-Space profile.
+
+    Default's trace profile intentionally carries 12 Spaces (seed_compact_spaces), where the
+    gear yields at the default 240 DIP width. Using a fresh 1-Space profile keeps that
+    compact-space regression untouched while genuinely exercising all gear trace states,
+    including real 64-tab virtual-top and virtual-bottom scroll positions.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    with scratch("zan-settings-gear-") as gear_profile:
+        with launch(exe, gear_profile, lib, title="Row 1", require_sidebar_drag=False) as browser:
+            def menu_gone(description):
+                until(
+                    description,
+                    lambda: not any(
+                        find_many(
+                            browser.desktop,
+                            (("Dismiss Context Menu", None), ("Sidebar Context Menu", None)),
+                        ).values()
+                    ),
+                    browser.proc,
+                )
+
+            def visible_tab_titles():
+                return {title for title, _ in browser.desktop.tab_buttons() if title not in ("New Tab", "Clear")}
+
+            browser.click("Settings", control_type="Button", witness=("case_sidebar_settings", "sidebar"))
+            close_settings(browser, "Settings closed after sidebar gear")
+
+            # Tab menu open: Invoke/AXPress directly targets the footer Settings button past the popup/scrim.
+            open_tab_context_menu(browser, until, "Row 1", pinned=False)
+            tab_menu_item(browser, until, "Duplicate Tab")
+            browser.click("Settings", control_type="Button", invoke=True, witness=("case_tab_menu_settings", "tab-menu"))
+            close_settings(browser, "Settings closed after tab-menu gear")
+            menu_gone("tab menu dismissed after tab-menu gear")
+
+            if sys.platform == "win32":
+                browser.click("Zan Menu", control_type="Button")
+                until(
+                    "History menu item in Zan Menu",
+                    lambda: len(find_control(browser.desktop, "History", "MenuItem")) == 1,
+                    browser.proc,
+                )
+                browser.click("Settings", control_type="Button", invoke=True, witness=("case_app_menu_settings", "app-menu"))
+                close_settings(browser, "Settings closed after app-menu gear")
+                menu_gone("Zan Menu dismissed after app-menu gear")
+
+            # Serve all 64 lightweight rows from one loopback origin so Chromium shares the renderer process.
+            class RowPage(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    parts = self.path.strip("/").split("/")
+                    if len(parts) != 2 or parts[0] != "row" or not parts[1].isdigit():
+                        self.send_error(404)
+                        return
+                    body = f"<!doctype html><title>Row {parts[1]}</title>".encode("utf8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, _fmt, *_args):
+                    pass
+
+            first_id = only_page(browser)["targetId"]
+            extra_ids = []
+            with ThreadingHTTPServer(("127.0.0.1", 0), RowPage) as server:
+                base = f"http://127.0.0.1:{server.server_address[1]}/row/"
+                server.daemon_threads = True
+                worker = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+                worker.start()
+                try:
+                    session = browser.cdp("Target.attachToTarget", targetId=first_id, flatten=True)["sessionId"]
+                    try:
+                        browser.cdp("Page.navigate", session=session, url=base + "1")
+                    finally:
+                        browser.cdp("Target.detachFromTarget", sessionId=session)
+                    for i in range(2, 65):
+                        extra_ids.append(
+                            browser.cdp("Target.createTarget", url=base + str(i), background=True)["targetId"]
+                        )
+                    last_id = extra_ids[-1]
+
+                    def all_rows_titled():
+                        titles = {
+                            t["title"] for t in browser.cdp("Target.getTargets")["targetInfos"]
+                            if t["type"] == "page"
+                        }
+                        return "Row 1" in titles and "Row 64" in titles
+
+                    until("all 64 virtual list tabs committed", all_rows_titled, browser.proc)
+                    until(
+                        "virtual-top mounts Row 1 and recycles Row 64",
+                        lambda: (t := visible_tab_titles()) and "Row 1" in t and "Row 64" not in t,
+                        browser.proc,
+                    )
+                    browser.click("Settings", control_type="Button", witness=("case_virtual_top_settings", "virtual-top"))
+                    close_settings(browser, "Settings closed after virtual-top gear")
+
+                    browser.cdp("Target.activateTarget", targetId=last_id)
+                    until(
+                        "virtual-bottom mounts Row 64 and recycles Row 1",
+                        lambda: (t := visible_tab_titles()) and "Row 64" in t and "Row 1" not in t,
+                        browser.proc,
+                    )
+                    browser.click("Settings", control_type="Button", witness=("case_virtual_bottom_settings", "virtual-bottom"))
+                    close_settings(browser, "Settings closed after virtual-bottom gear")
+                finally:
+                    for tid in extra_ids:
+                        try:
+                            browser.cdp("Target.closeTarget", targetId=tid)
+                        except Exception:
+                            pass
+                    server.shutdown()
+                    worker.join()
+
+
 def restore_control_page(browser, target_id, title="Profile smoke"):
     url = layout.probe_url(title)
     session = browser.cdp("Target.attachToTarget", targetId=target_id, flatten=True)["sessionId"]
@@ -1477,6 +1597,7 @@ def check_profiles(exe, lib, *, include_multiselect=False, include_e2e=False, sm
             final = names_on_disk(profile)
             if set(final.keys()) != {"Default"}:
                 raise RuntimeError(f"Deleted profile persisted after trace shutdown: {final}")
+            timed_case("trace.settings_gear", lambda: check_sidebar_settings_entries(exe, lib))
             TRACE.check_complete()
             return
         names = names_on_disk(profile)

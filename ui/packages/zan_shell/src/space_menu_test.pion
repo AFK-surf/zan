@@ -702,3 +702,44 @@ test "space menu: Change Icon… arrow clears 36pt Space header pill at 240x640,
     t_up.dispose()
   })
 }
+
+test "space menu: Settings… row sits after Manage Spaces… above the divider, carries shortcut keycap, opens Settings in EN/ZH and narrow/6+ Spaces" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    for w in [240.0, 120.0] {
+      let calls : Array[String] = []
+      let store = smx_store(calls, spaces=6)
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      t.draw()
+      let _ = smx_open(t, store)
+      let m_r = t.get(view::Role::Button, label="Manage Spaces…").rect
+      let s_r = t.get(view::Role::Button, label="Settings…").rect
+      let d_r = t.get(view::Role::Button, label="Delete Space").rect
+      debug_assert(s_r.1 >= m_r.1 + m_r.3 - 0.5 && s_r.1 + s_r.3 <= d_r.1 + 0.5, "w=\{w}: Settings… between Manage Spaces… and Delete Space")
+      let (_, py, pw, ph) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+      let mut rules = 0
+      for d in t.drawn() {
+        if d.h == 1.0 && d.y > py && d.y < py + ph && d.w > pw / 2.0 {
+          rules += 1
+          debug_assert(d.y >= s_r.1 + s_r.3 - 0.5 && d.y <= d_r.1 + 0.5, "w=\{w}: single divider sits below Settings…")
+        }
+      }
+      debug_assert(rules == 1, "w=\{w}: single divider in Space menu (\{rules})")
+      debug_assert(t.contrast_faults().length() == 0, "w=\{w}: light contrast")
+      t.click(view::Role::Button, label="Settings…")
+      t.run_for(200.0)
+      debug_assert(calls == ["openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"], "w=\{w}: Settings… opens settings: " + calls.join(","))
+      debug_assert(store.context_menu_kind.get() == "", "w=\{w}: menu closes")
+      t.dispose()
+    }
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    let store_zh = smx_store([], spaces=6)
+    let t_zh = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store_zh) }, w=240.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t_zh.draw()
+    let _ = smx_open(t_zh, store_zh)
+    debug_assert(t_zh.query(view::Role::Button, label="设置…") is Some(_), "ZH Settings… row")
+    debug_assert(t_zh.contrast_faults().length() == 0, "ZH Space menu contrast")
+    t_zh.dispose()
+    shell_ui::reset_locale_for_test()
+  })
+}

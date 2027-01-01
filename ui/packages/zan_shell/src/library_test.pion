@@ -568,18 +568,20 @@ test "Library: the search's ends stand over the rows' tiles and what ends the ro
   })
 }
 
-test "Library: what leads on from a section is a button beside the way out at the foot, its glyph alone: Settings from the Spaces, Manage Boosts from the Boosts, none else" {
+test "Library: persistent Settings gear stays flush beside Library; switches to Manage Boosts on Boosts and back to Settings elsewhere" {
   with_zan_test_globals(fn() {
     for w in [320.0, 240.0] {
       let calls : Array[String] = []
       let store = lib_store(5612, calls)
       let t = lib_tester(store, w)
       t.draw()
-      debug_assert(t.query(view::Role::Button, label="Settings") is None, "\{w}: none in the sidebar itself")
+      let (bx0, by0, bw0, bh0) = t.get(view::Role::Button, label="Library").rect
+      let (gx0, gy0, gw0, gh0) = t.get(view::Role::Button, label="Settings").rect
+      debug_assert((gx0 - (bx0 + bw0)).abs() < 0.01 && gy0 == by0 && gw0 == bw0 && gh0 == bh0, "\{w}: persistent Settings flush right of Library")
       lib_open(t, section="Spaces")
       let (bx, by, bw, bh) = t.get(view::Role::Button, label="Library").rect
       let (sx, sy, sw, sh) = t.get(view::Role::Button, label="Settings").rect
-      debug_assert(sx >= bx + bw && sx - (bx + bw) <= 8.0 && sy == by && sw == bw && sh == bh, "\{w}: Settings right of the Library button, as large (\{sx},\{sy} \{sw}x\{sh} vs \{bx},\{by} \{bw}x\{bh})")
+      debug_assert((sx - (bx + bw)).abs() < 0.01 && sy == by && sw == bw && sh == bh && sx == gx0 && sy == gy0, "\{w}: Settings stays in place when Library opens")
       debug_assert(!fd_words(t).contains("|Settings|"), "\{w}: without its word: " + fd_words(t))
       fd_audit(t, "library leads on \{w}")
       t.click(view::Role::Button, label="Boosts")
@@ -589,11 +591,11 @@ test "Library: what leads on from a section is a button beside the way out at th
       for sec in ["Downloads", "Archived Tabs"] {
         t.click(view::Role::Button, label=sec)
         t.run_for(300.0)
-        debug_assert(t.query(view::Role::Button, label="Settings") is None && t.query(view::Role::Button, label="Manage Boosts") is None, "\{w}: none from \{sec}")
+        debug_assert(t.query(view::Role::Button, label="Settings") is Some(_) && t.query(view::Role::Button, label="Manage Boosts") is None, "\{w}: Settings returns from \{sec}")
       }
       t.click(view::Role::Button, label="Library")
       t.run_for(400.0)
-      debug_assert(t.query(view::Role::Button, label="Settings") is None && t.query(view::Role::Button, label="Create New") is Some(_), "\{w}: gone with the Library, the foot back")
+      debug_assert(t.query(view::Role::Button, label="Settings") is Some(_) && t.query(view::Role::Button, label="Create New") is Some(_), "\{w}: Settings remains beside Library after closing")
       t.dispose()
     }
   })

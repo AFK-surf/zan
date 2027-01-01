@@ -1833,6 +1833,7 @@ fn sidebar_ctx_row(
   icon_by : () -> String,
   on_press : () -> Unit,
   trailing_by~ : Option[() -> String] = None,
+  keys_by~ : Option[() -> String] = None,
   a11y_by~ : Option[() -> String] = None,
   danger~ : Bool = false,
   opens_by~ : Option[() -> String] = None,
@@ -1850,7 +1851,7 @@ fn sidebar_ctx_row(
     a11y_fn,
     fn(_e) -> Unit { on_press() },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() || opened() }, label_by, icon_by, trailing_by, danger=danger, show_icon=false)
+      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() || opened() }, label_by, icon_by, trailing_by, keys_by~, danger=danger, show_icon=false)
       if opens_by is Some(key) { b.show(fn() { key() != "" }, at_once=true, sidebar_ctx_row_chevron) }
     },
   )
@@ -2501,6 +2502,7 @@ fn zan_foot_btn(
   width_by? : () -> Double,
   label_by? : () -> String,
   rail_row~ : Option[(shell_ui::RailPlace, () -> Bool, () -> Int64)] = None,
+  setup~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   let press = fn(v : view::View, by_keys : Bool) -> Unit {
       if run is Some(act) {
@@ -2599,10 +2601,11 @@ fn zan_foot_btn(
           .alpha(view::Live::By(fn() { shell_ui::rail_reveal_e(at, lbl) * shell_ui::rail_unpin_fade(at, lbl) }))
           .points(view::Live::Is(false))
           let _ = <ui::Text in={lbl} size={shell_ui::TX_ROW} weight={shell_ui::TX_ROW_WEIGHT} lines={1}
-            color_by=>{title_color()} text={label} />.allow_ellipsis(view::Live::Is(true))
+            color_by=>{title_color()} text_by=>{lbl_fn()} />.allow_ellipsis(view::Live::Is(true))
         })
       }
       match adorn { Some(f) => f(b), None => () }
+      match setup { Some(f) => f(b), None => () }
     },
   )
 }
@@ -3208,6 +3211,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // (the Library laid over the sidebar by its button, the button kept to take the focus back: library_view.pion; how
   // far the sidebar has given way to it, the Library's own way in and out, read by the sidebar it covers)
   let library_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  let foot_tips : signals::Ref[Option[shell_ui::SidebarTips]] = ui::ref_new(None)
+  let gear_lead_active : signals::Signal[Bool] = signals::signal(false)
+  let _ = root.owns(fn() { foot_tips.v = None })
   let library_gone = motion::NodeWay::new(0.0)
   let trailing = fn() {
     if store.sidebar_pinned.get() || store.rail_in_place.get() {
@@ -3350,6 +3356,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }),
     top_trailing_reserved=Some(fn() { extension_toolbar_reserved(store, store.sidebar_content_w(root)) }),
     footer_slot=Some(fn(sb : view::View, tips : shell_ui::SidebarTips) -> Unit {
+      foot_tips.v = Some(tips)
       let rp = if store.rail_in_place.untracked() { rail_place } else { None }
       build_sidebar_footer(sb, store, root, tips, rail_place=rp)
     }),
@@ -3379,46 +3386,164 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     // where it is the one thing of the sidebar left, Arc's arrow back out of the Library; the
     // pointer resting on it lifts the recent downloads over it (downloads_view.pion), and while anything downloads it
     // carries the progress)
+    bar_lead_extra=fn() { if gear_lead_active.get() { 32.0 } else { 0.0 } },
     bar_leading_slot=Some(fn(bar : view::View) -> Unit {
+      let mac = proto::keys_are_macos(ui::platform())
       let foot_btn_w = fn() -> Double {
         if store.rail_in_place.get() { return 32.0 }
         let cw = store.sidebar_content_w(root)
         if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
       }
-      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark, weight=icons::IconWeight::Medium,
-        label_by=fn() { shell_ui::tr("Library", "资料库") },
-        run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
-        held_icon=Some(shell_ui::ICON_CHEVRON_LEFT),
-        width_by=foot_btn_w,
-        rail_row=match rail_place {
-          Some(at) if store.rail_in_place.untracked() => Some((
-            at,
-            fn() { !at.pinned_layout.get() && !store.library_open.get() },
-            fn() { shell_ui::shell_tab_title_ink(spaced.dark(), shell_ui::shell_space_uses_sidebar_paper(model), false, false, false) },
-          ))
-          _ => None
-        },
-        adorn=Some(fn(b) {
-          zan_dl_foot_progress(b, store); zan_held_dot(b, store, spaced.dark); zan_dl_foot_catches(b, store); dl_peek(b)
-        }))
-      // (beside it while the Library is open, as Arc's second foot button: what leads on from the section shown, its
-      // glyph alone. It comes once the foot's Spaces have gone under the Library, never while they still fade: the
-      // room it takes in the foot is theirs, and they would be seen laid out again by what is left as they go. As
-      // the Library closes it is gone at once, the Spaces back where they stood from their first frame)
-      let spaces_gone = shell_ui::shell_fade(bar, fn() { store.library_open.get() }, duration_ms=shell_ui::SHELL_FOOT_GIVE_UP_MS)
-      for sec in ["spaces", "boosts"] {
-        if zan_lib_leads_on(sec) is Some(label) {
-          bar.show(fn() { store.library_open.get() && spaces_gone() >= 1.0 && store.library_section.get() == sec && !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
-            let _ = slot.rigid()
-            zan_foot_btn(slot, store, label, shell_ui::ICON_SETTINGS, "library_" + sec, dark_by=spaced.dark, weight=icons::IconWeight::Medium,
-              label_by=fn() { zan_lib_leads_on_label(sec) },
-              run=Some(fn(_v, _keys) { zan_lib_lead_on(store, sec) }))
-          })
+      let lib_btn_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+      let gear_btn_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+      let _ = bar.owns(fn() { lib_btn_ref.v = None; gear_btn_ref.v = None })
+      let space_count = fn() -> Int { if store.is_off_the_record.get() { 0 } else { store.space_ids.get().length() } }
+      let gear_seen_w : signals::Ref[Bool] = ui::ref_new(signals::untracked(fn() { store.sidebar_content_w(root) > 0.0 }))
+      let gear_fits = signals::signal(signals::untracked(fn() {
+        shell_ui::space_foot_gear_fits(space_count(), store.sidebar_content_w(root), true, trailing_inset=trailing())
+      }))
+      let lib_shown = fn() -> Bool { zan_library_shown(store) }
+      let rail_collapsed = fn() -> Bool {
+        match rail_place {
+          Some(at) if store.rail_in_place.get() => {
+            let m = (at.mode)()
+            m == shell_ui::RailMode::Rail || m == shell_ui::RailMode::Hidden
+          }
+          _ => false
         }
       }
+      let spaces_gone = shell_ui::shell_fade(bar, lib_shown, duration_ms=shell_ui::SHELL_FOOT_GIVE_UP_MS)
+      let boosts_mode = fn() -> Bool {
+        lib_shown() && store.library_section.get() == "boosts" && !store.is_off_the_record.get()
+      }
+      let gear_label = fn() -> String {
+        if boosts_mode() { shell_ui::tr("Manage Boosts", "管理增强") } else { shell_ui::tr("Settings", "设置") }
+      }
+      let gear_caps = fn() -> Array[String] {
+        if boosts_mode() { [] } else { shell_ui::shell_shortcut_caps(proto::shortcut_mod_label(mac, ",")) }
+      }
+      let rail_hover_row = fn() -> Bool {
+        match rail_place {
+          Some(at) if store.rail_in_place.get() => !at.pinned_layout.get() && !lib_shown()
+          _ => false
+        }
+      }
+      let gear_rail_shown = fn() -> Bool {
+        match rail_place {
+          Some(at) if store.rail_in_place.get() && !at.pinned_layout.get() && !lib_shown() => {
+            match (at.mode)() {
+              shell_ui::RailMode::Rail | shell_ui::RailMode::Hidden => false
+              shell_ui::RailMode::Hover => at.ends_free.get() || !(at.right)()
+              _ => true
+            }
+          }
+          _ => !rail_collapsed()
+        }
+      }
+      let gear_wanted = fn() -> Bool {
+        if rail_collapsed() { return false }
+        if rail_hover_row() { return gear_rail_shown() }
+        if gear_fits.get() { return true }
+        lib_shown() && spaces_gone() >= 1.0
+      }
+      // Track fit with 2pt hysteresis so dragging the sidebar edge never flickers the gear.
+      // When the gear yields while holding keyboard focus, return focus to Library.
+      bar.reacts(
+        fn() { (space_count(), store.sidebar_content_w(root), trailing(), lib_shown(), rail_hover_row(), rail_collapsed()) },
+        fn(st : (Int, Double, Double, Bool, Bool, Bool)) -> Unit {
+          let (n, cw, ti, lib_on, hover_row, collapsed) = st
+          let prev = gear_fits.untracked()
+          let first_valid = !gear_seen_w.v && cw > 0.0
+          if first_valid { gear_seen_w.v = true }
+          let next = shell_ui::space_foot_gear_fits(n, cw, prev || first_valid, trailing_inset=ti)
+          let lead_on = next && !lib_on && !hover_row && !collapsed
+          if next != prev {
+            if prev && !next && !lib_on && !hover_row && !collapsed {
+              if gear_btn_ref.v is Some(gb) && gb.alive() && (gb.focused() || gb.focus_within()) {
+                if lib_btn_ref.v is Some(lb) && lb.alive() {
+                  lb.ask_focus(visible=true) |> ignore
+                }
+              }
+            }
+            gear_fits.set(next)
+          }
+          if gear_lead_active.untracked() != lead_on {
+            gear_lead_active.set(lead_on)
+          }
+        },
+        at_start=false,
+      )
+      gear_lead_active.set(signals::untracked(fn() { gear_fits.get() && !lib_shown() && !rail_hover_row() && !rail_collapsed() }))
+      // Group Library and the persistent Settings gear flush with gap 0 so default 235pt width fits 5 full Spaces.
+      let _ = bar.box(fn(lead : view::View) -> Unit {
+        let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(shell_ui::SP_0))
+          .grow(view::Live::By(fn() { if rail_hover_row() { 1.0 } else { 0.0 } }))
+          .basis(view::Live::By(fn() { if rail_hover_row() { Some(0.0) } else { None } }))
+          .shrink(view::Live::By(fn() { if rail_hover_row() { 1.0 } else { 0.0 } }))
+        zan_foot_btn(lead, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark, weight=icons::IconWeight::Medium,
+          label_by=fn() { shell_ui::tr("Library", "资料库") },
+          run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
+          held_icon=Some(shell_ui::ICON_CHEVRON_LEFT),
+          width_by=foot_btn_w,
+          rail_row=match rail_place {
+            Some(at) if store.rail_in_place.untracked() => Some((
+              at,
+              fn() { !at.pinned_layout.get() && !lib_shown() },
+              fn() { shell_ui::shell_tab_title_ink(spaced.dark(), shell_ui::shell_space_uses_sidebar_paper(model), false, false, false) },
+            ))
+            _ => None
+          },
+          adorn=Some(fn(b) {
+            zan_dl_foot_progress(b, store); zan_held_dot(b, store, spaced.dark); zan_dl_foot_catches(b, store); dl_peek(b)
+          }),
+          setup=Some(fn(b) {
+            lib_btn_ref.v = Some(b)
+            if foot_tips.v is Some(tips) {
+              tips.add(b, fn() {
+                shell_ui::SidebarTipSpec::{ title: shell_ui::tr("Library", "资料库"), subtitle: "", caps: [] }
+              }, delay_ms=shell_ui::SIDEBAR_TIP_ACTION_DELAY_MS, side=view::Side::Top, along=view::Along::Start,
+                disabled=fn() {
+                  (store.downloads.get().items.length() > 0 && !store.library_open.get()) ||
+                    (store.rail_in_place.get() && store.rail_mode.get() == shell_ui::RailMode::Rail)
+                })
+            }
+          }))
+        // Persistent Settings gear (stays in place when Library opens; switches label/action to Manage Boosts on Boosts).
+        // Hidden on the collapsed 52pt Icon Rail (PDR-011) and yields when Spaces would collapse to dots.
+        lead.show(gear_wanted, at_once=true, fn(slot : view::View) -> Unit {
+          let _ = slot.rigid()
+          if rail_place is Some(at) && store.rail_in_place.untracked() {
+            let gear_vis = fn() -> Double {
+              if !at.pinned_layout.get() && !lib_shown() {
+                shell_ui::rail_reveal_e(at, slot) * shell_ui::rail_unpin_fade(at, slot)
+              } else { 1.0 }
+            }
+            let _ = slot.alpha(view::Live::By(gear_vis)).presses(view::Live::By(fn() { gear_vis() > 0.0 }))
+          }
+          zan_foot_btn(slot, store, "Settings", shell_ui::ICON_SETTINGS, "settings_foot", dark_by=spaced.dark, weight=icons::IconWeight::Medium,
+            label_by=gear_label,
+            run=Some(fn(_v, _keys) {
+              if boosts_mode() {
+                zan_lib_lead_on(store, "boosts")
+              } else {
+                (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+              }
+            }),
+            setup=Some(fn(b) {
+              gear_btn_ref.v = Some(b)
+              if foot_tips.v is Some(tips) {
+                tips.add(b, fn() {
+                  shell_ui::SidebarTipSpec::{ title: gear_label(), subtitle: "", caps: gear_caps() }
+                }, delay_ms=shell_ui::SIDEBAR_TIP_ACTION_DELAY_MS, side=view::Side::Top, along=view::Along::Start,
+                  disabled=fn() { !gear_rail_shown() })
+              }
+            }))
+        })
+      })
     }),
     // (a private window has no Spaces or folders to make: its `+` opens a New Tab, as Arc's Incognito)
     bar_trailing_slot=Some(fn(right : view::View) -> Unit {
+      let mac = proto::keys_are_macos(ui::platform())
       // Mirror the leading button's 6pt clearance without moving the Space dots.
       let _ = right.margin(fn() {
         if store.sidebar_pinned.get() || (store.rail_in_place.get() && store.rail_mode.get() != shell_ui::RailMode::HiddenHover) {
@@ -3433,12 +3558,34 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
       }
       right.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
-        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Semibold, opener=Some(menu_opener), turns=true, popup_root=Some(root), width_by=foot_btn_w)
+        zan_foot_btn(slot, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=spaced.dark, weight=icons::IconWeight::Semibold,
+          label_by=fn() { shell_ui::tr("Create New", "新建") },
+          opener=Some(menu_opener), turns=true, popup_root=Some(root), width_by=foot_btn_w,
+          setup=Some(fn(b) {
+            if foot_tips.v is Some(tips) {
+              tips.add(b, fn() {
+                shell_ui::SidebarTipSpec::{ title: shell_ui::tr("Create New", "新建"), subtitle: "", caps: [] }
+              }, delay_ms=shell_ui::SIDEBAR_TIP_ACTION_DELAY_MS, side=view::Side::Top, along=view::Along::End,
+                disabled=fn() { store.context_menu_kind.get() == "create" })
+            }
+          }))
       })
       right.show(fn() { store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
         zan_foot_btn(slot, store, "New Tab", shell_ui::ICON_PLUS, "new_tab", dark_by=spaced.dark, weight=icons::IconWeight::Semibold,
+          label_by=fn() { shell_ui::tr("New Tab", "新建标签页") },
           width_by=foot_btn_w,
-          run=Some(fn(_v, _keys) { handle_sidebar_intent(store, shell_ui::ShellIntent::NewTab) }))
+          run=Some(fn(_v, _keys) { handle_sidebar_intent(store, shell_ui::ShellIntent::NewTab) }),
+          setup=Some(fn(b) {
+            if foot_tips.v is Some(tips) {
+              tips.add(b, fn() {
+                shell_ui::SidebarTipSpec::{
+                  title: shell_ui::tr("New Tab", "新建标签页"),
+                  subtitle: "",
+                  caps: shell_ui::shell_shortcut_caps(proto::shortcut_mod_label(mac, "T")),
+                }
+              }, delay_ms=shell_ui::SIDEBAR_TIP_ACTION_DELAY_MS, side=view::Side::Top, along=view::Along::End)
+            }
+          }))
       })
     }),
     external_tab_drag=fn() { true },

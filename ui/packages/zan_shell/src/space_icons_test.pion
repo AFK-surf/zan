@@ -217,19 +217,29 @@ fn spi_assert_rest(t : ui::Tester, n : Int, active : Int, dark : Bool, w : Doubl
   debug_assert(bs.length() == n, "\{tag}: every Space a button (\{bs.length()})")
   let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
   let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
+  let (lead_end, lead_extra) = match t.query(view::Role::Button, label="Settings") {
+    Some(g) => {
+      debug_assert((g.rect.0 - (lx + lw)).abs() < 0.01, "\{tag}: Settings flush beside Library (gap 0)")
+      (g.rect.0 + g.rect.2, g.rect.2)
+    }
+    None => (lx + lw, 0.0)
+  }
+  let (room_x, room) = spi_room(t)
   let pitch = bs[0].3
   debug_assert(pitch >= shell_ui::SPACE_ICON_PITCH_MIN && pitch <= shell_ui::SPACE_ICON_PITCH_MAX, "\{tag}: 23 to 34pt apart (\{pitch})")
   for i, b in bs {
     debug_assert(b.0 == i, "\{tag}: slot \{i} is Space \{i} (got \{b.0})")
     debug_assert(b.3 == pitch && b.4 == 32.0, "\{tag}: Space \{i} a \{pitch} x 32 button (\{b.3} x \{b.4})")
-    debug_assert(b.1 >= lx + lw - 0.01 && b.1 + b.3 <= rx + 0.01, "\{tag}: Space \{i} between Library and Create New")
+    debug_assert(b.1 >= lead_end - 0.01 && b.1 + b.3 <= rx + 0.01, "\{tag}: Space \{i} between leading buttons and Create New")
     if i > 0 {
       debug_assert((b.1 - bs[i - 1].1 - pitch).abs() < 0.01, "\{tag}: Space \{i} right after Space \{i - 1}")
     }
   }
-  // (the row in the middle between the foot's buttons)
+  // Centered on the full bar when slack permits; shifts back toward the strip center only as much as room forces.
   let mid = (bs[0].1 + bs[n - 1].1 + pitch) / 2.0
-  debug_assert((mid - (lx + lw + rx) / 2.0).abs() <= 1.0, "\{tag}: the icons centred between Library and Create New (\{mid} vs \{(lx + lw + rx) / 2.0})")
+  let want_shift = shell_ui::space_icons_center_shift(n, room, lead_extra)
+  let want_mid = (room_x + room / 2.0) - want_shift
+  debug_assert((mid - want_mid).abs() <= 1.0, "\{tag}: the icons centred on the foot (\{mid} vs \{want_mid}, shift \{want_shift})")
   let ms = spi_marks(t)
   debug_assert(ms.length() == n, "\{tag}: one mark in each button (\{spi_fmt(ms)})")
   let rest = shell_ui::space_icon_rest_ink(dark, 0.0)
@@ -615,11 +625,16 @@ test "Space icons: the Spaces are laid out by all the room the foot's buttons le
           let tag = "\{mode} \{w}pt, \{n} Spaces"
           let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
           let (rx, _, _, _) = t.get(view::Role::Button, label="Create New").rect
-          // (the Spaces' strip is what the two buttons leave: nothing of it kept back beside them, but the bar's own
-          // 4pt from each and the 2pt a floating sidebar moves its + out by; their room in it, a focus ring's reach
-          // clear at each end)
+          let (lead_end, lead_extra) = match t.query(view::Role::Button, label="Settings") {
+            Some(g) => {
+              debug_assert((g.rect.0 - (lx + lw)).abs() < 0.01, "\{tag}: Settings flush beside Library (gap 0)")
+              (g.rect.0 + g.rect.2, g.rect.2)
+            }
+            None => (lx + lw, 0.0)
+          }
+          // (the Spaces' strip is what the foot buttons leave: 4pt gap each side plus floating + offset)
           let (strip_x, strip_w) = spi_strip(t)
-          debug_assert(strip_x - (lx + lw) >= 0.0 && strip_x - (lx + lw) <= 4.01 && rx - (strip_x + strip_w) >= 0.0 && rx - (strip_x + strip_w) <= 6.01, "\{tag}: all between the foot's buttons is the Spaces' strip (\{strip_x}+\{strip_w} in \{lx + lw}..\{rx})")
+          debug_assert(strip_x - lead_end >= 0.0 && strip_x - lead_end <= 4.01 && rx - (strip_x + strip_w) >= 0.0 && rx - (strip_x + strip_w) <= 6.01, "\{tag}: all between the foot's buttons is the Spaces' strip (\{strip_x}+\{strip_w} in \{lead_end}..\{rx})")
           let (sx, room) = spi_room(t)
           let bs = spi_buttons(t)
           debug_assert(bs.length() == n, "\{tag}: every Space a button (\{bs.length()})")
@@ -632,7 +647,9 @@ test "Space icons: the Spaces are laid out by all the room the foot's buttons le
             for b in bs {
               debug_assert(b.3 == pitch, "\{tag}: icons \{pitch}pt apart with \{room}pt of room, not dots (Space \{b.0}: \{b.3})")
             }
-            debug_assert(first >= sx - 0.01 && last <= sx + room + 0.01 && ((first + last) / 2.0 - (sx + room / 2.0)).abs() <= 0.5, "\{tag}: in the middle of their room (\{first}..\{last} in \{sx}+\{room})")
+            let want_shift = shell_ui::space_icons_center_shift(n, room, lead_extra)
+            let want_mid = (sx + room / 2.0) - want_shift
+            debug_assert(first >= sx - 0.01 && last <= sx + room + 0.01 && ((first + last) / 2.0 - want_mid).abs() <= 0.5, "\{tag}: centered on foot (\{first}..\{last} mid \{(first + last) / 2.0} vs \{want_mid}, shift \{want_shift})")
             for m in spi_marks(t) {
               let want = if spi_icon(m.0) == "" { "dot" } else if spi_icon(m.0).starts_with("icon:") { "glyph" } else { "emoji" }
               debug_assert(m.1 == want, "\{tag}: Space \{m.0} shows its \{want} (\{m.1})")
@@ -1125,6 +1142,202 @@ test "Space tips: opaque capsule ground with no Liquid Glass on translucent side
         lg::assert_apple_ui(t, label="space tip opaque " + tag)
         t.dispose()
       }
+    }
+  })
+}
+
+test "Settings gear: yields for n=1..8 across w=80..480, never pushes Spaces to dots, transfers focus on yield, 500ms tooltips laid==0, EN/ZH, rail & OTR" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    // 1. Visibility matrix n=1..8, w=80..480 docked & floating + no dot regression caused by gear.
+    for mode in ["pinned", "floating"] {
+      let ti = if mode == "pinned" { shell_ui::SHELL_DOCKED_TRAILING_INSET } else { shell_ui::SHELL_FLYOUT_TRAILING_INSET }
+      let extra = ",\"sidebarPresentation\":\"\{mode}\""
+      for n in [1, 2, 3, 4, 5, 6, 7, 8] {
+        for w in [80, 140, 164, 187, 210, 233, 235, 256, 260, 320, 480] {
+          let store = SidebarStore::new(7910, fn(_, _) { () }, fn(_, _, _, _) { () })
+          store.apply_snapshot(parse_snapshot_json(spi_snapshot(n, 0, width=w, extra=extra)))
+          let t = spi_tester(store, w.to_double())
+          t.run_for(200.0)
+          let has_gear = t.query(view::Role::Button, label="Settings") is Some(_)
+          let want = shell_ui::space_foot_gear_fits(n, w.to_double(), true, trailing_inset=ti)
+          debug_assert(has_gear == want, "\{mode} n=\{n} w=\{w}: gear=\{has_gear} want=\{want}")
+          if has_gear {
+            let (_, room) = spi_room(t)
+            debug_assert(!shell_ui::space_icons_compact(n, room), "\{mode} n=\{n} w=\{w}: gear must never force compact dots (room=\{room})")
+            let (lx, _, lw, _) = t.get(view::Role::Button, label="Library").rect
+            let (gx, _, _, _) = t.get(view::Role::Button, label="Settings").rect
+            debug_assert((gx - (lx + lw)).abs() < 0.01, "\{mode} n=\{n} w=\{w}: gear flush beside Library")
+          }
+          t.dispose()
+        }
+      }
+    }
+    // 2. Hysteresis + keyboard focus handoff to Library when gear yields + Tab order.
+    let calls : Array[String] = []
+    let store = SidebarStore::new(7911, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(spi_snapshot(5, 0, width=235, extra=",\"sidebarPresentation\":\"pinned\"")))
+    let t = spi_tester(store, 235.0)
+    t.run_for(200.0)
+    debug_assert(t.query(view::Role::Button, label="Settings") is Some(_), "5 Spaces @235 docked shows gear")
+    // Click gear invokes openCommandOverlay settings/all
+    t.click(view::Role::Button, label="Settings")
+    debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"), "gear opens settings: " + calls.join(","))
+    // Tab order: Library -> Settings -> Space 0
+    let mut on_lib = false
+    for _ in 0..<80 {
+      t.tab()
+      if t.focused() is Some(f) && f.label == "Library" { on_lib = true; break }
+    }
+    debug_assert(on_lib, "Tab reaches Library")
+    t.tab()
+    debug_assert(t.focused() is Some(f) && f.label == "Settings", "Tab after Library lands on Settings")
+    t.tab()
+    debug_assert(t.focused() is Some(f) && f.label == "Space Space 0", "Tab after Settings lands on first Space")
+    // Move focus back to Settings, then shrink below threshold -> gear yields and focus moves to Library
+    let mut on_gear = false
+    for _ in 0..<80 {
+      t.tab()
+      if t.focused() is Some(f) && f.label == "Settings" { on_gear = true; break }
+    }
+    debug_assert(on_gear, "Tab reaches Settings")
+    t.resize(230.0, 640.0)
+    t.run_for(120.0)
+    debug_assert(t.query(view::Role::Button, label="Settings") is None, "shrunk to 230 with 5 Spaces yields gear")
+    debug_assert(t.focused() is Some(f) && f.label == "Library", "yielding focused gear returns focus to Library")
+    // Drag to 234 (past 233 threshold, below 235 hysteresis) -> stays hidden
+    t.resize(234.0, 640.0)
+    t.run_for(120.0)
+    debug_assert(t.query(view::Role::Button, label="Settings") is None, "234pt stays hidden due to 2pt hysteresis")
+    // Drag to 235 -> reappears
+    t.resize(235.0, 640.0)
+    t.run_for(120.0)
+    debug_assert(t.query(view::Role::Button, label="Settings") is Some(_), "235pt reappears past 2pt hysteresis")
+    // 3. Hover tooltips for Library, Settings, Create New: 500ms delay, laid == 0, EN + ZH, contrast_faults == 0
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      t.draw()
+      let (gx, gy, gw, gh) = t.get(view::Role::Button, label="Settings").rect
+      t.move_to(gx + gw / 2.0, gy + gh / 2.0)
+      t.run_for(400.0)
+      // Hovering before tooltip opens triggers zero layout.
+      t.frame(ms=16.0)
+      let hover_laid = t.frame_perf().laid
+      debug_assert(hover_laid == 0, "hovering gear must trigger zero layout (dark=\{dark}, laid=\{hover_laid})")
+      t.run_for(200.0)
+      debug_assert(t.contrast_faults().length() == 0, "gear tooltip contrast dark=\{dark}: " + t.contrast_faults().join("; "))
+      // Check visible keycap ⌘ (macOS) or Ctrl (Win/Linux)
+      let tip_words = t.words()
+      let mut saw_settings = false
+      let mut saw_comma = false
+      for wd in tip_words {
+        if wd.0 == "Settings" || wd.0 == "设置" { saw_settings = true }
+        if wd.0 == "," { saw_comma = true }
+      }
+      debug_assert(saw_settings && saw_comma, "gear tooltip shows Settings and comma keycap")
+      // Library tooltip
+      let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Library").rect
+      t.move_to(lx + lw / 2.0, ly + lh / 2.0)
+      t.run_for(560.0)
+      debug_assert(t.contrast_faults().length() == 0, "library tooltip contrast dark=\{dark}")
+      // Create New tooltip
+      let (px, py, pw, ph) = t.get(view::Role::Button, label="Create New").rect
+      t.move_to(px + pw / 2.0, py + ph / 2.0)
+      t.run_for(560.0)
+      debug_assert(t.contrast_faults().length() == 0, "create tooltip contrast dark=\{dark}")
+      t.move_to(2.0, 2.0)
+      t.run_for(200.0)
+    }
+    // Check ZH hot-switch
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    lg::set_dark(Some(false))
+    t.run_for(120.0)
+    debug_assert(t.query(view::Role::Button, label="设置") is Some(_), "ZH label on gear")
+    debug_assert(t.query(view::Role::Button, label="资料库") is Some(_), "ZH label on Library")
+    debug_assert(t.query(view::Role::Button, label="新建") is Some(_), "ZH label on Create New")
+    shell_ui::reset_locale_for_test()
+    // 4. Private window: gear always visible at default width, + is New Tab
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"isOffTheRecord\":true,\"sidebarPresentation\":\"pinned\",\"sidebarWidth\":235,\"tabs\":[{\"id\":1,\"title\":\"Incognito\",\"url\":\"https://example.test/\"}]}"))
+    t.run_for(160.0)
+    debug_assert(t.query(view::Role::Button, label="Settings") is Some(_), "OTR shows Settings gear")
+    debug_assert(t.query(view::Role::Button, label="New Tab") is Some(_), "OTR shows New Tab")
+    t.dispose()
+    // 5. Colored Space theme (#1A8FE3, Space 1) rest + hover tooltip contrast check (Light + Dark)
+    for c_dark in [false, true] {
+      lg::set_dark(Some(c_dark))
+      let st_c = SidebarStore::new(7912, fn(_, _) { () }, fn(_, _, _, _) { () })
+      st_c.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 1, dark=c_dark, width=235, extra=",\"sidebarPresentation\":\"pinned\"")))
+      let t_c = spi_tester(st_c, 235.0)
+      t_c.run_for(200.0)
+      debug_assert(t_c.contrast_faults().length() == 0, "colored space contrast dark=\{c_dark}: " + t_c.contrast_faults().join("; "))
+      let (cgx, cgy, cgw, cgh) = t_c.get(view::Role::Button, label="Settings").rect
+      t_c.move_to(cgx + cgw / 2.0, cgy + cgh / 2.0)
+      t_c.run_for(560.0)
+      debug_assert(t_c.contrast_faults().length() == 0, "colored space hover contrast dark=\{c_dark}: " + t_c.contrast_faults().join("; "))
+      t_c.dispose()
+    }
+    lg::set_dark(Some(false))
+    // 5b. Windows tooltip shows Ctrl+, keycap (platform 3 = desktop non-macOS, Mouse pointing)
+    ui::set_platform(Some(3))
+    let st_w = SidebarStore::new(7914, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st_w.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 0, width=235, extra=",\"sidebarPresentation\":\"pinned\"")))
+    let t_w = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, st_w) }, w=235.0, h=720.0, theme=lg::ui_theme, fanout_limit=64, transitions_only=true, platform=3, keys=3)
+    t_w.run_for(200.0)
+    let (wgx, wgy, wgw, wgh) = t_w.get(view::Role::Button, label="Settings").rect
+    t_w.move_to(wgx + wgw / 2.0, wgy + wgh / 2.0)
+    t_w.run_for(560.0)
+    let w_faults = t_w.contrast_faults()
+    let mut w_ctrl = false
+    let mut w_comma = false
+    let mut w_cmd = false
+    for wd in t_w.words() {
+      if wd.0 == "Ctrl" { w_ctrl = true }
+      if wd.0 == "," { w_comma = true }
+      if wd.0 == "⌘" { w_cmd = true }
+    }
+    t_w.dispose()
+    ui::set_platform(None)
+    debug_assert(w_faults.length() == 0, "windows gear tooltip contrast: " + w_faults.join("; "))
+    debug_assert(w_ctrl && w_comma && !w_cmd, "windows gear tooltip must show Ctrl and comma keycap without ⌘")
+    // 5c. macOS tooltip shows ⌘, keycap without Ctrl (platform 0 = macOS, Mouse pointing)
+    ui::set_platform(Some(0))
+    let st_m = SidebarStore::new(7915, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st_m.apply_snapshot(parse_snapshot_json(spi_snapshot(3, 0, width=235, extra=",\"sidebarPresentation\":\"pinned\"")))
+    let t_m = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, st_m) }, w=235.0, h=720.0, theme=lg::ui_theme, fanout_limit=64, transitions_only=true, platform=0, keys=0)
+    t_m.run_for(200.0)
+    let (mgx, mgy, mgw, mgh) = t_m.get(view::Role::Button, label="Settings").rect
+    t_m.move_to(mgx + mgw / 2.0, mgy + mgh / 2.0)
+    t_m.run_for(560.0)
+    let m_faults = t_m.contrast_faults()
+    let mut m_cmd = false
+    let mut m_comma = false
+    let mut m_ctrl = false
+    for wd in t_m.words() {
+      if wd.0 == "⌘" { m_cmd = true }
+      if wd.0 == "," { m_comma = true }
+      if wd.0 == "Ctrl" { m_ctrl = true }
+    }
+    t_m.dispose()
+    ui::set_platform(None)
+    debug_assert(m_faults.length() == 0, "macOS gear tooltip contrast: " + m_faults.join("; "))
+    debug_assert(m_cmd && m_comma && !m_ctrl, "macOS gear tooltip must show ⌘ and comma keycap without Ctrl")
+    // 6. Verify 52pt collapsed Icon Rail hides gear (PDR-011), even while library_open waits for host widening
+    for mirror in [false, true] {
+      let st_r = rd_store(7913, rd_new_snapshot("rail", mirror~))
+      let t_r = rd_tester(st_r, platform=3)
+      t_r.run_for(200.0)
+      debug_assert(t_r.query(view::Role::Button, label="Settings") is None, "collapsed 52pt Icon Rail must not show Settings gear (mirror=\{mirror})")
+      // Simulate user clicking Library while host is still at 52pt (library_open=true, zan_library_shown=false)
+      st_r.library_open.set(true)
+      t_r.run_for(200.0)
+      debug_assert(!zan_library_shown(st_r), "zan_library_shown stays false in 52pt Rail (mirror=\{mirror})")
+      debug_assert(t_r.query(view::Role::Button, label="Settings") is None, "Settings gear must stay hidden while Library waits in 52pt Rail (mirror=\{mirror})")
+      // Once host widens to floating, Library is shown and Settings gear mounts cleanly
+      rd_go_to(st_r, "floating", mirror~)
+      t_r.run_for(400.0)
+      debug_assert(zan_library_shown(st_r), "zan_library_shown becomes true once widened (mirror=\{mirror})")
+      debug_assert(t_r.query(view::Role::Button, label="Settings") is Some(_), "Settings gear appears after host widens (mirror=\{mirror})")
+      t_r.dispose()
     }
   })
 }
