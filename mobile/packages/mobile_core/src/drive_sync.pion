@@ -22,6 +22,7 @@ pub struct DriveSyncInput {
 }
 
 pub struct DriveSyncOutput {
+  pub profiles : SyncProfiles
   pub remote_spaces : Array[(String, zan_sync_core::SpacesDoc)]
   pub remote_bookmarks : Array[(String, zan_sync_core::BookmarksDoc)]
   pub other_devices : Array[zan_sync_core::OtherDeviceTabs]
@@ -288,6 +289,8 @@ pub fn run_drive_sync_cycle(
   input : DriveSyncInput,
   exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason],
   should_cancel~ : () -> Bool = fn() { false },
+  selected_bucket~ : String = "",
+  keep_root~ : Bool = false,
   on_preflight~ : () -> Unit = fn() { () },
   max_upload_bytes~ : Int64 = DRIVE_MAX_FILE_BYTES,
   device_name~ : String = "",
@@ -344,34 +347,113 @@ pub fn run_drive_sync_cycle(
   let fresh_file_ids : Map[String, String] = Map::new()
   let paths : Array[String] = []
   for p in remote.keys() {
+    guard split_device_path(p) is Some((device, _)) && validate_mobile_device_id(device).is_ok() else { continue }
     paths.push(p)
     if remote.get(p) is Some(e) { fresh_file_ids.set(p, e.file_id) }
   }
   zan_sync_core::sort_strings(paths)
 
-  let next_cursors : Map[String, (String, Int64)] = Map::new()
-  for k in input.history_cursors.keys() {
-    if remote.get(k) is Some(_) && input.history_cursors.get(k) is Some(v) { next_cursors.set(k, v) }
-  }
-
-  let device_names : Map[String, String] = Map::new()
+  let indexes : Array[(String, zan_sync_core::ProfileIndexDoc)] = []
+  let metas : Map[String, zan_sync_core::DeviceMeta] = Map::new()
   let mut remote_self_meta_extra : Array[json::JsonField] = []
   for p in paths {
-    if split_device_path(p) is Some((dev_id, "meta.json")) && remote.get(p) is Some(e) {
+    guard split_device_path(p) is Some((dev_id, rest)) && remote.get(p) is Some(e) else { continue }
+    if rest == zan_sync_core::PROFILE_INDEX_FILE_NAME || rest == "profile_index.json" {
+      check_cancelled(should_cancel)?
+      let res = read_drive_file_full(input.config, e.file_id, exec)?
+      match zan_sync_core::parse_profile_index_doc(res.data.to_string()) {
+        Ok(doc) => indexes.push((dev_id, doc))
+        Err(_) => return Err(SyncFailureKind::TransportError("corrupt profile index"))
+      }
+    } else if rest == "meta.json" {
       check_cancelled(should_cancel)?
       let resp = fetch_drive_read_resp(input.config, e.file_id, None, exec)?
       if resp.status == 404 { continue }
       let res = match dal::parse_gdrive_read_response(resp, None, DRIVE_MAX_FILE_BYTES) { Ok(v) => v; Err(err) => return Err(map_dal_error(err)) }
       let raw = res.data.to_string()
       let meta = match zan_sync_core::parse_device_meta(raw) { Ok(m) => m; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
-      if meta.device_name != "" { device_names.set(dev_id, meta.device_name) }
+      metas.set(dev_id, meta)
       if dev_id == input.self_device_id { remote_self_meta_extra = meta.extra }
     }
   }
 
-  let remote_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
-  let remote_bookmarks : Array[(String, zan_sync_core::BookmarksDoc)] = []
-  let other_devices : Array[zan_sync_core::OtherDeviceTabs] = []
+  let index = if indexes.is_empty() { None } else {
+    match zan_sync_core::merge_profile_index_docs(indexes) {
+      Ok(idx) => Some(idx)
+      Err(_) => return Err(SyncFailureKind::TransportError("invalid profile catalog"))
+    }
+  }
+  let mut profiles = discover_profiles(paths, input.self_device_id, selected_bucket, keep_root, index)?
+  let read_snapshot = fn(id : String) -> Result[ProfileSnapshot, SyncFailureKind] {
+    let remote_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
+    let remote_bookmarks : Array[(String, zan_sync_core::BookmarksDoc)] = []
+    let devices : Array[zan_sync_core::OtherDeviceTabs] = []
+    let today : Array[zan_sync_core::DeviceOpenTabsInput] = []
+    for p in paths {
+      guard split_device_path(p) is Some((dev_id, rest)) && split_profile_path(rest) is Some((bucket, rel)) && bucket == id else { continue }
+      let entry = match remote.get(p) { Some(e) => e; None => continue }
+      if rel == "spaces.json" {
+        check_cancelled(should_cancel)?
+        let res = read_drive_file_full(input.config, entry.file_id, exec)?
+        let raw = res.data.to_string()
+        let doc = match zan_sync_core::parse_spaces_doc(raw) { Ok(d) => d; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+        if validate_spaces_doc_lww_invariants(doc) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+        remote_spaces.push((dev_id, doc))
+      } else if rel == "bookmarks.json" {
+        check_cancelled(should_cancel)?
+        let res = read_drive_file_full(input.config, entry.file_id, exec)?
+        let raw = res.data.to_string()
+        let bdoc = match zan_sync_core::parse_bookmarks_doc(raw) { Ok(d) => d; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+        if validate_bookmarks_doc_lww_invariants(bdoc) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
+        remote_bookmarks.push((dev_id, bdoc))
+      } else if (rel == "tabs.json" || rel == zan_sync_core::OPEN_TABS_FILE_NAME) && dev_id != input.self_device_id {
+        if rel == "tabs.json" && remote.get(p.slice(0, p.length() - rel.length()) + zan_sync_core::OPEN_TABS_FILE_NAME).is_some() { continue }
+        check_cancelled(should_cancel)?
+        let raw = read_drive_file_full(input.config, entry.file_id, exec)?.data.to_string()
+        if rel == "tabs.json" {
+          match zan_sync_core::parse_tabs_doc(raw) {
+            Ok(doc) => devices.push(peer_tabs(dev_id, metas.get(dev_id), doc))
+            Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err))
+          }
+        } else {
+          match zan_sync_core::parse_open_tabs_doc(raw) {
+            Ok(doc) => today.push(zan_sync_core::DeviceOpenTabsInput::{ device_id: dev_id, meta_updated_at_ms: open_tabs_heartbeat(metas.get(dev_id), id), doc })
+            Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err))
+          }
+        }
+      }
+    }
+    let held = held_profile_spaces(index, id, remote_spaces)
+    let hidden = collect_incognito_space_ids(remote_spaces)
+    for sid in held.keys() { hidden.set(sid, true) }
+    if merged_today(today, metas, input.now_ms, hidden)? is Some(dev) { devices.push(dev) }
+    Ok(ProfileSnapshot::{ spaces: remote_spaces, bookmarks: remote_bookmarks, devices: filter_other_devices_no_incognito(devices, hidden), held })
+  }
+  let mut snapshot = if profiles.available.is_empty() {
+    ProfileSnapshot::{ spaces: [], bookmarks: [], devices: [], held: Map::new() }
+  } else { read_snapshot(profiles.active)? }
+  // Empty desktop defaults are common. Probe alternatives only until the
+  // first live peer snapshot, and never read or advance another history log.
+  if (profiles.unlinked || (selected_bucket == "" && !keep_root)) && profiles.available.length() > 1 && !snapshot.has_peer_data(input.self_device_id) {
+    let owners : Map[String, Bool] = Map::new()
+    if index is Some(idx) {
+      for owner in idx.space_owners {
+        if owner.deleted_at_ms.is_none() && zan_sync_core::j_get_str(owner.raw_fields, "profile_id") is Some(id) { owners.set(id, true) }
+      }
+    }
+    for pair in profiles.available {
+      if pair.0 == profiles.active || owners.get(profiles.active).is_some() { continue }
+      let candidate = read_snapshot(pair.0)?
+      if owners.get(pair.0).is_some() || candidate.has_peer_data(input.self_device_id) {
+        profiles = SyncProfiles::{ ..profiles, active: pair.0 }
+        snapshot = candidate
+        break
+      }
+    }
+  }
+  let remote_spaces = snapshot.spaces
+  let remote_bookmarks = snapshot.bookmarks
+  let next_cursors : Map[String, (String, Int64)] = Map::new()
   let history_visits : Array[zan_sync_core::HistoryVisit] = []
   let history_deletes : Array[zan_sync_core::HistoryDelete] = []
   let history_visit_buckets : Array[(String, Bool, Array[zan_sync_core::HistoryVisit])] = []
@@ -380,34 +462,14 @@ pub fn run_drive_sync_cycle(
   let mut remote_self_spaces : Option[zan_sync_core::SpacesDoc] = None
   let mut remote_self_bookmarks : Option[zan_sync_core::BookmarksDoc] = None
 
+  for pair in remote_bookmarks { if pair.0 == input.self_device_id { remote_self_bookmarks = Some(pair.1) } }
   for p in paths {
-    let (dev_id, rel) = match split_device_path(p) { Some(v) => v; None => continue }
+    if profiles.available.is_empty() { break }
+    guard split_device_path(p) is Some((_, rest)) && split_profile_path(rest) is Some((bucket, rel)) && bucket == profiles.active else { continue }
     let entry = match remote.get(p) { Some(e) => e; None => continue }
-    if rel == "spaces.json" {
-      check_cancelled(should_cancel)?
-      let res = read_drive_file_full(input.config, entry.file_id, exec)?
-      let raw = res.data.to_string()
-      let doc = match zan_sync_core::parse_spaces_doc(raw) { Ok(d) => d; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
-      if validate_spaces_doc_lww_invariants(doc) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
-      if dev_id == input.self_device_id { remote_self_spaces = Some(doc) }
-      remote_spaces.push((dev_id, doc))
-    } else if rel == "bookmarks.json" {
-      check_cancelled(should_cancel)?
-      let res = read_drive_file_full(input.config, entry.file_id, exec)?
-      let raw = res.data.to_string()
-      let bdoc = match zan_sync_core::parse_bookmarks_doc(raw) { Ok(d) => d; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
-      if validate_bookmarks_doc_lww_invariants(bdoc) is Err(err) { return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
-      if dev_id == input.self_device_id { remote_self_bookmarks = Some(bdoc) }
-      remote_bookmarks.push((dev_id, bdoc))
-    } else if rel == "tabs.json" && dev_id != input.self_device_id {
-      check_cancelled(should_cancel)?
-      let res = read_drive_file_full(input.config, entry.file_id, exec)?
-      let raw = res.data.to_string()
-      let tdoc = match zan_sync_core::parse_tabs_doc(raw) { Ok(d) => d; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
-      other_devices.push(zan_sync_core::OtherDeviceTabs::{ device_id: dev_id, device_name: device_names.get(dev_id).unwrap_or(dev_id), platform: tdoc.platform, updated_at_ms: tdoc.updated_at_ms, tabs: tdoc.tabs, extra: tdoc.extra })
-    } else if rel == "deletes.jsonl" || is_hour_bucket_rel_path(rel) {
+    if rel == "deletes.jsonl" || is_hour_bucket_rel_path(rel) {
       active_history_paths.push(p)
-      let (raw, base_off, was_reset) = read_jsonl_to_eof(input.config, entry, next_cursors.get(p), exec, should_cancel)?
+      let (raw, base_off, was_reset) = read_jsonl_to_eof(input.config, entry, input.history_cursors.get(p), exec, should_cancel)?
       if raw.length() > 0 {
         if rel == "deletes.jsonl" {
           let (dels, nc) = match decode_history_deletes_jsonl_appendable(raw, base_off) { Ok(v) => v; Err(err) => return Err(SyncFailureKind::TransportError("corrupt " + p + ": " + err)) }
@@ -447,6 +509,7 @@ pub fn run_drive_sync_cycle(
   let other_explicit_non_incog_ts : Map[String, Int64] = Map::new()
   let self_incog_ts : Map[String, Int64] = Map::new()
   for pair in known_self_incognito_spaces {
+    if profiles.unlinked { break }
     if pair.0 != "" && pair.0 != INCOGNITO_SPACE_ID {
       let prev = self_incog_ts.get(pair.0).unwrap_or(-1L)
       if pair.1 > prev { self_incog_ts.set(pair.0, pair.1) }
@@ -509,9 +572,28 @@ pub fn run_drive_sync_cycle(
   }
   remote_spaces.clear()
   for pair in clean_remote_spaces { remote_spaces.push(pair) }
-  let clean_other_devices = filter_other_devices_no_incognito(other_devices, global_incog_ids)
-  other_devices.clear()
-  for dev in clean_other_devices { other_devices.push(dev) }
+  let held = snapshot.held
+  let hidden : Map[String, Bool] = Map::new()
+  for id in global_incog_ids.keys() { hidden.set(id, true) }
+  for id in held.keys() { hidden.set(id, true) }
+  let other_devices = filter_other_devices_no_incognito(snapshot.devices, hidden)
+  // A deleted binding can be discovered mid-write. Return a read-only
+  // snapshot, then let the controller rebuild outbound state for the new id.
+  if profiles.unlinked || profiles.available.is_empty() {
+    for i in 0..<remote_spaces.length() {
+      let (dev, doc) = remote_spaces[i]
+      remote_spaces[i] = (dev, filter_held_spaces(doc, held))
+    }
+    for b in history_visit_buckets { for v in b.2 { history_visits.push(v) } }
+    for b in history_delete_buckets { for v in b.2 { history_deletes.push(v) } }
+    return Ok(DriveSyncOutput::{
+      profiles, remote_spaces, remote_bookmarks, other_devices, history_visits, history_deletes,
+      history_visit_buckets, history_delete_buckets, active_history_paths,
+      file_ids: fresh_file_ids, history_cursors: next_cursors,
+      uploaded_pin_sigs: [], uploaded_space_sigs: [], uploaded_bookmark_sigs: [], uploaded_visit_ids: [], uploaded_delete_keys: [],
+      incognito_space_ids, self_incognito_spaces, synced_at_ms: input.now_ms,
+    })
+  }
 
   let attach_self_stubs = fn(doc : zan_sync_core::SpacesDoc) {
     if self_incognito_spaces.is_empty() { return doc }
@@ -529,10 +611,28 @@ pub fn run_drive_sync_cycle(
     for sp in pending_spaces { if pending_space_edit_from_lww(sp) is Some(pe) { out.push(pe) } }
     out
   }
+  let uploaded_pin_sigs : Array[(String, String)] = []
+  let pending_pins : Array[zan_sync_core::LwwEntry] = []
+  // Minimal unpin tombstones carry only the pin id. Resolve those ids
+  // against source rows before retiring mutations for moved Spaces.
+  let held_pins : Map[String, Bool] = Map::new()
+  if !held.is_empty() && !input.pending_pins.is_empty() {
+    for pair in remote_spaces {
+      for row in pair.1.pinned_tabs {
+        if held.get(child_space_id(row)).is_some() { held_pins.set(row.id, true) }
+      }
+    }
+  }
+  for pin in input.pending_pins {
+    let sid = child_space_id(pin)
+    if held.get(sid).is_some() || (sid == "" && held_pins.get(pin.id).is_some()) { uploaded_pin_sigs.push((pin.id, lww_entry_signature(pin))) }
+    else { pending_pins.push(pin) }
+  }
   let winning_pending_edits : Array[PendingSpaceEdit] = []
   let winning_pending_spaces : Array[zan_sync_core::LwwEntry] = []
   let superseded_pending_edits : Array[PendingSpaceEdit] = []
   for pe in eff_space_edits {
+    if held.get(pe.id).is_some() { superseded_pending_edits.push(pe); continue }
     if pe.id == INCOGNITO_SPACE_ID || global_incog_ids.get(pe.id).is_some() { continue }
     let field_beaten = fn(field_key : String, expected : String, ts : Int64) -> Bool {
       let probe = zan_sync_core::LwwEntry::{ id: pe.id, updated_at_ms: ts, deleted_at_ms: None, raw_fields: [] }
@@ -560,7 +660,7 @@ pub fn run_drive_sync_cycle(
     if !win_pe.is_empty() { winning_pending_edits.push(win_pe); winning_pending_spaces.push(win_pe.to_lww_entry()) }
     if !sup_pe.is_empty() { superseded_pending_edits.push(sup_pe) }
   }
-  let mut self_wire_needs_write = !input.pending_pins.is_empty() || !winning_pending_spaces.is_empty()
+  let mut self_wire_needs_write = !pending_pins.is_empty() || !winning_pending_spaces.is_empty()
   if !self_wire_needs_write && (self_spaces_sanitized || !self_incognito_spaces.is_empty()) {
     let base_self = match remote_self_spaces { Some(d) => d; None => zan_sync_core::empty_spaces_doc() }
     let target_wire = zan_sync_core::stringify_spaces_doc(attach_self_stubs(base_self))
@@ -575,7 +675,7 @@ pub fn run_drive_sync_cycle(
   if validate_outbound_sync_payload(self_meta_wire) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
   if check_drive_upload_size_limit(self_meta_wire, max_bytes=max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
 
-  let self_tabs_wire = zan_sync_core::stringify_tabs_doc(build_mobile_device_tabs(input.normal_tabs, input.platform, input.now_ms, incognito_space_ids=global_incog_ids))
+  let self_tabs_wire = zan_sync_core::stringify_tabs_doc(build_mobile_device_tabs(input.normal_tabs, input.platform, input.now_ms, incognito_space_ids=hidden))
   if zan_sync_core::parse_tabs_doc(self_tabs_wire) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound tabs.json: " + msg)) }
   if validate_outbound_sync_payload(self_tabs_wire) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
   if check_drive_upload_size_limit(self_tabs_wire, max_bytes=max_upload_bytes) is Err(msg) { return Err(SyncFailureKind::TransportError(msg)) }
@@ -584,17 +684,17 @@ pub fn run_drive_sync_cycle(
   if self_wire_needs_write {
     let base_self = match remote_self_spaces { Some(d) => d; None => zan_sync_core::empty_spaces_doc() }
     let all_remote_spaces = if remote_spaces.is_empty() { zan_sync_core::empty_spaces_doc() } else { zan_sync_core::merge_spaces_docs(remote_spaces) }
-    let enriched_pins = preserve_unknown_lww_fields(input.pending_pins, all_remote_spaces.pinned_tabs)
+    let enriched_pins = preserve_unknown_lww_fields(pending_pins, all_remote_spaces.pinned_tabs)
     let enriched_spaces = preserve_unknown_lww_fields(winning_pending_spaces, all_remote_spaces.spaces)
     let delta = build_mobile_spaces_delta(enriched_pins, input.now_ms, spaces=enriched_spaces)
     // Pass `(self, base_self)` then `(self, delta)`: `stable_sort` keeps later entry on exact `(ts, device_id)` tie
     // so same-ms local edits win over stale remote self while carrying forward unknown fields.
-    let merged_raw = if input.pending_pins.is_empty() && winning_pending_spaces.is_empty() {
+    let merged_raw = if pending_pins.is_empty() && winning_pending_spaces.is_empty() {
       zan_sync_core::SpacesDoc::{ ..base_self, updated_at_ms: if input.now_ms > base_self.updated_at_ms { input.now_ms } else { base_self.updated_at_ms } }
     } else {
       zan_sync_core::merge_spaces_docs([(input.self_device_id, base_self), (input.self_device_id, delta)])
     }
-    let merged_self = sanitize_spaces_doc_no_incognito(merged_raw, global_incog_ids)
+    let merged_self = filter_held_spaces(sanitize_spaces_doc_no_incognito(merged_raw, global_incog_ids), held)
     let merged_wire = zan_sync_core::stringify_spaces_doc(attach_self_stubs(merged_self))
     match zan_sync_core::parse_spaces_doc(merged_wire) {
       Ok(parsed_out) => if validate_spaces_doc_lww_invariants(parsed_out) is Err(msg) { return Err(SyncFailureKind::TransportError("invalid outbound spaces.json: " + msg)) }
@@ -622,13 +722,14 @@ pub fn run_drive_sync_cycle(
     merged_self_bm_opt = Some((merged_bm, bm_wire))
   }
 
-  let own_pfx = DRIVE_DEVICES_PREFIX + input.self_device_id + "/"
+  let device_root = DRIVE_DEVICES_PREFIX + input.self_device_id + "/"
+  let own_pfx = if profiles.active == "" { device_root } else { device_root + zan_sync_core::PROFILES_BUCKET_DIR + "/" + profiles.active + "/" }
   let pending_visit_uploads : Array[(String, Bytes, Array[String])] = []
   let already_synced_visit_ids : Array[String] = []
   if !all_pending_visits.is_empty() {
     let buckets : Map[String, Array[zan_sync_core::HistoryVisit]] = Map::new()
     for rec in all_pending_visits {
-      if rec.space_id == INCOGNITO_SPACE_ID || global_incog_ids.get(rec.space_id).is_some() {
+      if rec.space_id == INCOGNITO_SPACE_ID || hidden.get(rec.space_id).is_some() {
         already_synced_visit_ids.push(zan_sync_core::history_visit_key(rec.visit))
         continue
       }
@@ -742,16 +843,15 @@ pub fn run_drive_sync_cycle(
     }
   }
 
-  let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "meta.json", self_meta_wire, input.now_ms, exec, should_cancel)?
+  let _ = upload_drive_json(input.config, fresh_file_ids, device_root + "meta.json", self_meta_wire, input.now_ms, exec, should_cancel)?
   let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "tabs.json", self_tabs_wire, input.now_ms + 1L, exec, should_cancel)?
 
-  let uploaded_pin_sigs : Array[(String, String)] = []
   let uploaded_space_sigs : Array[(String, String)] = []
   if merged_self_opt is Some((merged_self, merged_wire)) {
     let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "spaces.json", merged_wire, input.now_ms + 2L, exec, should_cancel)?
     let surviving_pin_ids : Map[String, Bool] = Map::new()
     for p in merged_self.pinned_tabs { surviving_pin_ids.set(p.id, true) }
-    for pin in input.pending_pins {
+    for pin in pending_pins {
       if surviving_pin_ids.get(pin.id).is_some() {
         uploaded_pin_sigs.push((pin.id, lww_entry_signature(pin)))
       }
@@ -826,8 +926,14 @@ pub fn run_drive_sync_cycle(
     for d in b.2 { history_deletes.push(d) }
   }
 
+  if !held.is_empty() {
+    for i in 0..<remote_spaces.length() {
+      let (dev, doc) = remote_spaces[i]
+      remote_spaces[i] = (dev, filter_held_spaces(doc, held))
+    }
+  }
   Ok(DriveSyncOutput::{
-    remote_spaces, remote_bookmarks, other_devices, history_visits, history_deletes,
+    profiles, remote_spaces, remote_bookmarks, other_devices, history_visits, history_deletes,
     history_visit_buckets, history_delete_buckets, active_history_paths,
     file_ids: fresh_file_ids, history_cursors: next_cursors,
     uploaded_pin_sigs, uploaded_space_sigs, uploaded_bookmark_sigs, uploaded_visit_ids, uploaded_delete_keys,

@@ -1,0 +1,82 @@
+import "mobile_core"
+import "ui"
+import "zan_mobile_app"
+
+test "Drive worker exchanges profile discovery and drains pending pins before switching" {
+  let app = zan_mobile_app::MobileAppState::new(clock=fn() { 8000L })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "phone", .IOS)
+  app.attach_sync_controller(ctrl)
+  let (worker, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(worker)
+  app.manager.v.settings.sync_feature_enabled = true
+  let _ = ctrl.activate_session("access", Some("Lin@example.com"))
+  let srv = MockServer::new()
+  let _ = srv.seed("v1/devices/mac/spaces.json", "{\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"updated_at_ms\":4}]}")
+  let _ = srv.seed("v1/devices/mac/profiles/work/open_tabs.json", "{\"schema_version\":1,\"updated_at_ms\":5,\"openTabs\":[{\"id\":\"t\",\"url\":\"https://example.com\",\"title\":\"One\",\"space_id\":\"desk\",\"last_active_ms\":4,\"updated_at_ms\":5}]}")
+  let _ = srv.seed("v1/devices/mac/index.json", "{\"schema_version\":1,\"primary_profile_id\":\"home\",\"updated_at_ms\":5,\"profiles\":[{\"id\":\"work\",\"name\":\"Studio\",\"updated_at_ms\":5}],\"space_owners\":[]}")
+  let _ = srv.seed("v1/devices/mac/meta.json", "{\"updated_at_ms\":8000}")
+  let _ = srv.seed("v1/devices/linux/meta.json", "{\"device_id\":\"linux\",\"device_name\":\"Linux\"}")
+  let pump = fn(inline : Bool) {
+    debug_assert(ctrl.is_sync_in_flight(), "worker request sent")
+    let cmd = match ctx.recv() { Some(v) => v; None => panic("missing sync") }
+    let events : Array[zan_mobile_app::SyncEv] = []
+    handle_sync_cmd(cmd, ctrl.worker_guard(), fn(spec) { srv.handle(spec) }, fn(ev) { if inline { app.handle_sync_event(ev) } else { events.push(ev) } })
+    for ev in events { app.handle_sync_event(ev) }
+  }
+  debug_assert(app.request_sync(), "initial request")
+  pump(false)
+  debug_assert(app.sync_available_buckets().length() == 2 && app.sync_peer_device_count() == 2, "catalog and devices")
+  debug_assert(app.sync_active_bucket_label() == "" && app.sync_remote_tab_count() == 0 && app.sync_remote_space_count() == 1, "root only")
+  app.select_sync_profile_bucket("unknown")
+  debug_assert(!ctrl.is_sync_in_flight(), "unknown choice ignored")
+  debug_assert(app.space_store.v.open_tab_in_space("home", "https://example.org/root", "Root", 8001L).is_some(), "local tab in remote space")
+  let _ = must_ok(ctrl.store.pin_url_to_space("https://example.org", "Root", "home", 9000L))
+  app.select_sync_profile_bucket("work")
+  pump(true)
+  debug_assert(ctrl.has_pending_sync_followup() && app.tick_sync_scheduler(), "dispatch after worker releases the old write")
+  debug_assert(srv.entries.get("v1/devices/phone/spaces.json").is_some(), "root pin uploaded first")
+  pump(false)
+  debug_assert(app.sync_active_bucket_id() == "work" && app.sync_active_bucket_label() == "Studio", "explicit choice")
+  debug_assert(app.sync_remote_space_count() == 0 && app.sync_remote_tab_count() == 1 && app.synced_other_devices()[0].1[0].title == "One", "new snapshot")
+  debug_assert(srv.entries.get("v1/devices/phone/profiles/work/tabs.json").is_some() && srv.entries.get("v1/devices/phone/profiles/work/spaces.json").is_none(), "new profile isolated")
+  guard srv.entries.get("v1/devices/phone/profiles/work/tabs.json") is Some(work) else { panic("missing tabs") }
+  debug_assert(!work.body.contains("example.org/root"), "no root tabs in work")
+  app.select_sync_profile_bucket("")
+  pump(false)
+  guard srv.entries.get("v1/devices/phone/tabs.json") is Some(root) else { panic("missing tabs") }
+  debug_assert(root.body.contains("example.org/root"), "local root tab retained")
+  debug_assert(app.sync_active_bucket_id() == "" && app.sync_remote_tab_count() == 0, "switch back to root")
+}
+
+test "deleted bound profile recovers on cold start without leaking queued edits or local tabs" {
+  let app = zan_mobile_app::MobileAppState::new(clock=fn() { 8000L })
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "phone", .IOS)
+  app.attach_sync_controller(ctrl)
+  let (worker, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(worker)
+  app.manager.v.settings.sync_feature_enabled = true
+  let _ = ctrl.activate_session("access", Some("lin@example.com"))
+  ctrl.store.switch_profile("work")
+  let spaces = app.space_store.v
+  let old = spaces.spaces[0]
+  spaces.spaces[0] = mobile_core::MobileSpace::{ ..old, sync_account_id: Some("lin@example.com"), sync_bucket: "work" }
+  debug_assert(spaces.open_tab_in_space(old.id, "https://example.org/private-to-work", "Work", 5000L).is_some(), "tab in work")
+  let _ = must_ok(ctrl.store.pin_url_to_space("https://example.org", "Old", old.id, 6000L))
+  let srv = MockServer::new()
+  let _ = srv.seed("v1/devices/mac/index.json", "{\"schema_version\":1,\"primary_profile_id\":\"home\",\"updated_at_ms\":7,\"profiles\":[{\"id\":\"work\",\"deleted_at_ms\":7,\"updated_at_ms\":7},{\"id\":\"home\",\"name\":\"Home\",\"updated_at_ms\":1}],\"space_owners\":[]}")
+  let _ = srv.seed("v1/devices/mac/spaces.json", "{\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"updated_at_ms\":4}]}")
+  let _ = srv.seed("v1/devices/mac/profiles/work/tabs.json", "{}")
+  debug_assert(app.request_sync(), "request")
+  let cmd = match ctx.recv() { Some(v) => v; None => panic("missing sync") }
+  let events : Array[zan_mobile_app::SyncEv] = []
+  handle_sync_cmd(cmd, ctrl.worker_guard(), fn(spec) { srv.handle(spec) }, fn(ev) { events.push(ev) })
+  for ev in events { app.handle_sync_event(ev) }
+  debug_assert(app.sync_active_bucket_id() == "" && app.sync_available_buckets() == [("", "Home")] && app.sync_remote_space_count() == 1, "fresh live catalog and fallback snapshot")
+  debug_assert(!ctrl.store.profile_selected && !ctrl.store.has_pending_mutations(), "unlinked and retired")
+  debug_assert(ctrl.is_sync_in_flight() && app.sync_has_synced(), "follow-up after read-only recovery")
+  let next = match ctx.recv() { Some(v) => v; None => panic("missing follow-up") }
+  handle_sync_cmd(next, ctrl.worker_guard(), fn(spec) { srv.handle(spec) }, fn(ev) { app.handle_sync_event(ev) })
+  guard srv.entries.get("v1/devices/phone/tabs.json") is Some(tabs) else { panic("no root upload") }
+  debug_assert(spaces.tabs_in_space(old.id).length() == 1 && !tabs.body.contains("private-to-work"), "local tab retained and isolated")
+  debug_assert(srv.entries.get("v1/devices/phone/spaces.json").is_none(), "old pin never goes to root")
+}

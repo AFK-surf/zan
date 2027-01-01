@@ -1,0 +1,187 @@
+import "json"
+import "zan_sync_core"
+
+///| The empty id denotes the physical device root, even when the catalog
+///| assigns it a different logical primary id.
+#derive(Json)
+pub struct SyncProfiles {
+  pub active : String
+  pub available : Array[(String, String)]
+  pub peers : Int
+  pub unlinked : Bool
+}
+
+pub fn empty_sync_profiles() -> SyncProfiles {
+  SyncProfiles::{ active: "", available: [], peers: 0, unlinked: false }
+}
+
+fn split_profile_path(rest : String) -> Option[(String, String)] {
+  let prefix = zan_sync_core::PROFILES_BUCKET_DIR + "/"
+  if !rest.starts_with(prefix) { return Some(("", rest)) }
+  let tail = rest.slice(prefix.length(), rest.length())
+  let slash = tail.index_of("/")
+  if slash <= 0 { return None }
+  let id = tail.slice(0, slash)
+  if !zan_sync_core::is_safe_profile_id(id) { return None }
+  Some((id, tail.slice(slash + 1, tail.length())))
+}
+
+fn discover_profiles(
+  paths : Array[String], self_id : String, selected : String, keep_root : Bool,
+  index : Option[zan_sync_core::ProfileIndexDoc],
+) -> Result[SyncProfiles, SyncFailureKind] {
+  let names : Map[String, String] = Map::new()
+  let deleted : Map[String, Bool] = Map::new()
+  let peers : Map[String, Bool] = Map::new()
+  let candidates : Map[String, Bool] = Map::new()
+  let snapshots : Map[String, Bool] = Map::new()
+  let mut primary = ""
+  if index is Some(idx) {
+    primary = idx.primary_profile_id
+    for p in idx.profiles {
+      let id = if p.id == primary { "" } else { p.id }
+      if p.deleted_at_ms.is_some() { deleted.set(id, true); continue }
+      let name = zan_sync_core::j_get_str(p.raw_fields, "name").unwrap_or("").trim()
+      candidates.set(id, true)
+      names.set(id, if name == "" { id } else { name })
+    }
+  }
+  for path in paths {
+    guard split_device_path(path) is Some((dev, rest)) && dev != self_id else { continue }
+    guard split_profile_path(rest) is Some((id, rel)) else { continue }
+    let snapshot = rel == "spaces.json" || rel == "tabs.json" || rel == zan_sync_core::OPEN_TABS_FILE_NAME || rel == "bookmarks.json"
+    let history = rel == "deletes.jsonl" || is_hour_bucket_rel_path(rel)
+    if snapshot || history || (id == "" && (rel == "meta.json" || rel == zan_sync_core::PROFILE_INDEX_FILE_NAME || rel == "profile_index.json")) {
+      peers.set(dev, true)
+    }
+    if deleted.get(id).is_some() || (id != "" && id == primary) { continue }
+    if snapshot { snapshots.set(id, true) }
+    if snapshot || history { candidates.set(id, true) }
+  }
+  if selected != "" && (!zan_sync_core::is_safe_profile_id(selected) || selected == primary) {
+    return Err(SyncFailureKind::TransportError("invalid profile binding"))
+  }
+  let bound = selected != "" || keep_root
+  let unlinked = bound && deleted.get(selected).is_some()
+  if bound && !unlinked { candidates.set(selected, true) }
+  if candidates.is_empty() && deleted.get("").is_none() { candidates.set("", true) }
+  let ids : Array[String] = []
+  for id in candidates.keys() { ids.push(id) }
+  zan_sync_core::sort_strings(ids)
+  let available : Array[(String, String)] = []
+  for id in ids { available.push((id, names.get(id).unwrap_or(id))) }
+  // Prefer snapshots to history-only directories, then the root, then
+  // byte order. Never let a phone's own legacy files pin it to the root.
+  let mut active = if ids.is_empty() { "" } else { ids[0] }
+  for id in ids { if snapshots.get(id).is_some() { active = id; break } }
+  Ok(SyncProfiles::{ active: if bound && !unlinked { selected } else { active }, available, peers: peers.length(), unlinked })
+}
+
+///| Same contract as desktop extract_open_tabs_meta_ts. Once per-profile
+///| heartbeats exist, activity in another profile cannot refresh this one.
+fn open_tabs_heartbeat(meta : Option[zan_sync_core::DeviceMeta], bucket : String) -> Int64 {
+  guard meta is Some(m) else { return -1L }
+  let prefix = if bucket == "" { "" } else { zan_sync_core::PROFILES_BUCKET_DIR + "/" + bucket + "/" }
+  match zan_sync_core::j_get(m.extra, "open_tabs_bucket_heartbeat_ms") {
+    Some(json::JsonValue::JObj(fields)) => zan_sync_core::j_get_i64(fields, prefix).unwrap_or(-1L)
+    _ => m.updated_at_ms
+  }
+}
+
+fn peer_tabs(dev : String, meta : Option[zan_sync_core::DeviceMeta], doc : zan_sync_core::TabsDoc) -> zan_sync_core::OtherDeviceTabs {
+  let name = match meta { Some(m) if m.device_name != "" => m.device_name; _ => dev }
+  let platform = match meta { Some(m) if doc.platform == "" => m.platform; _ => doc.platform }
+  zan_sync_core::OtherDeviceTabs::{ device_id: dev, device_name: name, platform, updated_at_ms: doc.updated_at_ms, tabs: doc.tabs, extra: doc.extra }
+}
+
+///| Today replicas describe the whole profile and have no per-row device.
+///| Attribute the single merged list to the freshest publisher (id breaks ties).
+fn merged_today(
+  sources : Array[zan_sync_core::DeviceOpenTabsInput], metas : Map[String, zan_sync_core::DeviceMeta],
+  now : Int64, hidden : Map[String, Bool],
+) -> Result[Option[zan_sync_core::OtherDeviceTabs], SyncFailureKind] {
+  let mut latest = -1L
+  let mut owner = ""
+  for src in sources {
+    if src.meta_updated_at_ms > latest && !zan_sync_core::is_device_stale(src.meta_updated_at_ms, now) {
+      latest = src.meta_updated_at_ms
+      owner = src.device_id
+    }
+  }
+  if owner == "" { return Ok(None) }
+  let doc = zan_sync_core::merge_open_tabs_docs(sources, now, incognito_space_ids=hidden)
+  let tabs : Array[zan_sync_core::TabRecord] = []
+  for entry in doc.open_tabs {
+    if entry.deleted_at_ms.is_some() { continue }
+    match zan_sync_core::parse_tab_record_value(json::JsonValue::JObj(entry.raw_fields)) {
+      Ok(tab) => tabs.push(zan_sync_core::TabRecord::{ ..tab, space_id: zan_sync_core::decode_sync_space_id(tab.space_id.unwrap_or("")) })
+      Err(_) => return Err(SyncFailureKind::TransportError("invalid open tab"))
+    }
+  }
+  Ok(Some(peer_tabs(owner, metas.get(owner), zan_sync_core::TabsDoc::{ platform: "", updated_at_ms: doc.updated_at_ms, tabs, extra: [] })))
+}
+
+struct ProfileSnapshot {
+  spaces : Array[(String, zan_sync_core::SpacesDoc)]
+  bookmarks : Array[(String, zan_sync_core::BookmarksDoc)]
+  devices : Array[zan_sync_core::OtherDeviceTabs]
+  held : Map[String, Bool]
+}
+
+fn ProfileSnapshot::has_peer_data(self : ProfileSnapshot, self_id : String) -> Bool {
+  for dev in self.devices { if !dev.tabs.is_empty() { return true } }
+  let peers : Array[(String, zan_sync_core::SpacesDoc)] = []
+  for pair in self.spaces { if pair.0 != self_id { peers.push(pair) } }
+  let merged = zan_sync_core::merge_spaces_docs(peers)
+  let visible = sanitize_spaces_doc_no_incognito(merged, collect_incognito_space_ids(self.spaces))
+  let doc = filter_held_spaces(visible, self.held)
+  for list in [doc.spaces, doc.pinned_tabs, doc.favorites, doc.folders, doc.archived_tabs, doc.boosts] {
+    for entry in list { if entry.deleted_at_ms.is_none() { return true } }
+  }
+  let bookmarks : Array[(String, zan_sync_core::BookmarksDoc)] = []
+  for pair in self.bookmarks { if pair.0 != self_id { bookmarks.push(pair) } }
+  for b in zan_sync_core::merge_bookmarks_docs(bookmarks).bookmarks { if b.deleted_at_ms.is_none() { return true } }
+  false
+}
+
+fn child_space_id(e : zan_sync_core::LwwEntry) -> String {
+  match zan_sync_core::j_get_str(e.raw_fields, "spaceId") {
+    Some(id) if id != "" => id
+    _ => zan_sync_core::j_get_str(e.raw_fields, "space_id").unwrap_or("")
+  }
+}
+
+fn filter_held_spaces(doc : zan_sync_core::SpacesDoc, held : Map[String, Bool]) -> zan_sync_core::SpacesDoc {
+  if held.is_empty() { return doc }
+  let keep = fn(entries : Array[zan_sync_core::LwwEntry], parent : Bool) {
+    let out : Array[zan_sync_core::LwwEntry] = []
+    for entry in entries {
+      let sid = if parent { entry.id } else { child_space_id(entry) }
+      if entry.deleted_at_ms.is_some() || held.get(sid).is_none() { out.push(entry) }
+    }
+    out
+  }
+  zan_sync_core::SpacesDoc::{ ..doc, spaces: keep(doc.spaces, true), pinned_tabs: keep(doc.pinned_tabs, false),
+    favorites: keep(doc.favorites, false), folders: keep(doc.folders, false), archived_tabs: keep(doc.archived_tabs, false), boosts: keep(doc.boosts, false) }
+}
+
+///| Follow desktop's ownership decisions when a move leaves a stale copy
+///| behind. Never turn a held Space into a deletion on the source device.
+fn held_profile_spaces(
+  index : Option[zan_sync_core::ProfileIndexDoc], active : String,
+  docs : Array[(String, zan_sync_core::SpacesDoc)],
+) -> Map[String, Bool] {
+  let held : Map[String, Bool] = Map::new()
+  guard index is Some(idx) && !idx.space_owners.is_empty() else { return held }
+  let id = if active == "" { idx.primary_profile_id } else { active }
+  let buckets : Map[String, Array[zan_sync_core::LwwEntry]] = Map::new()
+  buckets.set(id, zan_sync_core::merge_spaces_docs(docs).spaces)
+  let managed : Map[String, Bool] = Map::new()
+  for owner in idx.space_owners { managed.set(owner.id, true) }
+  for r in zan_sync_core::resolve_space_ownership(idx.profiles, idx.space_owners, buckets) {
+    if managed.get(r.space_id).is_none() { continue }
+    if r.status == zan_sync_core::SpaceOwnershipStatus::OwnedActive && r.owner_profile_id == Some(id) { continue }
+    held.set(r.space_id, true)
+  }
+  held
+}

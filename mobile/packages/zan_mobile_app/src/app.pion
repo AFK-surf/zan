@@ -2527,6 +2527,7 @@ fn MobileAppState::record_sync_history_visit(self : MobileAppState, url : String
   if !self.can_enqueue_sync_mutation(space_id=sid) { return }
   guard self.sync_ctrl.v is Some(ctrl) else { return }
   if ctrl.store.is_space_incognito(sid) { return }
+  for sp in self.space_store.v.spaces { if sp.id == sid && !space_owned_by_profile(sp, ctrl) { return } }
   if ctrl.store.record_history_visit(url, title, now_ms, space_id=sid).is_some() && !self.is_buffering_startup() {
     self.persist_pending_pins_mutation()
   }
@@ -2604,9 +2605,9 @@ fn space_edit_sparse_fields(
   }
 }
 
-fn space_owned_by_account(sp : mobile_core::MobileSpace, cur_acc : Option[String]) -> Bool {
+fn space_owned_by_profile(sp : mobile_core::MobileSpace, ctrl : MobileAuthSyncController) -> Bool {
   match sp.sync_account_id {
-    Some(owner) => cur_acc == Some(owner)
+    Some(owner) => ctrl.persistent_account_key() == Some(owner) && sp.sync_bucket == ctrl.store.profiles.active
     None => true
   }
 }
@@ -2726,7 +2727,7 @@ fn MobileAppState::enqueue_space_sync_edit(self : MobileAppState, space_id : Str
   if title.is_none() && icon.is_none() && color.is_none() { return }
   if ctrl.is_signed_in() {
     let cur_acc = ctrl.persistent_account_key()
-    if !space_owned_by_account(sp, cur_acc) { return }
+    if !space_owned_by_profile(sp, ctrl) { return }
     match cur_acc {
       Some(acc) => {
         self.space_store.v.record_deferred_space_edit(acc, sp.id, ts, title~, icon~, color~)
@@ -2741,7 +2742,7 @@ fn MobileAppState::enqueue_space_sync_edit(self : MobileAppState, space_id : Str
         }
       }
     }
-  } else if ctrl.oauth.phase == mobile_core::MobileAuthPhase::PausedReauth && ctrl.persistent_account_key() is Some(owner) && space_owned_by_account(sp, Some(owner)) {
+  } else if ctrl.oauth.phase == mobile_core::MobileAuthPhase::PausedReauth && ctrl.persistent_account_key() is Some(owner) && space_owned_by_profile(sp, ctrl) {
     self.space_store.v.record_deferred_space_edit(owner, sp.id, ts, title~, icon~, color~)
     if !self.is_buffering_startup() { self.persist_normal_state() }
   } else if (self.tokens_load_in_flight_epoch.v == ctrl.session_epoch() || self.auto_restore_eligible.v) && ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle {
@@ -2825,7 +2826,7 @@ fn MobileAppState::migrate_mem_pre_token_space_edits(self : MobileAppState, ctrl
       let item = entry.1
       if ctrl.store.is_space_incognito(item.space_id) { continue }
       for sp in self.space_store.v.spaces {
-        if sp.id == item.space_id && !sp.is_incognito() && space_owned_by_account(sp, cur_acc) {
+        if sp.id == item.space_id && !sp.is_incognito() && space_owned_by_profile(sp, ctrl) {
           self.space_store.v.record_title_edit(sp.id, item.updated_at_ms, account_id=cur_acc)
           self.space_store.v.record_deferred_space_edit(acc, sp.id, item.updated_at_ms, title=item.title, icon=item.icon, color=item.color, title_ms=item.title_ms, icon_ms=item.icon_ms, color_ms=item.color_ms)
           migrated = true
@@ -2859,7 +2860,7 @@ fn MobileAppState::apply_deferred_space_edits(self : MobileAppState, ctrl : Mobi
     if ctrl.store.is_space_incognito(item.space_id) { continue }
     let mut allowed = true
     for sp in self.space_store.v.spaces {
-      if sp.id == item.space_id { allowed = !sp.is_incognito() && space_owned_by_account(sp, cur_acc); break }
+      if sp.id == item.space_id { allowed = !sp.is_incognito() && space_owned_by_profile(sp, ctrl); break }
     }
     if !allowed { continue }
     let mut ok_any = false
@@ -2927,6 +2928,85 @@ pub fn MobileAppState::remove_bookmark(self : MobileAppState, bookmark_id : Stri
   Ok(id)
 }
 
+pub fn MobileAppState::sync_account_email(self : MobileAppState) -> String {
+  let _ = self.sync_rev.get()
+  match self.sync_ctrl.v { Some(c) => c.persistent_account_key().unwrap_or(""); None => "" }
+}
+
+fn MobileAppState::sync_profiles(self : MobileAppState) -> mobile_core::SyncProfiles {
+  let _ = self.sync_rev.get()
+  match self.sync_ctrl.v { Some(c) => c.store.profiles; None => mobile_core::empty_sync_profiles() }
+}
+
+pub fn MobileAppState::sync_peer_device_count(self : MobileAppState) -> Int { self.sync_profiles().peers }
+
+pub fn MobileAppState::sync_remote_space_count(self : MobileAppState) -> Int {
+  let _ = self.sync_rev.get()
+  match self.sync_ctrl.v { Some(c) => c.store.remote_space_count(); None => 0 }
+}
+
+pub fn MobileAppState::sync_remote_tab_count(self : MobileAppState) -> Int {
+  let mut count = 0
+  for dev in self.synced_other_devices() { count += dev.1.length() }
+  count
+}
+
+pub fn MobileAppState::sync_has_synced(self : MobileAppState) -> Bool {
+  let _ = self.sync_rev.get()
+  match self.sync_ctrl.v { Some(c) => c.store.last_sync_seq() > 0; None => false }
+}
+
+pub fn MobileAppState::sync_active_bucket_id(self : MobileAppState) -> String { self.sync_profiles().active }
+
+pub fn MobileAppState::sync_active_bucket_label(self : MobileAppState) -> String {
+  let profiles = self.sync_profiles()
+  for pair in profiles.available { if pair.0 == profiles.active { return pair.1 } }
+  profiles.active
+}
+
+pub fn MobileAppState::sync_available_buckets(self : MobileAppState) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for pair in self.sync_profiles().available { out.push(pair) }
+  out
+}
+
+fn MobileAppState::apply_requested_bucket(self : MobileAppState, ctrl : MobileAuthSyncController) -> Bool {
+  let previous = ctrl.store.profiles.active
+  if !ctrl.apply_requested_bucket() { return false }
+  self.retire_profile_spaces(ctrl, previous)
+  true
+}
+
+fn MobileAppState::retire_profile_spaces(self : MobileAppState, ctrl : MobileAuthSyncController, previous : String) -> Unit {
+  // Reuse the normal projection cleanup: retain Spaces with local tabs
+  // or unbound pins, drop only the old profile's remote projections.
+  let ids : Array[String] = []
+  let account = ctrl.persistent_account_key()
+  for sp in self.space_store.v.spaces {
+    if sp.sync_account_id.is_some() && sp.sync_account_id == account && sp.sync_bucket == previous { ids.push(sp.id) }
+  }
+  let cleared = mobile_core::DesktopSyncView::{ ..mobile_core::DesktopSyncView::empty(), deleted_space_ids: ids }
+  if self.space_store.v.apply_synced_spaces_projection(cleared, account_id=account, bucket=previous) {
+    self.persist_normal_state()
+    self.bump_space()
+  }
+}
+
+pub fn MobileAppState::select_sync_profile_bucket(self : MobileAppState, bucket_id : String) -> Unit {
+  guard self.sync_ctrl.v is Some(ctrl) && self.can_dispatch_sync_now() && ctrl.has_bucket(bucket_id) && !ctrl.is_delete_in_flight() else { return }
+  if self.pins_load_phase.v is PinsLoadPhase::Loading(_, _) { return }
+  if bucket_id == ctrl.store.profiles.active {
+    ctrl.requested_bucket = None
+    ctrl.store.profile_selected = true
+    self.persist_pending_pins_if_ready()
+    return
+  }
+  ctrl.requested_bucket = Some(bucket_id)
+  if self.apply_requested_bucket(ctrl) { self.persist_pending_pins_if_ready() }
+  if !ctrl.is_sync_in_flight() { let _ = self.request_sync() }
+  self.bump_sync()
+}
+
 pub fn MobileAppState::synced_other_devices(self : MobileAppState) -> Array[(mobile_core::DeviceInfo, Array[mobile_core::SyncedTab])] {
   let _ = self.sync_rev.get()
   match self.sync_ctrl.v { Some(c) => c.store.view.other_devices; None => [] }
@@ -2982,6 +3062,7 @@ pub fn MobileAppState::handle_sync_event_for(self : MobileAppState, ctrl_gen : I
 pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> Unit {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   let prev_ep = ctrl.session_epoch()
+  let previous = ctrl.store.profiles.active
   match ctrl.apply_event(ev, self.now()) {
     Ignored => return
     SessionActivated => self.activate_interactive_sync()
@@ -3002,6 +3083,11 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
       if ctrl.take_tokens_dirty() { self.persist_sync_tokens() }
     }
     SnapshotSynced => {
+      if ctrl.store.profiles.unlinked {
+        self.clear_deferred_unpin_tombstones()
+        self.clear_deferred_space_edits()
+      }
+      if ctrl.store.profiles.unlinked || previous != ctrl.store.profiles.active { self.retire_profile_spaces(ctrl, previous) }
       if !self.enqueued_deferred_unpins.is_empty() && ctrl.persistent_account_key() is Some(acc) {
         let pending = ctrl.store.pending_pins()
         let acked : Array[(String, String, Int64)] = []
@@ -3046,6 +3132,12 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
         }
         self.confirm_deferred_space_edits(acked_sp)
       }
+      if self.apply_requested_bucket(ctrl) {
+        self.persist_pending_pins_if_ready()
+        let _ = self.request_sync()
+        self.bump_sync()
+        return
+      }
       self.persist_pending_pins_if_ready()
       let pend_space_fields : Map[String, (Bool, Bool, Bool)] = Map::new()
       let mark_pend = fn(sid : String, hn : Bool, hi : Bool, hc : Bool) {
@@ -3072,6 +3164,7 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
       }
       let projected = self.space_store.v.apply_synced_spaces_projection(
         ctrl.store.view,
+        bucket=ctrl.store.profiles.active,
         account_id=ctrl.persistent_account_key(),
         protected_title_ids=protected_title_ids,
         pending_space_fields=Some(pend_space_fields),
@@ -3115,7 +3208,7 @@ pub fn MobileAppState::pin_url_to_space(self : MobileAppState, url : String, tit
   let mut bound_pid : Option[String] = None
   for sp in self.space_store.v.spaces {
     if sp.id == space_id {
-      if !space_owned_by_account(sp, ctrl.persistent_account_key()) {
+      if !space_owned_by_profile(sp, ctrl) {
         if self.space_store.v.pin_site(space_id, url, title) {
           if !self.is_buffering_startup() { self.persist_normal_state() }
           self.bump_space()
@@ -3150,6 +3243,23 @@ pub fn MobileAppState::unpin_synced_pin(self : MobileAppState, pin_id : String) 
     return Err("sync disabled or not signed in")
   }
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return Err("sync controller not attached") }
+  // Check both the projected rows and local bindings. A newly queued pin
+  // can be visible in the store before its Space has been projected.
+  let mut target : Option[String] = None
+  for sp in ctrl.store.view.spaces {
+    for pin in sp.pinned_tabs { if pin.id == pin_id { target = Some(sp.id) } }
+  }
+  for sp in self.space_store.v.spaces {
+    for site in sp.pinned_sites {
+      if site.sync_pin_id != Some(pin_id) { continue }
+      if site.sync_account_id != ctrl.persistent_account_key() || (target.is_some() && target != Some(sp.id)) { return Err("foreign pin") }
+      target = Some(sp.id)
+    }
+  }
+  guard target is Some(sid) else { return Err("unknown pin") }
+  for sp in self.space_store.v.spaces {
+    if sp.id == sid && (sp.is_incognito() || !space_owned_by_profile(sp, ctrl)) { return Err("foreign Space") }
+  }
   let id = ctrl.store.unpin_from_space(pin_id, self.now())?
   if self.space_store.v.unpin_site_by_sync_id(id, account_id=ctrl.persistent_account_key()) {
     if !self.is_buffering_startup() { self.persist_normal_state() }
@@ -3208,7 +3318,23 @@ fn MobileAppState::request_sync_internal(self : MobileAppState, is_auto~ : Bool 
     _ => ()
   }
   if !ctrl.can_dispatch_sync() { return false }
-  let ok = ctrl.request_sync(self.manager.v.tabs, self.now())
+  // A local tab can outlive its remote Space. Never export it into a
+  // different profile or account when that happens.
+  let excluded : Map[String, Bool] = Map::new()
+  for sp in self.space_store.v.spaces {
+    if sp.sync_account_id.is_some() { excluded.set(sp.id, !space_owned_by_profile(sp, ctrl)) }
+  }
+  let mut scoped_tabs = false
+  let tabs : Array[mobile_core::MobileTab] = []
+  for tab in self.manager.v.tabs {
+    match excluded.get(tab.space_id.unwrap_or("")) {
+      Some(true) => continue
+      Some(false) => scoped_tabs = true
+      None => ()
+    }
+    tabs.push(tab)
+  }
+  let ok = ctrl.request_sync(tabs, self.now(), scoped_tabs~)
   self.bump_sync()
   ok
 }

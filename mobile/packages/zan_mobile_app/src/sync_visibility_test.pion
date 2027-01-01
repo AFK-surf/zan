@@ -1,0 +1,71 @@
+import "json"
+import "mobile_core"
+import "zan_sync_core"
+
+test "sync discovery settles with its snapshot only and clears on account change" {
+  let state = MobileAppState::new(clock=fn() { 500L })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "phone", .IOS)
+  state.attach_sync_controller(ctrl)
+  debug_assert(state.sync_account_email() == "" && state.sync_peer_device_count() == 0, "signed out")
+  let ep = ctrl.activate_session("token", Some("Lin@example.com"))
+  debug_assert(!state.sync_has_synced(), "no initial success")
+  let base = match make_sync_done_ev(ep, 1, 100L, worker_gen=ctrl.worker_gen()) { SyncDone(p) => p; _ => panic("done") }
+  let profiles = mobile_core::SyncProfiles::{ ..mobile_core::empty_sync_profiles(), active: "work", available: [("work", "Studio")], peers: 3 }
+  let checkpoint = json::to_string(SyncCheckpoint::{ profiles, binding: None, cursors: Map::new() })
+  let done = SyncDonePayload::{ ..base, history_cursors_json: checkpoint }
+  state.handle_sync_event(.SyncDone(done))
+  debug_assert(state.sync_account_email() == "lin@example.com" && state.sync_active_bucket_label() == "Studio" && state.sync_peer_device_count() == 3, "account and discovery")
+  debug_assert(state.sync_has_synced(), "successful snapshot")
+  let disk = ctrl.store.encode_pending_pins_envelope("lin@example.com")
+  let restored = mobile_core::MobileSyncStore::signed_out(device_id="phone")
+  debug_assert(restored.merge_pending_pins_envelope(disk, "other@example.com").is_err() && restored.profiles.active == "", "foreign selection rejected")
+  debug_assert(restored.merge_pending_pins_envelope(disk, "lin@example.com").is_ok() && restored.profiles.active == "work", "same-account binding restored")
+  let _ = ctrl.activate_session("next", Some("other@example.com"))
+  state.handle_sync_event(.SyncDone(SyncDonePayload::{ ..done, sync_seq: 2 }))
+  debug_assert(state.sync_account_email() == "other@example.com" && state.sync_available_buckets().is_empty() && state.sync_peer_device_count() == 0, "stale epoch ignored")
+  debug_assert(!state.sync_has_synced(), "success scoped to account")
+  state.sign_out_sync()
+  debug_assert(state.sync_account_email() == "" && state.sync_active_bucket_id() == "" && state.sync_remote_tab_count() == 0, "sign out")
+}
+
+test "named primary and retained Space rebind only to a live target of the same account" {
+  let state = MobileAppState::new(clock=fn() { 500L })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "phone", .IOS)
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+  let _ = ctrl.activate_session("token", Some("lin@example.com"))
+  ctrl.store.profiles = mobile_core::SyncProfiles::{ ..mobile_core::empty_sync_profiles(), available: [("", "Personal")] }
+  let label = state.sync_active_bucket_label()
+  let doc = match zan_sync_core::parse_spaces_doc("{\"spaces\":[{\"id\":\"lab\",\"name\":\"Lab\",\"updated_at_ms\":5}]}") { Ok(d) => d; Err(e) => panic(e) }
+  let view = mobile_core::project_desktop_sync_view(doc, [])
+  let spaces = state.space_store.v
+  let _ = spaces.apply_synced_spaces_projection(view, account_id=Some("lin@example.com"))
+  debug_assert(spaces.open_tab_in_space("lab", "https://example.com", "Local", 400L).is_some(), "local tab")
+  let _ = spaces.apply_synced_spaces_projection(mobile_core::DesktopSyncView::{ ..mobile_core::DesktopSyncView::empty(), deleted_space_ids: ["lab"] }, account_id=Some("lin@example.com"))
+  ctrl.store.switch_profile("work")
+  let placeholder = mobile_core::DesktopSyncView::{ ..view, live_space_ids: Map::new() }
+  let _ = spaces.apply_synced_spaces_projection(placeholder, account_id=Some("lin@example.com"), bucket="work")
+  for sp in spaces.spaces { if sp.id == "lab" { debug_assert(sp.sync_bucket == "", "placeholder cannot rebind") } }
+  let _ = spaces.apply_synced_spaces_projection(view, account_id=Some("other@example.com"), bucket="work")
+  for sp in spaces.spaces { if sp.id == "lab" { debug_assert(sp.sync_bucket == "", "foreign account cannot rebind") } }
+  let _ = spaces.apply_synced_spaces_projection(view, account_id=Some("lin@example.com"), bucket="work")
+  debug_assert(spaces.tabs_in_space("lab").length() == 1, "tab retained")
+  debug_assert(state.pin_url_to_space("https://example.org", "New", "lab").is_ok() && ctrl.store.pending_pin_count() == 1, "new bucket owns space")
+  debug_assert(label == "Personal", "custom root label")
+}
+
+test "unpin cannot write a foreign profile pin tombstone" {
+  let state = MobileAppState::new(clock=fn() { 500L })
+  let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client:/oauth2redirect")
+  let ctrl = MobileAuthSyncController::new(cfg, "phone", .IOS)
+  state.attach_sync_controller(ctrl)
+  state.manager.v.settings.sync_feature_enabled = true
+  let _ = ctrl.activate_session("token", Some("lin@example.com"))
+  let spaces = state.space_store.v
+  let sp = spaces.spaces[0]
+  spaces.spaces[0] = mobile_core::MobileSpace::{ ..sp, sync_account_id: Some("lin@example.com"), sync_bucket: "old" }
+  let _ = spaces.pin_site(sp.id, "https://example.com", "Old", sync_pin_id=Some("old-pin"), sync_account_id=Some("lin@example.com"))
+  debug_assert(state.unpin_synced_pin("old-pin").is_err() && ctrl.store.pending_pin_count() == 0, "reject foreign tombstone")
+}
