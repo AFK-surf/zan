@@ -34,9 +34,11 @@ pub enum PermissionKind {
 ///| Maps a Chromium/wire permission key string to `PermissionKind`. Unrecognized keys pass through `fallback_title`.
 pub fn permission_kind_from_key(key : String, fallback_title~ : String = "") -> PermissionKind {
   if key == "notifications" { PermissionKind::Notifications }
-  else if key == "microphone" || key == "audio_capture" { PermissionKind::Microphone }
+  else if key == "mic" || key == "microphone" || key == "audio_capture" { PermissionKind::Microphone }
   else if key == "camera" || key == "video_capture" { PermissionKind::Camera }
-  else if key == "camera_and_mic" || key == "camera_and_microphone" { PermissionKind::CameraAndMic }
+  else if key == "camera_mic" || key == "camera_and_mic" || key == "camera_and_microphone" {
+    PermissionKind::CameraAndMic
+  }
   else if key == "geolocation" || key == "location" { PermissionKind::Geolocation }
   else if key == "clipboard" || key == "clipboard_read_write" { PermissionKind::Clipboard }
   else if key == "storage_access" { PermissionKind::StorageAccess }

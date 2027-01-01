@@ -1,0 +1,148 @@
+///| End-to-end wiring tests for the `"permission_prompt"` remote surface (`permission_surface.pion` + `entry.pion`):
+///| - Fail-closed JSON parsing (malformed JSON, missing/negative `promptId`, empty `origin`, explicit clear `promptId=0`)
+///| - Full wire contract decoding (`kind`, `title`, `items`, custom button overrides, `allowOnceEnabled`, `devices`,
+///|   `micLevel`, `cameraPreviewEnabled`, `storageNote`, `dark`, `cardWidth`)
+///| - `resolve_surface_builder(wid, "permission_prompt")` mounts `permission_card` (NOT the sidebar!)
+///| - User interactions (`Allow`, `Allow Once`, `Block`, `Dismiss`, device dropdown toggle & select, `Preview` toggle)
+///|   emit exact RPC method names and `promptId`-tagged JSON payloads matching `zan_permission_prompt_policy.h`
+///| - `forget_surface(wid)` cleanly drops surface routing state
+
+import "hostapi"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "permission_surface: parse_permission_prompt_json fail-closed on malformed/missing inputs and decodes full wire contract" {
+  // 1. Fail-closed on malformed, non-object, missing promptId, negative promptId, or missing origin.
+  debug_assert(parse_permission_prompt_json("") is None, "empty string -> None")
+  debug_assert(parse_permission_prompt_json("{not json") is None, "malformed JSON -> None")
+  debug_assert(parse_permission_prompt_json("[]") is None, "array root -> None")
+  debug_assert(parse_permission_prompt_json("{\"origin\":\"example.com\"}") is None, "missing promptId -> None")
+  debug_assert(parse_permission_prompt_json("{\"promptId\":-5,\"origin\":\"example.com\"}") is None, "negative promptId -> None")
+  debug_assert(parse_permission_prompt_json("{\"promptId\":7,\"origin\":\"   \"}") is None, "blank origin -> None")
+
+  // 2. Explicit promptId == 0 clears surface cleanly.
+  match parse_permission_prompt_json("{\"promptId\":0}") {
+    Some(s) => debug_assert(s.prompt_id == 0L, "explicit 0 clears prompt_id")
+    None => panic("expected Some(empty) for promptId=0")
+  }
+
+  // 3. Full camera_mic wire snapshot with structured devices, mic level, preview, and custom labels.
+  let raw = "{\"promptId\":42,\"origin\":\"meet.example.com\",\"kind\":\"camera_mic\",\"allowOnceEnabled\":true,\"allowLabel\":\"Always Allow\",\"blockLabel\":\"Never\",\"dark\":true,\"cardWidth\":316,\"micLevel\":0.75,\"cameraPreviewEnabled\":true,\"devices\":{\"cameras\":[{\"id\":\"c1\",\"label\":\"FaceTime HD\"},{\"id\":\"c2\",\"label\":\"USB Cam\"}],\"mics\":[{\"id\":\"m1\",\"label\":\"Built-in Mic\"},{\"id\":\"m2\",\"label\":\"Studio Mic\"}],\"selectedCameraId\":\"c2\",\"selectedMicId\":\"m1\"}}"
+  let st = match parse_permission_prompt_json(raw) {
+    Some(s) => s
+    None => panic("expected valid parsed PermissionSurfaceState")
+  }
+  debug_assert(st.prompt_id == 42L, "prompt_id=42")
+  debug_assert(st.dark, "dark=true")
+  debug_assert(st.card_width == 316.0, "card_width=316")
+  debug_assert(st.model.kind == PermissionKind::CameraAndMic, "kind=CameraAndMic")
+  debug_assert(st.model.origin == "meet.example.com", "origin")
+  debug_assert(st.model.allow_once_enabled, "allowOnceEnabled")
+  debug_assert(st.model.allow_label_override == "Always Allow", "allowLabel")
+  debug_assert(st.model.block_label_override == "Never", "blockLabel")
+  debug_assert(st.model.has_camera && st.model.cameras.length() == 2 && st.model.selected_camera_id == "c2", "cameras decoded")
+  debug_assert(st.model.has_mic && st.model.mics.length() == 2 && st.model.selected_mic_id == "m1", "mics decoded")
+  debug_assert(st.model.camera_preview_supported, "cameraPreviewEnabled")
+  debug_assert((st.model.mic_level - 0.75).abs() < 0.001, "micLevel=0.75")
+
+  // 4. Generic fallback passes through Chromium localized title; multi-permission decodes items array.
+  let gen_raw = "{\"promptId\":9,\"origin\":\"shop.example.com\",\"kind\":\"generic\",\"title\":\"Use your USB key?\"}"
+  match parse_permission_prompt_json(gen_raw) {
+    Some(s) => debug_assert(s.model.kind == PermissionKind::Custom("Use your USB key?"), "generic pass-through")
+    None => panic("expected valid generic prompt")
+  }
+  let multi_raw = "{\"promptId\":10,\"origin\":\"app.example.com\",\"kind\":\"multi\",\"items\":[\"notifications\",\"location\",\"clipboard\"]}"
+  match parse_permission_prompt_json(multi_raw) {
+    Some(s) => debug_assert(s.model.kind == PermissionKind::Multi && s.model.items.length() == 3, "multi items decoded")
+    None => panic("expected valid multi prompt")
+  }
+}
+
+test "permission_surface: resolve_surface_builder mounts permission_card (never sidebar) and routes all RPC actions with promptId" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let wid = 9182
+    forget_surface(wid)
+
+    // 1. Verify `resolve_surface_builder(wid, "permission_prompt")` registers permission_prompts_by_wid (NOT stores_by_wid/sidebar).
+    let builder = resolve_surface_builder(wid, "permission_prompt")
+    debug_assert(permission_prompts_by_wid.contains(wid), "permission_prompt surface registered")
+    debug_assert(!stores_by_wid.contains(wid) && !sidebar_wids.contains(wid), "must never mount sidebar for permission_prompt")
+    let _ = builder
+
+    // 2. Drive full surface end-to-end with `build_permission_prompt_surface` and capture RPCs.
+    let sent : Array[(String, String)] = []
+    let state = signals::signal(PermissionSurfaceState::empty())
+    let asked_rects : Array[(Double, Double, Double, Double, Double)] = []
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let h = hostapi::host()
+        h.set_window_backdrop_rect = Some(fn(x, y, w, hh, r) {
+          asked_rects.push((x, y, w, hh, r))
+          true
+        })
+        hostapi::set_host(h)
+        build_permission_prompt_surface(root, state, fn(m, p) { sent.push((m, p)) })
+      },
+      w=380.0,
+      h=640.0,
+      platform=3,
+      theme=lg::ui_theme,
+    )
+    t.run_for(100.0)
+    t.draw()
+    // Empty state (prompt_id == 0): card not shown, no decisions emitted.
+    debug_assert(t.query(view::Role::Dialog, label="meet.example.com — Use your camera and mic?") is None, "hidden while prompt_id == 0")
+
+    // Push a real camera_mic wire snapshot.
+    let wire = "{\"promptId\":77,\"origin\":\"meet.example.com\",\"kind\":\"camera_mic\",\"allowOnceEnabled\":true,\"dark\":false,\"micLevel\":0.5,\"cameraPreviewEnabled\":true,\"devices\":{\"cameras\":[{\"id\":\"cam-1\",\"label\":\"FaceTime HD\"},{\"id\":\"cam-2\",\"label\":\"Studio 4K\"}],\"mics\":[{\"id\":\"mic-1\",\"label\":\"Built-in Mic\"},{\"id\":\"mic-2\",\"label\":\"USB Mic\"}],\"selectedCameraId\":\"cam-1\",\"selectedMicId\":\"mic-1\"}}"
+    match parse_permission_prompt_json(wire) {
+      Some(ps) => state.set(ps)
+      None => panic("wire decode failed")
+    }
+    t.run_for(200.0)
+    t.draw()
+
+    // Card is mounted, owns a system backdrop rect, and has 0 contrast faults.
+    debug_assert(t.find("Use your camera and mic?") is Some(_), "title mounted")
+    debug_assert(t.find("meet.example.com") is Some(_), "origin mounted")
+    debug_assert(asked_rects.length() > 0, "own_window=true requests system backdrop rect")
+    debug_assert(t.contrast_faults().is_empty(), "surface contrast faults: " + t.contrast_faults().join("; "))
+
+    // Exercise all 4 decision RPCs (`allow`, `allow_once`, `deny`, `dismiss`).
+    t.act(view::Role::Button, view::Action::Activate, label="Allow")
+    t.act(view::Role::Button, view::Action::Activate, label="Allow Once")
+    t.act(view::Role::Button, view::Action::Activate, label="Block")
+    t.act(view::Role::Button, view::Action::Activate, label="Dismiss")
+    debug_assert(sent.length() == 4, "4 decision RPCs sent")
+    debug_assert(sent[0] == ("permissionPromptAction", "{\"promptId\":77,\"action\":\"allow\"}"), "allow RPC: \{sent[0].1}")
+    debug_assert(sent[1] == ("permissionPromptAction", "{\"promptId\":77,\"action\":\"allow_once\"}"), "allow_once RPC: \{sent[1].1}")
+    debug_assert(sent[2] == ("permissionPromptAction", "{\"promptId\":77,\"action\":\"deny\"}"), "deny RPC: \{sent[2].1}")
+    debug_assert(sent[3] == ("permissionPromptAction", "{\"promptId\":77,\"action\":\"dismiss\"}"), "dismiss RPC: \{sent[3].1}")
+
+    // Exercise Preview toggle RPC (`permissionPromptPreviewToggled`).
+    t.click(view::Role::Button, label="Preview")
+    t.run_for(80.0)
+    t.draw()
+    debug_assert(sent.length() == 5 && sent[4] == ("permissionPromptPreviewToggled", "{\"promptId\":77,\"open\":true}"), "preview RPC: \{sent[4].1}")
+
+    // Exercise mic device dropdown toggle + selection RPCs.
+    t.click(view::Role::Combobox, label="Built-in Mic")
+    t.run_for(80.0)
+    t.draw()
+    debug_assert(sent.length() == 6 && sent[5] == ("permissionPromptDeviceListToggled", "{\"promptId\":77,\"kind\":\"mic\",\"open\":true}"), "dd open RPC: \{sent[5].1}")
+    t.click(view::Role::Option, label="USB Mic")
+    t.run_for(80.0)
+    t.draw()
+    debug_assert(sent.length() == 8, "dd close + select RPCs sent")
+    debug_assert(sent[6] == ("permissionPromptDeviceListToggled", "{\"promptId\":77,\"kind\":\"mic\",\"open\":false}"), "dd close RPC: \{sent[6].1}")
+    debug_assert(sent[7] == ("permissionPromptSelectDevice", "{\"promptId\":77,\"kind\":\"mic\",\"deviceId\":\"mic-2\"}"), "select device RPC: \{sent[7].1}")
+
+    t.dispose()
+    forget_surface(wid)
+    debug_assert(!permission_prompts_by_wid.contains(wid), "forget_surface removes permission_prompt route")
+  })
+}

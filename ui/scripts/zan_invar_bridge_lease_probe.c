@@ -387,6 +387,10 @@ static void TestDragRects(void) {
         "peek_header capability stays advertised for compatibility");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PEEK_BAR) != 0,
         "peek_bar capability advertised");
+  Check((zan_invar_capabilities() & ZAN_INVAR_CAP_PERMISSION_PROMPT) != 0,
+        "permission_prompt capability advertised");
+  Check(ZAN_INVAR_CAP_PERMISSION_PROMPT == (1u << 28),
+        "permission_prompt capability matches ABI bit 28");
   Check((zan_invar_capabilities() & ZAN_INVAR_CAP_OMNIBOX_DELTA) != 0,
         "omnibox_delta capability advertised");
   const int tb_sid = zan_invar_attach("top_toolbar", 11, 0, &vt, drag_rects);
