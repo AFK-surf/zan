@@ -496,3 +496,467 @@ test "live_pages: Settings 100-folder virtualized picker (fanout_limit=65, exter
     st.dispose()
   })
 }
+
+test "live_pages: context menu action payloads, 7-state gating (no unpin), disabled reasons, and bilingual labels" {
+  shell_ui::reset_locale_for_test()
+  debug_assert(live_pages_cmd_payload(shell_ui::LivePagesIntent::PinToSplit("p1")) == ("pinLivePageToSplit", "{\"pinId\":\"p1\"}"), "pin payload")
+  debug_assert(live_pages_cmd_payload(shell_ui::LivePagesIntent::OpenAsTab("p1")) == ("openLivePageAsTab", "{\"pinId\":\"p1\"}"), "tab payload")
+  debug_assert(live_pages_cmd_payload(shell_ui::LivePagesIntent::Reload("p1")) == ("reloadLivePage", "{\"pinId\":\"p1\"}"), "reload payload")
+  debug_assert(live_pages_cmd_payload(shell_ui::LivePagesIntent::Unload("p1")) == ("unloadLivePage", "{\"pinId\":\"p1\"}"), "unload payload")
+
+  let mk = fn(st : shell_ui::LivePageState, pinned : Bool, floating : Bool) -> shell_ui::LivePageItem {
+    shell_ui::LivePageItem::{
+      pin_id: "p-x", url: "https://a.example/", title: "A", state: st,
+      audible: false, capturing_media: false, unread_count: 0, has_unread_dot: false,
+      active_in_overlay: floating, pinned_in_split: pinned,
+    }
+  }
+  let all_states = [
+    ("cold", shell_ui::LivePageState::Cold, false, false),
+    ("warm", shell_ui::LivePageState::Warm, false, false),
+    ("floating", shell_ui::LivePageState::Floating, false, true),
+    ("pinned", shell_ui::LivePageState::Pinned, true, false),
+    ("loading", shell_ui::LivePageState::Loading, false, false),
+    ("error", shell_ui::LivePageState::Error, false, false),
+    ("crashed", shell_ui::LivePageState::Crashed, false, false),
+  ]
+  for entry in all_states {
+    let (name, st, is_pin, is_flt) = entry
+    debug_assert(shell_ui::live_page_state_from_str(name) == st, "state roundtrip: " + name)
+    let it = mk(st, is_pin, is_flt)
+    let acts_ok = shell_ui::live_pages_menu_actions(it, true)
+    let acts_no = shell_ui::live_pages_menu_actions(it, false)
+    debug_assert(acts_ok.length() == 4 && acts_no.length() == 4, "4 menu items for " + name)
+    if is_pin {
+      debug_assert(acts_ok[0].label == "Focus Split" && acts_no[0].enabled, "pinned shows Focus Split and stays enabled when !canPinToSplit")
+    } else {
+      debug_assert(acts_ok[0].label == "Pin to Split" && acts_ok[0].enabled, "non-pinned Pin to Split enabled when canPinToSplit")
+      debug_assert(!acts_no[0].enabled && acts_no[0].disabled_reason == "Can't pin to Split View in this window right now. Open it as a tab instead.", "non-pinned Pin to Split uses generic accurate reason")
+    }
+    debug_assert(acts_ok[1].label == "Open as Tab" && acts_ok[1].enabled, "Open as Tab always enabled")
+    let want_live = name != "cold"
+    debug_assert(acts_ok[2].enabled == want_live && acts_ok[3].enabled == want_live, "Reload/Unload live gating for " + name)
+    if !want_live {
+      debug_assert(acts_ok[2].disabled_reason != "" && acts_ok[3].disabled_reason != "", "cold Reload/Unload have reason")
+    }
+    for a in acts_ok {
+      debug_assert(!a.label.contains("Unpin") && !a.label.contains("unpin"), "no fake unpin action for " + name)
+    }
+  }
+  // Exact height estimate includes actual 11pt divider (1 + 2 * 5).
+  debug_assert(live_pages_menu_est_h(mk(shell_ui::LivePageState::Warm, false, false), true) == 117, "est_h uses 11pt divider")
+  // already_split error keeps specific two-pane message.
+  debug_assert(format_live_pages_error("already_split").contains("two panes"), "already_split keeps specific copy")
+  shell_ui::set_locale(shell_ui::Locale::ZhHans)
+  let zh_pin = shell_ui::live_pages_menu_actions(mk(shell_ui::LivePageState::Pinned, true, false), false)
+  debug_assert(zh_pin[0].label == "聚焦分屏" && zh_pin[1].label == "在新标签页中打开" && zh_pin[2].label == "重新加载" && zh_pin[3].label == "卸载", "ZhHans pinned labels")
+  let zh_warm = shell_ui::live_pages_menu_actions(mk(shell_ui::LivePageState::Warm, false, false), false)
+  debug_assert(zh_warm[0].label == "固定到分屏" && zh_warm[0].disabled_reason == "当前窗口暂时无法固定到分屏，可改为在新标签页中打开。", "ZhHans generic disabled pin reason")
+  let zh_cold = shell_ui::live_pages_menu_actions(mk(shell_ui::LivePageState::Cold, false, false), true)
+  debug_assert(!zh_cold[2].enabled && zh_cold[2].disabled_reason.contains("尚未加载"), "ZhHans cold reason")
+  debug_assert(format_live_pages_error("already_split").contains("已有两栏分屏"), "ZhHans already_split keeps specific copy")
+  shell_ui::reset_locale_for_test()
+}
+
+test "live_pages: rail right-click popup* protocol (edge-safe placement, 4 actions, disabled rows, escape refocus, fanout<=65)" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let origin_wid = 9393
+    forget_surface(origin_wid)
+    let lp_state = signals::signal(match parse_live_pages_rail_json(lp_sample_snap(rail_on_right=true, top_clearance=0, dark=false)) {
+      Some(s) => s
+      None => panic("sample snap parse failed")
+    })
+    live_pages_rails_by_wid[origin_wid] = lp_state
+    let rail_calls : Array[(Int64, String, String)] = []
+    let mut seq : Int64 = 1L
+    let pc = LpPopupClient::new(fn(m, p) {
+      let id = seq
+      seq += 1L
+      rail_calls.push((id, m, p))
+      id
+    }, instance_id=7)
+    live_pages_popups_by_wid[origin_wid] = pc
+
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.fill().ground(0xEBEAE6FFL)
+        let _ = root.box(fn(inner : view::View) -> Unit {
+          build_live_pages_rail_surface(inner, lp_state, fn(_m, _p) { () }, popup_client=Some(pc))
+        })
+      },
+      w=52.0, h=640.0, platform=0, theme=lg::ui_theme,
+    )
+    t.run_for(120.0)
+    t.draw()
+
+    // 0. Without windowId, right-click must NOT emit popupGeometry/popupOpen.
+    let (sx, sy, _sw, sh) = t.get(view::Role::Button, label="(7) Slack, 7 unread").rect
+    t.right_click(sx + 16.0, sy + sh / 2.0)
+    t.run_for(40.0)
+    debug_assert(rail_calls.is_empty(), "empty windowId must refuse popup opening")
+    pc.receive_snapshot_json("{\"windowId\":\"w-lp\"}")
+
+    // 1. Right-edge rail: right-click Slack (warm) -> popupGeometry -> right-edge workArea -> popupOpen flips left unclipped.
+    t.right_click(sx + 16.0, sy + sh / 2.0)
+    t.run_for(60.0)
+    debug_assert(rail_calls.length() == 1 && rail_calls[0].1 == "popupGeometry", "right-click sends popupGeometry")
+    debug_assert(rail_calls[0].2.contains("livepage-7-"), "popup id carries instance id: " + rail_calls[0].2)
+    let geom_req_id = rail_calls[0].0
+    pc.handle_reply("popupGeometry", geom_req_id, true, "{\"x\":-1228,\"y\":0,\"w\":1280,\"h\":800}")
+    debug_assert(rail_calls.length() == 2 && rail_calls[1].1 == "popupOpen", "work area triggers popupOpen")
+    let open_json_r = rail_calls[1].2
+    debug_assert(open_json_r.contains("\\\"kind\\\":\\\"livePage\\\"") && open_json_r.contains("\\\"target\\\":\\\"p-warm\\\""), "popupOpen carries livePage target: " + open_json_r)
+    let open_val_r = match json::parse(open_json_r) { Ok(v) => v; Err(_) => panic("bad popupOpen json") }
+    let b_r = match json::obj_get(open_val_r, "boundsLocalDip") { Some(v) => v; None => panic("missing boundsLocalDip") }
+    let bx_r = jv_int(b_r, "x", 0)
+    let bw_r = jv_int(b_r, "w", 0)
+    debug_assert(bx_r >= -1228 && bx_r + bw_r <= 52, "right-edge menu bounds fit inside workArea: x=\{bx_r} w=\{bw_r}")
+    debug_assert(bx_r < 0, "right-edge rail menu flips left of 52 DIP rail: x=\{bx_r}")
+    let open_req_r = rail_calls[1].0
+    let opened_id_r = jv_str(open_val_r, "popupId", "")
+    // Missing generation on popupOpen reply: popupClosed must NOT accept arbitrary generation.
+    pc.receive_snapshot_json("{\"windowId\":\"w-lp\",\"popupClosed\":{\"popupId\":\"\{opened_id_r}\",\"openerToken\":\"\{opened_id_r}\",\"generation\":11,\"reason\":\"escape\",\"restoreFocus\":true}}")
+    debug_assert(pc.opening.v is Some(_), "popupClosed rejected before generation is known")
+    pc.handle_reply("popupOpen", open_req_r, true, "11")
+    // Cross-window popupClosed with same popupId/generation must NOT clear or refocus.
+    pc.receive_snapshot_json("{\"windowId\":\"w-lp\",\"popupClosed\":{\"windowId\":\"w-other\",\"popupId\":\"\{opened_id_r}\",\"openerToken\":\"\{opened_id_r}\",\"generation\":11,\"reason\":\"escape\",\"restoreFocus\":true}}")
+    debug_assert(pc.opening.v is Some(_), "cross-window popupClosed ignored")
+    // Matching windowId + generation + escape restores focus to the tile button.
+    pc.receive_snapshot_json("{\"windowId\":\"w-lp\",\"popupClosed\":{\"popupId\":\"\{opened_id_r}\",\"openerToken\":\"\{opened_id_r}\",\"generation\":11,\"reason\":\"escape\",\"restoreFocus\":true}}")
+    t.run_for(40.0)
+    debug_assert(pc.opening.v is None, "popupClosed clears opening attempt")
+    debug_assert(match t.focused() { Some(f) => f.label == "(7) Slack, 7 unread"; None => false }, "escape truly refocuses tile button")
+
+    // 2. Left-edge rail: menu flips right of 52 DIP rail without clipping.
+    rail_calls.clear()
+    t.right_click(sx + 16.0, sy + sh / 2.0)
+    t.run_for(40.0)
+    pc.handle_reply("popupGeometry", rail_calls[0].0, true, "{\"x\":0,\"y\":0,\"w\":1280,\"h\":800}")
+    let open_val_l = match json::parse(rail_calls[1].2) { Ok(v) => v; Err(_) => panic("bad popupOpen json") }
+    let b_l = match json::obj_get(open_val_l, "boundsLocalDip") { Some(v) => v; None => panic("missing boundsLocalDip") }
+    let bx_l = jv_int(b_l, "x", -1)
+    let bw_l = jv_int(b_l, "w", 0)
+    debug_assert(bx_l >= 0 && bx_l + bw_l <= 1280, "left-edge menu bounds fit inside workArea: x=\{bx_l} w=\{bw_l}")
+    pc.handle_reply("popupOpen", rail_calls[1].0, true, "12")
+    t.dispose()
+
+    // 3. Mount `build_popup_menu` with decoded `kind:"livePage"` packets (light/dark, platform 0/1/3, En/ZhHans, all 4 actions + disabled states).
+    for plat in [0, 1, 3] {
+      for dark in [false, true] {
+        let pop_calls : Array[String] = []
+        let pop_store = sim_store(pop_calls, include_popup=true)
+        let pop_root = ui::Tester::tree(
+          fn(root : view::View) -> Unit {
+            lg::provide_dark_by(root, fn() { Some(dark) })
+            build_popup_menu(root, pop_store)
+          },
+          w=320.0, h=360.0, platform=plat, theme=lg::ui_theme,
+        )
+        let open_for = fn(pin_id : String, gen : Int) -> Unit {
+          let raw = popup_open_json("livepage-1", "livepage-1", "livePage", pin_id, false,
+            PopupRect::{ x: 78, y: 100, w: 0, h: 0 }, PopupRect::{ x: 0, y: 0, w: 320, h: 280 })
+          let pkt = "{\"windowId\":\"w-lp\",\"originSurface\":\{origin_wid},\"generation\":\{gen},\"workAreaLocalDip\":{\"x\":-1228,\"y\":0,\"w\":1280,\"h\":800}," + raw.slice(1, raw.length())
+          guard sj_popup_menu(SnapJson::new(pkt)) is Some(menu) else { panic("sj_popup_menu failed for livePage") }
+          pop_store.set_popup_surface(Some(menu))
+          pop_root.run_for(120.0)
+          pop_root.draw()
+        }
+        let base_s = match parse_live_pages_rail_json(lp_sample_snap(dark=dark)) { Some(s) => s; None => panic("parse") }
+        lp_state.set(base_s)
+        if plat == 0 {
+          open_for("p-warm", 21)
+          debug_assert(pop_root.contrast_faults().is_empty(), "livePage popup contrast faults: " + pop_root.contrast_faults().join("; "))
+          pop_root.click(view::Role::Button, label="Pin to Split")
+          pop_root.run_for(40.0)
+          debug_assert(pop_calls.contains("pinLivePageToSplit:{\"pinId\":\"p-warm\"}"), "Pin to Split RPC: " + pop_calls.join(","))
+          pop_calls.clear(); open_for("p-warm", 22)
+          pop_root.click(view::Role::Button, label="Open as Tab")
+          pop_root.run_for(40.0)
+          debug_assert(pop_calls.contains("openLivePageAsTab:{\"pinId\":\"p-warm\"}"), "Open as Tab RPC: " + pop_calls.join(","))
+          pop_calls.clear(); open_for("p-warm", 23)
+          pop_root.click(view::Role::Button, label="Reload")
+          pop_root.run_for(40.0)
+          debug_assert(pop_calls.contains("reloadLivePage:{\"pinId\":\"p-warm\"}"), "Reload RPC: " + pop_calls.join(","))
+          pop_calls.clear(); open_for("p-warm", 24)
+          pop_root.click(view::Role::Button, label="Unload")
+          pop_root.run_for(40.0)
+          debug_assert(pop_calls.contains("unloadLivePage:{\"pinId\":\"p-warm\"}"), "Unload RPC: " + pop_calls.join(","))
+        }
+
+        // !canPinToSplit: warm Pin to Split disabled with generic reason; pinned Focus Split stays enabled.
+        lp_state.set(shell_ui::LivePagesRailState::{ ..base_s, can_pin_to_split: false })
+        open_for("p-warm", 25)
+        let pin_lbl = "Pin to Split (Can't pin to Split View in this window right now. Open it as a tab instead.)"
+        let pin_dis = pop_root.get(view::Role::Button, label=pin_lbl)
+        debug_assert(pin_dis.disabled, "Pin to Split must be disabled when !canPinToSplit")
+        debug_assert(pop_root.contrast_faults().is_empty(), "plat=\{plat} dark=\{dark} disabled pin contrast: " + pop_root.contrast_faults().join("; "))
+        if plat == 0 {
+          pop_calls.clear()
+          pop_root.click(view::Role::Button, label=pin_lbl)
+          pop_root.run_for(30.0)
+          debug_assert(pop_calls.is_empty(), "clicking disabled Pin to Split emits 0 RPCs, got: " + pop_calls.join(","))
+          open_for("p-pin", 26)
+          pop_root.click(view::Role::Button, label="Focus Split")
+          pop_root.run_for(40.0)
+          debug_assert(pop_calls.contains("pinLivePageToSplit:{\"pinId\":\"p-pin\"}"), "Focus Split dispatches pinLivePageToSplit")
+        }
+
+        // Cold item: Reload and Unload disabled across all platforms.
+        lp_state.set(base_s)
+        open_for("p-cold", 27)
+        let rld_btn = pop_root.get(view::Role::Button, label="Reload (Page is not loaded yet.)")
+        let unl_btn = pop_root.get(view::Role::Button, label="Unload (Page is not loaded yet.)")
+        debug_assert(rld_btn.disabled && unl_btn.disabled, "cold Reload/Unload disabled")
+        debug_assert(pop_root.contrast_faults().is_empty(), "plat=\{plat} dark=\{dark} cold popup contrast: " + pop_root.contrast_faults().join("; "))
+        if plat == 0 {
+          pop_calls.clear()
+          pop_root.click(view::Role::Button, label="Reload (Page is not loaded yet.)")
+          pop_root.click(view::Role::Button, label="Unload (Page is not loaded yet.)")
+          pop_root.run_for(30.0)
+          debug_assert(pop_calls.is_empty(), "clicking disabled cold rows emits 0 RPCs, got: " + pop_calls.join(","))
+
+          // Target item vanishing while open emits popupClose & disables all rows (never falls back to fake cold card).
+          pop_calls.clear()
+          open_for("p-warm", 29)
+          pop_calls.clear()
+          lp_state.set(shell_ui::LivePagesRailState::{ ..base_s, items: [] })
+          pop_root.run_for(60.0)
+          pop_root.draw()
+          let mut sent_close = false
+          for c in pop_calls {
+            if c.starts_with("popupClose:") { sent_close = true }
+            debug_assert(!c.starts_with("openLivePageAsTab:") && !c.starts_with("pinLivePageToSplit:") && !c.starts_with("reloadLivePage:") && !c.starts_with("unloadLivePage:"), "vanished target must emit 0 action RPCs: " + c)
+          }
+          debug_assert(sent_close, "vanished target sends popupClose, got: " + pop_calls.join(","))
+          let vanished_tab = pop_root.get(view::Role::Button, label="Open as Tab")
+          debug_assert(vanished_tab.disabled, "vanished target disables Open as Tab instead of fake cold fallback")
+          pop_store.set_popup_surface(None)
+          pop_root.run_for(40.0)
+
+          // ZhHans hot-switch check.
+          lp_state.set(base_s)
+          shell_ui::set_locale(shell_ui::Locale::ZhHans)
+          open_for("p-pin", 28)
+          debug_assert(pop_root.query(view::Role::Button, label="聚焦分屏") is Some(_), "ZhHans 聚焦分屏")
+          debug_assert(pop_root.contrast_faults().is_empty(), "ZhHans popup contrast: " + pop_root.contrast_faults().join("; "))
+          shell_ui::reset_locale_for_test()
+        }
+        pop_root.dispose()
+      }
+    }
+
+    forget_surface(origin_wid)
+    debug_assert(!live_pages_popups_by_wid.contains(origin_wid), "forget_surface cleans live_pages_popups_by_wid")
+
+    // 4. 70-item rail with popup_client wired passes fanout_limit=65.
+    let f_state = signals::signal(shell_ui::LivePagesRailState::{
+      ..shell_ui::LivePagesRailState::empty(),
+      enabled: true,
+      items: lp_many_items(70, active_idx=0),
+    })
+    let f_pc = LpPopupClient::new(fn(_m, _p) { 1L })
+    let ft = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.fill().ground(0xEBEAE6FFL)
+        let _ = root.box(fn(inner : view::View) -> Unit {
+          build_live_pages_rail_surface(inner, f_state, fn(_m, _p) { () }, popup_client=Some(f_pc))
+        })
+      },
+      w=52.0, h=640.0, platform=0, theme=lg::ui_theme, fanout_limit=65,
+    )
+    ft.run_for(120.0)
+    ft.draw()
+    debug_assert(ft.fanout_faults().is_empty(), "70-item rail with menu hook fanout: " + ft.fanout_faults().join("; "))
+    ft.dispose()
+  })
+}
+
+test "live_pages: Settings first-enable unbound onboarding (enabled=false, bound='') and empty non-live folders state" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    for dark in [false, true] {
+      let calls : Array[String] = []
+      let store = sim_store(calls)
+      let raw = lp_sidebar_json(capable=true, enabled=false, bound_id="", dark=dark).replace(
+        "\"tabs\":[",
+        "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"general\",\"initialQuery\":\"Live Pages\"},\"tabs\":[",
+      )
+      let st = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+        w=1080.0, h=720.0, platform=0, theme=lg::ui_theme,
+      )
+      store.apply_snapshot(parse_snapshot_json(raw))
+      st.run_for(200.0)
+      st.draw()
+      st.click(view::Role::TextField, label="Filter Settings")
+      st.type_text("Live Pages")
+      st.run_for(120.0)
+      st.draw()
+      // Unbound + disabled: switch is Off, Folder picker & onboarding hint are ALREADY visible (no deadlock!).
+      debug_assert(st.query(view::Role::Switch, label="Live Pages Bar: Off") is Some(_), "switch shown Off")
+      debug_assert(st.query(view::Role::Button, label="Folder: Choose a Folder") is Some(_), "Folder picker visible while enabled=false")
+      debug_assert(st.query(view::Role::Text, label="Choose a folder to show in the Live Pages rail.") is Some(_), "En onboarding hint shown")
+      debug_assert(st.contrast_faults().is_empty(), "Settings unbound contrast: " + st.contrast_faults().join("; "))
+
+      // Open Folder picker while enabled=false; host pushing enabled=false again must NOT close it!
+      let br = st.get(view::Role::Button, label="Folder: Choose a Folder").rect
+      st.click(view::Role::Button, label="Folder: Choose a Folder")
+      st.run_for(250.0)
+      st.draw()
+      debug_assert(store.live_pages_menu_open.get(), "picker opens while enabled=false, rect=(\{br.0},\{br.1},\{br.2},\{br.3}) calls=" + calls.join(","))
+      store.apply_snapshot(parse_snapshot_json(raw))
+      st.run_for(80.0)
+      debug_assert(store.live_pages_menu_open.get(), "picker stays open across enabled=false snapshot")
+      calls.clear()
+      st.click(view::Role::Button, label="Workbench")
+      st.run_for(120.0)
+      debug_assert(calls == ["bindLivePagesFolder:{\"folderId\":\"f-plain\"}"], "unbound picker binds Workbench: " + calls.join(","))
+
+      // ZhHans hint check.
+      shell_ui::set_locale(shell_ui::Locale::ZhHans)
+      st.run_for(80.0)
+      st.draw()
+      debug_assert(st.query(view::Role::Text, label="请选择要在实时页面栏中展示的文件夹。") is Some(_), "ZhHans onboarding hint")
+      debug_assert(st.contrast_faults().is_empty(), "ZhHans unbound contrast: " + st.contrast_faults().join("; "))
+      shell_ui::reset_locale_for_test()
+      st.dispose()
+    }
+
+    // Empty non-live folders state (only live folder present) + clicking switch On while unbound opens picker.
+    let ecalls : Array[String] = []
+    let estore = sim_store(ecalls)
+    let eraw = "{\"windowId\":\"w-lp\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/\",\"darkMode\":false,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"sidebarSide\":\"left\",\"hostCaps\":{\"livePagesV1\":true},\"livePagesEnabled\":false,\"livePagesBoundFolderId\":\"\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"s0\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[{\"id\":\"f-live-feed\",\"name\":\"GitHub PRs\",\"spaceId\":\"s0\",\"live\":\"ok\",\"items\":[]}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"general\",\"initialQuery\":\"Live Pages\"},\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"s0\"}]}"
+    let et = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_overlay_view(root, estore) },
+      w=1080.0, h=720.0, platform=0, theme=lg::ui_theme,
+    )
+    estore.apply_snapshot(parse_snapshot_json(eraw))
+    et.run_for(200.0)
+    et.click(view::Role::TextField, label="Filter Settings")
+    et.type_text("Live Pages")
+    et.run_for(120.0)
+    // Clicking "On" while unbound opens the folder picker instead of emitting a no-op RPC.
+    let _ = et.get(view::Role::Text, label="Choose a folder to show in the Live Pages rail.")
+    ecalls.clear()
+    et.click(view::Role::Switch, label="Live Pages Bar: Off")
+    et.run_for(250.0)
+    et.draw()
+    debug_assert(estore.live_pages_menu_open.get(), "switch On while unbound opens folder picker")
+    debug_assert(ecalls.is_empty(), "switch On while unbound emits 0 no-op RPCs: " + ecalls.join(","))
+    let _ = et.get(view::Role::Text, label="No folders available yet. Create a folder in the sidebar first.")
+    debug_assert(et.contrast_faults().is_empty(), "empty folder state contrast: " + et.contrast_faults().join("; "))
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    et.run_for(80.0)
+    et.draw()
+    let _ = et.get(view::Role::Text, label="暂无可选文件夹，请先在侧边栏新建一个文件夹。")
+    shell_ui::reset_locale_for_test()
+    et.dispose()
+  })
+}
+
+test "live_pages: early snapshot windowId, A->B close failure, window/profile switch, and recycled refocus fallback" {
+  with_zan_test_globals(fn() {
+    // 1. Early snapshot before lazy resolve_surface_builder preserves windowId & reuses same client instance.
+    let wid = 9410
+    forget_surface(wid)
+    register_attached_surface(wid, "live_pages_rail")
+    let early_pc = match live_pages_popups_by_wid.get(wid) {
+      Some(c) => c
+      None => panic("register_attached_surface must create LpPopupClient synchronously")
+    }
+    route_snapshot(wid, "{\"windowId\":\"w-early\",\"activeProfileId\":\"Default\",\"version\":1,\"enabled\":true,\"items\":[]}")
+    let _ = resolve_surface_builder(wid, "live_pages_rail")
+    let reused_pc = match live_pages_popups_by_wid.get(wid) {
+      Some(c) => c
+      None => panic("popup client missing after resolve_surface_builder")
+    }
+    debug_assert(reused_pc.instance_id == early_pc.instance_id, "builder reuses synchronously created client")
+    debug_assert(reused_pc.window_id.v == "w-early", "early snapshot windowId retained")
+    forget_surface(wid)
+    debug_assert(!reused_pc.alive.v, "forget_surface invalidates popup client")
+
+    // 2. A->B delayed reply isolation + popupClose returning !ok must NOT proceed to popupOpen for B.
+    let calls : Array[(Int64, String, String)] = []
+    let mut seq : Int64 = 1L
+    let pc = LpPopupClient::new(fn(m, p) {
+      let id = seq
+      seq += 1L
+      calls.push((id, m, p))
+      id
+    }, instance_id=3)
+    pc.receive_snapshot_json("{\"windowId\":\"w-1\",\"activeProfileId\":\"Work\"}")
+    let item_a = shell_ui::LivePageItem::{
+      pin_id: "p-a", url: "https://a.example/", title: "A", state: shell_ui::LivePageState::Warm,
+      audible: false, capturing_media: false, unread_count: 0, has_unread_dot: false,
+      active_in_overlay: false, pinned_in_split: false,
+    }
+    let item_b = shell_ui::LivePageItem::{ ..item_a, pin_id: "p-b", title: "B" }
+    let rail_st = shell_ui::LivePagesRailState::{ ..shell_ui::LivePagesRailState::empty(), enabled: true, items: [item_a, item_b] }
+    let recycled_pin = signals::ref_new("p-a")
+    let rail_focused = signals::ref_new(false)
+    let btn_a_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.fill().ground(0xEBEAE6FFL)
+        let rail_v = root.box(fn(r : view::View) -> Unit {
+          let _ = r.focusable(true, keys=0).tab_stop(fn() { r.focused() })
+          let bv = headless::button(r, fn() { "Tile A" }, fn(_) { () }, fn(b, _) {
+            let _ = b.width(36.0).height(36.0)
+          })
+          btn_a_ref.v = Some(bv)
+        })
+        let _ = rail_v.reacts(fn() { rail_v.focused() }, fn(f) { rail_focused.v = f })
+      },
+      w=52.0, h=120.0, platform=0, theme=lg::ui_theme,
+    )
+    t.run_for(40.0)
+    let btn_a = match btn_a_ref.v { Some(v) => v; None => panic("btn_a not mounted") }
+    let m = view::Menu::{ x: 20.0, y: 20.0, wx: 20.0, wy: 20.0, at: 0.0, by: view::MenuBy::Pointer }
+    let rail_v_refocus = fn() { rail_focused.v = true; true }
+    // Open A -> geometry -> popupOpen sent (no reply yet).
+    pc.open_menu(item_a, btn_a, m, rail_st, pin_now=fn() { recycled_pin.v }, rail_refocus=rail_v_refocus)
+    let geom_a = calls[0].0
+    pc.handle_reply("popupGeometry", geom_a, true, "{\"x\":0,\"y\":0,\"w\":1280,\"h\":800}")
+    let open_a = calls[1].0
+    // Open B before A replies -> A enters closing, B waits.
+    pc.open_menu(item_b, btn_a, m, rail_st)
+    debug_assert(calls.length() == 2, "B waits while A closes")
+    // A's popupOpen reply arrives late with gen=41 -> triggers popupClose for A.
+    pc.handle_reply("popupOpen", open_a, true, "41")
+    debug_assert(calls.length() == 3 && calls[2].1 == "popupClose", "late A popupOpen triggers popupClose")
+    // popupClose returns !ok -> must NOT advance to popupGeometry/popupOpen for B.
+    pc.handle_reply("popupClose", calls[2].0, false, "\"failed\"")
+    debug_assert(calls.length() == 3, "failed popupClose stops advancing to B")
+    debug_assert(pc.opening.v is None && pc.closing.v is None, "failed popupClose cleans state")
+
+    // 3. Window switch and Profile switch invalidate in-flight requests.
+    calls.clear()
+    pc.open_menu(item_a, btn_a, m, rail_st)
+    let stale_geom = calls[0].0
+    pc.receive_snapshot_json("{\"windowId\":\"w-2\",\"activeProfileId\":\"Work\"}")
+    pc.handle_reply("popupGeometry", stale_geom, true, "{\"x\":0,\"y\":0,\"w\":1280,\"h\":800}")
+    debug_assert(calls.length() == 1, "window switch drops delayed popupGeometry reply")
+
+    calls.clear()
+    pc.open_menu(item_a, btn_a, m, rail_st)
+    let stale_prof_geom = calls[0].0
+    pc.receive_snapshot_json("{\"windowId\":\"w-2\",\"activeProfileId\":\"Personal\"}")
+    pc.handle_reply("popupGeometry", stale_prof_geom, true, "{\"x\":0,\"y\":0,\"w\":1280,\"h\":800}")
+    debug_assert(calls.length() == 1, "profile switch drops delayed popupGeometry reply")
+
+    // 4. Recycled row pin_id mismatch falls back to rail container refocus on Esc.
+    calls.clear()
+    pc.open_menu(item_a, btn_a, m, rail_st, pin_now=fn() { recycled_pin.v }, rail_refocus=rail_v_refocus)
+    let g4 = calls[0].0
+    pc.handle_reply("popupGeometry", g4, true, "{\"x\":0,\"y\":0,\"w\":1280,\"h\":800}")
+    let open4_val = match json::parse(calls[1].2) { Ok(v) => v; Err(_) => panic("bad json") }
+    let open4_id = jv_str(open4_val, "popupId", "")
+    pc.handle_reply("popupOpen", calls[1].0, true, "55")
+    recycled_pin.v = "p-other"
+    rail_focused.v = false
+    pc.receive_snapshot_json("{\"windowId\":\"w-2\",\"popupClosed\":{\"popupId\":\"\{open4_id}\",\"openerToken\":\"\{open4_id}\",\"generation\":55,\"reason\":\"escape\",\"restoreFocus\":true}}")
+    debug_assert(rail_focused.v, "recycled row falls back to rail container refocus")
+    t.dispose()
+  })
+}

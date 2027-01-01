@@ -6067,7 +6067,7 @@ fn SidebarStore::apply_snapshot_inner(
   self.live_pages_capable.set(snap.live_pages_capable)
   self.live_pages_enabled.set(snap.live_pages_enabled)
   self.live_pages_bound_folder_id.set(snap.live_pages_bound_folder_id)
-  if (!snap.live_pages_capable || !snap.live_pages_enabled || snap.is_off_the_record) && self.live_pages_menu_open.untracked() {
+  if (!snap.live_pages_capable || snap.is_off_the_record) && self.live_pages_menu_open.untracked() {
     self.live_pages_menu_open.set(false)
   }
   self.default_browser_state.set(snap.default_browser_state)

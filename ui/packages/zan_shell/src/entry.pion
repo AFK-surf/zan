@@ -81,6 +81,8 @@ let permission_prompts_by_wid : Map[Int, signals::Signal[PermissionSurfaceState]
 let live_pages_rails_by_wid : Map[Int, signals::Signal[shell_ui::LivePagesRailState]] = Map::new()
 let live_pages_pending_by_wid : Map[Int, Map[Int64, String]] = Map::new()
 let live_pages_errors_by_wid : Map[Int, signals::Signal[String]] = Map::new()
+let live_pages_popups_by_wid : Map[Int, LpPopupClient] = Map::new()
+let next_live_pages_instance : signals::Ref[Int] = signals::ref_new(0)
 let little_zan_bars_by_wid : Map[Int, signals::Signal[shell_ui::LittleZanState]] = Map::new()
 let top_toolbars_by_wid : Map[Int, signals::Signal[shell_ui::TopToolbarState]] = Map::new()
 let split_headers_by_wid : Map[Int, signals::Signal[shell_ui::SplitHeaderState]] = Map::new()
@@ -199,6 +201,10 @@ fn forget_surface(wid : Int) -> Unit {
   live_pages_rails_by_wid.remove(wid)
   live_pages_pending_by_wid.remove(wid)
   live_pages_errors_by_wid.remove(wid)
+  if live_pages_popups_by_wid.get(wid) is Some(pc) {
+    pc.invalidate()
+  }
+  live_pages_popups_by_wid.remove(wid)
   little_zan_bars_by_wid.remove(wid)
   top_toolbars_by_wid.remove(wid)
   split_headers_by_wid.remove(wid)
@@ -267,7 +273,7 @@ fn install_surface_hooks() -> Unit {
   ui::when_window_closed(surface_closed)
 }
 
-fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit {
+fn invoke_host_id(surface_id : Int, method : String, params_json : String) -> Int64 {
   let req = next_req_id.v
   next_req_id.v = req + 1L
   match stores_by_wid.get(surface_id) {
@@ -295,6 +301,11 @@ fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit 
     bytes_data_ptr(p_bytes),
     p_bytes.length(),
   ) }
+  req
+}
+
+fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit {
+  let _ = invoke_host_id(surface_id, method, params_json)
 }
 
 pub fn zan_apply_desktop_press_rules() -> Unit {
@@ -414,12 +425,23 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
         created
       }
     }
+    let popup_client = match live_pages_popups_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        next_live_pages_instance.v += 1
+        let created = LpPopupClient::new(fn(method : String, params : String) -> Int64 {
+          invoke_host_id(wid, method, params)
+        }, instance_id=next_live_pages_instance.v)
+        live_pages_popups_by_wid[wid] = created
+        created
+      }
+    }
     return fn(root : view::View) -> Unit {
       zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       build_live_pages_rail_surface(root, lp_sig, fn(method : String, params : String) -> Unit {
         invoke_host(wid, method, params)
-      }, error_sig=Some(err_sig))
+      }, error_sig=Some(err_sig), popup_client=Some(popup_client))
     }
   }
   if kind == "permission_prompt" {
@@ -632,6 +654,12 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
     if !live_pages_errors_by_wid.contains(wid) {
       live_pages_errors_by_wid[wid] = signals::signal("")
     }
+    if !live_pages_popups_by_wid.contains(wid) {
+      next_live_pages_instance.v += 1
+      live_pages_popups_by_wid[wid] = LpPopupClient::new(fn(method : String, params : String) -> Int64 {
+        invoke_host_id(wid, method, params)
+      }, instance_id=next_live_pages_instance.v)
+    }
     return
   }
   if kind == "permission_prompt" {
@@ -830,6 +858,9 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
   }
   match live_pages_rails_by_wid.get(surface_id) {
     Some(lp_sig) => {
+      if live_pages_popups_by_wid.get(surface_id) is Some(pc) {
+        ui::in_window(surface_id, fn() -> Unit { pc.receive_snapshot_json(raw) })
+      }
       match parse_live_pages_rail_json(raw) {
         Some(ls) => ui::in_window(surface_id, fn() -> Unit { lp_sig.set(ls) })
         None => ()
@@ -958,6 +989,12 @@ fn live_pages_rail_invoke_reply(
   guard live_pages_pending_by_wid.get(surface_id) is Some(pending) else { return false }
   guard pending.get(req_id) is Some(method) else { return false }
   pending.remove(req_id)
+  if method == "popupGeometry" || method == "popupOpen" || method == "popupClose" {
+    if live_pages_popups_by_wid.get(surface_id) is Some(pc) {
+      ui::in_window(surface_id, fn() -> Unit { pc.handle_reply(method, req_id, ok, raw) })
+    }
+    return true
+  }
   let err_sig = match live_pages_errors_by_wid.get(surface_id) {
     Some(s) => s
     None => {
