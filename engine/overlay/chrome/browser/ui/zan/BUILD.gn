@@ -255,6 +255,7 @@ source_set("zan") {
     "zan_address_anchor_policy.h",
     "zan_bubble_anchor.cc",
     "zan_bubble_anchor_policy.h",
+    "zan_permission_prompt_policy.h",
     "zan_arc_import.cc",
     "zan_arc_import.h",
     "zan_arc_import_autofill.cc",

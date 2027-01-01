@@ -97,6 +97,9 @@ extern "C" {
 // `kind = "split_header"` also draws the Peek card's header (`peek`), and turns
 // one into the other in place.
 #define ZAN_INVAR_CAP_PEEK_BAR (1u << 27)
+// The library builds `kind = "permission_prompt"` surfaces (native Pion+Invar
+// permission prompt cards). Older hosts ignore this bit silently.
+#define ZAN_INVAR_CAP_PERMISSION_PROMPT (1u << 28)
 
 typedef struct ZanInvarRect {
   float x;
