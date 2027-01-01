@@ -213,7 +213,7 @@ fn arc_kind_label(key : String, fallback : String) -> String {
   if key == "spaces" { shell_ui::tr("Spaces & Tabs", "空间与标签页") }
   else if key == "bookmarks" { shell_ui::tr("Bookmarks", "书签") }
   else if key == "history" { shell_ui::tr("History", "历史记录") }
-  else if key == "openTabs" { shell_ui::tr("Open Tabs", "打开的标签页") }
+  else if key == "openTabs" { shell_ui::tr("Open Tabs", "已打开的标签页") }
   else if key == "passwords" { shell_ui::tr("Passwords", "密码") }
   else if key == "addresses" { shell_ui::tr("Addresses", "地址") }
   else if key == "formHistory" { shell_ui::tr("Form History", "表单历史") }
@@ -1940,7 +1940,7 @@ pub fn build_arc_import_modal(root : view::View, store : SidebarStore, open : ()
           lg::provide_dark_by(x, fn() { Some(wide() || dark()) })
           let _ = x.over(true, edges=(None, Some(20.0), Some(20.0), None)).radius(shell_ui::SP_8)
           .ground(fn() { if wide() { 0xFFFFFF1FL } else { 0L } })
-          let _ = shell_ui::sk_icon_button(x, fn() { shell_ui::tr1("Close {0}", "关闭{0}", dlg_label()) }, "", shell_ui::ICON_CLOSE, close_now)
+          let _ = shell_ui::sk_icon_button(x, fn() { shell_ui::tr1("Close {0}", "关闭 {0}", dlg_label()) }, "", shell_ui::ICON_CLOSE, close_now)
         })
       }, radius=20.0, pad=0.0, elevated=true, label=dlg_label)
       let _ = shell_ui::shell_card_rim(card).fill().row(true).clips(true)
@@ -2268,8 +2268,8 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
               arc_kind_value(a.counts, "cookies")
             } else if has_some {
               let parts : Array[String] = []
-              if a.counts.cookies > 0 { parts.push(shell_ui::tr1("{0}", "{0} 个 Cookie", if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(a.counts.cookies) } else { arc_plural(a.counts.cookies, "cookie") })) }
-              if sites > 0 { parts.push(shell_ui::tr1("{0}", "{0} 个站点", if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(sites) } else { arc_plural(sites, "site") })) }
+              if a.counts.cookies > 0 { parts.push(if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(a.counts.cookies) + " 个 Cookie" } else { arc_plural(a.counts.cookies, "cookie") }) }
+              if sites > 0 { parts.push(if shell_ui::current_locale() == shell_ui::Locale::ZhHans { arc_num(sites) + " 个站点" } else { arc_plural(sites, "site") }) }
               if a.cookies_denied { parts.push(shell_ui::tr("cookies denied", "Cookie 被拒绝")) }
               else if a.cookies_skipped_keychain { parts.push(shell_ui::tr("cookies skipped", "已跳过 Cookie")) }
               else if a.cookies_error != "" { parts.push(arc_cookie_short_reason(a.cookies_error)) }
@@ -2565,7 +2565,7 @@ pub fn build_arc_import_card(
         arc_blueprint_for(art, fn() { st().source_id })
         let _ = art.box(fn(x : view::View) -> Unit {
           let _ = x.over(true, edges=(None, Some(14.0), Some(14.0), None))
-          let _ = shell_ui::sk_icon_button(x, fn() { shell_ui::tr1("Close {0}", "关闭{0}", card_title()) }, "", shell_ui::ICON_CLOSE, fn() { arc_put_away(store) })
+          let _ = shell_ui::sk_icon_button(x, fn() { shell_ui::tr1("Close {0}", "关闭 {0}", card_title()) }, "", shell_ui::ICON_CLOSE, fn() { arc_put_away(store) })
         })
       })
       let _ = c.box(fn(body : view::View) -> Unit {

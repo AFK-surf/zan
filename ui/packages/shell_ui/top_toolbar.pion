@@ -854,7 +854,7 @@ pub fn build_top_toolbar(
     let _ = bar.fill().row(true).height(TOP_TOOLBAR_H)
     .padding(fn() { let l = layout_c.get(); (l.lead, SP_0, l.trail, SP_0) })
     .lines_up(Some(view::Along::Middle)).moves_window(true)
-    .says(fn() { Some(view::said(view::Role::Toolbar, label=tr("Top Address Toolbar", "顶部地址工具栏"))) })
+    .says(fn() { Some(view::said(view::Role::Toolbar, label=tr("Top Address Toolbar", "顶部地址栏"))) })
 
     let nav_gap_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
     let gap_l_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
@@ -894,7 +894,7 @@ pub fn build_top_toolbar(
       let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { tr("Back", "后退") }, fn() { ICON_BACK }, fn(_v) { emit(TopToolbarIntent::GoBack) }, disabled=fn() { !can_back_s.get() })
       let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { tr("Forward", "前进") }, fn() { ICON_FORWARD }, fn(_v) { emit(TopToolbarIntent::GoForward) }, disabled=fn() { !can_forward_s.get() })
       let _ = top_toolbar_icon_btn(nav, th, btn_w_c,
-        fn() { if stops_loading() { tr("Stop Loading", "停止加载") } else { tr("Reload", "重新加载") } },
+        fn() { if stops_loading() { tr("Stop Loading", "停止加载") } else { tr("Reload", "刷新") } },
         fn() { if stops_loading() { ICON_CLOSE } else { ICON_RELOAD } },
         fn(_v) {
           if signals::untracked(stops_loading) { emit(TopToolbarIntent::StopLoading) } else { reload_spin.spin(); emit(TopToolbarIntent::Reload) }

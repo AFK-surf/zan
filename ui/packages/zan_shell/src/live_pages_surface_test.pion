@@ -549,7 +549,7 @@ test "live_pages: context menu action payloads, 7-state gating (no unpin), disab
   debug_assert(format_live_pages_error("already_split").contains("two panes"), "already_split keeps specific copy")
   shell_ui::set_locale(shell_ui::Locale::ZhHans)
   let zh_pin = shell_ui::live_pages_menu_actions(mk(shell_ui::LivePageState::Pinned, true, false), false)
-  debug_assert(zh_pin[0].label == "聚焦分屏" && zh_pin[1].label == "在新标签页中打开" && zh_pin[2].label == "重新加载" && zh_pin[3].label == "卸载", "ZhHans pinned labels")
+  debug_assert(zh_pin[0].label == "聚焦分屏" && zh_pin[1].label == "在标签页中打开" && zh_pin[2].label == "刷新" && zh_pin[3].label == "卸载", "ZhHans pinned labels")
   let zh_warm = shell_ui::live_pages_menu_actions(mk(shell_ui::LivePageState::Warm, false, false), false)
   debug_assert(zh_warm[0].label == "固定到分屏" && zh_warm[0].disabled_reason == "当前窗口暂时无法固定到分屏，可改为在新标签页中打开。", "ZhHans generic disabled pin reason")
   let zh_cold = shell_ui::live_pages_menu_actions(mk(shell_ui::LivePageState::Cold, false, false), true)

@@ -280,10 +280,10 @@ fn ov_build_static_actions_bilingual(mac : Bool, ready : Bool) -> Array[(String,
   let actions : Array[(String, String, String, String)] = [
     ("new_tab", "New Tab", "新建标签页", mod_k("T")),
     ("reload", "Reload", "刷新", mod_k("R")),
-    ("toggle_sidebar", "Toggle Sidebar", "切换侧栏", proto::shortcut_toggle_sidebar(mac)),
+    ("toggle_sidebar", "Toggle Sidebar", "切换侧边栏", proto::shortcut_toggle_sidebar(mac)),
     ("open_settings", "Settings", "设置", if mac { mod_k(",") } else { "" }),
     ("open_chromium_settings", "Chromium Settings", "Chromium 设置", ""),
-    ("open_extensions", "Extensions", "扩展程序", ""),
+    ("open_extensions", "Extensions", "扩展", ""),
     ("reopen_tab", "Reopen Closed Tab", "重新打开已关闭的标签页", smod_k("T")),
     ("new_window", "New Window", "新建窗口", mod_k("N")),
     ("new_incognito_window", "New Private Window", "新建无痕窗口", smod_k("N")),
@@ -3131,7 +3131,7 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
               "close",
               "Remove from Favorites",
               danger=true,
-              tip_by=fn() { shell_ui::tr("Remove from Favorites", "从收藏中移除") },
+              tip_by=fn() { shell_ui::tr("Remove from Favorites", "取消收藏") },
             )
           })
           shell_ui::shell_settings_rule(slot)
@@ -3279,7 +3279,7 @@ fn build_zan_settings_general_lists(parent : view::View, store : SidebarStore, f
       }
       page_row(fn() { shell_ui::tr("Open History", "打开历史记录") }, shell_ui::ICON_CLOCK, fn() { shell_ui::tr("History", "历史记录") }, "openHistory")
       shell_ui::shell_settings_rule(g)
-      page_row(fn() { shell_ui::tr("Open Downloads", "打开下载内容") }, shell_ui::ICON_DOWNLOAD, fn() { shell_ui::tr("Downloads", "下载内容") }, "openDownloads")
+      page_row(fn() { shell_ui::tr("Open Downloads", "打开下载内容") }, shell_ui::ICON_DOWNLOAD, fn() { shell_ui::tr("Downloads", "下载") }, "openDownloads")
       shell_ui::shell_settings_rule(g)
       page_row(fn() { shell_ui::tr("Open Bookmarks", "打开书签") }, shell_ui::ICON_BOOKMARK, fn() { shell_ui::tr("Bookmarks", "书签") }, "openBookmarks")
       shell_ui::shell_settings_rule(g)

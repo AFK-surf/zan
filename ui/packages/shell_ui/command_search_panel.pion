@@ -444,7 +444,7 @@ fn cmd_tr_state_label(key : String) -> String {
   if key == "Playing, Favorite, Pinned" { tr("Playing, Favorite, Pinned", "播放中、收藏、已固定") }
   else if key == "Playing, Favorite" { tr("Playing, Favorite", "播放中、收藏") }
   else if key == "Playing, Pinned" { tr("Playing, Pinned", "播放中、已固定") }
-  else if key == "Playing" { tr("Playing", "播放中") }
+  else if key == "Playing" { tr("Playing", "正在播放") }
   else if key == "Favorite, Pinned" { tr("Favorite, Pinned", "收藏、已固定") }
   else if key == "Favorite" { tr("Favorite", "收藏") }
   else if key == "Pinned" { tr("Pinned", "已固定") }

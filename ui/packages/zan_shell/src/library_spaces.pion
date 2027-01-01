@@ -1307,7 +1307,7 @@ pub fn build_zan_lib_space_menu(layer : view::View, store : SidebarStore, menu :
       close()
       zan_space_edit_open(store, "library", sid, SPACE_EDIT_ROW)
     })
-    sidebar_ctx_row(card, fn() { shell_ui::tr("Edit Theme Color…", "编辑主题颜色…") }, fn() { shell_ui::ICON_THEME }, fn() {
+    sidebar_ctx_row(card, fn() { shell_ui::tr("Edit Theme Color…", "编辑主题色…") }, fn() { shell_ui::ICON_THEME }, fn() {
       close()
       edit_theme(sid)
     })

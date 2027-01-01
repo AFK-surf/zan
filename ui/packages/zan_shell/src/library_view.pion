@@ -621,9 +621,9 @@ fn zan_lib_empty(page : view::View, store : SidebarStore, sec : String, glyph : 
   let _ = shell_ui::shell_icon(page, glyph, size=shell_ui::IC_LG, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page)) })
   let _ = <ui::Text in={page} size={12.0} lines={2} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page))} text_by=>{
     let s = q()
-    if s != "" { shell_ui::tr1("No results for “{0}”", "没有找到“{0}”的相关结果", s) }
+    if s != "" { shell_ui::tr1("No results for “{0}”", "未找到与“{0}”相关的结果", s) }
     else if sec == "downloads" { shell_ui::tr("No downloads yet", "暂无下载内容") }
-    else if sec == "boosts" { shell_ui::tr("No Boosts yet", "暂无页面增强") }
+    else if sec == "boosts" { shell_ui::tr("No Boosts yet", "暂无增强") }
     else if sec == "archive" { shell_ui::tr("No archived tabs", "暂无已归档标签页") }
     else { shell_ui::tr("No Spaces", "暂无空间") }
   } />
