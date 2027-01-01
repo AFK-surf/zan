@@ -294,6 +294,23 @@ void SaveWindowSpace(BrowserWindowInterface* browser, const std::string& space) 
   }
 }
 
+std::string GetTabPlacementPinId(const content::WebContents* tab) {
+  if (!tab) return {};
+  auto* state =
+      UserData<TabState>(const_cast<content::WebContents*>(tab), false);
+  return state ? state->placement.pin_id : std::string();
+}
+
+void ClearTabPinPlacementForLivePageTakeover(content::WebContents* tab) {
+  if (!tab) return;
+  auto* state = UserData<TabState>(tab, false);
+  if (!state) return;
+  state->restored = false;
+  SessionPlacement cleared;
+  cleared.space_id = state->placement.space_id;
+  state->placement = cleared;
+}
+
 bool IsTabLivePageCompanion(const content::WebContents* tab) {
   return !GetTabLivePageCompanionPinId(tab).empty();
 }

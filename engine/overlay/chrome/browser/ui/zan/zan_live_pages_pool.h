@@ -52,6 +52,10 @@ bool CloseLivePageCompanionTab(BrowserWindowInterface* browser,
                                TabStripModel* model,
                                int index,
                                bool unload_requested = false);
+void RestoreLivePageTabToSession(BrowserWindowInterface* browser,
+                                 TabStripModel* model,
+                                 content::WebContents* wc,
+                                 bool already_inserted);
 void SyncLivePagesFromStoreIfReady(Profile* profile,
                                    bool folders_loaded,
                                    bool profile_matches,
@@ -115,6 +119,7 @@ class ZanLivePagesPool final
   void UnbindFolderAsync(bool user_initiated, OpCallback cb);
   void SetEnabled(bool enabled);
   void SetCardWidthDip(int width_dip);
+  void NotifyOverlayStateChanged() { NotifyItemStateChanged(); }
   void ParkWarm(const std::string& pin_id,
                 std::unique_ptr<content::WebContents> wc);
   std::unique_ptr<content::WebContents> TakeWarm(const std::string& pin_id);
@@ -134,6 +139,8 @@ class ZanLivePagesPool final
   content::WebContents* FindMountedContents(const std::string& pin_id) const;
   std::optional<MountKind> GetMountKind(const std::string& pin_id) const;
   std::optional<std::string_view> FindBoundPinUrl(
+      const std::string& pin_id) const;
+  std::optional<std::string_view> FindBoundPinTitle(
       const std::string& pin_id) const;
   base::ListValue BuildItemsSnapshot(const std::string& overlay_pin_id,
                                      const std::string& split_pin_id) const;

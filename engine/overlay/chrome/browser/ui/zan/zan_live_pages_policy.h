@@ -41,6 +41,12 @@ inline constexpr int kLivePagesCardMinWidthDip = 320;
 inline constexpr int kLivePagesCardMaxWidthDip = 720;
 inline constexpr int kLivePagesCardHardFloorDip = 200;
 inline constexpr int kLivePagesCardCornerRadiusDip = 12;
+inline constexpr int kLivePagesCardHeaderHeightDip = 32;
+inline constexpr int kLivePagesCardHeaderDividerHeightDip = 1;
+inline constexpr int kLivePagesCardResizeHandleWidthDip = 6;
+inline constexpr int kLivePagesCardHeaderButtonWidthDip = 28;
+inline constexpr int kLivePagesCardHeaderButtonHeightDip = 24;
+inline constexpr int kLivePagesCardHeaderButtonGapDip = 2;
 inline constexpr int kLivePagesBaseMinFloorDip = 320;
 inline constexpr int kLivePagesWinTopClearanceDip = 34;
 inline constexpr size_t kLivePagesWarmPoolLimit = 3;
@@ -209,14 +215,36 @@ inline constexpr int ClampLivePagesCardWidthDip(int requested_dip,
   const int base =
       requested_dip > 0 ? requested_dip : kLivePagesCardDefaultWidthDip;
   const int clamped = LivePagesMinInt(
-      LivePagesMaxInt(base, kLivePagesCardMinWidthDip),
+      LivePagesMaxInt(base, kLivePagesCardHardFloorDip),
       kLivePagesCardMaxWidthDip);
   const int max_w = LivePagesMaxInt(0, available_width_dip);
-  if (max_w >= kLivePagesCardMinWidthDip) {
-    return LivePagesMinInt(clamped, max_w);
-  }
-  return LivePagesMinInt(max_w,
-                         LivePagesMaxInt(kLivePagesCardHardFloorDip, max_w));
+  return LivePagesMinInt(clamped, max_w);
+}
+
+inline constexpr int ComputeLivePagesMaxCardWidthForAreaDip(
+    int area_width_dip) {
+  const int avail_w =
+      LivePagesMaxInt(0, area_width_dip - 2 * kLivePagesGapDip);
+  if (avail_w <= kLivePagesCardHardFloorDip) return avail_w;
+  const int base_preserving =
+      area_width_dip - kLivePagesGapDip - kLivePagesBaseMinFloorDip;
+  const int upper = LivePagesMaxInt(
+      kLivePagesCardHardFloorDip, LivePagesMinInt(avail_w, base_preserving));
+  return LivePagesMinInt(kLivePagesCardMaxWidthDip, upper);
+}
+
+inline constexpr int ComputeLivePagesResizedCardWidthDip(
+    int start_width_dip,
+    int drag_delta_x_dip,
+    bool rail_on_right,
+    int area_width_dip) {
+  const int base =
+      start_width_dip > 0 ? start_width_dip : kLivePagesCardDefaultWidthDip;
+  const int requested =
+      rail_on_right ? (base - drag_delta_x_dip) : (base + drag_delta_x_dip);
+  const int max_w = ComputeLivePagesMaxCardWidthForAreaDip(area_width_dip);
+  const int min_w = LivePagesMinInt(max_w, kLivePagesCardHardFloorDip);
+  return LivePagesMinInt(LivePagesMaxInt(requested, min_w), max_w);
 }
 
 inline constexpr LivePagesOverlayRect ComputeLivePagesOverlayBounds(
@@ -225,8 +253,8 @@ inline constexpr LivePagesOverlayRect ComputeLivePagesOverlayBounds(
     int card_width_dip,
     bool rail_on_right,
     int top_inset_dip) {
-  const int avail_w = LivePagesMaxInt(0, area_w - 2 * kLivePagesGapDip);
-  const int w = ClampLivePagesCardWidthDip(card_width_dip, avail_w);
+  const int max_w = ComputeLivePagesMaxCardWidthForAreaDip(area_w);
+  const int w = ClampLivePagesCardWidthDip(card_width_dip, max_w);
   const int top = LivePagesMaxInt(kLivePagesGapDip, top_inset_dip);
   const int h = LivePagesMaxInt(0, area_h - top - kLivePagesGapDip);
   const int x = rail_on_right
@@ -234,6 +262,150 @@ inline constexpr LivePagesOverlayRect ComputeLivePagesOverlayBounds(
                                       area_w - kLivePagesGapDip - w)
                     : kLivePagesGapDip;
   return {x, top, w, h};
+}
+
+inline constexpr LivePagesOverlayRect ComputeLivePagesResizeHandleBounds(
+    const LivePagesOverlayRect& card,
+    int area_w,
+    bool rail_on_right) {
+  if (card.width <= 0 || card.height <= 0 || area_w <= 0) return {};
+  const int w = LivePagesMinInt(kLivePagesCardResizeHandleWidthDip, area_w);
+  const int raw_x = rail_on_right ? (card.x - w) : (card.x + card.width);
+  const int x = LivePagesMinInt(LivePagesMaxInt(raw_x, 0),
+                                LivePagesMaxInt(0, area_w - w));
+  return {x, card.y, w, card.height};
+}
+
+enum class LivePagesPinDisabledReason {
+  kNone = 0,
+  kAlreadySplit,
+  kNarrowWindow,
+  kNoBaseTab,
+  kModalLocked,
+};
+
+struct LivePagesPinButtonState {
+  bool enabled = false;
+  LivePagesPinDisabledReason reason = LivePagesPinDisabledReason::kNone;
+  constexpr bool operator==(const LivePagesPinButtonState&) const = default;
+};
+
+inline constexpr LivePagesPinButtonState ComputeLivePagesPinButtonState(
+    bool has_active_pin,
+    bool modal_locked,
+    bool has_base_tab,
+    bool base_already_regular_split,
+    int net_split_width_dip) {
+  if (!has_active_pin) {
+    return {false, LivePagesPinDisabledReason::kNoBaseTab};
+  }
+  if (modal_locked) {
+    return {false, LivePagesPinDisabledReason::kModalLocked};
+  }
+  if (base_already_regular_split) {
+    return {false, LivePagesPinDisabledReason::kAlreadySplit};
+  }
+  if (!has_base_tab) {
+    return {false, LivePagesPinDisabledReason::kNoBaseTab};
+  }
+  if (!CanPinLivePageToSplitWidth(net_split_width_dip)) {
+    return {false, LivePagesPinDisabledReason::kNarrowWindow};
+  }
+  return {true, LivePagesPinDisabledReason::kNone};
+}
+
+struct LivePagesPinTakeoverCandidate {
+  bool same_profile = false;
+  bool normal_browser = false;
+  bool browser_closing = false;
+  bool tab_is_pinned = false;
+  bool is_live_companion = false;
+  bool is_placeholder = false;
+  bool is_essential = false;
+  bool is_in_split = false;
+  bool is_modal_locked = false;
+  bool is_excluded_base = false;
+  bool pin_id_matches = false;
+  int tab_count = 0;
+};
+
+struct LivePagesPinTakeoverDecision {
+  bool should_take_over = false;
+  bool insert_fallback_tab = false;
+  constexpr bool operator==(const LivePagesPinTakeoverDecision&) const =
+      default;
+};
+
+enum class LivePagesTakeoverStatus {
+  kNotFound = 0,
+  kTakenOver,
+  kAborted,
+};
+
+inline constexpr bool ShouldFallbackCreateAfterLivePagesTakeover(
+    LivePagesTakeoverStatus status) {
+  return status == LivePagesTakeoverStatus::kNotFound;
+}
+
+inline constexpr LivePagesPinTakeoverDecision EvaluateLivePagesPinTakeover(
+    const LivePagesPinTakeoverCandidate& c) {
+  if (!c.same_profile || !c.normal_browser || c.browser_closing ||
+      !c.tab_is_pinned || c.is_live_companion || c.is_placeholder ||
+      c.is_essential || c.is_in_split || c.is_modal_locked ||
+      c.is_excluded_base || !c.pin_id_matches || c.tab_count <= 0) {
+    return {false, false};
+  }
+  return {true, c.tab_count == 1};
+}
+
+struct LivePagesPinSplitTabInfo {
+  bool is_placeholder = false;
+  bool is_live_companion = false;
+  bool is_in_split = false;
+  bool matches_target_pin = false;
+  bool in_window_space = true;
+  bool is_unloaded_pin = false;
+};
+
+// Selects an unsplit base tab in the current Space for PinToSplit, avoiding
+// self-takeover, cross-Space tabs, and unloaded pins. Returns -1 if none.
+inline int SelectLivePagesPinSplitBaseIndex(
+    const std::vector<LivePagesPinSplitTabInfo>& tabs,
+    int active_index,
+    int preferred_index = -1) {
+  if (active_index < 0 || static_cast<size_t>(active_index) >= tabs.size()) {
+    return -1;
+  }
+  const auto& cur = tabs[static_cast<size_t>(active_index)];
+  if (cur.is_placeholder || cur.is_live_companion || cur.is_in_split) {
+    return -1;
+  }
+  if (!cur.matches_target_pin) return active_index;
+  auto ok = [](const LivePagesPinSplitTabInfo& t) {
+    return !t.is_placeholder && !t.is_live_companion && !t.is_in_split &&
+           !t.matches_target_pin && t.in_window_space && !t.is_unloaded_pin;
+  };
+  if (preferred_index >= 0 && preferred_index != active_index &&
+      static_cast<size_t>(preferred_index) < tabs.size() &&
+      ok(tabs[static_cast<size_t>(preferred_index)])) {
+    return preferred_index;
+  }
+  for (size_t i = 0; i < tabs.size(); ++i) {
+    if (static_cast<int>(i) != active_index && ok(tabs[i])) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
+}
+
+inline constexpr bool IsLivePagesChineseUiLocale(
+    std::string_view ui_lang_pref,
+    std::string_view app_locale) {
+  if (ui_lang_pref == "zh-Hans") return true;
+  if (ui_lang_pref == "en") return false;
+  return app_locale.size() >= 2 &&
+         (app_locale[0] == 'z' || app_locale[0] == 'Z') &&
+         (app_locale[1] == 'h' || app_locale[1] == 'H');
 }
 
 struct LivePageUnreadInfo {

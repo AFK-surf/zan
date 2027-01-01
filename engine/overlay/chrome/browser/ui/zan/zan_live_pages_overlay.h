@@ -10,8 +10,11 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
+#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "chrome/browser/ui/zan/zan_live_pages_policy.h"
 #include "chrome/browser/ui/zan/zan_standalone_web_contents_host.h"
 #include "content/public/browser/web_contents_delegate.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "ui/views/controls/webview/unhandled_keyboard_event_handler.h"
 #include "ui/views/view.h"
 #include "ui/views/view_observer.h"
@@ -19,6 +22,7 @@
 #include "ui/views/widget/widget_observer.h"
 
 class BrowserWindowInterface;
+class TabStripModel;
 namespace blink {
 class WebMouseWheelEvent;
 }
@@ -37,6 +41,8 @@ namespace zan {
 class ZanLivePagesPool;
 
 class ZanLivePagesOverlay final : public content::WebContentsDelegate,
+                                  public content::WebContentsObserver,
+                                  public TabStripModelObserver,
                                   public views::ViewObserver,
                                   public views::WidgetObserver {
  public:
@@ -101,6 +107,18 @@ class ZanLivePagesOverlay final : public content::WebContentsDelegate,
       content::WebContents* web_contents) override;
   void CloseContents(content::WebContents* source) override;
 
+  // content::WebContentsObserver:
+  void TitleWasSet(content::NavigationEntry* entry) override;
+  void DidFinishNavigation(content::NavigationHandle* handle) override;
+
+  // TabStripModelObserver:
+  void OnTabStripModelChanged(
+      TabStripModel* tab_strip_model,
+      const TabStripModelChange& change,
+      const TabStripSelectionChange& selection) override;
+  void OnSplitTabChanged(const SplitTabChange& change) override;
+  void OnTabStripModelDestroyed(TabStripModel* model) override;
+
   // views::ViewObserver:
   void OnViewBoundsChanged(views::View* observed_view) override;
   void OnViewIsDeleting(views::View* observed_view) override;
@@ -110,8 +128,15 @@ class ZanLivePagesOverlay final : public content::WebContentsDelegate,
   void OnWidgetDestroying(views::Widget*) override;
 
  private:
+  class HeaderView;
   class ModalFileSelectListener;
+  class ResizeHandleView;
   class ScrimView;
+
+  struct TakeoverResult {
+    LivePagesTakeoverStatus status = LivePagesTakeoverStatus::kNotFound;
+    std::unique_ptr<content::WebContents> contents;
+  };
 
   bool EnsureWidget();
   void DestroyWidgetSafely();
@@ -119,7 +144,10 @@ class ZanLivePagesOverlay final : public content::WebContentsDelegate,
   std::unique_ptr<content::WebContents> AcquireOwnedContents(
       ZanLivePagesPool* pool,
       const std::string& pin_id,
-      const std::string& fallback_url);
+      const std::string& fallback_url,
+      const content::WebContents* exclude_wc);
+  TakeoverResult TakeOverNormalPinTab(const std::string& pin_id,
+                                      const content::WebContents* exclude_wc);
   std::unique_ptr<content::WebContents> CreateLiveContents(
       const std::string& pin_id,
       const std::string& url_str);
@@ -130,14 +158,27 @@ class ZanLivePagesOverlay final : public content::WebContentsDelegate,
                               blink::WebMouseWheelEvent wheel);
   void OnPoolChanged();
   void OnModalLockDelta(int delta);
+  void OnStandaloneBlockedChanged(bool blocked);
+  void NotifyRailStateChanged();
   base::ScopedClosureRunner AcquireModalLock();
   int GetNetSplitWidthDip() const;
+  LivePagesPinButtonState ComputeCurrentPinButtonState() const;
+  std::u16string ResolveHeaderTitle() const;
+  void RefreshHeaderState();
+  void ApplyResizeDrag(int start_width_dip, int drag_delta_x_dip);
+  void OnPinButtonPressed();
+  void OnReloadButtonPressed();
+  void OnOpenTabButtonPressed();
+  void OnCloseButtonPressed();
 
   raw_ptr<BrowserWindowInterface> browser_;
+  raw_ptr<TabStripModel> observed_tab_strip_ = nullptr;
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<ScrimView> scrim_ = nullptr;
   raw_ptr<views::View> card_host_ = nullptr;
+  raw_ptr<HeaderView> header_view_ = nullptr;
   raw_ptr<views::WebView> web_view_ = nullptr;
+  raw_ptr<ResizeHandleView> resize_handle_ = nullptr;
   std::unique_ptr<content::WebContents> contents_;
   std::string active_pin_id_;
   ZanStandaloneWebContentsHost standalone_host_;
