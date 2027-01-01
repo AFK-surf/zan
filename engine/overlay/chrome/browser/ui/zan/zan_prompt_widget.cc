@@ -13,10 +13,12 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "base/values.h"
+#include "chrome/browser/browser_process.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_prompt_media.h"
+#include "chrome/browser/ui/zan/zan_ui_language_prefs.h"
 #include "ui/base/ui_base_types.h"
 #include "ui/color/color_id.h"
 #include "ui/color/color_provider.h"
@@ -455,6 +457,9 @@ bool ZanPromptWidget::PushSnapshot() {
   root.Set(w::kCooldownActive,
            gate_.IsCooldownActive(NowUs()) || gate_.pip_occluded());
   root.Set(w::kCameraPreviewEnabled, false);  // Live camera preview lands in PR 6.
+  const PrefService* local_state =
+      g_browser_process ? g_browser_process->local_state() : nullptr;
+  root.Set(w::kUiLanguage, std::string(ReadUiLanguageFromLocalState(local_state)));
   root.Set(w::kMicLevel,
            media_ ? static_cast<double>(media_->mic_level()) : 0.0);
   if (payload_.has_camera || payload_.has_mic) {

@@ -16,6 +16,7 @@ pub struct PermissionSurfaceState {
   dark : Bool
   card_width : Double
   cooldown_active : Bool
+  ui_language : Option[String]
   model : PermissionPromptModel
 }
 
@@ -25,6 +26,7 @@ pub fn PermissionSurfaceState::empty() -> PermissionSurfaceState {
     dark: false,
     card_width: 0.0,
     cooldown_active: false,
+    ui_language: None,
     model: PermissionPromptModel::basic(PermissionKind::Notifications, ""),
   }
 }
@@ -157,12 +159,20 @@ pub fn parse_permission_prompt_json(raw : String) -> Option[PermissionSurfaceSta
   let card_width = jv_double_or(obj, "cardWidth", 0.0)
   let dark = jv_bool(obj, "dark", false)
   let cooldown_active = jv_bool(obj, "cooldownActive", false)
+  let ui_lang_raw = jv_str(obj, "uiLanguage", "")
+  let ui_language = if ui_lang_raw == "auto" || ui_lang_raw == "en" || ui_lang_raw == "zh-Hans" {
+    Some(ui_lang_raw)
+  } else {
+    None
+  }
+  apply_ui_language_pref_opt(ui_language)
 
   Some(PermissionSurfaceState::{
     prompt_id,
     dark,
     card_width,
     cooldown_active,
+    ui_language,
     model: PermissionPromptModel::{
       kind,
       origin,

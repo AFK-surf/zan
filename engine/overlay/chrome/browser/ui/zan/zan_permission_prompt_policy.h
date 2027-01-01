@@ -55,6 +55,7 @@ inline constexpr std::string_view kDeviceKindMic = "mic";
 inline constexpr std::string_view kMicLevel = "micLevel";
 inline constexpr std::string_view kCameraPreviewEnabled =
     "cameraPreviewEnabled";
+inline constexpr std::string_view kUiLanguage = "uiLanguage";
 
 // UI -> C++ RPC method and action field names.
 inline constexpr std::string_view kActionMethod = "permissionPromptAction";

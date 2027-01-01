@@ -365,6 +365,9 @@ pub struct SidebarSnapshot {
   ///| Settings' Send Crash Reports switch (`crashReportingEnabled`, `zan.crash_reporting_enabled`): None from a host
   ///| without crash reporting, which then shows no switch at all.
   pub crash_reporting_enabled : Option[Bool]
+  ///| Settings' UI language preference (`uiLanguage`, `zan.ui_language`):
+  ///| `"auto"`, `"en"`, or `"zh-Hans"`; None when omitted so existing tests/hosts do not overwrite local state.
+  pub ui_language : Option[String]
   ///| Settings' Closing the Last Window policy (`windowCloseTabPolicy`, `zan.window_close_tab_policy`):
   ///| None from an older host that does not send the field (hides the group).
   pub window_close_tab_policy : Option[String]
@@ -473,6 +476,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_expand_on_hover: false,
     little_zan_external_links: false,
     crash_reporting_enabled: None,
+    ui_language: None,
     window_close_tab_policy: None,
     auto_archive_tabs_after: None,
     default_browser_state: None,
@@ -679,6 +683,43 @@ fn sj_read_bool_opt(j : SnapJson) -> Option[Bool] {
       }
       None
     }
+  }
+}
+
+///| A valid `zan.ui_language` JSON string (`"auto"`, `"en"`, `"zh-Hans"`),
+///| or None when omitted/mistyped/unknown.
+fn sj_read_ui_language_opt(j : SnapJson) -> Option[String] {
+  if j.failed { return None }
+  match j.r.read_string() {
+    Ok(s) => if s == "auto" || s == "en" || s == "zh-Hans" { Some(s) } else { None }
+    Err(e) => {
+      match e.kind {
+        json::DecodeErrorKind::Type => sj_skip(j)
+        _ => j.failed = true
+      }
+      None
+    }
+  }
+}
+
+let g_pending_ui_language : signals::Ref[String] = signals::ref_new("")
+let g_pending_ui_lang_seq : signals::Ref[Int] = signals::ref_new(0)
+let g_pending_ui_lang_rpc_done : signals::Ref[Bool] = signals::ref_new(false)
+
+///| Resets the process-global pending `setUiLanguage` state between unit tests.
+pub fn reset_pending_ui_language_for_test() -> Unit {
+  g_pending_ui_language.v = ""
+  g_pending_ui_lang_seq.v = 0
+  g_pending_ui_lang_rpc_done.v = false
+}
+
+///| Syncs `shell_ui::language_pref` when a snapshot carries a valid `uiLanguage` value.
+pub fn apply_ui_language_pref_opt(lang : Option[String]) -> Unit {
+  match lang {
+    Some("auto") => shell_ui::set_language_pref(shell_ui::LanguagePref::Auto)
+    Some("en") => shell_ui::set_language_pref(shell_ui::LanguagePref::En)
+    Some("zh-Hans") => shell_ui::set_language_pref(shell_ui::LanguagePref::ZhHans)
+    _ => ()
   }
 }
 
@@ -1619,6 +1660,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut sidebar_expand_on_hover = false
   let mut little_zan_external_links = false
   let mut crash_reporting_enabled : Option[Bool] = None
+  let mut ui_language : Option[String] = None
   let mut window_close_tab_policy : Option[String] = None
   let mut auto_archive_tabs_after : Option[String] = None
   let mut default_browser_state : Option[String] = None
@@ -1720,6 +1762,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarExpandOnHover") { sidebar_expand_on_hover = sj_read_bool(j, false) }
     else if sj_key_eq(j, "littleZanExternalLinks") { little_zan_external_links = sj_read_bool(j, false) }
     else if sj_key_eq(j, "crashReportingEnabled") { crash_reporting_enabled = sj_read_bool_opt(j) }
+    else if sj_key_eq(j, "uiLanguage") { ui_language = sj_read_ui_language_opt(j) }
     else if sj_key_eq(j, "windowCloseTabPolicy") { window_close_tab_policy = sj_read_window_close_policy_opt(j) }
     else if sj_key_eq(j, "autoArchiveTabsAfter") { auto_archive_tabs_after = sj_read_auto_archive_tabs_after_opt(j) }
     else if sj_key_eq(j, "defaultBrowserState") { default_browser_state = sj_read_default_browser_state_opt(j) }
@@ -1855,7 +1898,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     boosts, boosts_known, atc_rules, atc_rules_known, boost_zap_active,
     active_boost_host: match active_boost_host { Some(h) => h; None => boost_host_of_url(active_url) },
     top_toolbar_visible, sidebar_expand_on_hover, little_zan_external_links,
-    crash_reporting_enabled, window_close_tab_policy, auto_archive_tabs_after, default_browser_state,
+    crash_reporting_enabled, ui_language, window_close_tab_policy, auto_archive_tabs_after, default_browser_state,
     auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking,
     collapsed_icon_rail_pref, collapsed_icon_rail_width,
     rail_in_place_capable, rail_in_place, sidebar_expanded_width,
@@ -2488,6 +2531,7 @@ pub struct SidebarStore {
   pub sidebar_expand_on_hover : signals::Signal[Bool]
   pub little_zan_external_links : signals::Signal[Bool]
   pub crash_reporting_enabled : signals::Signal[Option[Bool]]
+  pub ui_language_capable : signals::Ref[Bool]
   pub window_close_tab_policy : signals::Signal[Option[String]]
   pub auto_archive_tabs_after : signals::Signal[Option[String]]
   pub auto_archive_menu_open : signals::Signal[Bool]
@@ -2992,6 +3036,7 @@ pub fn SidebarStore::new(
     sidebar_expand_on_hover: signals::signal(false),
     little_zan_external_links: signals::signal(false),
     crash_reporting_enabled: signals::signal(None),
+    ui_language_capable: signals::ref_new(false),
     window_close_tab_policy: signals::signal(None),
     auto_archive_tabs_after: signals::signal(None),
     auto_archive_menu_open: signals::signal(false),
@@ -3465,7 +3510,7 @@ fn SidebarStore::reset_external_drag(self : SidebarStore) -> Unit {
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.overlay_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method == "setDefaultBrowser" && self.default_browser_calling.v { 0 - self.default_browser_req_seq.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "updateSpace" { self.space_edit.epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else if method == "tabDragUpdate" { self.external_drag_epoch.v } else if method == "overlayGlassRegion" { self.overlay_glass_asking.v } else if method == "getBoostCss" { self.boost_css_epoch.v } else if method == "searchBoostCss" { self.boost_css_search_epoch.v } else if method == "setUiLanguage" { g_pending_ui_lang_seq.v } else if method == "setDefaultBrowser" && self.default_browser_calling.v { 0 - self.default_browser_req_seq.v } else if method.starts_with("arcImport") || method == "setDefaultBrowser" { self.arc_import_req_seq.v } else if site_info_epoch_of(self, method) >= 0 { site_info_epoch_of(self, method) } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
   if method == "syncSignIn" {
     self.sync_sign_in_req.set(req_id)
@@ -3661,6 +3706,27 @@ pub fn SidebarStore::handle_invoke_reply(
   let window_command = match self.pending_window_commands.get(req_id) {
     Some(c) => { self.pending_window_commands.remove(req_id); c }
     None => ""
+  }
+  // Browser-level `setUiLanguage` settles by monotonic sequence BEFORE any Profile-switch
+  // early return, so a late reply from an older request never clears a newer selection and a
+  // rejection after switching Profiles still clears pending state cleanly.
+  if method == "setUiLanguage" {
+    if origin_space_epoch != g_pending_ui_lang_seq.v {
+      return
+    }
+    if ok {
+      g_pending_ui_lang_rpc_done.v = true
+    } else {
+      g_pending_ui_language.v = ""
+      g_pending_ui_lang_rpc_done.v = false
+    }
+    if !ok && payload_json == "\"unknown_method\"" {
+      return
+    }
+    if !ok && (origin_profile == "" || origin_profile == self.active_profile_id.get()) && origin_overlay_seq == self.last_overlay_seq.v {
+      self.status_notice.set(format_invoke_error(method, payload_json, window_command~))
+    }
+    return
   }
   let select_fav_fid = match self.pending_select_favs.get(req_id) {
     Some(fid) => { self.pending_select_favs.remove(req_id); fid }
@@ -3985,10 +4051,10 @@ pub fn SidebarStore::handle_invoke_reply(
     self.split_ahead_req.v = -1L
     match self.split_ahead_of.v {
       // (its Spaces as the host told them, not as drawn ahead)
-      Some(base) if !ok => self.apply_snapshot(match self.spaces_ahead.v {
+      Some(base) if !ok => self.apply_snapshot_with_motion(match self.spaces_ahead.v {
         Some(a) => SidebarSnapshot::{ ..base, spaces: a.told }
         None => base
-      })
+      }, true)
       _ => self.split_ahead_of.v = None
     }
   }
@@ -4541,7 +4607,7 @@ fn SidebarStore::draw_spaces(self : SidebarStore, spaces : Array[SpaceItem]) -> 
   }
   let on = self.split_ahead_on.v
   self.split_ahead_on.v = true
-  self.apply_snapshot(next)
+  self.apply_snapshot_with_motion(next, true)
   self.split_ahead_on.v = on
 }
 
@@ -4900,18 +4966,37 @@ fn SidebarStore::project_spaces_ahead(self : SidebarStore, told : SidebarSnapsho
   }
 }
 
+///| Selects a UI language preference immediately (0ms local feedback) and persists via
+///| `setUiLanguage` only when the host has advertised `uiLanguage` support in its snapshots.
+pub fn SidebarStore::select_ui_language(self : SidebarStore, key : String) -> Unit {
+  let (next, code) = if key == "en" {
+    (shell_ui::LanguagePref::En, "en")
+  } else if key == "zh-Hans" {
+    (shell_ui::LanguagePref::ZhHans, "zh-Hans")
+  } else {
+    (shell_ui::LanguagePref::Auto, "auto")
+  }
+  shell_ui::set_language_pref(next)
+  if self.ui_language_capable.v {
+    g_pending_ui_lang_seq.v += 1
+    g_pending_ui_language.v = code
+    g_pending_ui_lang_rpc_done.v = false
+    (self.invoke)("setUiLanguage", json_obj_str("language", code))
+  }
+}
+
 pub fn SidebarStore::apply_snapshot(self : SidebarStore, told : SidebarSnapshot) -> Unit {
-  self.apply_snapshot_with_motion(told, true)
+  self.apply_snapshot_with_motion(told, true, from_host=true)
 }
 
 fn SidebarStore::apply_snapshot_at_once(self : SidebarStore, told : SidebarSnapshot) -> Unit {
-  self.apply_snapshot_with_motion(told, false)
+  self.apply_snapshot_with_motion(told, false, from_host=true)
 }
 
 fn SidebarStore::apply_snapshot_authoritative(self : SidebarStore, told : SidebarSnapshot) -> Unit {
   let snap = self.project_spaces_ahead(told)
   signals::batch(fn() -> Unit {
-    self.apply_snapshot_inner(snap)
+    self.apply_snapshot_inner(snap, from_host=true)
   })
 }
 
@@ -4965,6 +5050,7 @@ fn SidebarStore::apply_snapshot_with_motion(
   self : SidebarStore,
   told : SidebarSnapshot,
   allow_transition : Bool,
+  from_host~ : Bool = false,
 ) -> Unit {
   let prev = self.snapshot.untracked()
   let prev_view = if self.list_view.has_synced.v { self.list_view.last_snap.v } else { prev }
@@ -4988,7 +5074,7 @@ fn SidebarStore::apply_snapshot_with_motion(
   self.list_view.queued_at.v = -1.0
   let apply = fn() {
     signals::batch(fn() -> Unit {
-      self.apply_snapshot_inner(snap)
+      self.apply_snapshot_inner(snap, from_host~)
       if self.list_view.bound.v && self.has_applied_snapshot.v {
         self.list_view.sync_from(self.snapshot.untracked(), self.last_effective_space_id.v)
       }
@@ -5032,7 +5118,7 @@ pub fn SidebarStore::draw_snapshot_ahead(self : SidebarStore, next : SidebarSnap
     self.split_ahead_of.v = Some(now)
   }
   self.split_ahead_on.v = true
-  shell_ui::shell_tab_rows_settle(fn() { self.apply_snapshot(SidebarSnapshot::{ ..next, popup_closed: None }) })
+  shell_ui::shell_tab_rows_settle(fn() { self.apply_snapshot_with_motion(SidebarSnapshot::{ ..next, popup_closed: None }, true) })
   self.split_ahead_on.v = false
 }
 
@@ -5128,7 +5214,11 @@ fn snapshot_kept_tab_changes(prev : SidebarSnapshot, next : SidebarSnapshot) -> 
   prev.active_tab_id != next.active_tab_id && snapshot_kept_under(prev) != snapshot_kept_under(next)
 }
 
-fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
+fn SidebarStore::apply_snapshot_inner(
+  self : SidebarStore,
+  snap : SidebarSnapshot,
+  from_host~ : Bool = false,
+) -> Unit {
   if snap.popup_surface is None && self.superseded_overlay_close(snap.overlay) { return }
   let same_origin = fn(req : PopupAttempt) { req.window == snap.window_id && req.profile == snap.active_profile_id }
   if self.popup.opening.v is Some(old) && !same_origin(old) {
@@ -5819,6 +5909,22 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     }
   }
   self.crash_reporting_enabled.set(snap.crash_reporting_enabled)
+  if from_host {
+    self.ui_language_capable.v = snap.ui_language is Some(_)
+    match snap.ui_language {
+      Some(lang) => {
+        let pending = g_pending_ui_language.v
+        if pending == "" {
+          apply_ui_language_pref_opt(Some(lang))
+        } else if lang == pending || g_pending_ui_lang_rpc_done.v {
+          g_pending_ui_language.v = ""
+          g_pending_ui_lang_rpc_done.v = false
+          apply_ui_language_pref_opt(Some(lang))
+        }
+      }
+      None => ()
+    }
+  }
   self.window_close_tab_policy.set(snap.window_close_tab_policy)
   self.auto_archive_tabs_after.set(snap.auto_archive_tabs_after)
   if (snap.auto_archive_tabs_after is None || snap.is_off_the_record) && self.auto_archive_menu_open.untracked() {
