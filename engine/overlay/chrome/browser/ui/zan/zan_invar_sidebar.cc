@@ -3756,24 +3756,19 @@ PopupSurface ZanInvarSidebar::ActivePopupSurface() const {
 }
 
 gfx::Rect ZanInvarSidebar::PopupWorkArea() const {
-  views::View* view = ActiveSidebarHostView();
-  if (!view || !view->GetWidget() || !view->IsDrawn())
-    return {};
-  auto* browser = view->GetWidget()->GetTopLevelWidget();
-  if (!browser)
+  views::Widget* browser = nullptr;
+  gfx::Point origin;
+  if (!shell_view_ || !shell_view_->GetPopupGeometryOrigin(&browser, &origin))
     return {};
   gfx::Rect rect = browser->GetClientAreaBoundsInScreen();
-  auto origin = view->GetBoundsInScreen().origin();
   rect.Offset(-origin.x(), -origin.y());
   return rect;
 }
 
 gfx::Rect ZanInvarSidebar::PopupScreenWorkArea() const {
-  views::View* view = ActiveSidebarHostView();
-  if (!view || !view->GetWidget() || !view->IsDrawn())
-    return {};
-  auto* browser = view->GetWidget()->GetTopLevelWidget();
-  if (!browser)
+  views::Widget* browser = nullptr;
+  gfx::Point origin;
+  if (!shell_view_ || !shell_view_->GetPopupGeometryOrigin(&browser, &origin))
     return {};
   gfx::Rect rect;
   if (auto* screen = display::Screen::Get()) {
@@ -3782,16 +3777,16 @@ gfx::Rect ZanInvarSidebar::PopupScreenWorkArea() const {
   }
   if (rect.IsEmpty())
     rect = browser->GetClientAreaBoundsInScreen();
-  auto origin = view->GetBoundsInScreen().origin();
   rect.Offset(-origin.x(), -origin.y());
   return rect;
 }
 
 gfx::Point ZanInvarSidebar::SidebarOriginInScreen() const {
-  views::View* view = ActiveSidebarHostView();
-  if (!view || !view->GetWidget() || !view->IsDrawn())
+  views::Widget* browser = nullptr;
+  gfx::Point origin;
+  if (!shell_view_ || !shell_view_->GetPopupGeometryOrigin(&browser, &origin))
     return {};
-  return view->GetBoundsInScreen().origin();
+  return origin;
 }
 
 std::optional<AddressAnchorRect> ZanInvarSidebar::AddressAnchorInOverlay()
@@ -10723,7 +10718,8 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("topToolbarRequiresOwnWindow", GetActiveBrowser() != browser_);
   if (shell_view_) {
     const bool rail_in_place = shell_view_->IsRailInPlaceActive();
-    if (rail_in_place || shell_view_->IsMacTopToolbarSpanActive()) snap.Set("spansWindow", true);
+    if (rail_in_place || shell_view_->IsTopToolbarSpanActive())
+      snap.Set("spansWindow", true);
     if (rail_in_place) {
       snap.Set("railInPlace", true);
       // Horizontal-only page-facing shadow margin (`y`, height, top, bottom,

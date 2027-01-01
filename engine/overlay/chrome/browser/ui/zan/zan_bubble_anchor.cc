@@ -136,6 +136,7 @@ BubbleAnchorResult ResolveAnchor(BrowserWindowInterface* browser,
     tb_in.has_sidebar_edge = tb->has_sidebar_edge;
     tb_in.drm_badge_w_dip = tb->drm_badge_w_dip;
     tb_in.drm_may_expand = tb->drm_may_expand;
+    tb_in.drm_pill_extra_w_dip = tb->drm_pill_extra_w_dip;
     tb_in.extension_count = tb->extension_count;
     input.top_toolbar_address = ComputeTopToolbarAddressRect(tb_in);
     input.back_button_rect = ComputeTopToolbarBackButtonRect(tb_in);

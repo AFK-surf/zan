@@ -12,8 +12,11 @@
 
 #include "chrome/browser/ui/zan/zan_bubble_anchor_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
+#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_span_policy.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace {
 
@@ -61,14 +64,42 @@ void TestMacRemoteUiCapabilitiesMask() {
              "Mac Remote GPU whitelist never synthesizes CAP_TOP_TOOLBAR_SPAN for old UI");
 
   const uint32_t unknown_bit =
-      zan::FilterMacRemoteUiCapabilities(1u << 31);
+      zan::FilterMacRemoteUiCapabilities(ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN);
   ExpectTrue(unknown_bit == 0u,
-             "Mac Remote GPU whitelist strips unapproved capability bits");
+             "Mac Remote GPU whitelist strips Win-only bit 31");
+
+  ExpectTrue(
+      (zan::kWinRemoteUiCapabilitiesMask & ZAN_INVAR_CAP_LIVE_PAGES) != 0u,
+      "Win Remote GPU whitelist retains CAP_LIVE_PAGES (bit 29)");
+  ExpectTrue(
+      (zan::kWinRemoteUiCapabilitiesMask &
+       ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN) != 0u,
+      "Win Remote GPU whitelist includes CAP_WIN_TOP_TOOLBAR_SPAN (bit 31)");
+  ExpectTrue(
+      (zan::kWinRemoteUiCapabilitiesMask & ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN) ==
+          0u,
+      "Win Remote GPU whitelist excludes Mac-only bit 30");
+  const uint32_t win_with_span = zan::FilterWinRemoteUiCapabilities(
+      ZAN_INVAR_CAP_RAIL_IN_PLACE | ZAN_INVAR_CAP_LIVE_PAGES |
+      ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN | ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN);
+  ExpectTrue((win_with_span & ZAN_INVAR_CAP_LIVE_PAGES) != 0u,
+             "Win Remote GPU whitelist forwards CAP_LIVE_PAGES");
+  ExpectTrue((win_with_span & ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN) != 0u,
+             "Win Remote GPU whitelist forwards CAP_WIN_TOP_TOOLBAR_SPAN");
+  ExpectTrue((win_with_span & ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN) == 0u,
+             "Win Remote GPU whitelist drops Mac-only bit 30");
+  // Mixed-version b483ec42 old Windows DLL reports bit 29 + bit 30 (no bit 31).
+  const uint32_t win_old_b483 = zan::FilterWinRemoteUiCapabilities(
+      ZAN_INVAR_CAP_RAIL_IN_PLACE | ZAN_INVAR_CAP_LIVE_PAGES |
+      ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN);
+  ExpectTrue((win_old_b483 & ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN) == 0u,
+             "Win Remote GPU whitelist never synthesizes bit 31 for b483 DLL");
 }
 
-void TestShouldSpanMacTopToolbar() {
+void TestShouldSpanTopToolbar() {
   zan::TopToolbarSpanInput base;
   base.is_mac = true;
+  base.is_win = false;
   base.is_right_side = false;
   base.is_fullscreen = false;
   base.is_member_browser = false;
@@ -77,47 +108,110 @@ void TestShouldSpanMacTopToolbar() {
   base.rail_in_place = false;
   base.ui_capabilities = ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN;
 
-  ExpectTrue(zan::ShouldSpanMacTopToolbar(base), "mac left normal visible toolbar with cap spans");
+  ExpectTrue(zan::ShouldSpanTopToolbar(base),
+             "mac left normal visible toolbar with cap spans");
 
   {
     auto x = base;
     x.is_mac = false;
-    ExpectTrue(!zan::ShouldSpanMacTopToolbar(x), "Windows never enters Route A-Mac");
+    x.is_win = true;
+    // Mixed-version b483ec42 Windows DLL: bit 29 + bit 30 only (no bit 31).
+    x.ui_capabilities =
+        ZAN_INVAR_CAP_LIVE_PAGES | ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "Old Windows DLL (bit 30 only, no bit 31) fails open safely");
+    x.ui_capabilities =
+        ZAN_INVAR_CAP_LIVE_PAGES | ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN;
+    ExpectTrue(zan::ShouldSpanTopToolbar(x),
+               "Windows left normal visible toolbar with bit 31 spans");
+    x.is_right_side = true;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "Windows right side stays on rail_in_place path");
+    x.is_right_side = false;
+    x.is_rtl = true;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "Windows RTL stays on baseline");
+    x.is_rtl = false;
+    x.is_fullscreen = true;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "Windows fullscreen never spans");
+    x.is_fullscreen = false;
+    x.is_member_browser = true;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "Windows member browser never spans");
+    x.is_member_browser = false;
+    x.top_toolbar_visible = false;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "Windows hidden top toolbar never spans");
+    x.top_toolbar_visible = true;
+    x.rail_in_place = true;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "Windows rail_in_place is never hijacked");
+    x.rail_in_place = false;
+    x.ui_capabilities = 0;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "Windows old UI without bit 31 stays on baseline");
+  }
+  {
+    auto x = base;
+    x.ui_capabilities = ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "macOS requires bit 30, never activates from Win-only bit 31");
+  }
+  {
+    auto x = base;
+    x.is_mac = false;
+    x.is_win = false;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "non-Mac non-Windows stays on baseline");
+  }
+  {
+    auto x = base;
+    x.is_rtl = true;
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "macOS RTL stays on baseline");
   }
   {
     auto x = base;
     x.is_right_side = true;
-    ExpectTrue(!zan::ShouldSpanMacTopToolbar(x), "right side stays on rail_in_place path");
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "right side stays on rail_in_place path");
   }
   {
     auto x = base;
     x.is_fullscreen = true;
-    ExpectTrue(!zan::ShouldSpanMacTopToolbar(x), "fullscreen never enters Route A-Mac");
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "fullscreen never enters spanning mode");
   }
   {
     auto x = base;
     x.is_member_browser = true;
-    ExpectTrue(!zan::ShouldSpanMacTopToolbar(x), "member browser never enters Route A-Mac");
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "member browser never enters spanning mode");
   }
   {
     auto x = base;
     x.native_top_toolbar_mounted = false;
-    ExpectTrue(!zan::ShouldSpanMacTopToolbar(x), "unmounted top toolbar never enters Route A-Mac");
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "unmounted top toolbar never enters spanning mode");
   }
   {
     auto x = base;
     x.top_toolbar_visible = false;
-    ExpectTrue(!zan::ShouldSpanMacTopToolbar(x), "hidden top toolbar never enters Route A-Mac");
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "hidden top toolbar never enters spanning mode");
   }
   {
     auto x = base;
     x.rail_in_place = true;
-    ExpectTrue(!zan::ShouldSpanMacTopToolbar(x), "rail_in_place is never hijacked");
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "rail_in_place is never hijacked");
   }
   {
     auto x = base;
     x.ui_capabilities = 0;
-    ExpectTrue(!zan::ShouldSpanMacTopToolbar(x), "old UI without CAP_TOP_TOOLBAR_SPAN stays on baseline");
+    ExpectTrue(!zan::ShouldSpanTopToolbar(x),
+               "old UI without CAP_TOP_TOOLBAR_SPAN stays on baseline");
   }
 }
 
@@ -155,8 +249,31 @@ void TestNavWindowEdgeAndGap() {
               "480 DIP with 2 extensions + DRM shrinks nav_gap to 0");
 
   // Collapsed -> 0.
-  ExpectEqInt(zan::ComputeSpanningTopToolbarNavGapDip(0, 80, 32, 8, 1200, pref_plain), 0,
-              "collapsed nav_gap=0");
+  ExpectEqInt(
+      zan::ComputeSpanningTopToolbarNavGapDip(0, 80, 32, 8, 1200, pref_plain),
+      0, "collapsed nav_gap=0");
+
+  // Windows: lead=8, leading_fixed_w=64 (Zan Menu + Toggle), trail=138.
+  ExpectEqInt(
+      zan::ComputeSpanningTopToolbarNavGapDip(248, 8, 64, 138, 1200,
+                                              pref_plain),
+      176, "Win 1200 DIP expanded nav_gap=176 (8+64+176=248)");
+  ExpectEqInt(
+      zan::ComputeSpanningTopToolbarNavGapDip(158, 8, 64, 138, 1200,
+                                              pref_plain),
+      86, "Win 1200 DIP mid-slide 158 nav_gap=86");
+  ExpectEqInt(
+      zan::ComputeSpanningTopToolbarNavGapDip(72, 8, 64, 138, 1200, pref_plain),
+      0, "Win 1200 DIP docked at 72 nav_gap=0");
+  ExpectEqInt(
+      zan::ComputeSpanningTopToolbarNavGapDip(0, 8, 64, 138, 1200, pref_plain),
+      0, "Win collapsed nav_gap=0");
+  ExpectEqInt(
+      zan::ComputeSpanningTopToolbarNavGapDip(248, 8, 64, 138, 540, pref_plain),
+      36, "Win 540 DIP narrow shrinks nav_gap to 36 first");
+  ExpectEqInt(
+      zan::ComputeSpanningTopToolbarNavGapDip(248, 8, 64, 138, 480, pref_dense),
+      0, "Win 480 DIP dense shrinks nav_gap to 0 first");
 }
 
 void TestDragRects3SlotsAndBubbleAnchor() {
@@ -289,13 +406,116 @@ void TestDragRects3SlotsAndBubbleAnchor() {
   const auto addr900_playing = zan::ComputeTopToolbarAddressRect(w900_drm);
   ExpectEqInt(addr900_playing.x, 368, "w=900 DRM playing/activating Address x == 368");
   ExpectEqInt(addr900_playing.w, 322, "w=900 DRM playing/activating Address w == 322");
+
+  // Windows spanning mode: 3-slot drag rects + bubble anchor parity.
+  zan::ToolbarInsets win_insets{0, 138};
+  zan::ToolbarDragRects win_rects{{
+      ZanInvarRect{72.0, 0.0, 176.0, 40.0},   // nav_gap between [|] and Back
+      ZanInvarRect{344.0, 0.0, 6.0, 40.0},    // gap_l
+      ZanInvarRect{820.0, 0.0, 150.0, 40.0},  // flexible spacer
+  }};
+  ExpectTrue(zan::TopToolbarHitAt(view, win_rects, win_insets, 24, 20) ==
+                 zan::ToolbarHit::kClient,
+             "Win Zan Menu [8..40] is never covered by drag rects");
+  ExpectTrue(zan::TopToolbarHitAt(view, win_rects, win_insets, 56, 20) ==
+                 zan::ToolbarHit::kClient,
+             "Win toggle [40..72] is never covered by drag rects");
+  ExpectTrue(zan::TopToolbarHitAt(view, win_rects, win_insets, 160, 20) ==
+                 zan::ToolbarHit::kCaption,
+             "Win empty band [72..248] is draggable");
+  ExpectTrue(zan::TopToolbarHitAt(view, win_rects, win_insets, 264, 20) ==
+                 zan::ToolbarHit::kClient,
+             "Win Back [248..280] is never covered by drag rects");
+  ExpectTrue(zan::TopToolbarHitAt(view, win_rects, win_insets, 900, 20) ==
+                 zan::ToolbarHit::kCaption,
+             "Win 3rd slot spacer [820..970] is draggable");
+
+  zan::TopToolbarGeometryInput win_span;
+  win_span.toolbar_bounds = zan::BubbleRect{0, 0, 1200, 40};
+  win_span.leading_caption_inset = 0;
+  win_span.trailing_caption_inset = 138;
+  win_span.leading_seam_inset = 8;  // ignored when spans_window=true
+  win_span.sidebar_visible = true;
+  win_span.spans_window = true;
+  win_span.is_mac = false;
+  win_span.has_sidebar_edge = true;
+  win_span.nav_gap_dip = 176;
+  const auto win_back = zan::ComputeTopToolbarBackButtonRect(win_span);
+  const auto win_addr_span = zan::ComputeTopToolbarAddressRect(win_span);
+  ExpectEqInt(win_back.x, 248, "Win expanded Back x == 248 (8+32+32+176)");
+  ExpectEqInt(win_addr_span.x, 350, "Win expanded Address x == 350");
+
+  win_span.drm_badge_w_dip = 26;
+  const auto win_addr_drm = zan::ComputeTopToolbarAddressRect(win_span);
+  ExpectEqInt(win_addr_drm.x, 376,
+              "Win spanning DRM badge shifts Address x by +26 DIP");
+
+  // Win spanning compact keeps BOTH Zan Menu and Toggle locked at 32 DIP.
+  zan::TopToolbarGeometryInput win_compact = win_span;
+  win_compact.toolbar_bounds = zan::BubbleRect{0, 0, 380, 40};
+  win_compact.nav_gap_dip = 0;
+  win_compact.drm_badge_w_dip = 0;
+  const auto win_compact_back =
+      zan::ComputeTopToolbarBackButtonRect(win_compact);
+  ExpectEqInt(win_compact_back.x, 8 + 32 + 32,
+              "Win spanning compact locks Zan Menu + Toggle at 64 DIP");
+
+  // Legacy Win rail-in-place compact (has_sidebar_edge=false) keeps 28+28 DIP
+  // and preserves leading_seam_inset=8 -> lead=0 (no +8 DIP rightward shift).
+  win_compact.has_sidebar_edge = false;
+  const auto win_legacy_back =
+      zan::ComputeTopToolbarBackButtonRect(win_compact);
+  ExpectEqInt(win_legacy_back.x, 0 + 28 + 28,
+              "Legacy Win rail-in-place keeps lead=0 with seam=8 and 28+28");
+
+  zan::TopToolbarGeometryInput win_legacy_wide = win_span;
+  win_legacy_wide.has_sidebar_edge = false;
+  win_legacy_wide.nav_gap_dip = 0;
+  win_legacy_wide.drm_badge_w_dip = 0;
+  win_legacy_wide.leading_seam_inset = 8;
+  const auto win_legacy_wide_back =
+      zan::ComputeTopToolbarBackButtonRect(win_legacy_wide);
+  ExpectEqInt(win_legacy_wide_back.x, 0 + 32 + 32,
+              "Legacy Win rail-in-place wide keeps lead=0 with seam=8");
+
+  // Hover flyout under spanning top toolbar starts at bar_bottom (y=40),
+  // never intruding upward into the [0..40) stationary leading controls.
+  ExpectEqInt(zan::ComputeRailInPlaceSidebarTopDip(true, 0, 40, 0), 40,
+              "Spanning hover flyout starts at bar_bottom=40 (zero intrusion)");
+
+  // Collapsed spanning mode excludes [0..8) x [0..40) from the leading-edge
+  // hover trigger so moving to [Zan Menu] never misfires 0ms flyout.
+  const int top_excl = zan::ComputeLeadingEdgeTriggerTopExclusionDip(true, 40);
+  ExpectEqInt(top_excl, 40, "Spanning top_excl equals vts_top=40");
+  ExpectTrue(!zan::IsPointInLeadingEdgeTrigger(
+                 4, 20, 1200, 800, false, false, false, false, false, top_excl),
+             "Spanning [0..8)x[0..40) never triggers leading-edge flyout");
+  ExpectTrue(!zan::IsLeadingEdgeExitReveal(0, 20, 1200, 800, false, false,
+                                           false, top_excl),
+             "Spanning [0..8)x[0..40) never triggers exit reveal");
+  ExpectTrue(zan::IsPointInLeadingEdgeTrigger(
+                 4, 120, 1200, 800, false, false, false, false, false,
+                 top_excl),
+             "Spanning leading edge below y=40 still triggers hover flyout");
+
+  // Alt+F / F10 in 0 DIP collapsed spanning mode with visible top-level window
+  // is allowed, while hidden window or non-spanning 0 DIP remains blocked.
+  ExpectTrue(zan::CanShowSidebarAppMenuShortcut(false, 0, true, false, false,
+                                                true, true),
+             "0 DIP collapsed spanning with visible window allows Alt+F/F10");
+  ExpectTrue(!zan::CanShowSidebarAppMenuShortcut(false, 0, true, false, false,
+                                                 true, false),
+             "0 DIP collapsed spanning with hidden window blocks Alt+F/F10");
+  ExpectTrue(!zan::CanShowSidebarAppMenuShortcut(false, 0, true, false, false,
+                                                 false, true),
+             "0 DIP collapsed non-spanning still blocks Alt+F/F10");
 }
 
 }  // namespace
 
 int main() {
   TestMacRemoteUiCapabilitiesMask();
-  TestShouldSpanMacTopToolbar();
+  TestShouldSpanTopToolbar();
   TestNavWindowEdgeAndGap();
   TestDragRects3SlotsAndBubbleAnchor();
   if (g_failures > 0) {

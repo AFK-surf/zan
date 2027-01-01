@@ -2,6 +2,7 @@
 // smooth nav_gap glide, 3-slot drag rects, narrow-window shrink-first budget,
 // reactive sidebar under_toolbar toggling, and bidirectional mixed-version compat.
 
+import "json"
 import "lg"
 import "shell_ui"
 import "signals"
@@ -206,5 +207,331 @@ test "Route A-Mac: reactive spansWindow toggles sidebar top row and clears last 
     debug_assert(drags.length() > 0, "re-entering spanning reports drag rect clear")
     let last_drag = drags[drags.length() - 1]
     debug_assert(last_drag.2 == 0.0 && last_drag.3 == 0.0, "last reported drag rect is cleared to 0x0")
+  })
+}
+
+fn mt_win_spanning_state(edge_x : Double, sb_vis : Bool, exts : Array[shell_ui::TopToolbarExtension], has_drm : Bool) -> shell_ui::TopToolbarState {
+  shell_ui::TopToolbarState::{
+    ..shell_ui::TopToolbarState::empty(),
+    active_tab_id: "t1",
+    url: "https://zan.bz/docs/win-top-toolbar-span",
+    host: "zan.bz",
+    path: "/docs/win-top-toolbar-span",
+    title: "Zan",
+    can_go_back: true,
+    can_go_forward: true,
+    sidebar_visible: sb_vis,
+    spans_window: true,
+    sidebar_edge_x: edge_x,
+    is_mac: false,
+    leading_caption_inset: 0.0,
+    trailing_caption_inset: 138.0,
+    leading_seam_inset: 8.0,
+    window_w: 1200.0,
+    window_h: 800.0,
+    origin_x: 0.0,
+    origin_y: 0.0,
+    extensions: exts,
+    drm: if has_drm { shell_ui::DrmBadgeState::{ ..shell_ui::DrmBadgeState::empty(), prompt_id: 1 } } else { shell_ui::DrmBadgeState::empty() },
+  }
+}
+
+test "PDR-020 Windows: spanning top toolbar anchors Zan Menu + toggle, glides Back smoothly, and exports 3 drag rects" {
+  with_zan_test_globals(fn() {
+    let sig = signals::signal(mt_win_spanning_state(248.0, true, [], false))
+    let drag_rects : signals::Ref[Array[(Double, Double, Double, Double)]] = signals::ref_new([])
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      shell_ui::build_top_toolbar(root, sig, fn(_) {}, on_drag_rects=Some(fn(rs) { drag_rects.v = rs }))
+    }, w=1200.0, h=40.0, platform=3, keys=0, theme=lg::ui_theme)
+    t.draw()
+
+    // Expanded: Zan Menu [8..40], Toggle [40..72], Back pixel-aligned at 248, 3 drag rects.
+    let menu0 = mt_btn_rect(t, "Zan Menu")
+    let tog0 = mt_btn_rect(t, "Toggle Sidebar")
+    let back0 = mt_btn_rect(t, "Back")
+    debug_assert(menu0.0 >= 7.5 && menu0.0 <= 8.5, "Win Zan Menu x == 8")
+    debug_assert(menu0.2 >= 31.5 && menu0.2 <= 32.5, "Win Zan Menu w == 32")
+    debug_assert(tog0.0 >= 39.5 && tog0.0 <= 40.5, "Win toggle x == 40")
+    debug_assert(tog0.2 >= 31.5 && tog0.2 <= 32.5, "Win toggle w == 32")
+    debug_assert(back0.0 >= 247.5 && back0.0 <= 248.5, "Win expanded Back x == 248")
+    debug_assert(drag_rects.v.length() == 3, "Win 3 drag rects exported")
+    let band = drag_rects.v[0]
+    debug_assert(band.0 >= 71.5 && band.0 <= 72.5, "Win nav_gap drag starts at 72")
+    debug_assert(band.2 >= 175.5 && band.2 <= 176.5, "Win nav_gap drag width == 176")
+    for r in drag_rects.v {
+      debug_assert(!mt_overlap_x(r, menu0), "Win drag rect never overlaps Zan Menu")
+      debug_assert(!mt_overlap_x(r, tog0), "Win drag rect never overlaps toggle")
+      debug_assert(!mt_overlap_x(r, back0), "Win drag rect never overlaps Back")
+    }
+
+    // Smooth slide sequence: 248 -> 180 -> 140 -> 72 -> 0 (collapsed, zero 32pt jump).
+    let edges = [180.0, 140.0, 72.0, 0.0]
+    let want_backs = [180.0, 140.0, 72.0, 72.0]
+    let mut idx = 0
+    while idx < edges.length() {
+      let e = edges[idx]
+      sig.set(mt_win_spanning_state(e, e > 0.0, [], false))
+      t.draw()
+      let menu = mt_btn_rect(t, "Zan Menu")
+      let tog = mt_btn_rect(t, "Toggle Sidebar")
+      let back = mt_btn_rect(t, "Back")
+      debug_assert(menu.0 >= 7.5 && menu.0 <= 8.5, "Win Zan Menu x anchored during slide")
+      debug_assert(menu.2 >= 31.5 && menu.2 <= 32.5, "Win Zan Menu w locked at 32")
+      debug_assert(tog.0 >= 39.5 && tog.0 <= 40.5, "Win toggle x anchored during slide")
+      debug_assert(tog.2 >= 31.5 && tog.2 <= 32.5, "Win toggle w locked at 32")
+      debug_assert(back.0 >= want_backs[idx] - 0.5 && back.0 <= want_backs[idx] + 0.5, "Win Back glides with edge")
+      for r in drag_rects.v {
+        debug_assert(!mt_overlap_x(r, menu), "Win slide drag rect never overlaps Zan Menu")
+        debug_assert(!mt_overlap_x(r, tog), "Win slide drag rect never overlaps toggle")
+        debug_assert(!mt_overlap_x(r, back), "Win slide drag rect never overlaps Back")
+      }
+      idx += 1
+    }
+    debug_assert(drag_rects.v.length() == 2, "Win collapsed drops back to 2 drag rects")
+  })
+}
+
+test "PDR-020 Windows: narrow windows shrink nav_gap first and keep Zan Menu + toggle locked at 32 DIP" {
+  with_zan_test_globals(fn() {
+    let exts = mt_make_exts(2)
+    let s_plain = mt_win_spanning_state(248.0, true, [], false)
+    let l1200 = shell_ui::top_toolbar_layout(s_plain, 1200.0)
+    let l540 = shell_ui::top_toolbar_layout(s_plain, 540.0)
+    debug_assert(l1200.nav_gap == 176.0, "Win 1200 DIP nav_gap == 176")
+    debug_assert(l540.nav_gap == 36.0, "Win 540 DIP shrinks nav_gap to 36 first")
+    debug_assert(l540.toggle_w == 32.0, "Win 540 DIP toggle_w == 32")
+
+    let s_dense = mt_win_spanning_state(248.0, true, exts, true)
+    let l480 = shell_ui::top_toolbar_layout(s_dense, 480.0)
+    debug_assert(l480.nav_gap == 0.0, "Win 480 DIP dense shrinks nav_gap to 0 first")
+    debug_assert(l480.toggle_w == 32.0, "Win 480 DIP toggle_w locked at 32")
+    debug_assert(l480.show_addr, "Win 480 DIP keeps address bar visible")
+    debug_assert(l480.show_drm_badge, "Win 480 DIP keeps DRM badge visible")
+
+    let sig = signals::signal(s_dense)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      shell_ui::build_top_toolbar(root, sig, fn(_) {})
+    }, w=480.0, h=40.0, platform=3, keys=0, theme=lg::ui_theme)
+    t.draw()
+    let menu = mt_btn_rect(t, "Zan Menu")
+    let tog = mt_btn_rect(t, "Toggle Sidebar")
+    let back = mt_btn_rect(t, "Back")
+    debug_assert(menu.2 >= 31.5 && menu.2 <= 32.5, "Win 480 DIP real tree Zan Menu w == 32")
+    debug_assert(tog.2 >= 31.5 && tog.2 <= 32.5, "Win 480 DIP real tree toggle w == 32")
+    debug_assert(!mt_overlap_x(menu, tog), "Win 480 DIP Zan Menu and toggle never overlap")
+    debug_assert(!mt_overlap_x(tog, back), "Win 480 DIP toggle and Back never overlap")
+  })
+}
+
+test "PDR-020 Windows: spanning sidebar hides both Zan Menu and Toggle Sidebar (no duplicates)" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5202, fn(_m, _p) {}, fn(_x, _y, _w, _h) {})
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      build_sidebar_view(root, store)
+    }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(mt_sidebar_snap(true, true, 0))
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Zan Menu") is None, "Win spanning hides sidebar Zan Menu")
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is None, "Win spanning hides sidebar Toggle Sidebar")
+
+    store.apply_snapshot(mt_sidebar_snap(false, false, 0))
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Zan Menu") is Some(_), "Win non-spanning mounts sidebar Zan Menu")
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "Win non-spanning mounts sidebar Toggle Sidebar")
+  })
+}
+
+fn mt_win_drm_json(tab_id : Int, url : String, activating : Bool, in_container : Bool) -> String {
+  let act = if activating { "true" } else { "false" }
+  let inc = if in_container { "true" } else { "false" }
+  "{\"activeTabId\":" + tab_id.to_string() + ",\"url\":\"" + url +
+    "\",\"spansWindow\":true,\"sidebarVisible\":true,\"isMac\":false,\"leadingCaptionInset\":0,\"trailingCaptionInset\":138,\"sidebarEdgeX\":248,\"activeDrm\":{\"activating\":" +
+    act + ",\"inContainer\":" + inc + "}}"
+}
+
+fn mt_parse_drm_w_payload(payload : String) -> Int {
+  match json::parse(payload) {
+    Ok(v) => {
+      match json::obj_get(v, "w") {
+        Some(json::JsonValue::JInt(n)) => n.to_int()
+        _ => -1
+      }
+    }
+    _ => -1
+  }
+}
+
+test "PDR-020 R4: top_toolbar reports live DRM pill width across expand/retract, narrow-to-wide, and same-URL integer tab switch" {
+  with_zan_test_globals(fn() {
+    // 1. Live expand (220ms) -> hold -> retract (220ms) matches actual Address Bar X.
+    let init = match parse_top_toolbar_json(mt_win_drm_json(1, "https://open.spotify.com/", true, false)) {
+      Some(s) => s
+      None => { debug_assert(false, "init drm json parses"); shell_ui::TopToolbarState::empty() }
+    }
+    let sig = signals::signal(init)
+    let reported : Array[Int] = []
+    let last_w = signals::ref_new(0)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      build_top_toolbar_surface(root, sig, fn(m, p) {
+        if m == "reportDrmPillWidth" {
+          let w = mt_parse_drm_w_payload(p)
+          reported.push(w)
+          last_w.v = w
+        }
+      })
+    }, w=1200.0, h=40.0, platform=3, keys=0, theme=lg::ui_theme)
+    t.draw()
+    debug_assert(reported.length() == 0, "collapsed activating emits 0 reportDrmPillWidth IPCs")
+    let addr0 = mt_btn_rect(t, "Address Bar")
+    debug_assert((addr0.0 - 376.0).abs() <= 1.0, "collapsed Address Bar x == 376")
+
+    // Transition same tab activating -> playing: verify mid-animation and full expand match UI x.
+    let playing = match parse_top_toolbar_json(mt_win_drm_json(1, "https://open.spotify.com/", false, true)) {
+      Some(s) => s
+      None => { debug_assert(false, "playing drm json parses"); shell_ui::TopToolbarState::empty() }
+    }
+    sig.set(playing)
+    let mut saw_mid = false
+    for _ in 0..<14 {
+      t.frame(ms=16.6667)
+      let addr = mt_btn_rect(t, "Address Bar")
+      let want_x = 376.0 + last_w.v.to_double()
+      debug_assert((addr.0 - want_x).abs() <= 1.5, "mid-expand Address Bar x tracks reported drm width")
+      if last_w.v > 5 && last_w.v < 93 { saw_mid = true }
+    }
+    debug_assert(saw_mid, "220ms expand reports intermediate drm widths")
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(last_w.v == 98, "full expand reports w == 98")
+    let addr_full = mt_btn_rect(t, "Address Bar")
+    debug_assert((addr_full.0 - 474.0).abs() <= 1.0, "full expand Address Bar x == 474")
+
+    // Hold 2.4s + retract 220ms -> returns cleanly to 0 and x == 376.
+    t.run_for(shell_ui::DRM_BADGE_WORD_HOLD_MS + 600.0)
+    t.draw()
+    debug_assert(last_w.v == 0, "retracted DRM pill reports w == 0")
+    let addr_back = mt_btn_rect(t, "Address Bar")
+    debug_assert((addr_back.0 - 376.0).abs() <= 1.0, "retracted Address Bar x == 376")
+
+    // 2. Narrow-to-wide (520 -> playing -> 500ms -> resize 1200): 0 mis-offset.
+    let sig_nw = signals::signal(init)
+    let nw_last_w = signals::ref_new(0)
+    let nw_reports = signals::ref_new(0)
+    let t_nw = ui::Tester::tree(fn(root : view::View) -> Unit {
+      build_top_toolbar_surface(root, sig_nw, fn(m, p) {
+        if m == "reportDrmPillWidth" {
+          nw_reports.v += 1
+          nw_last_w.v = mt_parse_drm_w_payload(p)
+        }
+      })
+    }, w=520.0, h=40.0, platform=3, keys=0, theme=lg::ui_theme)
+    t_nw.draw()
+    sig_nw.set(playing)
+    t_nw.run_for(500.0)
+    t_nw.draw()
+    debug_assert(nw_last_w.v == 0, "narrow 520 suppresses pill expand")
+    t_nw.resize(1200.0, 40.0)
+    t_nw.run_for(300.0)
+    t_nw.draw()
+    debug_assert(nw_last_w.v == 0 && nw_reports.v == 0, "widening 520->1200 after 500ms never mis-reports +98")
+    let addr_nw = mt_btn_rect(t_nw, "Address Bar")
+    debug_assert((addr_nw.0 - 376.0).abs() <= 1.0, "widened Address Bar stays at x == 376")
+
+    // 3. Same-URL different integer activeTabId (1 -> 2 playing): 0 mis-offset.
+    let tab1 = match parse_top_toolbar_json(mt_win_drm_json(1, "https://open.spotify.com/", false, false)) {
+      Some(s) => s
+      None => { debug_assert(false, "tab1 parses"); shell_ui::TopToolbarState::empty() }
+    }
+    let tab2 = match parse_top_toolbar_json(mt_win_drm_json(2, "https://open.spotify.com/", false, true)) {
+      Some(s) => s
+      None => { debug_assert(false, "tab2 parses"); shell_ui::TopToolbarState::empty() }
+    }
+    let sig_tab = signals::signal(tab1)
+    let tab_last_w = signals::ref_new(0)
+    let tab_reports = signals::ref_new(0)
+    let t_tab = ui::Tester::tree(fn(root : view::View) -> Unit {
+      build_top_toolbar_surface(root, sig_tab, fn(m, p) {
+        if m == "reportDrmPillWidth" {
+          tab_reports.v += 1
+          tab_last_w.v = mt_parse_drm_w_payload(p)
+        }
+      })
+    }, w=1200.0, h=40.0, platform=3, keys=0, theme=lg::ui_theme)
+    t_tab.draw()
+    sig_tab.set(tab2)
+    t_tab.run_for(300.0)
+    t_tab.draw()
+    debug_assert(tab_last_w.v == 0 && tab_reports.v == 0, "same-URL different integer activeTabId never mis-reports +98")
+    let addr_tab = mt_btn_rect(t_tab, "Address Bar")
+    debug_assert((addr_tab.0 - 376.0).abs() <= 1.0, "same-URL switched tab Address Bar stays at x == 376")
+
+    // 4. Exit split (splitActive: true -> false while already inContainer: true): 0 mis-offset.
+    let split_play = match parse_top_toolbar_json(
+      "{\"activeTabId\":1,\"url\":\"https://open.spotify.com/\",\"spansWindow\":true,\"sidebarVisible\":true,\"isMac\":false,\"leadingCaptionInset\":0,\"trailingCaptionInset\":138,\"sidebarEdgeX\":248,\"splitActive\":true,\"splitCount\":2,\"activeDrm\":{\"activating\":false,\"inContainer\":true}}",
+    ) {
+      Some(s) => s
+      None => { debug_assert(false, "split_play parses"); shell_ui::TopToolbarState::empty() }
+    }
+    let sig_sp = signals::signal(split_play)
+    let sp_reports = signals::ref_new(0)
+    let t_sp = ui::Tester::tree(fn(root : view::View) -> Unit {
+      build_top_toolbar_surface(root, sig_sp, fn(m, _p) {
+        if m == "reportDrmPillWidth" { sp_reports.v += 1 }
+      })
+    }, w=1200.0, h=40.0, platform=3, keys=0, theme=lg::ui_theme)
+    t_sp.draw()
+    sig_sp.set(playing)
+    t_sp.run_for(300.0)
+    t_sp.draw()
+    debug_assert(sp_reports.v == 0, "exiting split into already-playing DRM never mis-reports +98")
+    let addr_sp = mt_btn_rect(t_sp, "Address Bar")
+    debug_assert((addr_sp.0 - 376.0).abs() <= 1.0, "exit-split Address Bar stays at x == 376")
+  })
+}
+
+test "PDR-020 R4 Windows: spansWindow=true railInPlace=false opens app menu on [Zan Menu] click and Alt+F" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5203, fn(_m, _p) {}, fn(_x, _y, _w, _h) {})
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      build_sidebar_view(root, store)
+    }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    // Initial spanning state (spansWindow=true, railInPlace=false, sidebarOriginY=40).
+    let base_snap = parse_snapshot_json(
+      "{\"hostCaps\":{\"appMenuV2\":true},\"windowWidth\":1200,\"windowHeight\":800,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"sidebarOriginX\":0,\"sidebarOriginY\":40,\"leadingInset\":0,\"topInset\":0,\"topToolbarVisible\":true,\"spansWindow\":true,\"activeSpaceId\":\"s1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\"}],\"tabs\":[{\"id\":1,\"spaceId\":\"s1\",\"title\":\"Zan\",\"url\":\"https://zan.bz\"}]}",
+    )
+    store.apply_snapshot(base_snap)
+    t.draw()
+    debug_assert(store.context_menu_kind.untracked() == "", "app menu starts closed")
+
+    // 1. Top-toolbar [Zan Menu] button click -> appMenuToggleSeq=1 + appMenuAnchor={x:8,y:4,w:32,h:32}.
+    let click_snap = parse_snapshot_json(
+      "{\"hostCaps\":{\"appMenuV2\":true},\"windowWidth\":1200,\"windowHeight\":800,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"sidebarOriginX\":0,\"sidebarOriginY\":40,\"leadingInset\":0,\"topInset\":0,\"topToolbarVisible\":true,\"spansWindow\":true,\"appMenuToggleSeq\":1,\"appMenuAnchor\":{\"x\":8,\"y\":4,\"w\":32,\"h\":32},\"activeSpaceId\":\"s1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\"}],\"tabs\":[{\"id\":1,\"spaceId\":\"s1\",\"title\":\"Zan\",\"url\":\"https://zan.bz\"}]}",
+    )
+    store.apply_snapshot(click_snap)
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(store.context_menu_kind.untracked() == "app", "Win spanning [Zan Menu] opens app menu")
+    debug_assert((store.context_menu_anchor_x.untracked() - 24.0).abs() <= 0.5, "click anchor_x == 24")
+    debug_assert((store.context_menu_anchor_y.untracked() - 0.0).abs() <= 0.5, "click anchor_y == 0 (below 40pt toolbar)")
+
+    // Toggle closed.
+    let close_snap = parse_snapshot_json(
+      "{\"hostCaps\":{\"appMenuV2\":true},\"windowWidth\":1200,\"windowHeight\":800,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"sidebarOriginX\":0,\"sidebarOriginY\":40,\"leadingInset\":0,\"topInset\":0,\"topToolbarVisible\":true,\"spansWindow\":true,\"appMenuToggleSeq\":2,\"activeSpaceId\":\"s1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\"}],\"tabs\":[{\"id\":1,\"spaceId\":\"s1\",\"title\":\"Zan\",\"url\":\"https://zan.bz\"}]}",
+    )
+    store.apply_snapshot(close_snap)
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(store.context_menu_kind.untracked() == "", "second toggle closes app menu")
+
+    // 2. Alt+F / F10 keyboard shortcut (no appMenuAnchor) -> anchors below stationary top-toolbar [Zan Menu].
+    let kbd_snap = parse_snapshot_json(
+      "{\"hostCaps\":{\"appMenuV2\":true},\"windowWidth\":1200,\"windowHeight\":800,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"sidebarOriginX\":0,\"sidebarOriginY\":40,\"leadingInset\":0,\"topInset\":0,\"topToolbarVisible\":true,\"spansWindow\":true,\"appMenuToggleSeq\":3,\"activeSpaceId\":\"s1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\"}],\"tabs\":[{\"id\":1,\"spaceId\":\"s1\",\"title\":\"Zan\",\"url\":\"https://zan.bz\"}]}",
+    )
+    store.apply_snapshot(kbd_snap)
+    t.run_for(50.0)
+    t.draw()
+    debug_assert(store.context_menu_kind.untracked() == "app", "Win spanning Alt+F opens app menu")
+    debug_assert((store.context_menu_anchor_x.untracked() - 24.0).abs() <= 0.5, "Alt+F anchor_x == 24")
+    debug_assert((store.context_menu_anchor_y.untracked() - 0.0).abs() <= 0.5, "Alt+F anchor_y == 0 (below 40pt toolbar)")
   })
 }

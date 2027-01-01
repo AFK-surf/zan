@@ -191,44 +191,50 @@ class ZanInvarTopToolbar final : public views::View {
     info.toolbar_bounds_in_screen = bounds;
     info.leading_caption_inset = insets_.left;
     info.trailing_caption_inset = insets_.right;
-    info.leading_seam_inset = DockedSidebarClaimedGapForBrowser(browser_.get());
-    info.sidebar_visible = state_.FindBool("sidebarVisible").value_or(false);
     info.spans_window = state_.FindBool("spansWindow").value_or(false);
+    const int nav_edge = info.spans_window
+                             ? TopToolbarNavEdgeForBrowser(browser_.get())
+                             : -1;
+    info.has_sidebar_edge = info.spans_window && nav_edge >= 0;
+    info.leading_seam_inset =
+        info.has_sidebar_edge
+            ? 0
+            : DockedSidebarClaimedGapForBrowser(browser_.get());
+    info.sidebar_visible = state_.FindBool("sidebarVisible").value_or(false);
     info.is_mac = state_.FindBool("isMac").value_or(!!BUILDFLAG(IS_MAC));
-    if (info.spans_window && info.is_mac) {
-      const int nav_edge = TopToolbarNavEdgeForBrowser(browser_.get());
-      info.has_sidebar_edge = nav_edge >= 0;
-      if (info.has_sidebar_edge) {
-        const bool in_split =
-            state_.FindBool("splitActive").value_or(false) ||
-            state_.FindInt("splitCount").value_or(0) > 1;
-        const auto* drm = state_.FindDict("activeDrm");
-        const auto* prompt = drm ? drm->FindDict("prompt") : nullptr;
-        const double prompt_id =
-            prompt ? prompt->FindDouble("id").value_or(0.0) : 0.0;
-        const std::string* remembered =
-            drm ? drm->FindString("remembered") : nullptr;
-        const bool in_container =
-            drm && drm->FindBool("inContainer").value_or(false);
-        const bool activating =
-            drm && drm->FindBool("activating").value_or(false);
-        const bool has_drm = IsTopToolbarDrmBadgeVisible(
-            in_split, in_container, activating, prompt_id,
-            drm && drm->FindBool("canReenter").value_or(false),
-            remembered ? std::string_view(*remembered) : std::string_view{});
-        info.drm_badge_w_dip = has_drm ? 26 : 0;
-        info.drm_may_expand =
-            !in_split && prompt_id <= 0.0 && (activating || in_container);
-        const auto* exts = state_.FindList("extensions");
-        info.extension_count = exts ? static_cast<int>(exts->size()) : 0;
-        const int lead = (std::max)(8, info.leading_caption_inset);
-        const int trail = (std::max)(8, info.trailing_caption_inset);
-        const int ext_cap = (std::min)(6, info.extension_count);
-        const int pref_content_w =
-            (6 + ext_cap) * 32 + 6 + info.drm_badge_w_dip + 88 + 8;
-        info.nav_gap_dip = ComputeSpanningTopToolbarNavGapDip(
-            nav_edge, lead, 32, trail, bounds.width(), pref_content_w);
-      }
+    if (info.has_sidebar_edge) {
+      const bool in_split =
+          state_.FindBool("splitActive").value_or(false) ||
+          state_.FindInt("splitCount").value_or(0) > 1;
+      const auto* drm = state_.FindDict("activeDrm");
+      const auto* prompt = drm ? drm->FindDict("prompt") : nullptr;
+      const double prompt_id =
+          prompt ? prompt->FindDouble("id").value_or(0.0) : 0.0;
+      const std::string* remembered =
+          drm ? drm->FindString("remembered") : nullptr;
+      const bool in_container =
+          drm && drm->FindBool("inContainer").value_or(false);
+      const bool activating =
+          drm && drm->FindBool("activating").value_or(false);
+      const bool has_drm = IsTopToolbarDrmBadgeVisible(
+          in_split, in_container, activating, prompt_id,
+          drm && drm->FindBool("canReenter").value_or(false),
+          remembered ? std::string_view(*remembered) : std::string_view{});
+      info.drm_badge_w_dip = has_drm ? 26 : 0;
+      info.drm_may_expand =
+          !in_split && prompt_id <= 0.0 && (activating || in_container);
+      info.drm_pill_extra_w_dip = has_drm ? drm_pill_extra_w_dip_ : 0;
+      const auto* exts = state_.FindList("extensions");
+      info.extension_count = exts ? static_cast<int>(exts->size()) : 0;
+      const int lead = (std::max)(8, info.leading_caption_inset);
+      const int trail = (std::max)(8, info.trailing_caption_inset);
+      const int leading_fixed_w = (info.is_mac ? 1 : 2) * 32;
+      const int ext_cap = (std::min)(6, info.extension_count);
+      const int pref_content_w =
+          (6 + ext_cap) * 32 + 6 + info.drm_badge_w_dip + 88 + 8;
+      info.nav_gap_dip = ComputeSpanningTopToolbarNavGapDip(
+          nav_edge, lead, leading_fixed_w, trail, bounds.width(),
+          pref_content_w);
     }
     return info;
   }
@@ -244,6 +250,8 @@ class ZanInvarTopToolbar final : public views::View {
       Push();
     } else {
       state_.clear();
+      drm_pill_extra_w_dip_ = 0;
+      ++drm_pill_gen_;
     }
   }
 
@@ -407,6 +415,8 @@ class ZanInvarTopToolbar final : public views::View {
     weak_.InvalidateWeakPtrs();
     drag_ = {};
     last_.clear();
+    drm_pill_extra_w_dip_ = 0;
+    ++drm_pill_gen_;
     if (browser_)
       SetNativeTopToolbar(browser_.get(), false);
     if ((BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)) && relayout)
@@ -443,11 +453,14 @@ class ZanInvarTopToolbar final : public views::View {
     snapshot.Set("windowHeight", size.height());
     snapshot.Set("leadingCaptionInset", insets_.left);
     snapshot.Set("trailingCaptionInset", insets_.right);
-    snapshot.Set("leadingSeamInset",
-                 DockedSidebarClaimedGapForBrowser(browser_.get()));
+    const int nav_edge = TopToolbarNavEdgeForBrowser(browser_.get());
+    const bool span_edge =
+        state_.FindBool("spansWindow").value_or(false) && nav_edge >= 0;
+    const int seam_gap =
+        span_edge ? 0 : DockedSidebarClaimedGapForBrowser(browser_.get());
+    snapshot.Set("leadingSeamInset", seam_gap);
     snapshot.Set("windowTranslucent",
                  IsWindowBackdropTranslucent(browser_.get()));
-    const int nav_edge = TopToolbarNavEdgeForBrowser(browser_.get());
     if (nav_edge >= 0) {
       snapshot.Set("sidebarEdgeX", nav_edge);
     } else {
@@ -488,24 +501,39 @@ class ZanInvarTopToolbar final : public views::View {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE,
         base::BindOnce(&ZanInvarTopToolbar::Dispatch, self->weak_.GetWeakPtr(),
-                       request, valid ? std::string(method, length) : "",
+                       request, self->drm_pill_gen_,
+                       valid ? std::string(method, length) : "",
                        valid ? std::string(json, size) : ""));
   }
 
-  void Dispatch(uint64_t request, std::string method, std::string json) {
+  void Dispatch(uint64_t request,
+                uint64_t drm_pill_gen,
+                std::string method,
+                std::string json) {
     auto weak = weak_.GetWeakPtr();
-    const bool ok = RunIntent(method, json);
+    const bool ok = RunIntent(drm_pill_gen, method, json);
     if (weak && request) {
       loader_->invoke_reply()(surface_, request, ok, ok ? "true" : "false",
                               ok ? 4 : 5);
     }
   }
 
-  bool RunIntent(const std::string& method, const std::string& json) {
+  bool RunIntent(uint64_t drm_pill_gen,
+                 const std::string& method,
+                 const std::string& json) {
     auto args = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
-    if (!sidebar_ || !browser_ || !IsDrawn() || !args ||
+    if (!sidebar_ || !browser_ || !IsDrawn() || state_.empty() || !args ||
         sidebar_->GetActiveBrowser() != browser_.get())
       return false;
+    if (method == "reportDrmPillWidth") {
+      if (drm_pill_gen != drm_pill_gen_ || args->size() != 1)
+        return false;
+      const std::optional<int> w = args->FindInt("w");
+      if (!w || *w < 0 || *w > 98)
+        return false;
+      drm_pill_extra_w_dip_ = *w;
+      return true;
+    }
     const auto number = [&](const char* key) {
       return args->FindInt(key).value_or(-1);
     };
@@ -566,6 +594,8 @@ class ZanInvarTopToolbar final : public views::View {
   ToolbarDragRects drag_{};
   base::DictValue state_;
   std::string last_;
+  int drm_pill_extra_w_dip_ = 0;
+  uint64_t drm_pill_gen_ = 0;
   base::WeakPtrFactory<ZanInvarTopToolbar> weak_{this};
   base::WeakPtrFactory<ZanInvarTopToolbar> alive_weak_{this};
 };

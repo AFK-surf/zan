@@ -69,13 +69,21 @@ constexpr bool IsSidebarFlyoutActive(bool flyout_layout_active,
   return is_collapsed && collapsed_width_dip == 0;
 }
 
-// Alt+F / F10 opens Zan Menu whenever the sidebar is drawn on screen: expanded,
-// flying out, or resting in the 52 DIP collapsed icon rail (Windows 2B).
-constexpr bool CanShowSidebarAppMenuShortcut(bool is_drawn,
-                                             int width_dip,
-                                             bool is_collapsed,
-                                             bool flyout_active,
-                                             bool collapsed_rail_active) {
+// Alt+F / F10 opens Zan Menu whenever the sidebar is drawn on screen (expanded,
+// flying out, or resting in the 52 DIP collapsed icon rail) OR when PDR-020
+// spanning top toolbar is active on a visible top-level window (even if the
+// sidebar is collapsed to 0 DIP).
+constexpr bool CanShowSidebarAppMenuShortcut(
+    bool is_drawn,
+    int width_dip,
+    bool is_collapsed,
+    bool flyout_active,
+    bool collapsed_rail_active,
+    bool spanning_toolbar_active = false,
+    bool top_level_visible = false) {
+  if (spanning_toolbar_active && top_level_visible) {
+    return true;
+  }
   return is_drawn && width_dip > 0 &&
          (!is_collapsed || flyout_active || collapsed_rail_active);
 }

@@ -3733,7 +3733,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   }, at_start=false)
   if !proto::keys_are_macos(ui::platform()) {
     root.reacts(fn() { store.app_menu_toggle_seq.get() }, fn(_n : Int) -> Unit {
-      if !store.rail_in_place.untracked() { return }
+      let in_place = store.rail_in_place.untracked()
+      let spans = store.spans_window.untracked()
+      if !(in_place || spans) { return }
       if store.context_menu_kind.untracked() == "app" { store.close_context_menu(); return }
       store.extensions_menu_open.set(false)
       zan_close_inline_creators(store)
@@ -3745,8 +3747,14 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           (lx + a.w.to_double() / 2.0, ly, lx, false)
         }
         None => {
-          let x = if store.sidebar_side_right.untracked() { store.sidebar_content_w(root) - 20.0 } else { 20.0 }
-          (x, 4.0, x - 14.0, true)
+          if spans && !in_place {
+            let lx = (8 - store.sidebar_origin_x.untracked()).to_double()
+            let ly = (4 - store.sidebar_origin_y.untracked()).to_double() + 32.0 + 4.0
+            (lx + 16.0, ly, lx, true)
+          } else {
+            let x = if store.sidebar_side_right.untracked() { store.sidebar_content_w(root) - 20.0 } else { 20.0 }
+            (x, 4.0, x - 14.0, true)
+          }
         }
       }
       store.context_menu_anchor_x.set(ax)

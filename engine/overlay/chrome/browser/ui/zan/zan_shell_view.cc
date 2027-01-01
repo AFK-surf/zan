@@ -671,12 +671,14 @@ bool ZanShellView::IsRightSideActive() const {
   return zan::IsRightSideActive(IsRailInPlaceActive(), right, fullscreen_flyout);
 }
 
-bool ZanShellView::IsMacTopToolbarSpanActive() const {
+bool ZanShellView::IsTopToolbarSpanActive() const {
   const auto* loader = ZanInvarLoader::ForSidebar();
   const uint32_t caps =
       (loader && loader->is_loaded()) ? loader->capabilities() : 0u;
-  return zan::ShouldSpanMacTopToolbar(TopToolbarSpanInput{
+  return zan::ShouldSpanTopToolbar(TopToolbarSpanInput{
       .is_mac = !!BUILDFLAG(IS_MAC),
+      .is_win = !!BUILDFLAG(IS_WIN),
+      .is_rtl = base::i18n::IsRTL(),
       .is_right_side = IsRightSideActive(),
       .is_fullscreen = GetWidget() && GetWidget()->IsFullscreen(),
       .is_member_browser = browser_ && IsMemberBrowser(browser_),
@@ -689,11 +691,35 @@ bool ZanShellView::IsMacTopToolbarSpanActive() const {
   });
 }
 
+bool ZanShellView::GetPopupGeometryOrigin(views::Widget** out_browser,
+                                          gfx::Point* out_origin) const {
+  views::Widget* widget = GetWidget();
+  views::Widget* browser = widget ? widget->GetTopLevelWidget() : nullptr;
+  if (!browser) {
+    return false;
+  }
+  if (IsDrawn()) {
+    *out_browser = browser;
+    *out_origin = GetBoundsInScreen().origin();
+    return true;
+  }
+  if (!IsTopToolbarSpanActive() || !browser->IsVisible()) {
+    return false;
+  }
+  gfx::Point rel_origin;
+  gfx::Size win_size;
+  GetViewWindowCoordinates(this, &rel_origin, &win_size);
+  *out_browser = browser;
+  *out_origin = browser->GetClientAreaBoundsInScreen().origin() +
+                rel_origin.OffsetFromOrigin();
+  return true;
+}
+
 void ZanShellView::SyncTopToolbarNavEdge() {
   if (!browser_) {
     return;
   }
-  if (!IsMacTopToolbarSpanActive()) {
+  if (!IsTopToolbarSpanActive()) {
     if (last_top_toolbar_nav_edge_ != -1) {
       last_top_toolbar_nav_edge_ = -1;
       SetTopToolbarNavEdgeForBrowser(browser_, -1);
@@ -896,6 +922,7 @@ void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
       SetFlyoutCornerRadii(0, 0, shadow);
     }
     // Publish the card state in this layout pass before sizing its native child.
+    SyncTopToolbarNavEdge();
     if (invar_sidebar_) {
       invar_sidebar_->HideDownloadDock();
       invar_sidebar_->PushSnapshot();
@@ -1436,10 +1463,14 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   // the keys are still taken, so Chromium's never shows either.
   if (action == "show_app_menu") {
     const bool collapsed = state_controller_ && state_controller_->IsCollapsed();
+    views::Widget* widget = GetWidget();
+    views::Widget* top = widget ? widget->GetTopLevelWidget() : nullptr;
+    const bool top_visible = top && top->IsVisible();
     if (invar_sidebar_ &&
         CanShowSidebarAppMenuShortcut(IsDrawn(), width(), collapsed,
                                       flyout_layout_active_,
-                                      collapsed_rail_active_)) {
+                                      collapsed_rail_active_,
+                                      IsTopToolbarSpanActive(), top_visible)) {
       // (a Command Bar or Settings over the window would hide the menu
       // behind it: put away first, as Find in Page does)
       if (overlay_ && overlay_->IsShowing()) {

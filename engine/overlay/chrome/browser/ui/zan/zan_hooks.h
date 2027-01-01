@@ -75,7 +75,7 @@ void SetDockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser,
                                           int gap_dip);
 int DockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser);
 
-// Physical window-space X (DIP) for the spanning macOS top toolbar's leading
+// Physical window-space X (DIP) for the spanning top toolbar's leading
 // navigation button (PDR-020), derived from VerticalTabStripRegionView's right
 // edge. 0 when collapsed/hidden/RTL; -1 when inactive.
 void SetTopToolbarNavEdgeForBrowser(const BrowserWindowInterface* browser,
