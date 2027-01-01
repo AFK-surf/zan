@@ -114,6 +114,7 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus EXTRA_SENSITIVE_PATHS with
     "sync",
     "ui/native",
     "ui/packages/zan_shell/src/zan_invar_bridge.c",
+    "engine/scripts/engine-build-id.mjs",
     "engine/scripts/verify-engine-pr-approval.mjs",
   ];
   assert.deepEqual(EXTRA_SENSITIVE_PATHS, expectedExtra);
@@ -134,6 +135,7 @@ test("SENSITIVE_PATHS imports ENGINE_INPUTS SSOT plus EXTRA_SENSITIVE_PATHS with
     ["ui/native/zan_remote.m", true],
     ["ui/native/zan_remote_win.cpp", true],
     ["ui/packages/zan_shell/src/zan_invar_bridge.c", true],
+    ["engine/scripts/engine-build-id.mjs", true],
     ["engine/scripts/verify-engine-pr-approval.mjs", true],
     ["updater_notes.md", false],
     ["installer-docs/foo.md", false],
@@ -159,6 +161,37 @@ test("modifying only .github/actions/*/action.yml triggers independent review ap
   assert.deepEqual(result.sensitiveFiles, [".github/actions/setup-macos-pion/action.yml"]);
   assert.equal(result.failures.length, 1);
   assert.match(result.failures[0].reason, /missing required.*APPROVE/i);
+});
+
+test("modifying only engine/scripts/engine-build-id.mjs requires valid APPROVE verdict", async () => {
+  const unapproved = await runCheck({
+    pr: 1889,
+    file: "engine/scripts/engine-build-id.mjs",
+    comments: [],
+    reviews: [],
+  }).promise;
+  assert.equal(unapproved.ok, false);
+  assert.equal(unapproved.skipped, false);
+  assert.deepEqual(unapproved.sensitiveFiles, ["engine/scripts/engine-build-id.mjs"]);
+  assert.equal(unapproved.failures.length, 1);
+  assert.match(unapproved.failures[0].reason, /missing required.*APPROVE/i);
+
+  const approved = await runCheck({
+    pr: 1889,
+    file: "engine/scripts/engine-build-id.mjs",
+    comments: [
+      {
+        id: 18891,
+        user: { login: "reviewer" },
+        created_at: "2027-01-01T03:45:00Z",
+        body: withMeta(`APPROVE ${PR_HEAD_A}`, { seat: "gemini-4-carbon", utc: "2027-01-01T03:45:00Z" }),
+      },
+    ],
+    reviews: [],
+  }).promise;
+  assert.equal(approved.ok, true);
+  assert.equal(approved.skipped, false);
+  assert.equal(approved.checkedPrs[0].prNumber, 1889);
 });
 
 test("non-sensitive changes pass with zero network calls", async () => {
