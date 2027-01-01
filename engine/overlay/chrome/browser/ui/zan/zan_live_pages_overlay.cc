@@ -8,6 +8,8 @@
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
 #include "build/build_config.h"
+#include "cc/paint/draw_looper.h"
+#include "cc/paint/paint_flags.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
@@ -26,6 +28,7 @@
 #include "chrome/browser/ui/zan/zan_live_pages_policy.h"
 #include "chrome/browser/ui/zan/zan_live_pages_pool.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tab_groups/tab_group_id.h"
@@ -40,12 +43,20 @@
 #include "third_party/blink/public/common/input/web_mouse_wheel_event.h"
 #include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
 #include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
+#include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/accelerators/accelerator.h"
+#include "ui/color/color_id.h"
+#include "ui/color/color_provider.h"
 #include "ui/compositor/layer.h"
 #include "ui/content_accelerators/accelerator_util.h"
 #include "ui/events/blink/web_input_event.h"
 #include "ui/events/event.h"
+#include "ui/gfx/canvas.h"
+#include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
+#include "ui/gfx/geometry/vector2d.h"
+#include "ui/gfx/shadow_value.h"
+#include "ui/gfx/skia_paint_util.h"
 #include "ui/views/controls/webview/webview.h"
 #include "url/gurl.h"
 
@@ -60,6 +71,12 @@ OverlaysByBrowser() {
   return *map;
 }
 
+BrowserWindowInterface* ResolveHostBrowser(BrowserWindowInterface* browser) {
+  if (!browser) return nullptr;
+  const BrowserWindowInterface* host = GetHostForMemberBrowser(browser);
+  return host ? const_cast<BrowserWindowInterface*>(host) : browser;
+}
+
 void ActivateBrowserWindow(BrowserWindowInterface* browser) {
   if (auto* bv = BrowserView::GetBrowserViewForBrowser(browser);
       bv && bv->GetWidget()) {
@@ -67,20 +84,38 @@ void ActivateBrowserWindow(BrowserWindowInterface* browser) {
   }
 }
 
-bool FocusSplitIfMounted(ZanLivePagesPool* pool, const std::string& pin_id) {
+enum class FocusSplitResult { kNotSplit, kFocused, kUnavailable };
+
+FocusSplitResult FocusSplitIfMounted(ZanLivePagesPool* pool,
+                                     const std::string& pin_id) {
   auto kind = pool ? pool->GetMountKind(pin_id) : std::nullopt;
-  if (!kind || *kind != ZanLivePagesPool::MountKind::kSplit) return false;
+  if (!kind || *kind != ZanLivePagesPool::MountKind::kSplit) {
+    return FocusSplitResult::kNotSplit;
+  }
   BrowserWindowInterface* target = pool->FindMountedBrowser(pin_id);
-  TabStripModel* model = target ? target->GetTabStripModel() : nullptr;
-  if (!model) return false;
+  if (!target || target->IsDeleteScheduled()) {
+    return FocusSplitResult::kUnavailable;
+  }
+  base::WeakPtr<BrowserWindowInterface> target_weak = target->GetWeakPtr();
+  BrowserWindowInterface* host = ResolveHostBrowser(target);
+  base::WeakPtr<BrowserWindowInterface> host_weak =
+      host ? host->GetWeakPtr() : nullptr;
+  if (!host || !EnsureWindowGroupActiveProfile(host, target->GetProfile())) {
+    return FocusSplitResult::kUnavailable;
+  }
+  if (!target_weak || target_weak->IsDeleteScheduled()) {
+    return FocusSplitResult::kUnavailable;
+  }
+  TabStripModel* model = target_weak->GetTabStripModel();
+  if (!model) return FocusSplitResult::kUnavailable;
   for (int i = 0; i < model->count(); ++i) {
     if (GetTabLivePageCompanionPinId(model->GetWebContentsAt(i)) == pin_id) {
       model->ActivateTabAt(i);
-      ActivateBrowserWindow(target);
-      return true;
+      ActivateBrowserWindow(host_weak ? host_weak.get() : target_weak.get());
+      return FocusSplitResult::kFocused;
     }
   }
-  return false;
+  return FocusSplitResult::kUnavailable;
 }
 
 struct PinSplitBase {
@@ -129,15 +164,29 @@ gfx::Rect ContentsAreaScreenBounds(BrowserWindowInterface* browser) {
   return view ? view->GetBoundsInScreen() : bv->GetBoundsInScreen();
 }
 
-int CardTopInsetDip(BrowserWindowInterface* browser, bool rail_on_right) {
+int CardTopInsetDip(BrowserWindowInterface* browser,
+                    const gfx::Rect& area,
+                    bool rail_on_right) {
+  constexpr bool kIsWin =
 #if BUILDFLAG(IS_WIN)
-  auto* bv = BrowserView::GetBrowserViewForBrowser(browser);
-  if (rail_on_right && IsTopToolbarHiddenForBrowser(browser) &&
-      (!bv || !bv->IsFullscreen())) {
-    return kLivePagesWinCardTopDip;
-  }
+      true;
+#else
+      false;
 #endif
-  return kLivePagesGapDip;
+  BrowserWindowInterface* host = ResolveHostBrowser(browser);
+  auto* host_bv = BrowserView::GetBrowserViewForBrowser(host);
+  int contents_top = 0;
+  if (host_bv) {
+    if (!area.IsEmpty()) {
+      contents_top =
+          LivePagesMaxInt(0, area.y() - host_bv->GetBoundsInScreen().y());
+    } else if (host_bv->contents_container()) {
+      contents_top = host_bv->contents_container()->y();
+    }
+  }
+  return ComputeLivePagesCardTopInsetDip(
+      kIsWin, rail_on_right, IsTopToolbarHiddenForBrowser(host),
+      host_bv && host_bv->IsFullscreen(), contents_top);
 }
 
 }  // namespace
@@ -177,6 +226,48 @@ class ZanLivePagesOverlay::ScrimView final : public views::View {
     card_host_ = nullptr;
   }
   void set_card_host(const views::View* card_host) { card_host_ = card_host; }
+  void set_rail_on_right(bool rail_on_right) { rail_on_right_ = rail_on_right; }
+
+  void OnPaint(gfx::Canvas* canvas) override {
+    views::View::OnPaint(canvas);
+    if (!canvas || !card_host_ || card_host_->bounds().IsEmpty()) return;
+
+    const bool dark = IsDarkMode();
+    const int dx = rail_on_right_ ? -4 : 4;
+    const SkColor fill_color = dark ? SkColorSetRGB(0x1E, 0x1E, 0x20)
+                                    : SkColorSetRGB(0xFF, 0xFF, 0xFF);
+    const SkColor stroke_color =
+        dark ? SkColorSetA(SK_ColorWHITE, 56) : SkColorSetA(SK_ColorBLACK, 46);
+    const gfx::ShadowValues shadows = {
+        gfx::ShadowValue(gfx::Vector2d(0, 1), 6.0,
+                         SkColorSetA(SK_ColorBLACK, dark ? 90 : 28)),
+        gfx::ShadowValue(gfx::Vector2d(dx, 3), 18.0,
+                         SkColorSetA(SK_ColorBLACK, dark ? 140 : 52)),
+    };
+
+    const gfx::RectF card_rect(card_host_->bounds());
+    const float radius = static_cast<float>(kLivePagesCardCornerRadiusDip);
+    cc::PaintFlags fill_flags;
+    fill_flags.setAntiAlias(true);
+    fill_flags.setStyle(cc::PaintFlags::kFill_Style);
+    fill_flags.setColor(fill_color);
+    fill_flags.setLooper(gfx::CreateShadowDrawLooper(shadows));
+    canvas->DrawRoundRect(card_rect, radius, fill_flags);
+
+    gfx::RectF border_rect = card_rect;
+    border_rect.Outset(0.5f);
+    cc::PaintFlags border_flags;
+    border_flags.setAntiAlias(true);
+    border_flags.setStyle(cc::PaintFlags::kStroke_Style);
+    border_flags.setStrokeWidth(1.0f);
+    border_flags.setColor(stroke_color);
+    canvas->DrawRoundRect(border_rect, radius + 0.5f, border_flags);
+  }
+
+  void OnThemeChanged() override {
+    views::View::OnThemeChanged();
+    SchedulePaint();
+  }
 
   bool OnMousePressed(const ui::MouseEvent& event) override {
     if (!owner_ || IsInsideCard(event.location())) return false;
@@ -208,8 +299,26 @@ class ZanLivePagesOverlay::ScrimView final : public views::View {
     return card_host_ && card_host_->bounds().Contains(pt);
   }
 
+  bool IsDarkMode() const {
+    const ui::ColorProvider* cp = nullptr;
+    if (owner_ && owner_->browser_) {
+      BrowserWindowInterface* host = ResolveHostBrowser(owner_->browser_);
+      if (auto* bv = BrowserView::GetBrowserViewForBrowser(host)) {
+        cp = bv->GetColorProvider();
+      }
+    }
+    if (!cp) cp = GetColorProvider();
+    if (!cp) return false;
+    const SkColor bg = cp->GetColor(ui::kColorDialogBackground);
+    return static_cast<int>(SkColorGetR(bg)) * 299 +
+               static_cast<int>(SkColorGetG(bg)) * 587 +
+               static_cast<int>(SkColorGetB(bg)) * 114 <
+           128000;
+  }
+
   raw_ptr<ZanLivePagesOverlay> owner_ = nullptr;
   raw_ptr<const views::View> card_host_ = nullptr;
+  bool rail_on_right_ = true;
 };
 
 // static
@@ -268,7 +377,12 @@ std::string_view ZanLivePagesOverlay::OpenPin(const std::string& pin_id,
   const std::string bound_url =
       !pin_url->empty() ? std::string(*pin_url) : url_hint;
 
-  if (FocusSplitIfMounted(pool, pin_id)) return {};
+  if (const FocusSplitResult focus = FocusSplitIfMounted(pool, pin_id);
+      focus != FocusSplitResult::kNotSplit) {
+    return focus == FocusSplitResult::kFocused
+               ? std::string_view()
+               : live_pages_wire::kErrWindowUnavailable;
+  }
   if (IsOpen() && active_pin_id_ == pin_id) {
     CloseOverlay(/*unload=*/false, /*restore_focus=*/true);
     return {};
@@ -277,11 +391,24 @@ std::string_view ZanLivePagesOverlay::OpenPin(const std::string& pin_id,
       kind && *kind == ZanLivePagesPool::MountKind::kOverlay) {
     if (auto* other = pool->FindMountedBrowser(pin_id);
         other && other != browser_) {
-      ActivateBrowserWindow(other);
-      if (auto* other_ov = ForBrowser(other); other_ov && other_ov->widget_) {
+      BrowserWindowInterface* host = ResolveHostBrowser(other);
+      base::WeakPtr<BrowserWindowInterface> other_weak = other->GetWeakPtr();
+      base::WeakPtr<BrowserWindowInterface> host_weak =
+          host ? host->GetWeakPtr() : nullptr;
+      if (!host ||
+          !EnsureWindowGroupActiveProfile(host, other->GetProfile()) ||
+          !other_weak) {
+        return live_pages_wire::kErrWindowUnavailable;
+      }
+      ActivateBrowserWindow(host_weak ? host_weak.get() : other_weak.get());
+      if (!other_weak) return live_pages_wire::kErrWindowUnavailable;
+      if (auto* other_ov = ForBrowser(other_weak.get());
+          other_ov && other_ov->IsOpen() &&
+          other_ov->active_pin_id() == pin_id && other_ov->widget_) {
         other_ov->widget_->Activate();
         return {};
       }
+      return live_pages_wire::kErrWindowUnavailable;
     }
   }
   if (ResolvePinSplitBase(browser_->GetTabStripModel()).active_is_companion) {
@@ -346,12 +473,18 @@ std::string_view ZanLivePagesOverlay::PinToSplit(const std::string& pin_arg) {
                            : std::nullopt;
   if (!pin_url) return live_pages_wire::kErrInvalidPin;
   const std::string bound_url(*pin_url);
-  if (FocusSplitIfMounted(pool, pin_id)) return {};
+  if (const FocusSplitResult focus = FocusSplitIfMounted(pool, pin_id);
+      focus != FocusSplitResult::kNotSplit) {
+    return focus == FocusSplitResult::kFocused
+               ? std::string_view()
+               : live_pages_wire::kErrWindowUnavailable;
+  }
   TabStripModel* model = browser_->GetTabStripModel();
   const PinSplitBase base = ResolvePinSplitBase(model);
   if (!base.error.empty()) return base.error;
 
-  const bool rail_on_right = !IsSidebarSideRightActiveForBrowser(browser_);
+  BrowserWindowInterface* host = ResolveHostBrowser(browser_);
+  const bool rail_on_right = !IsSidebarSideRightActiveForBrowser(host);
   const auto ratio = ComputeLivePagesPinSplitRatio(
       GetNetSplitWidthDip(), pool->card_width_dip(), rail_on_right);
   if (!ratio) return live_pages_wire::kErrWindowUnavailable;
@@ -440,12 +573,21 @@ void ZanLivePagesOverlay::Reposition() {
   auto* pool = ZanLivePagesPool::GetIfExists(browser_->GetProfile());
   const int card_w =
       pool ? pool->card_width_dip() : kLivePagesCardDefaultWidthDip;
-  const bool rail_on_right = !IsSidebarSideRightActiveForBrowser(browser_);
+  BrowserWindowInterface* host = ResolveHostBrowser(browser_);
+  const bool rail_on_right = !IsSidebarSideRightActiveForBrowser(host);
   const LivePagesOverlayRect card = ComputeLivePagesOverlayBounds(
       area.width(), area.height(), card_w, rail_on_right,
-      CardTopInsetDip(browser_, rail_on_right));
+      CardTopInsetDip(browser_, area, rail_on_right));
   card_host_->SetBounds(card.x, card.y, card.width, card.height);
   if (web_view_) web_view_->SetBounds(0, 0, card.width, card.height);
+  if (scrim_) {
+    scrim_->set_rail_on_right(rail_on_right);
+    scrim_->SchedulePaint();
+  }
+}
+
+void ZanLivePagesOverlay::NotifyThemeChanged() {
+  if (scrim_) scrim_->SchedulePaint();
 }
 
 content::WebContents* ZanLivePagesOverlay::OpenURLFromTab(
@@ -898,9 +1040,10 @@ base::ScopedClosureRunner ZanLivePagesOverlay::AcquireModalLock() {
 }
 
 int ZanLivePagesOverlay::GetNetSplitWidthDip() const {
+  BrowserWindowInterface* host = ResolveHostBrowser(browser_);
   const int container_w = ContentsAreaScreenBounds(browser_).width();
   const int claimed_gap = DockedSidebarClaimedGapForBrowser(browser_);
-  const bool on_right = IsSidebarSideRightActiveForBrowser(browser_);
+  const bool on_right = IsSidebarSideRightActiveForBrowser(host);
   const int side_insets =
       ComputeCardSideInsetDip(kPageFrameInsetDip, claimed_gap, !on_right) +
       ComputeCardSideInsetDip(kPageFrameInsetDip, claimed_gap, on_right);

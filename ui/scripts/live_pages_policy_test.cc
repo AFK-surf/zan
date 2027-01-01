@@ -6,6 +6,7 @@
 
 #include "chrome/browser/ui/zan/zan_live_pages_policy.h"
 #include "chrome/browser/ui/zan/zan_remote_api.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace {
 
@@ -32,6 +33,23 @@ void TestStrictBaseFloorAndPinSplitRatio() {
       zan::ComputeLivePagesNetSplitWidthDip(545, 16)));
   assert(zan::CanPinLivePageToSplitWidth(
       zan::ComputeLivePagesNetSplitWidthDip(546, 16)));
+
+  // Route D member browser keeps claimed_gap == 0 even when host gap == 8,
+  // so both sides keep 8 DIP (16 total): 545 -> 519 rejects, 546 -> 520 allows.
+  for (bool on_right : {false, true}) {
+    const int member_insets =
+        zan::ComputeCardSideInsetDip(zan::kPageFrameInsetDip, 0, !on_right) +
+        zan::ComputeCardSideInsetDip(zan::kPageFrameInsetDip, 0, on_right);
+    assert(member_insets == 16);
+    assert(!zan::ComputeLivePagesPinSplitRatio(
+                zan::ComputeLivePagesNetSplitWidthDip(545, member_insets), 420,
+                !on_right)
+                .has_value());
+    assert(zan::ComputeLivePagesPinSplitRatio(
+               zan::ComputeLivePagesNetSplitWidthDip(546, member_insets), 420,
+               !on_right)
+               .has_value());
+  }
 
   assert(!zan::CanPinLivePageToSplitWidth(519));
   assert(zan::CanPinLivePageToSplitWidth(520));
@@ -139,7 +157,31 @@ void TestOverlayBoundsAndWidthClamp() {
       zan::ComputeLivePagesOverlayBounds(1000, 800, 420, true, 42);
   assert(win_top == (zan::LivePagesOverlayRect{572, 42, 420, 750}));
 
-  assert(!zan::kLivePagesHostRuntimeEnabled);
+  assert(zan::kLivePagesHostRuntimeEnabled);
+  assert(zan::ComputeLivePagesRailTopClearanceDip(true, true, true, false,
+                                                  0) == 34);
+  assert(zan::ComputeLivePagesRailTopClearanceDip(true, true, true, false,
+                                                  34) == 0);
+  assert(zan::ComputeLivePagesRailTopClearanceDip(true, false, true, false,
+                                                  0) == 0);
+  assert(zan::ComputeLivePagesRailTopClearanceDip(true, true, false, false,
+                                                  0) == 0);
+  assert(zan::ComputeLivePagesRailTopClearanceDip(true, true, true, true,
+                                                  0) == 0);
+  assert(zan::ComputeLivePagesRailTopClearanceDip(false, false, true, false,
+                                                  0) == 0);
+  assert(zan::ComputeLivePagesRailTopClearanceDip(false, true, true, false,
+                                                  0) == 0);
+  assert(zan::ComputeLivePagesCardTopInsetDip(true, true, true, false, 0) ==
+         42);
+  assert(zan::ComputeLivePagesCardTopInsetDip(true, true, true, false, 34) ==
+         8);
+  assert(zan::ComputeLivePagesCardTopInsetDip(true, true, false, false, 0) ==
+         8);
+  assert(zan::ComputeLivePagesCardTopInsetDip(false, false, true, false, 0) ==
+         8);
+  assert(zan::ComputeLivePagesCardTopInsetDip(false, true, true, false, 0) ==
+         8);
   assert(zan::ParseLivePageUnreadFromTitle("(7) Slack") ==
          (zan::LivePageUnreadInfo{7, true}));
   assert(zan::ParseLivePageUnreadFromTitle("[99+] Mail") ==
@@ -199,6 +241,66 @@ void TestBindIntentQueueAndWinnerTieBreak() {
   assert(s2.bound_folder_id == "A" && !s2.enabled && s2.explicitly_disabled);
   s2.ApplyBindCommit("B", seq2_b);
   assert(s2.bound_folder_id == "B" && s2.enabled && !s2.explicitly_disabled);
+
+  // Unbind intent ordering: direct user unbind marks explicitly_disabled,
+  // whereas an older in-flight/queued/empty-clear_ids unbind superseded by a
+  // newer SetEnabled(true) clears binding without setting explicitly_disabled.
+  zan::LivePagesBindIntentState u1;
+  u1.ApplyStoreWinner("f-a");
+  const uint64_t u1_seq = u1.CaptureBindIntent();
+  u1.ApplyUnbindCommit(/*user_initiated=*/true, u1_seq);
+  assert(u1.bound_folder_id.empty() && !u1.enabled && u1.explicitly_disabled);
+
+  zan::LivePagesBindIntentState u2;
+  u2.ApplyStoreWinner("f-a");
+  const uint64_t u2_seq = u2.CaptureBindIntent();
+  u2.SetEnabled(false);
+  u2.SetEnabled(true);
+  u2.ApplyUnbindCommit(/*user_initiated=*/true, u2_seq);
+  assert(u2.bound_folder_id.empty() && !u2.enabled && !u2.explicitly_disabled);
+
+  zan::LivePagesBindIntentState u3;
+  const uint64_t u3_seq = u3.CaptureBindIntent();
+  u3.SetEnabled(true);
+  u3.ApplyUnbindCommit(/*user_initiated=*/true, u3_seq);
+  assert(u3.bound_folder_id.empty() && !u3.enabled && !u3.explicitly_disabled);
+
+  zan::LivePagesBindIntentState u4;
+  u4.ApplyStoreWinner("f-a");
+  const uint64_t u4_seq = u4.CaptureBindIntent();
+  u4.ApplyUnbindCommit(/*user_initiated=*/false, u4_seq);
+  assert(u4.bound_folder_id.empty() && !u4.enabled && !u4.explicitly_disabled);
+
+  // Restart recovery: persisted explicitly_disabled keeps Live Pages off even
+  // when store still carries livePages=true, until user re-enables or binds.
+  zan::LivePagesBindIntentState s3;
+  s3.RestoreExplicitlyDisabled(true);
+  s3.ApplyStoreWinner("f-persisted");
+  assert(s3.bound_folder_id == "f-persisted");
+  assert(!s3.enabled && s3.explicitly_disabled);
+  assert(s3.SetEnabled(true));
+  assert(s3.enabled && !s3.explicitly_disabled);
+  s3.RestoreExplicitlyDisabled(true);
+  const uint64_t seq3 = s3.CaptureBindIntent();
+  s3.ApplyBindCommit("f-new", seq3);
+  assert(s3.bound_folder_id == "f-new" && s3.enabled &&
+         !s3.explicitly_disabled);
+
+  // Shared live-folder dict predicate matches both string and dict markers.
+  struct StubDict {
+    bool has_dict = false;
+    std::string live_str;
+    const void* FindDict(std::string_view k) const {
+      return (k == "live" && has_dict) ? this : nullptr;
+    }
+    const std::string* FindString(std::string_view k) const {
+      return (k == "live" && !has_dict) ? &live_str : nullptr;
+    }
+  };
+  assert(zan::IsLiveFolderDictRecord(StubDict{true, ""}));
+  assert(zan::IsLiveFolderDictRecord(StubDict{false, "ok"}));
+  assert(zan::IsLiveFolderDictRecord(StubDict{false, "failed"}));
+  assert(!zan::IsLiveFolderDictRecord(StubDict{false, ""}));
 }
 
 }  // namespace

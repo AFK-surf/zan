@@ -26,6 +26,7 @@
 
 class BrowserWindowInterface;
 class GURL;
+class PrefRegistrySimple;
 class Profile;
 class TabStripModel;
 namespace content {
@@ -33,6 +34,11 @@ class WebContents;
 }
 
 namespace zan {
+
+inline constexpr char kLivePagesExplicitlyDisabledPref[] =
+    "zan.live_pages.explicitly_disabled";
+
+void RegisterLivePagesProfilePrefs(PrefRegistrySimple* registry);
 
 void MarkWebContentsAsLivePageCompanion(BrowserWindowInterface* browser,
                                         content::WebContents* wc,
@@ -188,7 +194,9 @@ class ZanLivePagesPool final
   void StartBindWrite(const std::string& folder_id,
                       uint64_t intent_seq,
                       OpCallback cb);
-  void StartUnbindWrite(bool user_initiated, OpCallback cb);
+  void StartUnbindWrite(bool user_initiated,
+                        uint64_t intent_seq,
+                        OpCallback cb);
   void WriteFolderFlagsPatch(const std::string& bind_folder_id,
                              const std::vector<std::string>& clear_folder_ids,
                              const std::string& expect_winner_id,
@@ -201,6 +209,7 @@ class ZanLivePagesPool final
                        std::string error);
   void CommitUnbindWrite(std::vector<std::string> cleared_ids,
                          bool user_initiated,
+                         uint64_t intent_seq,
                          OpCallback cb,
                          bool ok,
                          std::string error);
@@ -208,6 +217,7 @@ class ZanLivePagesPool final
                           bool ok,
                           std::string error);
   void ReloadFromStoreAndDrain();
+  void PersistExplicitlyDisabled();
   void EnforceWarmLimit(size_t limit);
   void OnMemoryPressure(base::MemoryPressureLevel level) override;
   void NotifyChanged();
