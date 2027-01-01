@@ -1,0 +1,98 @@
+import "mobile_core"
+import "mobile_tokens"
+
+///| The cover keeps controls inside the frame but paints the page under the system bar.
+fn duo_cover_painted(r : FamilyRig, label : String) -> Unit {
+  let pose = duo_pose_outer84()
+  let faults = r.t.contrast_faults()
+  debug_assert(faults.length() == 0, label + ": " + faults.join("\n"))
+  for d in r.t.drawn_cut() {
+    let (_, x, y, w, h, cut) = d
+    if x == 0.0 && y == 0.0 && w == pose.w && h == pose.h && cut.0 == pose.w - pose.right && cut.1 <= 0.0 && cut.2 >= pose.w && cut.3 >= pose.h { return }
+  }
+  panic(label + ": no full page painted under the side bar")
+}
+
+test "duo cover: page backgrounds" {
+  for dark in [false, true] {
+    let r = duo_rig(duo_pose_outer84(), dark~, at=1)
+    duo_cover_painted(r, "Spaces")
+    r.press("Settings")
+    debug_assert(r.shows("Style"))
+    duo_cover_painted(r, "Settings")
+    r.press("Style")
+    duo_cover_painted(r, "Style")
+    let page = duo_rig(duo_pose_outer84(), dark~)
+    duo_cover_painted(page, "Browse")
+    page.press("More")
+    duo_cover_painted(page, "Tray")
+    let search = duo_rig(duo_pose_outer84(), dark~)
+    search.press("New Tab")
+    debug_assert(search.shows("Cancel"))
+    duo_cover_painted(search, "Search")
+  }
+}
+
+fn duo_choose(r : FamilyRig, name : String) -> Unit {
+  for space in r.state.space_store.v.spaces {
+    if space.title == name { let _ = r.state.open_space(space.id); break }
+  }
+  r.state.select_shell_tab(1)
+  r.rest()
+}
+
+fn duo_readable(r : FamilyRig, name : String, limit : Double) -> Unit {
+  debug_assert(r.state.space_store.v.active_space().title == name, name + " not selected")
+  let (x, y, w, h) = match r.at(name) { Some(rect) => rect; None => panic(name + " out of sight") }
+  let tag = "\{name} at \{x} width \{w} in \{limit}"
+  debug_assert(x >= mobile_tokens::page_x - 0.01 && x + w <= limit - mobile_tokens::page_x + 0.01, tag)
+  for f in r.t.drawn_fades_across() {
+    if f.1 <= y + h / 2.0 && f.1 + f.2 >= y + h / 2.0 && f.4 < limit {
+      debug_assert(f.3 == 0.0 || x >= f.4 + f.3 - 0.01, tag + " faded left")
+      debug_assert(f.5 == 0.0 || x + w <= f.6 - f.5 + 0.01, tag + " faded right")
+    }
+  }
+  r.sound(tag)
+}
+
+test "duo cover: selected Space stays whole" {
+  let pose = duo_pose_outer84()
+  let r = duo_rig(pose, at=1, scale=1.3)
+  for name in ["Personal", "Incognito", "Work"] {
+    duo_choose(r, name)
+    duo_readable(r, name, pose.w - pose.right)
+    if name == "Incognito" {
+      duo_cover_painted(r, name)
+      duo_apply_pose(r, duo_pose_up20())
+      duo_readable(r, name, duo_pose_up20().w)
+      duo_apply_pose(r, pose)
+      duo_readable(r, name, pose.w - pose.right)
+    }
+  }
+}
+
+test "duo cover: a change of pane with the same scroll range keeps the selection clear of fades" {
+  let up = duo_pose_up20()
+  let land = duo_pose_land()
+  let left = mobile_tokens::panes_of(land.w - land.right, Some(475.5)).unwrap_or((0.0, 0.0)).0
+  for extra in [false, true] {
+    let r = duo_rig(up, at=1, scale=if extra { 1.0 } else { 1.3 })
+    if extra {
+      debug_assert(r.state.space_store.v.add_space("later", "Read Later", "folder", mobile_core::space_palette_work()))
+      r.state.bump_space()
+    }
+    duo_choose(r, "Incognito")
+    duo_readable(r, "Incognito", up.w)
+    duo_apply_pose(r, land)
+    duo_readable(r, "Incognito", left)
+    let outer = duo_pose_outer84()
+    duo_apply_pose(r, outer)
+    duo_readable(r, "Incognito", outer.w - outer.right)
+    duo_apply_pose(r, up)
+    duo_readable(r, "Incognito", up.w)
+    duo_choose(r, "Work")
+    duo_readable(r, "Work", up.w)
+    duo_apply_pose(r, land)
+    duo_readable(r, "Work", left)
+  }
+}
