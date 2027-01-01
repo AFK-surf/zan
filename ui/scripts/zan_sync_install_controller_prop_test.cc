@@ -3316,9 +3316,9 @@ bool RunMinimalSwitchGateAndSpaceMoveAdversarialSuite(
     const auto c_defer = zan::PlanCancelAccountSwitchStart(cfg, probe_acc_op, false);
     const auto c_busy = zan::PlanCancelAccountSwitchStart(cfg, probe_acc_op, true);
     const auto a_defer = zan::PlanConfirmAccountSwitchStart(
-        p_show.next_view, probe_acc_op, false, "Default", true, "alice@example.com", "bob@example.com");
+        cfg, p_show.next_view, probe_acc_op, false, "Default", true, "alice@example.com", "bob@example.com");
     const auto a_bad = zan::PlanConfirmAccountSwitchStart(
-        p_show.next_view, std::nullopt, false, "Default", false, "alice@example.com", "bob@example.com");
+        cfg, p_show.next_view, std::nullopt, false, "Default", false, "alice@example.com", "bob@example.com");
     if (c_defer.kind != zan::SwitchActionPlanKind::kDeferAfterCancelProbe || !c_defer.cancel_in_flight_probe ||
         c_busy.kind != zan::SwitchActionPlanKind::kReject || c_busy.error != "switch_action_busy" ||
         a_defer.kind != zan::SwitchActionPlanKind::kDeferAfterCancelProbe ||
@@ -3331,6 +3331,123 @@ bool RunMinimalSwitchGateAndSpaceMoveAdversarialSuite(
     cfg.bucket_bindings[1].foreign_account_email = "carol@example.com";
     const auto pp_blocked = zan::PlanProbeProfileCombineStart(cfg, p_show.next_view, "Profile 1", "Work");
     const auto pp_ok = zan::PlanProbeProfileCombineStart(cfg, std::nullopt, "Profile 1", "Work");
+    {
+      zan::InstallSyncConfig cfg_feature_off = cfg;
+      cfg_feature_off.feature_enabled = false;
+      cfg_feature_off.enabled = true;
+      const auto pp_feat_off = zan::PlanProbeProfileCombineStart(
+          cfg_feature_off, std::nullopt, "Profile 1", "Work");
+      if (pp_feat_off.kind != zan::SwitchActionPlanKind::kReject ||
+          pp_feat_off.error != "sync_not_enabled") {
+        std::cerr << "FAIL: PlanProbeProfileCombineStart must reject with sync_not_enabled when feature_enabled=false\n";
+        return false;
+      }
+      const auto cp_feat_off = zan::PlanConfirmProfileCombineStart(
+          cfg_feature_off, pp_ok.next_view, std::nullopt, false, "Profile 1", true, "alice@example.com");
+      if (cp_feat_off.kind != zan::SwitchActionPlanKind::kReject ||
+          cp_feat_off.error != "sync_not_enabled") {
+        std::cerr << "FAIL: PlanConfirmProfileCombineStart must reject with sync_not_enabled when feature_enabled=false\n";
+        return false;
+      }
+      zan::InstallSyncConfig cfg_sync_off = cfg;
+      cfg_sync_off.feature_enabled = true;
+      cfg_sync_off.enabled = false;
+      const auto cp_sync_off = zan::PlanConfirmProfileCombineStart(
+          cfg_sync_off, pp_ok.next_view, std::nullopt, false, "Profile 1", true, "alice@example.com");
+      if (cp_sync_off.kind != zan::SwitchActionPlanKind::kReject ||
+          cp_sync_off.error != "sync_not_enabled") {
+        std::cerr << "FAIL: PlanConfirmProfileCombineStart must reject with sync_not_enabled when enabled=false\n";
+        return false;
+      }
+
+      // PlanConfirmAccountSwitchStart: reject when feature_enabled=false,
+      // but MUST still allow when feature_enabled=true && enabled=false (signed-out staged switch).
+      const auto a_feat_off = zan::PlanConfirmAccountSwitchStart(
+          cfg_feature_off, p_show.next_view, std::nullopt, false, "Default", true,
+          "alice@example.com", "bob@example.com");
+      if (a_feat_off.kind != zan::SwitchActionPlanKind::kReject ||
+          a_feat_off.error != "sync_not_enabled") {
+        std::cerr << "FAIL: PlanConfirmAccountSwitchStart must reject with sync_not_enabled when feature_enabled=false\n";
+        return false;
+      }
+      const auto a_sync_off = zan::PlanConfirmAccountSwitchStart(
+          cfg_sync_off, p_show.next_view, std::nullopt, false, "Default", true,
+          "alice@example.com", "bob@example.com");
+      if (a_sync_off.kind != zan::SwitchActionPlanKind::kStartOp) {
+        std::cerr << "FAIL: PlanConfirmAccountSwitchStart must allow feature_enabled=true && enabled=false\n";
+        return false;
+      }
+
+      // feature_enabled=false must clear pending switch view even while verification/switch op is in flight.
+      const auto p_clear_off = zan::PlanPendingSwitchViewSync(
+          cfg_feature_off, stale_staged_snap, p_show.next_view,
+          /*needs_helper_verification=*/true, /*has_in_flight_switch_op=*/true,
+          /*has_pending_writes=*/false);
+      if (!p_clear_off.view_changed || p_clear_off.next_view.has_value()) {
+        std::cerr << "FAIL: PlanPendingSwitchViewSync must clear view immediately when feature_enabled=false\n";
+        return false;
+      }
+
+      // BeginSwitchOp must reject active probes/confirms when feature_enabled=false,
+      // while allowing kCancelAccountSwitch and kReconcile.
+      zan::InstallSyncControllerCore ctrl_off;
+      (void)ctrl_off.HydrateFromGlobal(cfg_feature_off, true);
+      std::string err_probe, err_conf, err_cancel, err_rec;
+      const auto op_probe_rej = ctrl_off.BeginSwitchOp(
+          zan::SwitchOpKind::kProbeAccount, "alice@example.com", "bob@example.com",
+          "Default", {}, 4, &err_probe);
+      const auto op_conf_rej = ctrl_off.BeginSwitchOp(
+          zan::SwitchOpKind::kConfirmAccountSwitch, "alice@example.com", "bob@example.com",
+          "Default", {}, 4, &err_conf);
+      if (op_probe_rej.has_value() || err_probe != "sync_not_enabled" ||
+          op_conf_rej.has_value() || err_conf != "sync_not_enabled") {
+        std::cerr << "FAIL: BeginSwitchOp must reject kProbeAccount/kConfirmAccountSwitch when feature_enabled=false\n";
+        return false;
+      }
+      const auto op_cancel_ok = ctrl_off.BeginSwitchOp(
+          zan::SwitchOpKind::kCancelAccountSwitch, {}, {}, "Default", {}, 0, &err_cancel);
+      if (!op_cancel_ok.has_value()) {
+        std::cerr << "FAIL: BeginSwitchOp must allow kCancelAccountSwitch when feature_enabled=false\n";
+        return false;
+      }
+      (void)ctrl_off.FinishSwitchOp(op_cancel_ok->op_id, true);
+      const auto op_rec_ok = ctrl_off.BeginSwitchOp(
+          zan::SwitchOpKind::kReconcile, {}, {}, "Default", {}, 0, &err_rec);
+      if (!op_rec_ok.has_value()) {
+        std::cerr << "FAIL: BeginSwitchOp must allow kReconcile when feature_enabled=false\n";
+        return false;
+      }
+      (void)ctrl_off.FinishSwitchOp(op_rec_ok->op_id, true);
+
+      // SetFeatureEnabled(false) cancels in-flight kProbeAccount, but MUST NOT cancel in-flight kConfirmAccountSwitch.
+      zan::InstallSyncControllerCore ctrl_probe;
+      (void)ctrl_probe.HydrateFromGlobal(cfg, true);
+      const auto live_probe = ctrl_probe.BeginSwitchOp(
+          zan::SwitchOpKind::kProbeAccount, "alice@example.com", "bob@example.com", "Default", {}, 4);
+      if (!live_probe || !live_probe->cancel_flag) {
+        std::cerr << "FAIL: BeginSwitchOp kProbeAccount failed\n";
+        return false;
+      }
+      (void)ctrl_probe.SetFeatureEnabled(false);
+      if (!live_probe->cancel_flag->load(std::memory_order_acquire)) {
+        std::cerr << "FAIL: SetFeatureEnabled(false) must cancel in-flight kProbeAccount\n";
+        return false;
+      }
+
+      zan::InstallSyncControllerCore ctrl_confirm;
+      (void)ctrl_confirm.HydrateFromGlobal(cfg, true);
+      const auto live_confirm = ctrl_confirm.BeginSwitchOp(
+          zan::SwitchOpKind::kConfirmAccountSwitch, "alice@example.com", "bob@example.com", "Default", {}, 4);
+      if (!live_confirm || !live_confirm->cancel_flag) {
+        std::cerr << "FAIL: BeginSwitchOp kConfirmAccountSwitch failed\n";
+        return false;
+      }
+      (void)ctrl_confirm.SetFeatureEnabled(false);
+      if (live_confirm->cancel_flag->load(std::memory_order_acquire)) {
+        std::cerr << "FAIL: SetFeatureEnabled(false) must NOT cancel in-flight kConfirmAccountSwitch\n";
+        return false;
+      }
+    }
     zan::InFlightSwitchOp probe_prof_op;
     probe_prof_op.op_id = 2; probe_prof_op.kind = zan::SwitchOpKind::kProbeProfile;
     probe_prof_op.profile_dir = "Profile 1";

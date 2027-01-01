@@ -877,6 +877,7 @@ void ZanSyncInstallController::OnStagedAccountSwitchDetected(
     std::string_view to_email,
     uint64_t expected_generation) {
   if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown() || user_data_dir.empty()) return;
+  if (!core_.config().feature_enabled) return;
   last_user_data_dir_ = user_data_dir;
   const std::string fe = ValidateExpectedSyncEmail(from_email);
   const std::string te = ValidateExpectedSyncEmail(to_email);
@@ -929,7 +930,7 @@ void ZanSyncInstallController::ConfirmAccountSwitch(
   if (!IsMultiProfileSyncEnabled() || IsBrowserShuttingDown() || user_data_dir.empty()) return reply_err("sync_unavailable");
   last_user_data_dir_ = user_data_dir;
   const SwitchActionStartPlan plan = PlanConfirmAccountSwitchStart(
-      pending_switch_view_, core_.in_flight_switch_op(), !deferred_switch_action_.is_null(),
+      core_.config(), pending_switch_view_, core_.in_flight_switch_op(), !deferred_switch_action_.is_null(),
       requesting_profile_dir, confirm, from_email, to_email);
   if (plan.kind == SwitchActionPlanKind::kReject) return reply_err(plan.error);
   if (plan.kind == SwitchActionPlanKind::kDeferAfterCancelProbe) {
