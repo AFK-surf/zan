@@ -17,7 +17,6 @@
 #include "chrome/browser/picture_in_picture/scoped_picture_in_picture_occlusion_observation.h"
 #include "chrome/browser/ui/zan/zan_permission_prompt_policy.h"
 #include "ui/gfx/geometry/rect.h"
-#include "ui/views/input_event_activation_protector.h"
 #include "ui/views/widget/widget_observer.h"
 
 class BrowserWindowInterface;
@@ -107,6 +106,7 @@ class ZanPromptWidget : public views::WidgetObserver,
                                 const char* params_json, uint32_t params_len);
   void HandleInvokeJson(std::string method, std::string params_json);
   void RecordOsInput(int64_t event_us, bool is_keyboard, bool is_repeat);
+  void SettleFamilyDeactivation(uint64_t seq);
   void OnMediaStateChanged();
   int ComputeCurrentCardHeight(int card_width) const;
   bool Reposition(const ZanPromptAnchorSnapshot& anchor, bool reset_cooldown);
@@ -123,14 +123,15 @@ class ZanPromptWidget : public views::WidgetObserver,
   ZanPromptPayload payload_;
   ZanPromptAnchorSnapshot last_anchor_;
   PermissionPromptDecisionGate gate_;
+  PromptFamilyActivationTracker activation_tracker_;
   PermissionDeviceListState device_list_state_;
   std::unique_ptr<ZanPromptMedia> media_;
-  views::InputEventActivationProtector activation_protector_;
   std::optional<ScopedPictureInPictureOcclusionObservation> pip_occlusion_;
   base::RepeatingTimer pip_occlusion_poll_timer_;
   bool outer_widget_pip_occluded_ = false;
   uint64_t prompt_id_ = 0u;
   uint64_t next_input_event_id_ = 0u;
+  uint64_t deactivation_seq_ = 0u;
   int current_card_width_ = kPermissionCardDefaultWidthDip;
   int current_card_height_ = 160;
   bool flipped_above_ = false;

@@ -223,7 +223,9 @@ bool ZanPromptWidget::Show(const ZanPromptAnchorSnapshot& anchor,
 #endif
 
   prompt_id_ = gate_.BeginPrompt(NowUs(), payload_.buttons);
-  activation_protector_.VisibilityChanged(true);
+  ++deactivation_seq_;
+  activation_tracker_.Reset(parent_widget_->IsActive(),
+                            /*prompt_active=*/false);
   if (media_) {
     media_->Start(base::BindRepeating(&ZanPromptWidget::OnMediaStateChanged,
                                       weak_factory_.GetWeakPtr()));
@@ -250,7 +252,9 @@ bool ZanPromptWidget::UpdateAnchor(const ZanPromptAnchorSnapshot& anchor) {
 
 void ZanPromptWidget::FocusPrompt() {
   if (!widget_ || widget_->IsClosed()) return;
+  auto weak_self = weak_factory_.GetWeakPtr();
   widget_->Activate();
+  if (!weak_self) return;
   if (invar_attached_ && invar_host_ && invar_surface_id_ > 0 && owner_ &&
       owner_->is_loaded()) {
     if (void* nv = owner_->native_view()(invar_surface_id_))
@@ -290,7 +294,6 @@ void ZanPromptWidget::OnWidgetDestroying(views::Widget* widget) {
 void ZanPromptWidget::OnWidgetBoundsChanged(views::Widget* widget, const gfx::Rect&) {
   if (widget_ && widget_->IsVisible() && (widget == parent_widget_ || widget == widget_.get())) {
     gate_.ResetCooldown(NowUs());
-    activation_protector_.VisibilityChanged(true);
     if (outer_widget_pip_occluded_) RecomputePipOcclusion();
 #if BUILDFLAG(IS_MAC)
     if (widget == widget_.get()) SyncMacPointerGate();
@@ -299,10 +302,34 @@ void ZanPromptWidget::OnWidgetBoundsChanged(views::Widget* widget, const gfx::Re
 }
 
 void ZanPromptWidget::OnWidgetActivationChanged(views::Widget* widget, bool active) {
-  if (active && (widget == parent_widget_ || widget == widget_.get())) {
-    gate_.ResetCooldown(NowUs());
-    activation_protector_.VisibilityChanged(true);
+  if (!widget) return;
+  const bool is_parent = (widget == parent_widget_);
+  const bool is_prompt = (widget == widget_.get());
+  if (!is_parent && !is_prompt) return;
+
+  const auto member =
+      is_parent ? PromptFamilyMember::kParent : PromptFamilyMember::kPrompt;
+  const auto update = activation_tracker_.OnActivationChanged(member, active);
+  if (active) {
+    ++deactivation_seq_;
+  } else if (update.schedule_deactivation_settle) {
+    const uint64_t seq = ++deactivation_seq_;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&ZanPromptWidget::SettleFamilyDeactivation,
+                                  weak_factory_.GetWeakPtr(), seq));
   }
+  if (update.should_reset_cooldown) {
+    gate_.ResetCooldown(NowUs());
+  }
+}
+
+void ZanPromptWidget::SettleFamilyDeactivation(uint64_t seq) {
+  if (seq != deactivation_seq_) return;
+  const bool any_active =
+      (parent_widget_ && !parent_widget_->IsClosed() &&
+       parent_widget_->IsActive()) ||
+      (widget_ && !widget_->IsClosed() && widget_->IsActive());
+  activation_tracker_.CommitPendingDeactivation(any_active);
 }
 
 void ZanPromptWidget::OnWidgetVisibilityChanged(views::Widget* widget,
@@ -393,7 +420,6 @@ void ZanPromptWidget::HandleInvokeJson(std::string method,
     if (!is_camera && *kind != w::kDeviceKindMic) return;
     device_list_state_.ApplyToggle(is_camera, *open);
     gate_.ResetCooldown(NowUs());
-    activation_protector_.VisibilityChanged(true);
     if (last_anchor_.valid && !Reposition(last_anchor_, false)) {
       if (shown_) TriggerFallbackToNative();
       return;
@@ -405,7 +431,6 @@ void ZanPromptWidget::HandleInvokeJson(std::string method,
   if (method == w::kPreviewToggledMethod) {
     if (prompt_id_ == 0u || wire_id != prompt_id_) return;
     gate_.ResetCooldown(NowUs());
-    activation_protector_.VisibilityChanged(true);
     if (!PushSnapshot() && shown_) TriggerFallbackToNative();
     return;
   }
@@ -497,7 +522,6 @@ bool ZanPromptWidget::Reposition(const ZanPromptAnchorSnapshot& anchor,
   flipped_above_ = place.flipped_above;
   if (reset_cooldown) {
     gate_.ResetCooldown(NowUs());
-    activation_protector_.VisibilityChanged(true);
   }
   const PermissionRect wb = ComputePermissionPromptWidgetBounds(place.card_rect);
   widget_->SetBounds({wb.x, wb.y, wb.w, wb.h});
@@ -643,6 +667,8 @@ void ZanPromptWidget::DetachSurfaceAndObservers() {
     parent_widget_->RemoveObserver(this);
     parent_widget_ = nullptr;
   }
+  ++deactivation_seq_;
+  activation_tracker_.Reset(false, false);
   invar_host_ = nullptr;
 }
 

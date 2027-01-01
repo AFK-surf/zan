@@ -920,11 +920,12 @@ def _exercise_permission_prompt(b, wait, url, *, action, expected, origin_label)
 
     last_click = 0.0
     attempts = 0
+    max_attempts = 1 if prompt["mode"] == "zan-gpu" else 3
 
     def resolved():
         nonlocal last_click, attempts
         now = time.monotonic()
-        if attempts == 0 or (attempts < 3 and now - last_click >= _PERMISSION_COOLDOWN_S + 0.15):
+        if attempts == 0 or (attempts < max_attempts and now - last_click >= _PERMISSION_COOLDOWN_S + 0.15):
             current = _find_permission_prompt(b)
             btn = require_matching_permission_prompt(prompt, current, action)
             if btn is not None:
@@ -942,6 +943,10 @@ def _exercise_permission_prompt(b, wait, url, *, action, expected, origin_label)
         return perm == expected and res == expected
 
     wait(f"Notification.permission === {expected!r} ({origin_label})", resolved, b.proc, seconds=10)
+    if prompt["mode"] == "zan-gpu" and attempts != 1:
+        raise AssertionError(
+            f"Zan GPU permission prompt ({origin_label}) required {attempts} clicks; expected first click to succeed"
+        )
     wait(
         f"permission prompt closed ({origin_label})",
         lambda: _find_permission_prompt(b) is None,
