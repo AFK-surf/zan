@@ -1,0 +1,12 @@
+diff --git a/chrome/browser/media/prefs/BUILD.gn b/chrome/browser/media/prefs/BUILD.gn
+index d950f741ab55991a6b56e8bf3651a8a42dc1f749..8d3381e79fe108d7567c849586fa9d93a6f16a37 100644
+--- a/chrome/browser/media/prefs/BUILD.gn
++++ b/chrome/browser/media/prefs/BUILD.gn
+@@ -13,6 +13,7 @@ source_set("prefs") {
+     "//chrome/browser/prefs:impl",
+     "//chrome/browser/ui/views/media_preview/*",
+     "//chrome/browser/ui/webui/settings:impl",
++    "//chrome/browser/ui/zan:*",
+     "//chrome/test/*",
+   ]
+   sources = [

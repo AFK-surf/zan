@@ -24,7 +24,8 @@
       "engine/patches/0019-standalone-tabs-query.patch",
       "engine/patches/0020-web-view-accessible-parent.patch",
       "engine/patches/0021-bubble-anchor-zan-address.patch",
-      "engine/patches/0022-permission-prompt-hook.patch"
+      "engine/patches/0022-permission-prompt-hook.patch",
+      "engine/patches/0023-media-prefs-zan-visibility.patch"
     ]
   },
   "upstreamPatches": [
@@ -190,7 +191,8 @@
     "media/mojo/services/media_metrics_provider.h",
     "ui/views/controls/webview/webview.cc",
     "chrome/browser/ui/views/bubble_anchor_util_views.cc",
-    "chrome/browser/ui/views/permissions/permission_prompt_factory.cc"
+    "chrome/browser/ui/views/permissions/permission_prompt_factory.cc",
+    "chrome/browser/media/prefs/BUILD.gn"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",

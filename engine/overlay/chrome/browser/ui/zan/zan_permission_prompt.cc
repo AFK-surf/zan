@@ -13,11 +13,13 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
+#include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/web_applications/app_browser_controller.h"
 #include "chrome/browser/ui/webui/webui_embedding_context.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_prompt_media.h"
 #include "chrome/browser/ui/zan/zan_prompt_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "components/content_settings/core/common/features.h"
@@ -155,13 +157,18 @@ PermissionPromptClassification ClassifyDelegate(
   env.is_web_app_window = browser && web_app::AppBrowserController::IsWebApp(browser);
   env.is_quiet_prompt = d->ShouldCurrentRequestUseQuietUI();
   env.allow_quiet_prompt = false;  // PR 7.
-  env.allow_media_prompt = false;  // PR 5 (device picker + mic level).
+  env.allow_media_prompt = true;   // PR 5 (device picker + mic level).
 
   std::vector<PermissionRequestKind> kinds;
   kinds.reserve(d->Requests().size());
   const bool approx_geo = base::FeatureList::IsEnabled(
       content_settings::features::kApproximateGeolocationPermission);
   for (const auto& req : d->Requests()) {
+    // Keep PTZ camera requests on Chromium native bubble.
+    if (req &&
+        req->request_type() == permissions::RequestType::kCameraPanTiltZoom) {
+      return {};
+    }
     // P1-3: Until precision selector UI lands, fall back to Chromium native
     // bubble so GeolocationPermissionResolver receives GeolocationPromptOptions.
     if (approx_geo && req &&
@@ -203,11 +210,30 @@ std::unique_ptr<permissions::PermissionPrompt> CreateZanPermissionPrompt(
   specs.reserve(n);
   ZanPromptPayload payload;
   payload.origin = FormatOrigin(d->GetRequestingOrigin());
-  payload.item_keys.reserve(n);
+  const bool is_multi =
+      (cls.presentation == PermissionPromptPresentation::kMultiList);
+  if (is_multi) payload.item_keys.reserve(n);
+  std::vector<std::string> eligible_cameras;
+  std::vector<std::string> eligible_mics;
 
   for (size_t i = 0; i < n; ++i) {
     const auto& req = d->Requests()[i];
-    payload.item_keys.push_back(MapWireKey(req.get()));
+    if (is_multi) payload.item_keys.push_back(MapWireKey(req.get()));
+    if (kinds[i] == PermissionRequestKind::kCamera) {
+      payload.has_camera = true;
+      if (req) {
+        const auto& ids = req->GetRequestedVideoCaptureDeviceIds();
+        eligible_cameras.insert(eligible_cameras.end(), ids.begin(), ids.end());
+      }
+    } else if (kinds[i] == PermissionRequestKind::kMic) {
+      payload.has_mic = true;
+      if (req) {
+        const auto& ids = req->GetRequestedAudioCaptureDeviceIds();
+        eligible_mics.insert(eligible_mics.end(), ids.begin(), ids.end());
+      }
+    } else if (kinds[i] == PermissionRequestKind::kStorageAccess) {
+      payload.has_note = true;
+    }
     if (payload.title.empty() && req)
       payload.title = base::UTF16ToUTF8(req->GetMessageTextFragment());
     auto ao = req ? req->GetAllowAlwaysText() : std::nullopt;
@@ -224,6 +250,12 @@ std::unique_ptr<permissions::PermissionPrompt> CreateZanPermissionPrompt(
   payload.allow_once_label_utf8 = std::string(payload.buttons.allow_once_label);
   payload.block_label_utf8 = std::string(payload.buttons.block_label);
   payload.kind_wire = std::string(PermissionPromptKindWireName(cls.presentation));
+  if (payload.has_camera || payload.has_mic) {
+    Profile* profile = Profile::FromBrowserContext(wc->GetBrowserContext());
+    payload.media = std::make_unique<ZanPromptMedia>(
+        profile ? profile->GetPrefs() : nullptr, payload.has_camera,
+        payload.has_mic, std::move(eligible_cameras), std::move(eligible_mics));
+  }
 
   auto prompt = std::make_unique<ZanPermissionPrompt>(
       wc, d, std::make_unique<ZanPromptWidget>());
