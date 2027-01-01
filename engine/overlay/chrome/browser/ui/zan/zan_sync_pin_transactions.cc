@@ -18,6 +18,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_essentials_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_session_placement.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
@@ -40,6 +41,21 @@ bool SidebarMatchesRegularProfile(const ZanInvarSidebar* sb,
                                   const std::string& profile_id) {
   return !profile_id.empty() && SidebarHasRegularProfile(sb) &&
          sb->GetActiveProfileId() == profile_id;
+}
+
+bool IsFolderValidForSpace(const base::ListValue& folders,
+                           const std::string& folder_id,
+                           const std::string& space_id) {
+  for (const base::Value& item : folders) {
+    const base::DictValue* fd = item.GetIfDict();
+    const std::string* fid = fd ? fd->FindString("id") : nullptr;
+    if (!fid || *fid != folder_id) {
+      continue;
+    }
+    const std::string* fsp = fd->FindString("spaceId");
+    return !fsp || fsp->empty() || *fsp == space_id;
+  }
+  return false;
 }
 
 std::map<std::string, std::deque<std::string>>& TombstoneReplacementOrder() {
@@ -2800,6 +2816,9 @@ void ZanInvarSidebar::HandleTabPinnedStateChanged(
     int tab_id,
     const std::string& pid,
     bool from_pinned_state_change) {
+  if (IsTabLivePageCompanion(wc)) {
+    return;
+  }
   auto& placements = tab_placements_by_profile_[pid];
   const bool is_pinned = model->IsTabPinned(index);
   const bool is_explicit_user_toggle = from_pinned_state_change &&
@@ -2906,7 +2925,8 @@ void ZanInvarSidebar::HandleUndoCloseTabPinRestore(
     int tab_id,
     const zan::ClosedTabRecord& rec,
     const std::set<std::string>& profile_spaces) {
-  if (!SidebarMatchesRegularProfile(this, pid) || tab_id <= 0 || !rec.pinned) {
+  if (!SidebarMatchesRegularProfile(this, pid) || tab_id <= 0 || !rec.pinned ||
+      zan::IsLivePageCompanionSessionTabId(tab_id)) {
     return;
   }
   TabPlacement& pl = tab_placements_by_profile_[pid][tab_id];
@@ -2926,20 +2946,9 @@ void ZanInvarSidebar::HandleUndoCloseTabPinRestore(
       !rec.space_id.empty() ? rec.space_id : pl.space_id;
   const std::string orig_folder =
       !rec.folder_id.empty() ? rec.folder_id : pl.folder_id;
-  bool orig_folder_valid = orig_folder.empty();
-  if (!orig_folder_valid && ready) {
-    for (const base::Value& fitem : cached_folders_) {
-      if (const base::DictValue* fd = fitem.GetIfDict()) {
-        const std::string* fid = fd->FindString("id");
-        const std::string* fsp = fd->FindString("spaceId");
-        if (fid && *fid == orig_folder &&
-            (!fsp || fsp->empty() || *fsp == orig_space)) {
-          orig_folder_valid = true;
-          break;
-        }
-      }
-    }
-  }
+  const bool orig_folder_valid =
+      orig_folder.empty() ||
+      (ready && IsFolderValidForSpace(cached_folders_, orig_folder, orig_space));
   const bool has_snap = !pl.pin_id.empty() && HasPinSnapshot(pid, pl.pin_id);
   const bool has_rcpt =
       !pl.pin_id.empty() && FindPinUndoReceipt(pid, pl.pin_id).has_value();
@@ -3009,7 +3018,8 @@ void ZanInvarSidebar::HandleNativeRestoreTabPinRestore(
     int tab_id,
     const std::string& orig_space_id,
     const std::string& orig_folder_id) {
-  if (!SidebarMatchesRegularProfile(this, pid) || tab_id <= 0) {
+  if (!SidebarMatchesRegularProfile(this, pid) || tab_id <= 0 ||
+      zan::IsLivePageCompanionSessionTabId(tab_id)) {
     return;
   }
   TabPlacement* pl = FindTabPlacement(pid, tab_id);
@@ -3037,20 +3047,9 @@ void ZanInvarSidebar::HandleNativeRestoreTabPinRestore(
       !orig_space_id.empty() ? orig_space_id : pl->space_id;
   const std::string eff_folder =
       !orig_folder_id.empty() ? orig_folder_id : pl->folder_id;
-  bool orig_folder_valid = eff_folder.empty();
-  if (!orig_folder_valid && ready) {
-    for (const base::Value& fitem : cached_folders_) {
-      if (const base::DictValue* fd = fitem.GetIfDict()) {
-        const std::string* fid = fd->FindString("id");
-        const std::string* fsp = fd->FindString("spaceId");
-        if (fid && *fid == eff_folder &&
-            (!fsp || fsp->empty() || *fsp == eff_space)) {
-          orig_folder_valid = true;
-          break;
-        }
-      }
-    }
-  }
+  const bool orig_folder_valid =
+      eff_folder.empty() ||
+      (ready && IsFolderValidForSpace(cached_folders_, eff_folder, eff_space));
   const bool has_live =
       ready && ((!pl->pin_id.empty() && FindPin(pl->pin_id) != nullptr) ||
                 (pl->pin_id.empty() && !pl->pinned_url.empty() &&
@@ -3141,26 +3140,9 @@ void ZanInvarSidebar::ReconcileImportedTabPlacement(
                       : first_profile_space;
   }
   if (!pl.folder_id.empty() && folders_loaded_for_profile_ &&
-      cached_favorites_profile_id_ == profile_id) {
-    bool folder_ok = false;
-    for (const base::Value& item : cached_folders_) {
-      const base::DictValue* fd = item.GetIfDict();
-      if (!fd) {
-        continue;
-      }
-      const std::string* fid = fd->FindString("id");
-      if (!fid || *fid != pl.folder_id) {
-        continue;
-      }
-      const std::string* fspace = fd->FindString("spaceId");
-      if (!fspace || fspace->empty() || *fspace == pl.space_id) {
-        folder_ok = true;
-      }
-      break;
-    }
-    if (!folder_ok) {
-      pl.folder_id.clear();
-    }
+      cached_favorites_profile_id_ == profile_id &&
+      !IsFolderValidForSpace(cached_folders_, pl.folder_id, pl.space_id)) {
+    pl.folder_id.clear();
   }
 }
 
@@ -3169,7 +3151,8 @@ void ZanInvarSidebar::HandleInsertedPinnedTabRestore(
     int tab_id,
     const std::string& orig_space_id,
     const std::string& orig_folder_id) {
-  if (!SidebarMatchesRegularProfile(this, pid) || tab_id <= 0) {
+  if (!SidebarMatchesRegularProfile(this, pid) || tab_id <= 0 ||
+      zan::IsLivePageCompanionSessionTabId(tab_id)) {
     return;
   }
   const TabPlacement* pl = FindTabPlacement(pid, tab_id);
@@ -3198,7 +3181,8 @@ void ZanInvarSidebar::HandleImportedTabPinRestore(
     int tab_id,
     const std::string& orig_space_id,
     const std::string& orig_folder_id) {
-  if (!SidebarMatchesRegularProfile(this, pid) || tab_id <= 0) {
+  if (!SidebarMatchesRegularProfile(this, pid) || tab_id <= 0 ||
+      zan::IsLivePageCompanionSessionTabId(tab_id)) {
     return;
   }
   TabPlacement* pl = FindTabPlacement(pid, tab_id);

@@ -21,6 +21,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_boost_policy.h"
 #include "chrome/browser/ui/zan/zan_live_folder_sync_policy.h"
+#include "chrome/browser/ui/zan/zan_session_placement.h"
 #include "chrome/browser/ui/zan/zan_sync_boost_policy.h"
 #include "content/public/browser/web_contents.h"
 #include "url/gurl.h"
@@ -582,7 +583,7 @@ std::vector<SyncOpenTabInput> CollectOpenTabsForProfile(Profile* profile) {
         if (!model) return true;
         for (int i = 0; i < model->count(); ++i) {
           content::WebContents* wc = model->GetWebContentsAt(i);
-          if (!wc) continue;
+          if (!wc || IsTabLivePageCompanion(wc)) continue;
           GURL url = wc->GetLastCommittedURL();
           if (!url.is_valid()) url = wc->GetVisibleURL();
           if (!url.is_valid()) continue;

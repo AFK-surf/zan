@@ -362,21 +362,22 @@ index 88f54cfd369176835ea10296e6dc25e1e02436d7..24f7e8d4a6d766a5a4368472ab075b88
    const bool synchronous_;
  
 diff --git a/chrome/browser/sessions/session_service.cc b/chrome/browser/sessions/session_service.cc
-index 79486349538ed02ce3204fab86c3542e3cfca89a..bfdd9fd46e1154f27e8f10aba97d5b425926e816 100644
+index 79486349538ed02ce3204fab86c3542e3cfca89a..858ed02eb093d8234d08df510f056a3092c01d59 100644
 --- a/chrome/browser/sessions/session_service.cc
 +++ b/chrome/browser/sessions/session_service.cc
-@@ -3,6 +3,10 @@
+@@ -3,6 +3,11 @@
  // found in the LICENSE file.
  
  #include "chrome/browser/sessions/session_service.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "chrome/browser/ui/zan/zan_session_placement.h"
 +#include "chrome/browser/ui/zan/zan_switches.h"
 +#include "chrome/browser/ui/zan/zan_window_close_policy.h"
 +#include "components/prefs/pref_service.h"
  
  #include <stddef.h>
  
-@@ -119,7 +123,64 @@ class InstanceTracker : public base::SupportsUserData::Data {
+@@ -119,7 +124,64 @@ class InstanceTracker : public base::SupportsUserData::Data {
    int session_service_count_ = 0;
  };
  
@@ -441,7 +442,27 @@ index 79486349538ed02ce3204fab86c3542e3cfca89a..bfdd9fd46e1154f27e8f10aba97d5b42
  #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
    if (base::FeatureList::IsEnabled(
            features::kRespectShouldTriggerSessionRestoreOnDesktop) &&
-@@ -458,7 +519,8 @@ void SessionService::WindowClosing(SessionID window_id) {
+@@ -265,7 +327,8 @@ void SessionService::DeleteLastSession() {
+ void SessionService::SetSplitTab(SessionID window_id,
+                                  SessionID tab_id,
+                                  std::optional<split_tabs::SplitTabId> split) {
+-  if (!ShouldTrackChangesToWindow(window_id)) {
++  if (!ShouldTrackChangesToWindow(window_id) ||
++      zan::IsLivePageCompanionSessionTabId(tab_id.id())) {
+     return;
+   }
+ 
+@@ -300,7 +363,8 @@ void SessionService::SetSplitTabData(
+ void SessionService::SetTabGroup(SessionID window_id,
+                                  SessionID tab_id,
+                                  std::optional<tab_groups::TabGroupId> group) {
+-  if (!ShouldTrackChangesToWindow(window_id)) {
++  if (!ShouldTrackChangesToWindow(window_id) ||
++      zan::IsLivePageCompanionSessionTabId(tab_id.id())) {
+     return;
+   }
+ 
+@@ -458,7 +522,8 @@ void SessionService::WindowClosing(SessionID window_id) {
      // false to true, so only update it if already true.
      has_open_trackable_browsers_ = HasOpenTrackableBrowsers(window_id);
    }
@@ -451,7 +472,7 @@ index 79486349538ed02ce3204fab86c3542e3cfca89a..bfdd9fd46e1154f27e8f10aba97d5b42
    if (!use_pending_close) {
      // Somewhat outside of "normal behavior" is profile locking.  In this case
      // (when IsSiginRequired has already been set True), we're closing all
-@@ -497,7 +559,8 @@ void SessionService::WindowClosed(SessionID window_id) {
+@@ -497,7 +562,8 @@ void SessionService::WindowClosed(SessionID window_id) {
    } else if (!pending_window_close_ids_.contains(window_id)) {
      // We'll hit this if user closed the last tab in a window.
      has_open_trackable_browsers_ = HasOpenTrackableBrowsers(window_id);
@@ -461,7 +482,7 @@ index 79486349538ed02ce3204fab86c3542e3cfca89a..bfdd9fd46e1154f27e8f10aba97d5b42
        LogExitEvent();
        pending_window_close_ids_.insert(window_id);
      } else {
-@@ -608,7 +671,8 @@ bool SessionService::RestoreIfNecessary(const StartupTabs& startup_tabs,
+@@ -608,7 +674,8 @@ bool SessionService::RestoreIfNecessary(const StartupTabs& startup_tabs,
          TabRestoreServiceFactory::GetForProfileIfExisting(profile());
  
      if (ShouldTriggerSessionRestoreForBrowser(browser) &&
@@ -471,8 +492,18 @@ index 79486349538ed02ce3204fab86c3542e3cfca89a..bfdd9fd46e1154f27e8f10aba97d5b42
          (!tab_restore_service || !tab_restore_service->IsRestoring())) {
        SessionRestore::RestoreSession(
            profile(), browser,
+@@ -651,6 +718,9 @@ void SessionService::BuildCommandsForTab(
+     bool is_pinned,
+     IdToRange* tab_to_available_range) {
+   CHECK(is_saving_enabled(), base::NotFatalUntil::M163);
++  if (zan::IsTabLivePageCompanion(tab)) {
++    return;
++  }
+   SessionServiceBase::BuildCommandsForTab(window_id, tab, index_in_window,
+                                           group, split, is_pinned,
+                                           tab_to_available_range);
 diff --git a/chrome/browser/sessions/session_service_base.cc b/chrome/browser/sessions/session_service_base.cc
-index 59f610ada3ad5ee08f0766cf05af435f2ca3b214..3121d465abfecf4bbd26fefb6f475f9488536dc8 100644
+index 59f610ada3ad5ee08f0766cf05af435f2ca3b214..0cc477cb4d507ac61e794ac0b9532c3dc587bf14 100644
 --- a/chrome/browser/sessions/session_service_base.cc
 +++ b/chrome/browser/sessions/session_service_base.cc
 @@ -3,6 +3,7 @@
@@ -483,8 +514,73 @@ index 59f610ada3ad5ee08f0766cf05af435f2ca3b214..3121d465abfecf4bbd26fefb6f475f94
  
  #include <stddef.h>
  
-@@ -619,6 +620,10 @@ void SessionServiceBase::BuildCommandsForTab(
+@@ -233,7 +234,8 @@ void SessionServiceBase::ResetFromCurrentBrowsers() {
+ }
+ 
+ void SessionServiceBase::SetTabWindow(SessionID window_id, SessionID tab_id) {
+-  if (!ShouldTrackChangesToWindow(window_id)) {
++  if (!ShouldTrackChangesToWindow(window_id) ||
++      zan::IsLivePageCompanionSessionTabId(tab_id.id())) {
+     return;
+   }
+ 
+@@ -265,7 +267,8 @@ void SessionServiceBase::SetWindowWorkspace(SessionID window_id,
+ void SessionServiceBase::SetTabIndexInWindow(SessionID window_id,
+                                              SessionID tab_id,
+                                              int new_index) {
+-  if (!ShouldTrackChangesToWindow(window_id)) {
++  if (!ShouldTrackChangesToWindow(window_id) ||
++      zan::IsLivePageCompanionSessionTabId(tab_id.id())) {
+     return;
+   }
+ 
+@@ -274,6 +277,9 @@ void SessionServiceBase::SetTabIndexInWindow(SessionID window_id,
+ }
+ 
+ void SessionServiceBase::TabInserted(WebContents* contents) {
++  if (zan::IsTabLivePageCompanion(contents)) {
++    return;
++  }
+   sessions::SessionTabHelper* session_tab_helper =
+       sessions::SessionTabHelper::FromWebContents(contents);
+   if (!ShouldTrackChangesToWindow(session_tab_helper->window_id())) {
+@@ -366,7 +372,8 @@ void SessionServiceBase::SetTabExtensionAppID(
+ void SessionServiceBase::SetLastActiveTime(SessionID window_id,
+                                            SessionID tab_id,
+                                            base::Time last_active_time) {
+-  if (!ShouldTrackChangesToWindow(window_id)) {
++  if (!ShouldTrackChangesToWindow(window_id) ||
++      zan::IsLivePageCompanionSessionTabId(tab_id.id())) {
+     return;
+   }
+ 
+@@ -394,7 +401,8 @@ void SessionServiceBase::SetWindowAppName(SessionID window_id,
+ void SessionServiceBase::SetPinnedState(SessionID window_id,
+                                         SessionID tab_id,
+                                         bool is_pinned) {
+-  if (!ShouldTrackChangesToWindow(window_id)) {
++  if (!ShouldTrackChangesToWindow(window_id) ||
++      zan::IsLivePageCompanionSessionTabId(tab_id.id())) {
+     return;
+   }
+ 
+@@ -461,7 +469,8 @@ void SessionServiceBase::UpdateTabNavigation(
+     SessionID tab_id,
+     const SerializedNavigationEntry& navigation) {
+   if (!ShouldTrackURLForRestore(navigation.virtual_url()) ||
+-      !ShouldTrackChangesToWindow(window_id)) {
++      !ShouldTrackChangesToWindow(window_id) ||
++      zan::IsLivePageCompanionSessionTabId(tab_id.id())) {
+     return;
+   }
+ 
+@@ -617,8 +626,15 @@ void SessionServiceBase::BuildCommandsForTab(
+   sessions::SessionTabHelper* session_tab_helper =
+       sessions::SessionTabHelper::FromWebContents(tab);
    const SessionID session_id(session_tab_helper->session_id());
++  if (zan::IsTabLivePageCompanion(tab)) {
++    return;
++  }
    command_storage_manager()->AppendRebuildCommand(
        sessions::CreateSetTabWindowCommand(window_id, session_id));
 +  if (auto data = zan::SerializedTabPlacement(tab); !data.empty()) {
@@ -494,7 +590,49 @@ index 59f610ada3ad5ee08f0766cf05af435f2ca3b214..3121d465abfecf4bbd26fefb6f475f94
  
    const int current_index = tab->GetController().GetCurrentEntryIndex();
    const int min_index =
-@@ -809,6 +814,11 @@ void SessionServiceBase::BuildCommandsForBrowser(
+@@ -725,13 +741,13 @@ void SessionServiceBase::BuildCommandsForBrowser(
+           browser->GetSessionID(),
+           BrowserWindow::FromBrowser(browser)->IsVisibleOnAllWorkspaces()));
+ 
++  TabStripModel* tab_strip = browser->GetTabStripModel();
+   command_storage_manager()->AppendRebuildCommand(
+       sessions::CreateSetSelectedTabInWindowCommand(
+           browser->GetSessionID(),
+-          browser->GetTabStripModel()->active_index()));
++          zan::SessionSelectedIndex(*tab_strip)));
+ 
+   // Set the visual data for each tab group.
+-  TabStripModel* tab_strip = browser->GetTabStripModel();
+   if (tab_strip->SupportsTabGroups()) {
+     TabGroupModel* group_model = tab_strip->group_model();
+     tab_groups::TabGroupSyncService* tab_group_service =
+@@ -761,7 +777,12 @@ void SessionServiceBase::BuildCommandsForBrowser(
+     }
+   }
+ 
++  std::set<split_tabs::SplitTabId> companion_splits;
+   for (split_tabs::SplitTabId split_id : tab_strip->ListSplits()) {
++    if (zan::IsCompanionSplit(*tab_strip, split_id)) {
++      companion_splits.insert(split_id);
++      continue;
++    }
+     command_storage_manager()->AppendRebuildCommand(
+         sessions::CreateSplitTabDataUpdateCommand(
+             split_id, tab_strip->GetSplitData(split_id)->visual_data()));
+@@ -800,8 +821,11 @@ void SessionServiceBase::BuildCommandsForBrowser(
+     CHECK(tab, base::NotFatalUntil::M163);
+     const std::optional<tab_groups::TabGroupId> group_id =
+         tab_strip->GetPersistableTabGroupForTab(index);
+-    const std::optional<split_tabs::SplitTabId> split_id =
++    std::optional<split_tabs::SplitTabId> split_id =
+         tab_strip->GetSplitForTab(index);
++    if (split_id && companion_splits.contains(*split_id)) {
++      split_id.reset();
++    }
+ 
+     BuildCommandsForTab(browser->GetSessionID(), tab, index, group_id, split_id,
+                         tab_interface->IsPinned(), tab_to_available_range);
+@@ -809,6 +833,11 @@ void SessionServiceBase::BuildCommandsForBrowser(
      index++;
    }
  
@@ -881,19 +1019,32 @@ index ef685bab09e4f8d58a5fba3470a1a72184e38689..fe86e1c8ca143ab7967e3908bb56fe3d
        ":tab_model",
        ":tab_strip",
 diff --git a/chrome/browser/ui/tabs/tab_strip_model.cc b/chrome/browser/ui/tabs/tab_strip_model.cc
-index 071f2205482f268cff433e7ba4174c140cdecaa4..a99cb32e7ea890b12dd20da38bc697dffa5ee5f1 100644
+index 071f2205482f268cff433e7ba4174c140cdecaa4..8cafad6b72b7b2bf9140698b3c945429c901d5bd 100644
 --- a/chrome/browser/ui/tabs/tab_strip_model.cc
 +++ b/chrome/browser/ui/tabs/tab_strip_model.cc
-@@ -3,6 +3,8 @@
+@@ -3,6 +3,9 @@
  // found in the LICENSE file.
  
  #include "chrome/browser/ui/tabs/tab_strip_model.h"
 +#include "chrome/browser/ui/zan/zan_hooks.h"
++#include "chrome/browser/ui/zan/zan_session_placement.h"
 +#include "content/public/browser/web_contents.h"
  
  #include <algorithm>
  #include <cstddef>
-@@ -796,6 +798,7 @@ tabs::TabModel* TabStripModel::GetActiveTabModel() const {
+@@ -493,6 +496,11 @@ std::unique_ptr<content::WebContents> TabStripModel::DiscardWebContents(
+   WebContents* raw_new_contents = new_contents.get();
+   std::unique_ptr<WebContents> old_contents =
+       GetTabModelAtIndex(index)->DiscardContents(std::move(new_contents));
++  if (zan::IsTabLivePageCompanion(old_contents.get())) {
++    zan::SetTabLivePageCompanion(
++        raw_new_contents,
++        zan::GetTabLivePageCompanionPinId(old_contents.get()));
++  }
+ 
+   // When the active WebContents is replaced send out a selection notification
+   // too. We do this as nearly all observers need to treat a replacement of the
+@@ -796,6 +804,7 @@ tabs::TabModel* TabStripModel::GetActiveTabModel() const {
  void TabStripModel::OnChange(const TabStripModelChange& change,
                               const TabStripSelectionChange& selection) {
    CompleteModelUpdateTransaction();
@@ -901,7 +1052,17 @@ index 071f2205482f268cff433e7ba4174c140cdecaa4..a99cb32e7ea890b12dd20da38bc697df
    OnActiveTabChanged(selection);
  
    for (auto& observer : observers_) {
-@@ -3765,21 +3768,74 @@ TabStripModel::GetGroupsDestroyedFromRemovingTabs(
+@@ -1037,7 +1046,8 @@ std::unique_ptr<DetachedTab> TabStripModel::DetachTabImpl(
+   // database.
+ 
+   std::optional<SessionID> id;
+-  if (create_historical_tab) {
++  if (create_historical_tab &&
++      !zan::IsTabLivePageCompanion(tab->GetContents())) {
+     id = delegate_->CreateHistoricalTab(tab->GetContents());
+   }
+ 
+@@ -3765,21 +3775,74 @@ TabStripModel::GetGroupsDestroyedFromRemovingTabs(
  void TabStripModel::ExecuteCloseTabs(
      base::RepeatingCallback<std::vector<tabs::TabHandle>()> get_tabs_to_close,
      uint32_t close_types) {
@@ -987,7 +1148,7 @@ index 071f2205482f268cff433e7ba4174c140cdecaa4..a99cb32e7ea890b12dd20da38bc697df
  }
  
  void TabStripModel::MarkTabGroupsForClosing(
-@@ -4386,6 +4442,63 @@ void TabStripModel::CloseTabs(base::span<content::WebContents* const> items,
+@@ -4386,6 +4449,63 @@ void TabStripModel::CloseTabs(base::span<content::WebContents* const> items,
      return;
    }
  
@@ -1051,7 +1212,7 @@ index 071f2205482f268cff433e7ba4174c140cdecaa4..a99cb32e7ea890b12dd20da38bc697df
    const bool closing_all = static_cast<int>(filtered_items.size()) == count();
    base::WeakPtr<TabStripModel> ref = weak_factory_.GetWeakPtr();
    if (closing_all) {
-@@ -4421,6 +4534,22 @@ void TabStripModel::CloseTabs(base::span<content::WebContents* const> items,
+@@ -4421,6 +4541,22 @@ void TabStripModel::CloseTabs(base::span<content::WebContents* const> items,
                             : TabStripModelObserver::kCloseAllCanceled);
      }
    }
@@ -1074,7 +1235,7 @@ index 071f2205482f268cff433e7ba4174c140cdecaa4..a99cb32e7ea890b12dd20da38bc697df
  }
  
  std::vector<tabs::TabInterface*> TabStripModel::GetTabRange(
-@@ -4483,6 +4612,7 @@ bool TabStripModel::CloseWebContentses(
+@@ -4483,6 +4619,7 @@ bool TabStripModel::CloseWebContentses(
      return true;
    }
  
@@ -1082,7 +1243,7 @@ index 071f2205482f268cff433e7ba4174c140cdecaa4..a99cb32e7ea890b12dd20da38bc697df
    for (WebContents* contents : items) {
      const int index = GetIndexOfWebContents(contents);
      tabs::TabModel* tab_model = GetTabModelAtIndex(index);
-@@ -5359,6 +5489,13 @@ std::unique_ptr<tabs::TabModel> TabStripModel::RemoveTabFromIndexImpl(
+@@ -5359,6 +5496,13 @@ std::unique_ptr<tabs::TabModel> TabStripModel::RemoveTabFromIndexImpl(
        tab_to_remove->GetGroup();
    std::optional<int> next_selected_index =
        DetermineNewSelectedIndex(tab_to_remove);
@@ -1096,6 +1257,26 @@ index 071f2205482f268cff433e7ba4174c140cdecaa4..a99cb32e7ea890b12dd20da38bc697df
    const bool removed_tab_is_split = tab_to_remove->IsSplit();
    if (removed_tab_is_split) {
      next_selected_index = GetIndexOfTab(
+@@ -6524,14 +6668,18 @@ void TabStripModel::CreateHistoricalSplitIfClosing(
+     uint32_t close_types) {
+   if (close_types & TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB) {
+     std::map<split_tabs::SplitTabId, int> split_closing_counts;
++    std::set<split_tabs::SplitTabId> companion_splits;
+     for (tabs::TabInterface* t : tabs) {
+       std::optional<split_tabs::SplitTabId> split_id = t->GetSplit();
+       if (split_id.has_value()) {
+         split_closing_counts[split_id.value()]++;
++        if (zan::IsTabLivePageCompanion(t->GetContents())) {
++          companion_splits.insert(split_id.value());
++        }
+       }
+     }
+     for (const auto& [split_id, count] : split_closing_counts) {
+-      if (count == 2) {
++      if (count == 2 && !companion_splits.contains(split_id)) {
+         delegate_->CreateHistoricalSplit(split_id);
+       }
+     }
 diff --git a/chrome/browser/ui/tabs/tab_strip_model.h b/chrome/browser/ui/tabs/tab_strip_model.h
 index 773ec66181b77defa96318d964dbb8743838fe1c..20584c11e4f7bb8d31e5b786d0e27c57fbf77bb3 100644
 --- a/chrome/browser/ui/tabs/tab_strip_model.h
@@ -1146,7 +1327,7 @@ index 9a855747c23c7f62e34b71004df2cb68850cd7d0..d5213b6d5b352599efcab6c5d3bd3adf
    registry->RegisterBooleanPref(prefs::kVerticalTabsEnabledFirstTime, false);
    registry->RegisterBooleanPref(prefs::kVerticalTabsCollapsedState, false);
 diff --git a/chrome/browser/ui/browser_live_tab_context.cc b/chrome/browser/ui/browser_live_tab_context.cc
-index cfca5cf1286a82bb4411006bb921009473833fd8..95f53052d918dcd47dfad72babcceb729f63a442 100644
+index cfca5cf1286a82bb4411006bb921009473833fd8..e2ed166ecb3dd05c1f21457ac8b49034c63ab4fb 100644
 --- a/chrome/browser/ui/browser_live_tab_context.cc
 +++ b/chrome/browser/ui/browser_live_tab_context.cc
 @@ -3,6 +3,7 @@
@@ -1157,11 +1338,21 @@ index cfca5cf1286a82bb4411006bb921009473833fd8..95f53052d918dcd47dfad72babcceb72
  
  #include <algorithm>
  #include <memory>
-@@ -200,6 +201,12 @@ std::map<std::string, std::string> BrowserLiveTabContext::GetExtraDataForTab(
+@@ -174,7 +175,7 @@ int BrowserLiveTabContext::GetTabCount() const {
+ }
+ 
+ int BrowserLiveTabContext::GetSelectedIndex() const {
+-  return tab_strip_model_->active_index();
++  return zan::SessionSelectedIndex(*tab_strip_model_);
+ }
+ 
+ std::string BrowserLiveTabContext::GetAppName() const {
+@@ -200,6 +201,13 @@ std::map<std::string, std::string> BrowserLiveTabContext::GetExtraDataForTab(
    std::map<std::string, std::string> extra_data;
    tabs::TabInterface* const tab = tab_strip_model_->GetTabAtIndex(index);
  
-+  if (tab && browser_->GetProfile()->IsRegularProfile()) {
++  if (tab && browser_->GetProfile()->IsRegularProfile() &&
++      !zan::IsTabLivePageCompanion(tab->GetContents())) {
 +    if (auto placement = zan::SerializedTabPlacement(tab->GetContents());
 +        !placement.empty()) {
 +      extra_data[zan::kTabPlacement] = std::move(placement);
@@ -1170,7 +1361,7 @@ index cfca5cf1286a82bb4411006bb921009473833fd8..95f53052d918dcd47dfad72babcceb72
    glic::PopulateGlicExtraData(tab, &extra_data);
    if (auto* contextual_tasks_controller =
            contextual_tasks::ContextualTasksPanelController::From(
-@@ -214,6 +221,12 @@ std::map<std::string, std::string>
+@@ -214,6 +222,12 @@ std::map<std::string, std::string>
  BrowserLiveTabContext::GetExtraDataForWindow() const {
    std::map<std::string, std::string> data;
  
@@ -1183,7 +1374,26 @@ index cfca5cf1286a82bb4411006bb921009473833fd8..95f53052d918dcd47dfad72babcceb72
    auto* controller =
        tabs::VerticalTabStripStateController::From(&browser_.get());
    if (controller) {
-@@ -581,6 +594,10 @@ sessions::LiveTabContext* BrowserLiveTabContext::Create(
+@@ -241,7 +255,17 @@ std::optional<tab_groups::TabGroupId> BrowserLiveTabContext::GetTabGroupForTab(
+ 
+ std::optional<split_tabs::SplitTabId> BrowserLiveTabContext::GetSplitForTab(
+     int index) const {
+-  return tab_strip_model_->GetSplitForTab(index);
++  auto split_id = tab_strip_model_->GetSplitForTab(index);
++  if (split_id && zan::IsCompanionSplit(*tab_strip_model_, *split_id)) {
++    return std::nullopt;
++  }
++  return split_id;
++}
++
++bool BrowserLiveTabContext::ShouldExcludeTabFromHistory(int index) const {
++  return index >= 0 && index < tab_strip_model_->count() &&
++         zan::IsTabLivePageCompanion(
++             tab_strip_model_->GetWebContentsAt(index));
+ }
+ 
+ const tab_groups::TabGroupVisualData*
+@@ -581,6 +605,10 @@ sessions::LiveTabContext* BrowserLiveTabContext::Create(
    BrowserWindowInterface* browser =
        CreateBrowserWindow(std::move(*create_params));
  
@@ -1194,3 +1404,193 @@ index cfca5cf1286a82bb4411006bb921009473833fd8..95f53052d918dcd47dfad72babcceb72
    return BrowserLiveTabContext::From(browser);
  }
  
+diff --git a/chrome/browser/ui/browser_live_tab_context.h b/chrome/browser/ui/browser_live_tab_context.h
+index 135eff521820e6fb8213cb44e89adcc29c518ab5..879432eea6b67890473b01c968bbf4400643c351 100644
+--- a/chrome/browser/ui/browser_live_tab_context.h
++++ b/chrome/browser/ui/browser_live_tab_context.h
+@@ -91,6 +91,7 @@ class BrowserLiveTabContext : public sessions::LiveTabContext {
+       const base::Uuid& saved) const override;
+   bool IsEphemeralTabGroup(const tab_groups::TabGroupId& group) const override;
+   bool IsTabPinned(int index) const override;
++  bool ShouldExcludeTabFromHistory(int index) const override;
+   void SetVisualDataForGroup(
+       const tab_groups::TabGroupId& group,
+       const tab_groups::TabGroupVisualData& visual_data) override;
+diff --git a/chrome/browser/ui/sessions/session_service_browser_helper.cc b/chrome/browser/ui/sessions/session_service_browser_helper.cc
+index 18329efc8ff9278a066b2f5f9614bae5a7104853..b2c2728d39ea7b770a32e81263e011ce5ba4307b 100644
+--- a/chrome/browser/ui/sessions/session_service_browser_helper.cc
++++ b/chrome/browser/ui/sessions/session_service_browser_helper.cc
+@@ -17,6 +17,7 @@
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/tabs/zan_tab_lifecycle.h"
+ #include "components/sessions/content/session_tab_helper.h"
+ #include "components/sessions/core/session_id.h"
+ #include "components/sessions/core/tab_restore_service.h"
+@@ -120,7 +121,7 @@ void SessionServiceBrowserHelper::OnTabStripModelChanged(
+         SessionServiceBase* service = GetSessionService();
+         if (service) {
+           service->TabInserted(contents.contents);
+-          int new_active_index = tab_strip_model->active_index();
++          int new_active_index = zan::SessionSelectedIndex(*tab_strip_model);
+           if (contents.index < new_active_index) {
+             service->SetSelectedTabInWindow(session_id_, new_active_index);
+           }
+@@ -140,7 +141,7 @@ void SessionServiceBrowserHelper::OnTabStripModelChanged(
+           SessionServiceBase* service_existing = GetSessionServiceIfExisting();
+           if (service_existing) {
+             service_existing->SetSelectedTabInWindow(
+-                session_id_, tab_strip_model->active_index());
++                session_id_, zan::SessionSelectedIndex(*tab_strip_model));
+           }
+           SyncHistoryWithTabs(0);
+         }
+@@ -150,6 +151,17 @@ void SessionServiceBrowserHelper::OnTabStripModelChanged(
+     case TabStripModelChange::kMoved: {
+       auto* move = change.GetMove();
+       SyncHistoryWithTabs(std::min(move->from_index, move->to_index));
++      const int active = tab_strip_model->active_index();
++      auto split = active >= 0 ? tab_strip_model->GetSplitForTab(active)
++                               : std::nullopt;
++      if (!tab_strip_model->closing_all() &&
++          (zan::SessionSelectedIndex(*tab_strip_model) != active ||
++           (split && zan::IsCompanionSplit(*tab_strip_model, *split)))) {
++        if (SessionServiceBase* service = GetSessionServiceIfExisting()) {
++          service->SetSelectedTabInWindow(
++              session_id_, zan::SessionSelectedIndex(*tab_strip_model));
++        }
++      }
+       break;
+     }
+     case TabStripModelChange::kReplaced: {
+@@ -165,7 +177,7 @@ void SessionServiceBrowserHelper::OnTabStripModelChanged(
+       SyncHistoryWithTabs(replace->index);
+       if (session_service) {
+         session_service->TabInserted(replace->new_contents);
+-        int new_active_index = tab_strip_model->active_index();
++        int new_active_index = zan::SessionSelectedIndex(*tab_strip_model);
+         if (replace->index < new_active_index) {
+           session_service->SetSelectedTabInWindow(session_id_,
+                                                   new_active_index);
+@@ -192,8 +204,8 @@ void SessionServiceBrowserHelper::OnTabStripModelChanged(
+   // up by sessions when created.
+   SessionServiceBase* service = GetSessionServiceIfExisting();
+   if (service && !tab_strip_model->closing_all()) {
+-    service->SetSelectedTabInWindow(session_id_,
+-                                    tab_strip_model->active_index());
++    service->SetSelectedTabInWindow(
++        session_id_, zan::SessionSelectedIndex(*tab_strip_model));
+     service->SetLastActiveTime(
+         session_id_,
+         sessions::SessionTabHelper::IdForTab(selection.new_contents),
+@@ -293,6 +305,15 @@ void SessionServiceBrowserHelper::OnSplitTabChanged(
+     const SplitTabChange& change) {
+   switch (change.type) {
+     case SplitTabChange::Type::kAdded: {
++      if (zan::IsCompanionSplit(*tab_strip_model_, change.split_id)) {
++        if (!tab_strip_model_->closing_all()) {
++          if (SessionServiceBase* service = GetSessionServiceIfExisting()) {
++            service->SetSelectedTabInWindow(
++                session_id_, zan::SessionSelectedIndex(*tab_strip_model_));
++          }
++        }
++        break;
++      }
+       for (std::pair<tabs::TabInterface*, int> split_tabs :
+            change.GetAddedChange()->tabs()) {
+         UpdateSplitTabSessionData(split_tabs.first, change.split_id);
+@@ -305,7 +326,8 @@ void SessionServiceBrowserHelper::OnSplitTabChanged(
+     case SplitTabChange::Type::kVisualsChanged: {
+       // Intermediate ratio updates from dragging shouldn't spam the session
+       // storage. They are saved when the drag completes.
+-      if (!change.GetVisualsChange()->is_intermediate()) {
++      if (!change.GetVisualsChange()->is_intermediate() &&
++          !zan::IsCompanionSplit(*tab_strip_model_, change.split_id)) {
+         UpdateSplitTabSessionVisualData(change.split_id);
+       }
+       break;
+diff --git a/components/sessions/core/live_tab_context.h b/components/sessions/core/live_tab_context.h
+index f6daa879ed97355e4514e6160962e743f21a311b..660b488cb513e05615fbfc99efa90efb5e8199e8 100644
+--- a/components/sessions/core/live_tab_context.h
++++ b/components/sessions/core/live_tab_context.h
+@@ -71,6 +71,7 @@ class SESSIONS_EXPORT LiveTabContext {
+   virtual bool IsEphemeralTabGroup(
+       const tab_groups::TabGroupId& group) const = 0;
+   virtual bool IsTabPinned(int index) const = 0;
++  virtual bool ShouldExcludeTabFromHistory(int index) const;
+   // Update |group|'s metadata. Should only be called for |group| if a tab has
+   // been restored in |group| via AddRestoredTab() or ReplaceRestoredTab().
+   virtual void SetVisualDataForGroup(
+diff --git a/components/sessions/core/tab_restore_service_helper.cc b/components/sessions/core/tab_restore_service_helper.cc
+index 67b5e76d81d3718cf9b2d9d0d6bf73d92a9bc06c..a9d749c3d4cc07999500d8ddf62d264e18072a8a 100644
+--- a/components/sessions/core/tab_restore_service_helper.cc
++++ b/components/sessions/core/tab_restore_service_helper.cc
+@@ -299,6 +299,10 @@ void TabRestoreServiceHelper::RemoveObserver(
+   observer_list_.RemoveObserver(observer);
+ }
+ 
++bool LiveTabContext::ShouldExcludeTabFromHistory(int index) const {
++  return false;
++}
++
+ std::optional<SessionID> TabRestoreServiceHelper::CreateHistoricalTab(
+     LiveTab* live_tab,
+     int index) {
+@@ -313,6 +317,9 @@ std::optional<SessionID> TabRestoreServiceHelper::CreateHistoricalTab(
+   if (closing_contexts_.find(context) != closing_contexts_.end()) {
+     return std::nullopt;
+   }
++  if (context && index >= 0 && context->ShouldExcludeTabFromHistory(index)) {
++    return std::nullopt;
++  }
+   std::optional<tab_groups::TabGroupId> group =
+       context ? context->GetTabGroupForTab(index) : std::nullopt;
+   if (group.has_value() &&
+@@ -368,7 +375,14 @@ std::optional<SessionID> TabRestoreServiceHelper::BrowserClosing(
+   window->user_title = context->GetUserTitle();
+   window->extra_data = context->GetExtraDataForWindow();
+ 
++  const int original_selected_index = window->selected_tab_index;
+   for (int tab_index = 0; tab_index < context->GetTabCount(); ++tab_index) {
++    if (context->ShouldExcludeTabFromHistory(tab_index)) {
++      if (tab_index < original_selected_index) {
++        --window->selected_tab_index;
++      }
++      continue;
++    }
+     auto tab = std::make_unique<Tab>();
+     PopulateTab(tab.get(), tab_index, context,
+                 context->GetLiveTabAt(tab_index));
+@@ -398,8 +412,9 @@ std::optional<SessionID> TabRestoreServiceHelper::BrowserClosing(
+     return std::nullopt;
+   }
+ 
+-  window->selected_tab_index = std::min(
+-      static_cast<int>(window->tabs.size() - 1), window->selected_tab_index);
++  window->selected_tab_index = std::clamp(
++      window->selected_tab_index, 0,
++      static_cast<int>(window->tabs.size() - 1));
+   const SessionID id = window->id;
+   if (!AddEntry(std::move(window), /*notify=*/true, /*to_front=*/true)) {
+     return std::nullopt;
+@@ -423,6 +438,9 @@ TabRestoreServiceHelper::CreateHistoricalGroupImpl(
+   group->timestamp = TimeNow();
+ 
+   for (int tab_index = 0; tab_index < context->GetTabCount(); ++tab_index) {
++    if (context->ShouldExcludeTabFromHistory(tab_index)) {
++      continue;
++    }
+     if (context->GetTabGroupForTab(tab_index) == id) {
+       auto tab = std::make_unique<Tab>();
+       PopulateTab(tab.get(), tab_index, context,
+@@ -467,6 +485,9 @@ void TabRestoreServiceHelper::CreateHistoricalSplit(
+ 
+   std::vector<std::pair<int, LiveTab*>> split_tabs;
+   for (int tab_index = 0; tab_index < context->GetTabCount(); ++tab_index) {
++    if (context->ShouldExcludeTabFromHistory(tab_index)) {
++      continue;
++    }
+     if (context->GetSplitForTab(tab_index) == id) {
+       LiveTab* live_tab = context->GetLiveTabAt(tab_index);
+       closing_split_tabs_[id].insert(live_tab->GetSessionID());

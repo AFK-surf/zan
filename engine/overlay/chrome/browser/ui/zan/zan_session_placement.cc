@@ -2,6 +2,7 @@
 
 #include <array>
 #include <memory>
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -32,9 +33,21 @@ constexpr size_t kMaxIdBytes = 64;
 constexpr size_t kMaxPinnedUrlBytes = 4096;
 constexpr std::string_view kWireVersion = "1:";
 
+std::set<int>& ActiveLivePageCompanionTabIds() {
+  static auto* ids = new std::set<int>();
+  return *ids;
+}
+
 struct TabState : base::SupportsUserData::Data {
+  ~TabState() override {
+    if (tracked_session_tab_id > 0) {
+      ActiveLivePageCompanionTabIds().erase(tracked_session_tab_id);
+    }
+  }
   SessionPlacement placement;
   bool restored = false;
+  std::string live_page_companion_pin_id;
+  int tracked_session_tab_id = 0;
 };
 
 template <typename T>
@@ -239,6 +252,9 @@ std::optional<std::string> TakeRestoredWindowSpace(BrowserWindowInterface* brows
 
 void SaveTabPlacement(BrowserWindowInterface* browser, content::WebContents* tab,
                       const SessionPlacement& placement) {
+  if (!tab || IsTabLivePageCompanion(tab)) {
+    return;
+  }
   if (placement.space_id.size() > kMaxIdBytes ||
       placement.folder_id.size() > kMaxIdBytes ||
       placement.pinned_url.size() > kMaxPinnedUrlBytes ||
@@ -275,6 +291,47 @@ void SaveWindowSpace(BrowserWindowInterface* browser, const std::string& space) 
   if (auto* service = SessionServiceFactory::GetForProfileIfExisting(browser->GetProfile())) {
     service->AddWindowExtraData(browser->GetSessionID(), kWindowSpace,
                                 SerializedWindowSpace(browser));
+  }
+}
+
+bool IsTabLivePageCompanion(const content::WebContents* tab) {
+  return !GetTabLivePageCompanionPinId(tab).empty();
+}
+
+bool IsLivePageCompanionSessionTabId(int tab_id) {
+  return tab_id > 0 && ActiveLivePageCompanionTabIds().contains(tab_id);
+}
+
+std::string GetTabLivePageCompanionPinId(const content::WebContents* tab) {
+  if (!tab) return {};
+  auto* state =
+      UserData<TabState>(const_cast<content::WebContents*>(tab), false);
+  return state ? state->live_page_companion_pin_id : std::string();
+}
+
+void SetTabLivePageCompanion(content::WebContents* tab,
+                             const std::string& pin_id) {
+  if (!tab || pin_id.empty() || pin_id.size() > kMaxIdBytes) return;
+  ClearTabLivePageCompanion(tab, /*keep_session_excluded=*/true);
+  UserData<TabState>(tab, true)->live_page_companion_pin_id = pin_id;
+}
+
+void ClearTabLivePageCompanion(content::WebContents* tab,
+                               bool keep_session_excluded) {
+  if (!tab) return;
+  const int tid = sessions::SessionTabHelper::IdForTab(tab).id();
+  auto* state = UserData<TabState>(tab, keep_session_excluded);
+  if (state) {
+    state->live_page_companion_pin_id.clear();
+    const int old = state->tracked_session_tab_id;
+    if (old > 0 && (!keep_session_excluded || old != tid)) {
+      ActiveLivePageCompanionTabIds().erase(old);
+    }
+    state->tracked_session_tab_id = keep_session_excluded ? tid : 0;
+  }
+  if (tid > 0) {
+    if (keep_session_excluded) ActiveLivePageCompanionTabIds().insert(tid);
+    else ActiveLivePageCompanionTabIds().erase(tid);
   }
 }
 
