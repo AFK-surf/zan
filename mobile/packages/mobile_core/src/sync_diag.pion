@@ -1,0 +1,74 @@
+/// Only these values cross the worker boundary as diagnostics. Never accept free text.
+#derive(Eq)
+pub enum SyncDiagStage {
+  OAuthExchange
+  TokenRefresh
+  About
+  List
+  Read
+  Write
+  Delete
+  Decode
+  Worker
+}
+
+#derive(Eq)
+pub enum SyncDiagReason {
+  Http(Int)
+  Tls
+  Dns
+  Connect
+  Timeout
+  Proxy
+  Redirect
+  Parse
+  RateLimit
+  Quota
+  Auth
+  ScopeMissing
+  Cancelled
+  WorkerClosed
+  Unknown
+}
+
+#derive(Eq)
+pub struct SyncDiag {
+  pub stage : SyncDiagStage
+  pub reason : SyncDiagReason
+}
+
+pub fn SyncDiag::new(stage : SyncDiagStage, reason : SyncDiagReason) -> SyncDiag {
+  SyncDiag::{ stage, reason }
+}
+
+pub fn SyncDiag::code(self : SyncDiag) -> String {
+  let stage = match self.stage {
+    OAuthExchange => "OAUTH"
+    TokenRefresh => "REFRESH"
+    About => "ABOUT"
+    List => "LIST"
+    Read => "READ"
+    Write => "WRITE"
+    Delete => "DELETE"
+    Decode => "DECODE"
+    Worker => "WORKER"
+  }
+  let reason = match self.reason {
+    Http(n) => if n >= 100 && n <= 599 { "HTTP " + n.to_string() } else { "UNKNOWN" }
+    Tls => "TLS"
+    Dns => "DNS"
+    Connect => "CONNECT"
+    Timeout => "TIMEOUT"
+    Proxy => "PROXY"
+    Redirect => "REDIRECT"
+    Parse => "PARSE"
+    RateLimit => "RATE LIMIT"
+    Quota => "QUOTA"
+    Auth => "AUTH"
+    ScopeMissing => "SCOPE MISSING"
+    Cancelled => "CANCELLED"
+    WorkerClosed => "CLOSED"
+    Unknown => "UNKNOWN"
+  }
+  stage + " · " + reason
+}

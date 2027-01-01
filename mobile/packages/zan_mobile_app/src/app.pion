@@ -1441,11 +1441,43 @@ pub fn MobileAppState::sync_ui_state(self : MobileAppState) -> mobile_core::Sync
   match self.sync_ctrl.v { Some(c) => c.store.ui_state; None => mobile_core::SyncUiState::SignedOut }
 }
 
+fn MobileAppState::sync_settings_status(self : MobileAppState) -> String {
+  let state = self.sync_ui_state()
+  if self.sync_auth_notice.v == "" && self.sync_ctrl.v is Some(ctrl) && ctrl.sync_diagnostic() is Some(d) && d.reason == .ScopeMissing {
+    return "Sign in again and allow Drive access."
+  }
+  state.message()
+}
+
+fn MobileAppState::sync_diagnostic_code(self : MobileAppState) -> String {
+  let _ = self.sync_rev.get()
+  guard self.sync_ctrl.v is Some(c) && c.sync_diagnostic() is Some(diag) else { return "" }
+  if c.is_sync_in_flight() { return "" }
+  diag.code()
+}
+
+fn MobileAppState::request_sync_feedback(self : MobileAppState) -> String {
+  guard self.sync_ctrl.v is Some(ctrl) else { return "Could not start sync." }
+  if !ctrl.scheduler.is_online() { return "Waiting for a connection." }
+  let sent = self.request_sync()
+  if ctrl.has_pending_sync_followup() || self.sync_requested_while_loading_pins.v > 0 { return "Sync queued." }
+  if sent { return if ctrl.sync_diagnostic().is_some() { "Retrying sync…" } else { "Syncing…" } }
+  if self.is_buffering_startup() || ctrl.store.device_id == "" { return "Waiting to sync…" }
+  "Could not start sync."
+}
+
 pub fn MobileAppState::sync_banner_kind(self : MobileAppState) -> mobile_core::SyncBannerKind {
   let _ = self.sync_rev.get()
   let _ = self.settings_rev.get()
   if !self.manager.v.settings.sync_feature_enabled { return mobile_core::SyncBannerKind::Hidden }
-  match self.sync_ctrl.v { Some(c) => c.scheduler.banner_kind(); None => mobile_core::SyncBannerKind::Hidden }
+  guard self.sync_ctrl.v is Some(ctrl) else { return .Hidden }
+  let banner = ctrl.scheduler.banner_kind()
+  if banner is mobile_core::SyncBannerKind::ConsecutiveFailures(_) {
+    if !ctrl.scheduler.is_online() || self.is_buffering_startup() || ctrl.store.device_id == "" { return .Waiting }
+    if ctrl.has_pending_sync_followup() || self.sync_requested_while_loading_pins.v > 0 { return .Queued }
+    if ctrl.is_sync_in_flight() { return .Retrying }
+  }
+  banner
 }
 
 pub fn MobileAppState::set_auth_entropy_provider(self : MobileAppState, provider : () -> Result[(String, Bytes), String]) -> Unit {
@@ -1520,32 +1552,36 @@ pub fn MobileAppState::sync_wake_key(self : MobileAppState) -> String {
 }
 
 fn auth_rejected_notice(reason : String, ui_err : mobile_core::SyncUiState) -> String {
-  let msg = ui_err.message()
-  if msg != "" { msg } else if reason != "" { reason } else { "Sign-in failed. Please try again." }
+  if reason == "missing_required_scope" { return "Sign in again and allow Drive access." }
+  ui_err.message()
+}
+
+fn MobileAppState::activate_interactive_sync(self : MobileAppState) -> Unit {
+  self.auto_restore_eligible.v = false
+  self.tokens_load_in_flight_epoch.v = -1
+  self.sync_auth_notice.v = ""
+  self.pins_load_phase.v = PinsLoadPhase::Idle
+  self.sync_requested_while_loading_pins.v = 0
+  self.enqueued_deferred_unpins.clear()
+  self.inflight_pins_persist_unpins.clear()
+  self.enqueued_deferred_space_edits.clear()
+  self.inflight_pins_persist_spaces.clear()
+  self.sync_invalidation_gen.v += 1
+  self.boot_auto_restored.v = false
+  self.mem_pre_token_space_edits.clear()
+  if self.sync_ctrl.v is Some(ctrl) && ctrl.persistent_account_key().is_some() {
+    self.isolate_sync_pin_metadata(ctrl.persistent_account_key())
+    self.apply_deferred_unpin_tombstones(ctrl)
+    self.apply_deferred_space_edits(ctrl)
+  }
+  self.persist_sync_tokens(clear_if_unpersistable=true)
+  let _ = self.request_pending_pins_load()
 }
 
 fn MobileAppState::apply_auth_callback_decision(self : MobileAppState, dec : mobile_core::AuthCallbackDecision) -> Unit {
   match dec {
     mobile_core::AuthCallbackDecision::AuthorizedDirectly(_, _) => {
-      self.auto_restore_eligible.v = false
-      self.tokens_load_in_flight_epoch.v = -1
-      self.sync_auth_notice.v = ""
-      self.pins_load_phase.v = PinsLoadPhase::Idle
-      self.sync_requested_while_loading_pins.v = 0
-      self.enqueued_deferred_unpins.clear()
-      self.inflight_pins_persist_unpins.clear()
-      self.enqueued_deferred_space_edits.clear()
-      self.inflight_pins_persist_spaces.clear()
-      self.sync_invalidation_gen.v += 1
-      self.boot_auto_restored.v = false
-      self.mem_pre_token_space_edits.clear()
-      if self.sync_ctrl.v is Some(ctrl) {
-        self.isolate_sync_pin_metadata(ctrl.persistent_account_key())
-        self.apply_deferred_unpin_tombstones(ctrl)
-        self.apply_deferred_space_edits(ctrl)
-      }
-      self.persist_sync_tokens(clear_if_unpersistable=true)
-      let _ = self.request_pending_pins_load()
+      self.activate_interactive_sync()
     }
     mobile_core::AuthCallbackDecision::StartTokenExchange(_, _) | mobile_core::AuthCallbackDecision::Cancelled => {
       self.sync_auth_notice.v = ""
@@ -1633,7 +1669,12 @@ pub fn MobileAppState::start_sign_in(self : MobileAppState) -> Result[Int, Strin
 pub fn MobileAppState::trigger_sync_recovery(self : MobileAppState) -> Bool {
   match self.sync_banner_kind() {
     mobile_core::SyncBannerKind::NeedsReauth => self.start_sign_in().is_ok()
-    mobile_core::SyncBannerKind::ConsecutiveFailures(_) => self.request_sync()
+    ConsecutiveFailures(_) | Retrying | Queued => {
+      let sent = self.request_sync()
+      if !sent { self.bump_sync() }
+      sent
+    }
+    Waiting => false
     mobile_core::SyncBannerKind::Hidden => false
   }
 }
@@ -1642,7 +1683,7 @@ fn MobileAppState::sync_banner_key(self : MobileAppState) -> String {
   match self.sync_banner_kind() {
     mobile_core::SyncBannerKind::Hidden => ""
     mobile_core::SyncBannerKind::NeedsReauth => "reauth"
-    mobile_core::SyncBannerKind::ConsecutiveFailures(_) => "retry"
+    ConsecutiveFailures(_) | Retrying | Queued | Waiting => "retry"
   }
 }
 
@@ -1681,6 +1722,7 @@ pub fn MobileAppState::on_app_visibility_change(self : MobileAppState, visible :
 
 pub fn MobileAppState::on_network_online_change(self : MobileAppState, online : Bool) -> Unit {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
+  let was_online = ctrl.scheduler.is_online()
   let prev_due = ctrl.scheduler.next_due_ms()
   let sched_trigger = ctrl.scheduler.on_online_change(online, self.now()).is_some()
   if !self.manager.v.settings.sync_feature_enabled { return }
@@ -1689,7 +1731,7 @@ pub fn MobileAppState::on_network_online_change(self : MobileAppState, online : 
     let _ = self.request_sync_internal(is_auto=true)
   } else if online && self.dispatch_pending_sync_followup() {
     ()
-  } else if ctrl.scheduler.next_due_ms() != prev_due {
+  } else if ctrl.scheduler.next_due_ms() != prev_due || was_online != online {
     self.bump_sync()
   }
 }
@@ -2196,7 +2238,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
             if was_bg && was_shield { self.space_store.v.arm_incognito_opaque_shield(true) }
             self.reconcile_sync_feature_change(prev_sync, self.manager.v.settings.sync_feature_enabled)
             let mut migrated_pre = false
-            if self.sync_ctrl.v is Some(ctrl) && ctrl.is_signed_in() {
+            if self.sync_ctrl.v is Some(ctrl) && ctrl.is_signed_in() && ctrl.persistent_account_key().is_some() {
               let _ = self.space_store.v.clear_sync_pin_metadata(keep_account_id=ctrl.persistent_account_key())
               if self.boot_auto_restored.v { migrated_pre = self.migrate_mem_pre_token_space_edits(ctrl) }
               self.apply_deferred_unpin_tombstones(ctrl)
@@ -2465,8 +2507,8 @@ pub fn MobileAppState::request_tokens_load(self : MobileAppState) -> Bool {
   self.ensure_sync_tokens_loaded()
 }
 
-fn MobileAppState::isolate_sync_pin_metadata(self : MobileAppState, keep_account_id : Option[String]) -> Unit {
-  if self.space_store.v.clear_sync_pin_metadata(keep_account_id=keep_account_id) {
+fn MobileAppState::isolate_sync_pin_metadata(self : MobileAppState, keep_account_id : Option[String], session_pins~ : Array[zan_sync_core::LwwEntry] = []) -> Unit {
+  if self.space_store.v.clear_sync_pin_metadata(keep_account_id=keep_account_id, session_pins~) {
     if !self.is_buffering_startup() { self.persist_normal_state() }
     self.bump_space()
   }
@@ -2529,7 +2571,7 @@ fn MobileAppState::confirm_deferred_unpins(self : MobileAppState, confirmed : Ar
 
 fn MobileAppState::apply_deferred_unpin_tombstones(self : MobileAppState, ctrl : MobileAuthSyncController) -> Unit {
   if self.space_store.v.deferred_unpin_tombstones.is_empty() { return }
-  let acc = match ctrl.persistent_account_key() { Some(a) => a; None => { self.clear_deferred_unpin_tombstones(); return } }
+  let acc = match ctrl.persistent_account_key() { Some(a) => a; None => return }
   let kept : Array[(String, String, Int64)] = []
   let mut dropped = false
   for item in self.space_store.v.deferred_unpin_tombstones { if item.0 == acc { kept.push(item) } else { dropped = true } }
@@ -2699,6 +2741,9 @@ fn MobileAppState::enqueue_space_sync_edit(self : MobileAppState, space_id : Str
         }
       }
     }
+  } else if ctrl.oauth.phase == mobile_core::MobileAuthPhase::PausedReauth && ctrl.persistent_account_key() is Some(owner) && space_owned_by_account(sp, Some(owner)) {
+    self.space_store.v.record_deferred_space_edit(owner, sp.id, ts, title~, icon~, color~)
+    if !self.is_buffering_startup() { self.persist_normal_state() }
   } else if (self.tokens_load_in_flight_epoch.v == ctrl.session_epoch() || self.auto_restore_eligible.v) && ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle {
     self.record_mem_pre_token_space_edit(sp.id, ts, title~, icon~, color~)
   }
@@ -2797,7 +2842,7 @@ fn MobileAppState::apply_deferred_space_edits(self : MobileAppState, ctrl : Mobi
   if !self.manager.v.settings.sync_feature_enabled || !ctrl.is_signed_in() { return }
   let cur_acc = ctrl.persistent_account_key()
   if self.space_store.v.deferred_space_edits.is_empty() { return }
-  let acc = match cur_acc { Some(a) => a; None => { self.clear_deferred_space_edits(); return } }
+  let acc = match cur_acc { Some(a) => a; None => return }
   let kept : Array[mobile_core::DeferredSpaceEdit] = []
   let mut dropped = false
   for item in self.space_store.v.deferred_space_edits {
@@ -2939,24 +2984,19 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
   let prev_ep = ctrl.session_epoch()
   match ctrl.apply_event(ev, self.now()) {
     Ignored => return
-    SessionActivated => {
-      self.auto_restore_eligible.v = false
-      self.tokens_load_in_flight_epoch.v = -1
-      self.sync_auth_notice.v = ""
-      self.pins_load_phase.v = PinsLoadPhase::Idle
-      self.sync_requested_while_loading_pins.v = 0
-      self.enqueued_deferred_unpins.clear()
-      self.inflight_pins_persist_unpins.clear()
-      self.enqueued_deferred_space_edits.clear()
-      self.inflight_pins_persist_spaces.clear()
-      self.sync_invalidation_gen.v += 1
-      self.boot_auto_restored.v = false
-      self.mem_pre_token_space_edits.clear()
-      self.isolate_sync_pin_metadata(ctrl.persistent_account_key())
+    SessionActivated => self.activate_interactive_sync()
+    AccountBound => {
+      self.isolate_sync_pin_metadata(ctrl.persistent_account_key(), session_pins=ctrl.store.pending_pins())
       self.apply_deferred_unpin_tombstones(ctrl)
       self.apply_deferred_space_edits(ctrl)
-      self.persist_sync_tokens(clear_if_unpersistable=true)
-      let _ = self.request_pending_pins_load()
+      self.persist_sync_tokens()
+      if self.request_pending_pins_load() {
+        self.sync_requested_while_loading_pins.v = 2
+      } else if self.persist_worker.v is None {
+        let _ = self.request_sync()
+      } else {
+        self.pins_load_phase.v = PinsLoadPhase::Failed
+      }
     }
     TokensRefreshed => {
       if ctrl.take_tokens_dirty() { self.persist_sync_tokens() }
@@ -3129,7 +3169,7 @@ pub fn MobileAppState::unpin_site_from_space(self : MobileAppState, space_id : S
   if !removed { return false }
   let mut tracked_unpin = false
   if self.manager.v.settings.sync_feature_enabled && self.sync_ctrl.v is Some(ctrl) {
-    if removed_pid is Some(pid) && pid != "" && removed_acc is Some(acc) && acc != "" && (!ctrl.is_signed_in() || ctrl.persistent_account_key() == Some(acc)) {
+    if removed_pid is Some(pid) && pid != "" && removed_acc is Some(acc) && acc != "" && (!ctrl.is_signed_in() || ctrl.persistent_account_key() is None || ctrl.persistent_account_key() == Some(acc)) {
       self.space_store.v.deferred_unpin_tombstones.push((acc, pid, self.now()))
       tracked_unpin = true
     }

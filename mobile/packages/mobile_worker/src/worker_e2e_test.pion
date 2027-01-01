@@ -5,7 +5,9 @@
 ///| 4. Pending-pins restore merge (never clobbers new pins) + unpin persist + AuthExpired disk preservation + error isolation.
 ///| 5. Dual-platform OAuth (iOS WebAuth + Android Play Services) + bucketed history sync + ExchangeToken rollback + on_url persist.
 
+import "fetch"
 import "fs"
+import "ioerr"
 import "http"
 import "json"
 import "mobile_core"
@@ -72,7 +74,7 @@ fn drain_persist_until_fence(
 fn pump_sync_once(
   sctx : ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv],
   guard_ : zan_mobile_app::SyncWorkerGuard,
-  http_exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String],
+  http_exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason],
   blocked_epoch~ : AtomicInt = AtomicInt::new(-1),
 ) -> Bool {
   match sctx.recv() {
@@ -123,7 +125,7 @@ fn MockServer::find_by_id(self : MockServer, fid : String) -> Option[FakeEntry] 
   None
 }
 
-fn MockServer::handle(self : MockServer, spec : seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, String] {
+fn MockServer::handle(self : MockServer, spec : seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason] {
   self.http_calls += 1
   if spec.method == "POST" && spec.url.contains("/token") {
     self.token_post_count += 1
@@ -221,7 +223,7 @@ fn MockServer::handle(self : MockServer, spec : seep_webdav::HttpRequestSpec) ->
     }
     return Ok(seep_webdav::HttpResponseView::{ status: 404, headers: [], body: Bytes::new(0) })
   }
-  Err("unexpected request: " + spec.method + " " + spec.url)
+  Err(.Unknown)
 }
 
 fn ios_cfg() -> mobile_core::MobileAuthConfig {
@@ -691,9 +693,9 @@ test "6. P0 controller replacement blocks stale same-epoch SyncDone, AuthExpired
   }
   // Direct handle_sync_event_for(gen_a, ...) AND old worker emit MUST both be rejected!
   state.handle_sync_event_for(gen_a, zan_mobile_app::SyncEv::SyncDone(fake_done))
-  state.handle_sync_event_for(gen_a, zan_mobile_app::SyncEv::SyncFailed(0, 1, 1, mobile_core::SyncFailureKind::AuthExpired))
+  state.handle_sync_event_for(gen_a, zan_mobile_app::SyncEv::SyncFailed(0, 1, 1, mobile_core::SyncFailureKind::AuthExpired, mobile_core::SyncDiag::new(.List, .Http(503))))
   sctx_a.emit(zan_mobile_app::SyncEv::SyncDone(fake_done))
-  sctx_a.emit(zan_mobile_app::SyncEv::SyncFailed(0, 1, 1, mobile_core::SyncFailureKind::AuthExpired))
+  sctx_a.emit(zan_mobile_app::SyncEv::SyncFailed(0, 1, 1, mobile_core::SyncFailureKind::AuthExpired, mobile_core::SyncDiag::new(.List, .Http(503))))
   t.frame()
   debug_assert(ctrl_b.is_signed_in() && ctrl_b.store.view.spaces.length() == 0, "B isolated from A same-epoch SyncDone & AuthExpired")
   debug_assert(state.sync_ui_state() == mobile_core::SyncUiState::Syncing, "B ui_state untouched")
@@ -983,10 +985,10 @@ test "9. P1#4/#5 401 blocks queued same-epoch RunSync pre-drain, seq precedes Au
     history_cursors_json: "{}",
   }
   debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncDone(done2), 9200L) == zan_mobile_app::SyncApplyOutcome::SnapshotSynced, "seq=2 applied")
-  debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncFailed(wg2, ep2, 1, mobile_core::SyncFailureKind::AuthExpired), 9201L) == zan_mobile_app::SyncApplyOutcome::Ignored, "stale seq=1 AuthExpired rejected")
+  debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncFailed(wg2, ep2, 1, mobile_core::SyncFailureKind::AuthExpired, mobile_core::SyncDiag::new(.List, .Http(503))), 9201L) == zan_mobile_app::SyncApplyOutcome::Ignored, "stale seq=1 AuthExpired rejected")
   debug_assert(ctrl.is_signed_in() && ctrl.store.ui_state == mobile_core::SyncUiState::Synced(9200L), "signed_in & Synced preserved against stale AuthExpired")
-  debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncFailed(wg2, ep2, 4, mobile_core::SyncFailureKind::TransportError("err4")), 9202L) == zan_mobile_app::SyncApplyOutcome::ErrorUpdated, "seq=4 failure applied")
-  debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncFailed(wg2, ep2, 3, mobile_core::SyncFailureKind::TransportError("err3")), 9203L) == zan_mobile_app::SyncApplyOutcome::Ignored, "stale seq=3 (> last_sync_seq=2) rejected by last_event_seq=4")
+  debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncFailed(wg2, ep2, 4, mobile_core::SyncFailureKind::TransportError("err4"), mobile_core::SyncDiag::new(.List, .Http(503))), 9202L) == zan_mobile_app::SyncApplyOutcome::ErrorUpdated, "seq=4 failure applied")
+  debug_assert(ctrl.apply_event(zan_mobile_app::SyncEv::SyncFailed(wg2, ep2, 3, mobile_core::SyncFailureKind::TransportError("err3"), mobile_core::SyncDiag::new(.List, .Http(503))), 9203L) == zan_mobile_app::SyncApplyOutcome::Ignored, "stale seq=3 (> last_sync_seq=2) rejected by last_event_seq=4")
 
   // 9c. Real Some(closed_worker).send == false triggers ExchangeToken oauth.phase rollback + exact sync_worker_closed Error ui_state.
   let (sw_closed, _) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
@@ -995,7 +997,7 @@ test "9. P1#4/#5 401 blocks queued same-epoch RunSync pre-drain, seq precedes Au
   let (rid_c, _) = must_ok(ctrl.begin_ios_sign_in("st-real-closed", test_entropy(), now.v + 50L, allow_headless=true))
   let _ = ctrl.handle_ios_callback(mobile_core::AuthCallbackInput::{ source: mobile_core::CallbackSource::LiveSession(rid_c), callback_url: ctrl.oauth.config.redirect_uri + "?code=x&state=st-real-closed", host_error: "", play_result: None }, now.v + 50L)
   debug_assert(ctrl.oauth.phase != mobile_core::MobileAuthPhase::ExchangingCode(rid_c), "real closed worker send=false rolled back oauth.phase")
-  debug_assert(ctrl.store.ui_state == mobile_core::SyncUiState::from_failure(mobile_core::SyncFailureKind::TransportError("sync_worker_closed")), "send=false sets exact sync_worker_closed Error")
+  debug_assert(ctrl.store.ui_state is Error(_) && ctrl.sync_diagnostic() == Some(mobile_core::SyncDiag::new(.Worker, .WorkerClosed)), "closed exchange worker reports a safe code")
   t.dispose()
 
   // 9d. Android AuthorizationClient wired to live MockServer worker: 0 /token POSTs, real Drive GET+POST, and Synced!
@@ -1030,7 +1032,7 @@ test "9. P1#4/#5 401 blocks queued same-epoch RunSync pre-drain, seq precedes Au
 
   // 9e. Production execute_http_request pre-send should_cancel aborts before fetch::send.
   let cancel_spec = seep_webdav::HttpRequestSpec::{ method: "GET", url: "http://127.0.0.1:9/drive/v3/files", path: "", headers: [], body: Bytes::new(0), allow_redirects: false }
-  debug_assert(execute_http_request(w, cancel_spec, should_cancel=fn() { true }) is Err("cancelled"), "execute_http_request honors pre-send should_cancel")
+  debug_assert(execute_http_request(w, cancel_spec, should_cancel=fn() { true }) is Err(.Cancelled), "execute_http_request honors pre-send should_cancel")
 
   ta.dispose()
   cleanup_tmp_dir(w, dir)
@@ -1187,7 +1189,7 @@ test "11. disabling Sync cancels queued RunSync and ExchangingCode with 0 HTTP, 
   debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "disable cancelled ExchangingCode back to Idle")
   debug_assert(pump_sync_once(sctx2, ctrl.worker_guard(), fn(r) { srv.handle(r) }), "pumped cancelled ExchangeToken")
   debug_assert(srv.token_post_count == calls_before, "cancelled ExchangeToken performed 0 /token POSTs")
-  state.handle_sync_event(zan_mobile_app::SyncEv::TokenExchanged(ctrl.worker_gen(), ep_before_off, rid, Ok(srv.token_response)))
+  state.handle_sync_event(zan_mobile_app::SyncEv::TokenExchanged(ctrl.worker_gen(), ep_before_off, rid, Err(.Parse), None))
   debug_assert(!ctrl.is_signed_in() && ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "late TokenExchanged ignored without activating session")
   if sw_ref.v is Some(w_last) { w_last.close() }
 
@@ -1655,9 +1657,9 @@ test "17. real loopback HTTP 127.0.0.1 two-device roundtrip via execute_http_req
                 }
                 let _ = http::write_http_response(w, fd, hresp)
               }
-              Err(msg) => {
+              Err(_) => {
                 server_ok.store(0)
-                let _ = http::write_http_response(w, fd, http::err_json(500, msg))
+                let _ = http::write_http_response(w, fd, http::err_json(500, "unexpected request"))
               }
             }
           }
@@ -1951,13 +1953,19 @@ test "21. cold-restart auto LoadTokens over real 127.0.0.1 HTTP, 401 refresh_tok
                 refresh_hits.store(refresh_hits.load() + 1)
                 "{\"access_token\":\"acc-tok-b-fresh\",\"refresh_token\":\"ref-tok-b-2\",\"expires_in\":3600,\"token_type\":\"Bearer\",\"account_email\":\"lin@example.com\"}"
               } else {
-                "{\"access_token\":\"acc-tok-b-old\",\"refresh_token\":\"ref-tok-b-1\",\"expires_in\":3600,\"token_type\":\"Bearer\",\"account_email\":\"lin@example.com\"}"
+                "{\"access_token\":\"acc-tok-b-old\",\"refresh_token\":\"ref-tok-b-1\",\"expires_in\":3600,\"token_type\":\"Bearer\",\"scope\":\"https://www.googleapis.com/auth/drive.appdata\"}"
               }
               let _ = http::write_http_response(w, fd, http::ok_json(body))
               tcp_close(w, fd)
               continue
             }
             let auth_hdr = req.headers.get("authorization").unwrap_or(req.headers.get("Authorization").unwrap_or(""))
+            if req.path == "/drive/v3/about" {
+              if req.method != "GET" || req.query != "fields=user(emailAddress)" || auth_hdr != "Bearer acc-tok-b-old" { server_ok.store(0) }
+              let _ = http::write_http_response(w, fd, http::ok_json("{\"user\":{\"emailAddress\":\"Lin@example.com\"}}"))
+              tcp_close(w, fd)
+              continue
+            }
             if reject_old_b_tok.load() != 0 && auth_hdr == "Bearer acc-tok-b-old" {
               let _ = http::write_http_response(w, fd, http::err_json(401, "token expired"))
               tcp_close(w, fd)
@@ -1980,9 +1988,9 @@ test "21. cold-restart auto LoadTokens over real 127.0.0.1 HTTP, 401 refresh_tok
                 }
                 let _ = http::write_http_response(w, fd, hresp)
               }
-              Err(msg) => {
+              Err(_) => {
                 server_ok.store(0)
-                let _ = http::write_http_response(w, fd, http::err_json(500, msg))
+                let _ = http::write_http_response(w, fd, http::err_json(500, "unexpected request"))
               }
             }
           }
@@ -2023,6 +2031,7 @@ test "21. cold-restart auto LoadTokens over real 127.0.0.1 HTTP, 401 refresh_tok
     let _ = ctrl_b1.handle_ios_callback(mobile_core::AuthCallbackInput::{ source: mobile_core::CallbackSource::LiveSession(rid_b), callback_url: redir_b, host_error: "", play_result: None }, now_b.v)
     debug_assert(pump_sync_once(sctx_b1, ctrl_b1.worker_guard(), live_exec), "Boot 1 token exchange pumped")
     tb1.frame()
+    debug_assert(ctrl_b1.persistent_account_key() == Some("lin@example.com"), "about binds a standard OAuth response before persistence")
     debug_assert(pump_persist_once(w, dir_b, pctx_b1), "Boot 1 SaveTokens pumped")
     debug_assert(pump_persist_once(w, dir_b, pctx_b1), "Boot 1 LoadPendingPins pumped")
     tb1.frame()
@@ -2377,6 +2386,11 @@ test "26. non-persistable interactive sign-in clears prior account sync_tokens.j
     }), tag + ": token exchange pumped")
     t1.frame()
     debug_assert(ctrl1.is_signed_in() && ctrl1.persistent_account_key() == expected_mem_email, tag + ": interactive session active in memory")
+    if expected_mem_email is None {
+      debug_assert(ctrl1.sync_diagnostic() == Some(mobile_core::SyncDiag::new(.About, .Parse)), "missing about user reported")
+      debug_assert(ctrl1.store.ui_state == .Ready && !ctrl1.is_sync_in_flight(), "lookup failure is not an ongoing sync")
+      debug_assert(ctrl1.pins_file_key() is None && ctrl1.stored_tokens_json() is None, "no accidental disk owner")
+    }
     t1.dispose()
     let _ = drain_closed_persist(w, dir, pctx1)
 
@@ -7828,4 +7842,225 @@ test "empty-disk startup Off edit never leaks when sync is re-enabled before Loa
   let _ = drain_closed_persist(w, dir2, pc2)
   cleanup_tmp_dir(w, dir2)
   debug_assert(!wire2.contains("BeforeOff") && !wire2.contains("OfflineEdit"), "wire2=" + wire2)
+}
+
+fn diag_response(status : Int, body : String) -> seep_webdav::HttpResponseView {
+  seep_webdav::HttpResponseView::{ status, headers: [], body: body.to_bytes() }
+}
+
+test "Drive failures report only the failed request stage and a closed reason" {
+  let sentinel = "secret-token lin@example.com https://example.com/private spaces.json raw-body"
+  let check = fn(status : Int, body : String, want : String) {
+    let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-diag", .IOS)
+    let (sw, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+    ctrl.attach_worker(sw)
+    let _ = ctrl.activate_session("secret-token", Some("lin@example.com"))
+    debug_assert(ctrl.request_sync([], 1000L), "dispatch")
+    let cmd = match ctx.recv() { Some(v) => v; None => panic("no sync") }
+    handle_sync_cmd(cmd, ctrl.worker_guard(), fn(_) { Ok(diag_response(status, body)) }, fn(ev) { let _ = ctrl.apply_event(ev, 1100L) })
+    let code = match ctrl.sync_diagnostic() { Some(d) => d.code(); None => panic("missing diagnostic") }
+    debug_assert(code == want, code + " != " + want)
+    for word in sentinel.split(" ") {
+      debug_assert(!code.contains(word) && !ctrl.store.ui_state.message().contains(word), "no sensitive text")
+    }
+    let _ = ctrl.sign_out()
+    debug_assert(ctrl.sync_diagnostic() is None, "logout clears the diagnostic")
+  }
+  for status in [401, 403, 404, 429, 500, 503] { check(status, sentinel, "LIST · HTTP " + status.to_string()) }
+  check(403, "{\"error\":{\"errors\":[{\"reason\":\"userRateLimitExceeded\"}]}}", "LIST · RATE LIMIT")
+  check(403, "{\"error\":{\"errors\":[{\"reason\":\"storageQuotaExceeded\"}]}}", "LIST · QUOTA")
+  check(200, "{\"nextPageToken\":\"secret-token\"}", "LIST · PARSE")
+  check(200, sentinel, "LIST · PARSE")
+}
+
+test "structured transport errors use kind and cause even when the message is misleading" {
+  let secret = "timeout dns secret-token https://example.com/ lin@example.com"
+  let cause = ioerr::new(ioerr::ErrorKind::HostNotFound, secret)
+  let dns = fetch::FetchError::{ kind: .Connect, message: secret, cause: Some(cause) }
+  debug_assert(fetch_reason(dns) == .Dns, "DNS via structured cause")
+  for kind in [fetch::ErrorKind::Connect, fetch::ErrorKind::Io] {
+    for cause_kind in [ioerr::ErrorKind::HostLookupTemporary, .HostNotFound, .TimedOut, .ConnectionRefused, .NetworkUnreachable, .HostUnreachable, .ConnectionReset, .ConnectionAborted] {
+      let reason = fetch_reason(fetch::FetchError::{ kind, message: secret, cause: Some(ioerr::new(cause_kind, secret)) })
+      let expected : mobile_core::SyncDiagReason = match cause_kind { HostLookupTemporary | HostNotFound => .Dns; TimedOut => .Timeout; _ => .Connect }
+      debug_assert(reason == expected && identity_failure(reason, false) == .Offline, "structured offline cause")
+    }
+  }
+  let cases : Array[(fetch::ErrorKind, mobile_core::SyncDiagReason)] = [
+    (.Tls, .Tls), (.ReadTimeout, .Timeout), (.ConnectTimeout, .Timeout), (.Timeout, .Timeout),
+    (.Proxy, .Proxy), (.RedirectLoop, .Redirect), (.Connect, .Connect), (.Aborted, .Cancelled),
+  ]
+  for item in cases {
+    let reason = fetch_reason(fetch::FetchError::{ kind: item.0, message: secret, cause: None })
+    debug_assert(reason == item.1, "fetch kind")
+  }
+}
+
+test "failed refresh reports the token endpoint, while a successful refresh reports the retried operation" {
+  let check = fn(status : Int, body : String, expected : String) {
+    let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-diag", .IOS)
+    let (sw, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+    ctrl.attach_worker(sw)
+    let _ = ctrl.activate_session("expired", Some("lin@example.com"), refresh_token="rt")
+    debug_assert(ctrl.request_sync([], 1000L), "dispatch")
+    let cmd = match ctx.recv() { Some(v) => v; None => panic("no sync") }
+    let mut calls = 0
+    handle_sync_cmd(cmd, ctrl.worker_guard(), fn(spec) {
+      calls += 1
+      if calls == 1 { return Ok(diag_response(401, "")) }
+      if spec.url == ios_cfg().token_url { return Ok(diag_response(status, body)) }
+      if spec.method == "GET" { return Ok(diag_response(200, "{\"files\":[]}")) }
+      Err(mobile_core::SyncDiagReason::Tls)
+    }, fn(ev) { let _ = ctrl.apply_event(ev, 1100L) })
+    debug_assert(ctrl.sync_diagnostic() is Some(d) && d.code() == expected, expected)
+    if expected == "REFRESH · SCOPE MISSING" { debug_assert(calls == 2 && !ctrl.is_signed_in(), "revoked scope requires reauth") }
+  }
+  check(400, "private", "REFRESH · HTTP 400")
+  check(200, "{}", "REFRESH · PARSE")
+  check(200, "{\"access_token\":\"new\",\"scope\":\"openid\"}", "REFRESH · SCOPE MISSING")
+  check(200, "{\"access_token\":\"new\"}", "WRITE · TLS")
+}
+
+test "unbound session waits for the identified account's pending changes before the first upload" {
+  let app = zan_mobile_app::MobileAppState::new()
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-diag", .IOS)
+  app.attach_sync_controller(ctrl)
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  let (sw, sc) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  app.attach_persist_worker(pw)
+  ctrl.attach_worker(sw)
+  app.manager.v.settings.sync_feature_enabled = true
+  let _ = ctrl.activate_session("a", Some("a@example.com"))
+  let _ = must_ok(ctrl.store.pin_url_to_space("https://example.com/a", "A", "s", 1L))
+  let ep = ctrl.activate_session("b", None, refresh_token="b-rt")
+  debug_assert(app.request_sync(), "unbound dispatch")
+  let cmd = match sc.recv() { Some(v) => v; None => panic("no sync") }
+  handle_sync_cmd(cmd, ctrl.worker_guard(), fn(spec) {
+    if spec.url == ios_cfg().token_url {
+      return Ok(diag_response(200, "{\"access_token\":\"fresh\",\"refresh_token\":\"rotated\"}"))
+    }
+    debug_assert(spec.path == "/about?fields=user(emailAddress)", "only about before load")
+    if spec.headers[0].value == "Bearer b" { return Ok(diag_response(401, "")) }
+    debug_assert(spec.headers[0].value == "Bearer fresh", "retry about with new token")
+    Ok(diag_response(200, "{\"user\":{\"emailAddress\":\"B@example.com\"}}"))
+  }, fn(ev) { app.handle_sync_event(ev) })
+  debug_assert(ctrl.persistent_account_key() == Some("b@example.com") && ctrl.store.pending_pins().is_empty(), "no A edits")
+  debug_assert(pc.recv() is Some(zan_mobile_app::PersistCmd::SaveTokens(_, _, raw)) && raw.contains("b@example.com") && raw.contains("fresh") && raw.contains("rotated"), "persist refreshed B")
+  let store = mobile_core::MobileSyncStore::signed_out(device_id="ios-diag")
+  let _ = must_ok(store.pin_url_to_space("https://example.com/b", "B", "s", 2L))
+  match pc.recv() {
+    Some(zan_mobile_app::PersistCmd::LoadPendingPins(cg, epoch, gen, _, acc)) => {
+      debug_assert(epoch == ep && acc == "b@example.com", "load only B")
+      app.handle_persist_event(.LoadedPendingPins(cg, epoch, gen, acc, Ok(Some(store.encode_pending_pins_envelope(acc)))))
+    }
+    _ => panic("missing pending load")
+  }
+  debug_assert(ctrl.store.pending_pin_count() == 1, "disk pin merged")
+  debug_assert(ctrl.is_sync_in_flight(), "new request dispatched")
+  let next = match sc.recv() { Some(zan_mobile_app::SyncCmd::RunSync(req)) => req; _ => panic("missing bound request") }
+  sw.close()
+  debug_assert(next.pending_pins_json.contains("example.com/b") && !next.pending_pins_json.contains("example.com/a"), "new request carries B edits only")
+  debug_assert(next.access_token == "fresh" && next.account_email == "b@example.com", "bind before sync")
+}
+
+test "missing grant rejects an exchange before about and stale identity cannot activate a new session" {
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-grant", .IOS)
+  let (sw, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  let (rid, _) = must_ok(ctrl.begin_ios_sign_in("st-grant", test_entropy(), 1L, allow_headless=true))
+  let _ = ctrl.handle_ios_callback(mobile_core::AuthCallbackInput::{ source: .LiveSession(rid), callback_url: ctrl.oauth.config.redirect_uri + "?code=x&state=st-grant", host_error: "", play_result: None }, 2L)
+  let cmd = match ctx.recv() { Some(v) => v; None => panic("exchange") }
+  let mut calls = 0
+  handle_sync_cmd(cmd, ctrl.worker_guard(), fn(_) {
+    calls += 1
+    Ok(diag_response(200, "{\"access_token\":\"secret\",\"scope\":\"email\"}"))
+  }, fn(ev) { let _ = ctrl.apply_event(ev, 3L) })
+  debug_assert(calls == 1 && !ctrl.is_signed_in() && ctrl.stored_tokens_json() is None, "no about or token save")
+  debug_assert(ctrl.sync_diagnostic() == Some(mobile_core::SyncDiag::new(.OAuthExchange, .ScopeMissing)), "missing grant")
+  let old = ctrl.activate_session("a", None)
+  let _ = ctrl.activate_session("b", None)
+  debug_assert(ctrl.request_sync([], 5L), "new session sync")
+  let _ = ctrl.apply_event(.AccountChecked(0, old, 1, "a@example.com"), 6L)
+  debug_assert(ctrl.persistent_account_key() is None, "ignore late identity")
+}
+
+test "local invalid snapshot makes zero requests and Drive read and delete failures keep their own stages" {
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-diag", .IOS)
+  let (sw, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  let _ = ctrl.activate_session("tok", Some("lin@example.com"))
+  let srv = MockServer::new()
+  let _ = srv.seed("v1/devices/ios-diag/spaces.json", "private-body")
+  let apply = fn(ev : zan_mobile_app::SyncEv) { let _ = ctrl.apply_event(ev, 10L) }
+  debug_assert(ctrl.request_sync([], 1L), "sync")
+  let req = match ctx.recv() { Some(zan_mobile_app::SyncCmd::RunSync(r)) => r; _ => panic("sync") }
+  handle_sync_cmd(.RunSync(zan_mobile_app::SyncRequest::{ ..req, tabs_json: "private-body" }), ctrl.worker_guard(), fn(r) { srv.handle(r) }, apply)
+  debug_assert(srv.http_calls == 0 && ctrl.sync_diagnostic() == Some(mobile_core::SyncDiag::new(.Decode, .Parse)), "local parse")
+  debug_assert(ctrl.request_sync([], 11L), "retry")
+  let cmd = match ctx.recv() { Some(v) => v; None => panic("read") }
+  handle_sync_cmd(cmd, ctrl.worker_guard(), fn(r) { srv.handle(r) }, apply)
+  debug_assert(ctrl.sync_diagnostic() == Some(mobile_core::SyncDiag::new(.Read, .Parse)), "2xx read parse")
+  debug_assert(ctrl.request_delete_remote_device_data(), "delete")
+  let del = match ctx.recv() { Some(v) => v; None => panic("delete") }
+  handle_sync_cmd(del, ctrl.worker_guard(), fn(r) {
+    if r.method == "DELETE" { Ok(diag_response(503, "private-body")) } else { srv.handle(r) }
+  }, apply)
+  debug_assert(ctrl.sync_diagnostic() == Some(mobile_core::SyncDiag::new(.Delete, .Http(503))), "delete failure")
+}
+
+test "unbound failures finish without listing or writing even after refreshing once" {
+  let check = fn(status : Int, refresh : Int, body : String, expected : String, kind : mobile_core::SyncFailureKind) {
+    let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-diag", .IOS)
+    let (sw, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+    ctrl.attach_worker(sw)
+    let epoch = ctrl.activate_session("old", None, refresh_token=if refresh == 0 { "" } else { "rt" })
+    debug_assert(ctrl.request_sync([], 1000L), "dispatch")
+    let cmd = match ctx.recv() { Some(v) => v; None => panic("no sync") }
+    let blocked = AtomicInt::new(-1)
+    let mut calls = 0
+    handle_sync_cmd(cmd, ctrl.worker_guard(), fn(spec) {
+      calls += 1
+      debug_assert(calls <= 3, "at most one refresh")
+      if spec.url == ios_cfg().token_url {
+        debug_assert(calls == 2 && refresh > 0, "only refresh once")
+        return Ok(diag_response(refresh, body))
+      }
+      debug_assert(spec.path == zan_sync_core::DRIVE_ABOUT_EMAIL_QUERY, "no file operations before binding")
+      if refresh > 0 && calls == 1 { return Ok(diag_response(401, "")) }
+      if status == 0 { return Err(.Dns) }
+      Ok(diag_response(status, body))
+    }, fn(ev) { let _ = ctrl.apply_event(ev, 1100L) }, blocked_epoch=blocked)
+    debug_assert(ctrl.sync_diagnostic() is Some(d) && d.code() == expected, expected)
+    debug_assert(ctrl.store.ui_state == mobile_core::SyncUiState::from_failure(kind), "mapped failure")
+    debug_assert(!ctrl.is_sync_in_flight() && ctrl.stored_tokens_json() is None, "ended without persisting")
+    debug_assert((blocked.load() == epoch) == (kind == .AuthExpired) && ctrl.is_signed_in() == (kind != .AuthExpired), "only auth blocks session")
+    sw.close()
+  }
+  for status in [401, 403] { check(status, 0, "", "ABOUT · HTTP " + status.to_string(), .AuthExpired) }
+  check(429, 0, "", "ABOUT · HTTP 429", .RateLimited)
+  check(403, 0, "{\"error\":{\"errors\":[{\"reason\":\"userRateLimitExceeded\"}]}}", "ABOUT · RATE LIMIT", .RateLimited)
+  check(0, 0, "", "ABOUT · DNS", .Offline)
+  check(200, 0, "{}", "ABOUT · PARSE", .TransportError("about"))
+  check(503, 200, "{\"access_token\":\"new\"}", "ABOUT · HTTP 503", .TransportError("about"))
+  check(401, 200, "{\"access_token\":\"new\"}", "ABOUT · HTTP 401", .AuthExpired)
+  for status in [400, 401, 403] { check(0, status, "", "REFRESH · HTTP " + status.to_string(), .AuthExpired) }
+  check(0, 200, "{\"access_token\":\"new\",\"scope\":\"email\"}", "REFRESH · SCOPE MISSING", .AuthExpired)
+  check(0, 503, "", "REFRESH · HTTP 503", .TransportError("refresh"))
+  check(0, 429, "", "REFRESH · HTTP 429", .RateLimited)
+}
+
+test "outbound validation after a successful metadata read reports WRITE and sends no files" {
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-preflight", .IOS)
+  let (sw, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  let _ = ctrl.activate_session("tok", Some("lin@example.com"))
+  let srv = MockServer::new()
+  let _ = srv.seed("v1/devices/ios-preflight/meta.json", "{\"device_id\":\"ios-preflight\",\"access_token\":\"private-sentinel\"}")
+  debug_assert(ctrl.request_sync([], 1000L), "dispatch")
+  let cmd = match ctx.recv() { Some(v) => v; None => panic("no sync") }
+  handle_sync_cmd(cmd, ctrl.worker_guard(), fn(r) {
+    debug_assert(r.method == "GET", "no uploads")
+    srv.handle(r)
+  }, fn(ev) { let _ = ctrl.apply_event(ev, 1100L) })
+  debug_assert(srv.http_calls == 2 && ctrl.sync_diagnostic() == Some(mobile_core::SyncDiag::new(.Write, .Parse)), "read succeeded, outbound guard failed")
+  sw.close()
 }
