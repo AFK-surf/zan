@@ -38,9 +38,9 @@ fn boost_css_value(store : SidebarStore, b : BoostItem) -> Option[String] {
 }
 
 fn boost_css_placeholder(store : SidebarStore, b : BoostItem) -> String {
-  if boost_css_value(store, b) is Some(_) { return "/* CSS for " + b.host + " */" }
-  if boost_css_read(store, b) is Some(read) && read.failed { return "Could not load CSS" }
-  "Loading CSS…"
+  if boost_css_value(store, b) is Some(_) { return shell_ui::tr1("/* CSS for {0} */", "/* {0} 的 CSS */", b.host) }
+  if boost_css_read(store, b) is Some(read) && read.failed { return shell_ui::tr("Could not load CSS", "无法加载 CSS") }
+  shell_ui::tr("Loading CSS…", "正在加载 CSS…")
 }
 
 fn boost_prune_css_reads(store : SidebarStore, boosts : Array[BoostItem]) -> Unit {

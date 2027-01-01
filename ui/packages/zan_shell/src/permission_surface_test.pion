@@ -146,3 +146,105 @@ test "permission_surface: resolve_surface_builder mounts permission_card (never 
     debug_assert(!permission_prompts_by_wid.contains(wid), "forget_surface removes permission_prompt route")
   })
 }
+
+test "permission_surface: live EN -> ZH -> EN hot-switch updates default buttons while preserving custom host labels" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let state = signals::signal(PermissionSurfaceState::empty())
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_permission_prompt_surface(root, state, fn(_m, _p) { () })
+      },
+      w=380.0,
+      h=640.0,
+      platform=0,
+      theme=lg::ui_theme,
+    )
+
+    // 1. Notifications with empty default label overrides -> buttons follow locale EN -> ZH -> EN.
+    let notif_wire = "{\"promptId\":101,\"origin\":\"news.example.com\",\"kind\":\"notifications\",\"allowOnceEnabled\":true,\"allowLabel\":\"\",\"allowOnceLabel\":\"\",\"blockLabel\":\"\",\"dark\":false}"
+    match parse_permission_prompt_json(notif_wire) {
+      Some(ps) => state.set(ps)
+      None => panic("notifications wire decode failed")
+    }
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("Show notifications?") is Some(_), "notif title En")
+    debug_assert(t.query(view::Role::Button, label="Allow") is Some(_), "notif Allow En")
+    debug_assert(t.query(view::Role::Button, label="Allow Once") is Some(_), "notif Allow Once En")
+    debug_assert(t.query(view::Role::Button, label="Block") is Some(_), "notif Block En")
+
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("允许显示通知？") is Some(_), "notif title ZhHans")
+    debug_assert(t.query(view::Role::Button, label="允许") is Some(_), "notif Allow ZhHans")
+    debug_assert(t.query(view::Role::Button, label="仅本次允许") is Some(_), "notif Allow Once ZhHans")
+    debug_assert(t.query(view::Role::Button, label="拒绝") is Some(_), "notif Block ZhHans")
+    debug_assert(t.contrast_faults().is_empty(), "notif ZhHans contrast faults: " + t.contrast_faults().join("; "))
+
+    shell_ui::set_locale(shell_ui::Locale::En)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("Show notifications?") is Some(_), "notif title back to En")
+    debug_assert(t.query(view::Role::Button, label="Allow") is Some(_), "notif Allow back to En")
+    debug_assert(t.query(view::Role::Button, label="Allow Once") is Some(_), "notif Allow Once back to En")
+    debug_assert(t.query(view::Role::Button, label="Block") is Some(_), "notif Block back to En")
+
+    // 2. Microphone prompt with empty default label overrides -> EN -> ZH -> EN hot-switch.
+    let mic_wire = "{\"promptId\":102,\"origin\":\"call.example.com\",\"kind\":\"mic\",\"allowOnceEnabled\":true,\"allowLabel\":\"\",\"allowOnceLabel\":\"\",\"blockLabel\":\"\",\"dark\":true,\"micLevel\":0.4,\"devices\":{\"mics\":[{\"id\":\"m1\",\"label\":\"Built-in Mic\"},{\"id\":\"m2\",\"label\":\"USB Mic\"}],\"selectedMicId\":\"m1\"}}"
+    match parse_permission_prompt_json(mic_wire) {
+      Some(ps) => state.set(ps)
+      None => panic("mic wire decode failed")
+    }
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("Use your microphone?") is Some(_), "mic title En")
+    debug_assert(t.query(view::Role::Button, label="Allow") is Some(_), "mic Allow En")
+
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("允许使用麦克风？") is Some(_), "mic title ZhHans")
+    debug_assert(t.query(view::Role::Button, label="允许") is Some(_), "mic Allow ZhHans")
+    debug_assert(t.query(view::Role::Button, label="仅本次允许") is Some(_), "mic Allow Once ZhHans")
+    debug_assert(t.query(view::Role::Button, label="拒绝") is Some(_), "mic Block ZhHans")
+    debug_assert(t.contrast_faults().is_empty(), "mic ZhHans contrast faults: " + t.contrast_faults().join("; "))
+
+    shell_ui::set_locale(shell_ui::Locale::En)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("Use your microphone?") is Some(_), "mic title back to En")
+    debug_assert(t.query(view::Role::Button, label="Allow") is Some(_), "mic Allow back to En")
+
+    // 3. Special custom-label prompt (SmartCard) preserves host custom labels verbatim across EN -> ZH -> EN.
+    let sc_wire = "{\"promptId\":103,\"origin\":\"vault.example.com\",\"kind\":\"generic\",\"title\":\"Access your SmartCard?\",\"allowOnceEnabled\":true,\"allowLabel\":\"Allow SmartCard\",\"allowOnceLabel\":\"Once Only\",\"blockLabel\":\"Decline\",\"dark\":false}"
+    match parse_permission_prompt_json(sc_wire) {
+      Some(ps) => state.set(ps)
+      None => panic("smartcard wire decode failed")
+    }
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("Access your SmartCard?") is Some(_), "smartcard title En")
+    debug_assert(t.query(view::Role::Button, label="Allow SmartCard") is Some(_), "smartcard custom allow En")
+    debug_assert(t.query(view::Role::Button, label="Once Only") is Some(_), "smartcard custom once En")
+    debug_assert(t.query(view::Role::Button, label="Decline") is Some(_), "smartcard custom block En")
+
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.find("Access your SmartCard?") is Some(_), "smartcard custom title preserved in ZhHans")
+    debug_assert(t.query(view::Role::Button, label="Allow SmartCard") is Some(_), "smartcard custom allow preserved in ZhHans")
+    debug_assert(t.query(view::Role::Button, label="Once Only") is Some(_), "smartcard custom once preserved in ZhHans")
+    debug_assert(t.query(view::Role::Button, label="Decline") is Some(_), "smartcard custom block preserved in ZhHans")
+    debug_assert(t.query(view::Role::Button, label="允许") is None, "must not overwrite custom allowLabel")
+
+    shell_ui::set_locale(shell_ui::Locale::En)
+    t.run_for(120.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Allow SmartCard") is Some(_), "smartcard custom allow still preserved back in En")
+
+    t.dispose()
+    shell_ui::reset_locale_for_test()
+  })
+}
