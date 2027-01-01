@@ -68,6 +68,7 @@ pub struct MobileSpace {
   pub palette : SpacePalette
   pub pinned_sites : Array[PinnedSite]
   pub sync_account_id : Option[String]
+  pub sync_bucket : String
 }
 
 pub fn MobileSpace::is_incognito(self : MobileSpace) -> Bool { self.kind == SpaceKind::Incognito }
@@ -339,14 +340,14 @@ pub fn space_icon_key(raw : String) -> Option[String] {
 pub enum SpaceEdit { Title(String); Icon(String); Theme(String) }
 
 pub fn built_in_incognito_space() -> MobileSpace {
-  MobileSpace::{ id: INCOGNITO_SPACE_ID, title: "Incognito", icon_key: "eye_off", kind: SpaceKind::Incognito, palette: space_palette_incognito(), pinned_sites: [], sync_account_id: None }
+  MobileSpace::{ id: INCOGNITO_SPACE_ID, title: "Incognito", icon_key: "eye_off", kind: SpaceKind::Incognito, palette: space_palette_incognito(), pinned_sites: [], sync_account_id: None, sync_bucket: "" }
 }
 
 pub fn default_regular_spaces() -> Array[MobileSpace] {
   [
-    MobileSpace::{ id: "space-work", title: "Work", icon_key: "briefcase", kind: SpaceKind::Regular, palette: space_palette_work(), pinned_sites: [], sync_account_id: None },
-    MobileSpace::{ id: "space-design", title: "Design", icon_key: "palette", kind: SpaceKind::Regular, palette: space_palette_design(), pinned_sites: [], sync_account_id: None },
-    MobileSpace::{ id: "space-personal", title: "Personal", icon_key: "sparkles", kind: SpaceKind::Regular, palette: space_palette_personal(), pinned_sites: [], sync_account_id: None },
+    MobileSpace::{ id: "space-work", title: "Work", icon_key: "briefcase", kind: SpaceKind::Regular, palette: space_palette_work(), pinned_sites: [], sync_account_id: None, sync_bucket: "" },
+    MobileSpace::{ id: "space-design", title: "Design", icon_key: "palette", kind: SpaceKind::Regular, palette: space_palette_design(), pinned_sites: [], sync_account_id: None, sync_bucket: "" },
+    MobileSpace::{ id: "space-personal", title: "Personal", icon_key: "sparkles", kind: SpaceKind::Regular, palette: space_palette_personal(), pinned_sites: [], sync_account_id: None, sync_bucket: "" },
   ]
 }
 
@@ -737,7 +738,7 @@ pub fn MobileSpaceStore::add_space(self : MobileSpaceStore, id : String, title :
   let space = MobileSpace::{
     id: trimmed, title: space_title(title).unwrap_or(trimmed),
     icon_key: space_icon_key(icon_key).unwrap_or("folder"),
-    kind: SpaceKind::Regular, palette, pinned_sites: [], sync_account_id: None,
+    kind: SpaceKind::Regular, palette, pinned_sites: [], sync_account_id: None, sync_bucket: "",
   }
   let out : Array[MobileSpace] = []
   for s in self.spaces { if !s.is_incognito() { out.push(s) } }
@@ -956,6 +957,7 @@ fn build_projected_pins(sorted_pins : Array[PinnedTabEntry], account_id : Option
 pub fn MobileSpaceStore::apply_synced_spaces_projection(
   self : MobileSpaceStore,
   view : DesktopSyncView,
+  bucket~ : String = "",
   account_id~ : Option[String] = None,
   protected_title_ids~ : Map[String, Bool] = Map::new(),
   pending_space_fields~ : Option[Map[String, (Bool, Bool, Bool)]] = None,
@@ -987,7 +989,7 @@ pub fn MobileSpaceStore::apply_synced_spaces_projection(
     if dsid == "" || dsid == INCOGNITO_SPACE_ID || live_space_ids.get(dsid).is_some() { continue }
     let idx = match spaces_find_idx(self.spaces, dsid) { Some(i) if !self.spaces[i].is_incognito() => i; _ => continue }
     let cur = self.spaces[idx]
-    if cur.sync_account_id is Some(owner) && Some(owner) != account_id { continue }
+    if cur.sync_account_id is Some(owner) && (Some(owner) != account_id || cur.sync_bucket != bucket) { continue }
     let kept_local_pins : Array[PinnedSite] = []
     for existing in cur.pinned_sites {
       if !is_owned_by_active(existing) && !is_tombstoned_pin(existing) {
@@ -1016,6 +1018,8 @@ pub fn MobileSpaceStore::apply_synced_spaces_projection(
         let cur = self.spaces[idx]
         if cur.is_incognito() { continue }
         if cur.sync_account_id is Some(owner) && Some(owner) != account_id { continue }
+        let rebind = cur.sync_account_id.is_some() && cur.sync_bucket != bucket
+        if rebind && view.live_space_ids.get(sp.id).is_none() { continue }
         let local_unbound_urls : Map[String, Bool] = Map::new()
         let local_unbound_pins : Array[PinnedSite] = []
         for existing in cur.pinned_sites {
@@ -1052,8 +1056,8 @@ pub fn MobileSpaceStore::apply_synced_spaces_projection(
         if !title_prot && !icon_prot && !color_prot && has_remote_meta {
           let _ = self.space_title_edited.remove(sp.id)
         }
-        if cur.title != next_title || cur.icon_key != next_icon || cur.palette != next_palette || cur.pinned_sites != next_pins {
-          self.spaces[idx] = MobileSpace::{ ..cur, title: next_title, icon_key: next_icon, palette: next_palette, pinned_sites: next_pins }
+        if rebind || cur.title != next_title || cur.icon_key != next_icon || cur.palette != next_palette || cur.pinned_sites != next_pins {
+          self.spaces[idx] = MobileSpace::{ ..cur, sync_bucket: if rebind { bucket } else { cur.sync_bucket }, title: next_title, icon_key: next_icon, palette: next_palette, pinned_sites: next_pins }
           changed = true
         }
       }
@@ -1065,7 +1069,7 @@ pub fn MobileSpaceStore::apply_synced_spaces_projection(
         let clean_acc = match account_id { Some(a) if a.trim() != "" => Some(a.trim()); _ => None }
         if self.add_space(sp.id, title, icon_key, palette) {
           if spaces_find_idx(self.spaces, sp.id) is Some(idx) {
-            self.spaces[idx] = MobileSpace::{ ..self.spaces[idx], pinned_sites: next_pins, sync_account_id: clean_acc }
+            self.spaces[idx] = MobileSpace::{ ..self.spaces[idx], pinned_sites: next_pins, sync_account_id: clean_acc, sync_bucket: bucket }
           }
           changed = true
         }
@@ -1076,7 +1080,7 @@ pub fn MobileSpaceStore::apply_synced_spaces_projection(
   for i in 0..<self.spaces.length() {
     let cur = self.spaces[i]
     if cur.is_incognito() || live_space_ids.get(cur.id).is_some() { continue }
-    if cur.sync_account_id is Some(owner) && Some(owner) != account_id { continue }
+    if cur.sync_account_id is Some(owner) && (Some(owner) != account_id || cur.sync_bucket != bucket) { continue }
     let kept : Array[PinnedSite] = []
     for existing in cur.pinned_sites {
       if !is_owned_by_active(existing) && !is_tombstoned_pin(existing) {
@@ -1331,6 +1335,10 @@ fn spaces_write_space_json(sb : StringBuilder, s : MobileSpace, title_edit : Opt
   if s.sync_account_id is Some(acc) && acc != "" {
     sb.write_string(",\"sync_account_id\":")
     json::write_json_string(sb, acc)
+    if s.sync_bucket != "" {
+      sb.write_string(",\"sync_bucket\":")
+      json::write_json_string(sb, s.sync_bucket)
+    }
   }
   if space_theme_key(s.palette) is Some(key) {
     sb.write_string(",\"theme\":")
@@ -1395,7 +1403,7 @@ fn spaces_decode_space(it : json::JsonValue, seen_ids : Map[String, Bool], fallb
     }
   }
   let sync_acc = match tabs_str(it, "sync_account_id") { Some(v) if v.trim() != "" => Some(v.trim()); _ => None }
-  Some(MobileSpace::{ id: sid, title: space_title(tabs_str(it, "title").unwrap_or("")).unwrap_or(sid), icon_key: space_icon_key(tabs_str(it, "icon_key").unwrap_or("")).unwrap_or("folder"), kind: SpaceKind::Regular, palette, pinned_sites: pins, sync_account_id: sync_acc })
+  Some(MobileSpace::{ id: sid, title: space_title(tabs_str(it, "title").unwrap_or("")).unwrap_or(sid), icon_key: space_icon_key(tabs_str(it, "icon_key").unwrap_or("")).unwrap_or("folder"), kind: SpaceKind::Regular, palette, pinned_sites: pins, sync_account_id: sync_acc, sync_bucket: tabs_str(it, "sync_bucket").unwrap_or("") })
 }
 
 fn write_deferred_space_edits_json(

@@ -444,16 +444,16 @@ fn handle_sync_cmd_inner(
       let pending_visits = match decode_pending_history_visits_json(req.pending_history_visits_json) { Ok(v) => v; Err(_) => { fail(); return } }
       let pending_deletes = match decode_pending_history_deletes_json(req.pending_history_deletes_json) { Ok(v) => v; Err(_) => { fail(); return } }
       let self_incog = match mobile_core::decode_self_incognito_spaces_pairs(req.self_incognito_spaces_json) { Ok(v) => v; Err(_) => { fail(); return } }
-      let cursors = match zan_mobile_app::decode_cursors_json(req.history_cursors_json) { Ok(c) => c; Err(_) => { fail(); return } }
+      let checkpoint = match zan_mobile_app::decode_sync_checkpoint(req.history_cursors_json) { Ok(c) => c; Err(_) => { fail(); return } }
       let drive_exec = fn(spec : seep_webdav::HttpRequestSpec) { if cancelled() { Err(mobile_core::SyncDiagReason::Cancelled) } else { checked_exec(spec) } }
       let run_once = fn(tok : String) {
         let input = mobile_core::DriveSyncInput::{
           config: dal::GdriveConfig::{ access_token: tok, api_base: req.api_base, upload_base: req.upload_base },
           self_device_id: req.self_device_id, platform: mobile_core::Platform::from_wire(req.platform_wire),
-          normal_tabs, pending_pins, history_cursors: cursors, now_ms: req.now_ms,
+          normal_tabs, pending_pins, history_cursors: checkpoint.cursors, now_ms: req.now_ms,
         }
         mobile_core::run_drive_sync_cycle(
-          input, drive_exec, should_cancel=cancelled,
+          input, drive_exec, should_cancel=cancelled, selected_bucket=checkpoint.binding.unwrap_or(""), keep_root=checkpoint.binding == Some(""),
           on_preflight=fn() { diag = mobile_core::SyncDiag::new(.Write, .Parse) },
           pending_spaces=pending_spaces,
           pending_space_edits=pending_space_edits,

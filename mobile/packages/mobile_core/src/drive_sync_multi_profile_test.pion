@@ -1,0 +1,187 @@
+import "json"
+import "zan_sync_core"
+
+fn profile_input() -> DriveSyncInput {
+  DriveSyncInput::{ config: test_cfg(), self_device_id: "phone", platform: .IOS, normal_tabs: [], pending_pins: [], history_cursors: Map::new(), now_ms: 8000L }
+}
+
+test "profile discovery chooses peer data only and writes every delta to the selected desktop directory" {
+  let srv = MockDriveServer::new()
+  let root = "v1/devices/phone/"
+  let own = root + "profiles/work/"
+  let peer = "v1/devices/mac/profiles/work/"
+  let _ = srv.seed(root + "tabs.json", "{}")
+  let _ = srv.seed("v1/devices/mac/index.json", "{\"schema_version\":1,\"updated_at_ms\":3,\"primary_profile_id\":\"main\",\"profiles\":[{\"id\":\"work\",\"name\":\"Studio\",\"updated_at_ms\":3}],\"space_owners\":[]}")
+  let _ = srv.seed(peer + "spaces.json", "{\"spaces\":[{\"id\":\"lab\",\"name\":\"Lab\",\"updated_at_ms\":100}]}")
+  let _ = srv.seed(peer + "bookmarks.json", "{}")
+  let _ = srv.seed("v1/devices/pc/profiles/z/tabs.json", "unrelated")
+  let _ = srv.seed("v1/devices/mac/profiles/../tabs.json", "invalid")
+  let pin = pin_to_space("p1", "https://example.com", "One", "lab", 400L)
+  let edit = PendingSpaceEdit::{ id: "lab", name: Some(("New Lab", 500L)), icon: None, color: None }
+  let visit = zan_sync_core::HistoryVisit::{ url: "https://example.com", title: "One", visit_id: "v1", visited_at_ms: 1700000000000L, extra: [] }
+  let del = zan_sync_core::HistoryDelete::{ url: "https://example.org", deleted_at_ms: 1700000000100L, extra: [] }
+  let hour = "history/" + zan_sync_core::hour_bucket_from_ms(visit.visited_at_ms) + ".jsonl"
+  let _ = srv.seed(peer + hour, json::stringify(zan_sync_core::history_visit_to_json(visit)) + "\n")
+  let out = must_sync(run_drive_sync_cycle(
+    DriveSyncInput::{ ..profile_input(), pending_pins: [pin] }, fn(r) { srv.handle(r) },
+    pending_space_edits=[edit], pending_bookmarks=[make_bm_entry("b1", "One", visit.url, 300L)],
+    pending_history_visits=[visit], pending_history_deletes=[del],
+  ))
+  debug_assert(out.profiles.active == "work" && out.profiles.available == [("work", "Studio"), ("z", "z")] && out.profiles.peers == 2, "stable peer-only default")
+  debug_assert(out.remote_bookmarks.length() == 2 && out.history_cursors.get(peer + hour).is_some(), "peer bookmarks and cursor")
+  for file in ["tabs.json", "spaces.json", "bookmarks.json", hour, "deletes.jsonl"] {
+    debug_assert(srv.entries.get(own + file).is_some(), "profile upload " + file)
+  }
+  debug_assert(srv.entries.get(root + "meta.json").is_some() && srv.entries.get(own + "meta.json").is_none(), "device metadata stays at root")
+  debug_assert(must_some(srv.entries.get(root + "tabs.json"), "old tabs").body == "{}", "root untouched")
+  let uploaded = must_ok(zan_sync_core::parse_spaces_doc(must_some(srv.entries.get(own + "spaces.json"), "spaces").body))
+  let merged = zan_sync_core::merge_spaces_docs([("mac", out.remote_spaces[0].1), ("phone", uploaded)])
+  debug_assert(merged.pinned_tabs[0].id == "p1" && zan_sync_core::j_get_str(merged.spaces[0].raw_fields, "name") == Some("New Lab"), "desktop sees pin and edit")
+  let tomb = must_ok(zan_sync_core::parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"p1\",\"updated_at_ms\":600,\"deleted_at_ms\":600}]}"))
+  let _ = must_sync(run_drive_sync_cycle(DriveSyncInput::{ ..profile_input(), pending_pins: tomb.pinned_tabs }, fn(r) { srv.handle(r) }))
+  let updated = must_ok(zan_sync_core::parse_spaces_doc(must_some(srv.entries.get(own + "spaces.json"), "updated").body))
+  debug_assert(updated.pinned_tabs[0].deleted_at_ms == Some(600L), "unpin PATCH stays in bucket")
+  debug_assert(delete_remote_device_data(test_cfg(), "phone", fn(r) { srv.handle(r) }) == Ok(7), "wipe root and all profile files")
+  debug_assert(srv.entries.get(peer + "spaces.json").is_some(), "preserve peer")
+}
+
+test "root priority, explicit selection and corrupt profile data fail closed before writes" {
+  let srv = MockDriveServer::new()
+  let _ = srv.seed("v1/devices/mac/bookmarks.json", "{}")
+  let _ = srv.seed("v1/devices/mac/profiles/a/tabs.json", "{}")
+  let run = fn(id : String) { run_drive_sync_cycle(profile_input(), fn(r) { srv.handle(r) }, selected_bucket=id) }
+  debug_assert(must_sync(run("")).profiles.active == "", "legacy priority")
+  debug_assert(must_sync(run("a")).profiles.active == "a", "user choice")
+  let writes = srv.create_count + srv.patch_count
+  debug_assert(run("../bad").is_err(), "unsafe path")
+  let _ = srv.seed("v1/devices/mac/profiles/a/open_tabs.json", "{}")
+  debug_assert(run("a").is_err(), "bad open tabs")
+  let _ = srv.seed("v1/devices/mac/index.json", "{}")
+  debug_assert(run("").is_err(), "bad index")
+  debug_assert(writes == srv.create_count + srv.patch_count, "no partial writes")
+}
+
+test "Today merges once per profile despite fresher wall clocks, stale replicas and private Spaces" {
+  let srv = MockDriveServer::new()
+  let row = fn(id : String, sid : String, url : String) { zan_sync_core::make_open_tab_live_entry(id, url, id, sid, 1L, 10L, None, 10L) }
+  let live = row("p", "ok", "https://example.com")
+  let doc = zan_sync_core::OpenTabsDoc::{ ..zan_sync_core::empty_open_tabs_doc(), updated_at_ms: 30L, open_tabs: [
+    live, live, row("secret", "hidden", "https://example.com/hidden"), row("bad", "ok", "https://u:p@example.com"),
+    row("old", "ok", "https://example.org"), zan_sync_core::make_open_tab_tombstone_entry("old", 20L, 20L),
+    zan_sync_core::make_open_tab_live_entry("private", "https://example.net", "Private", "ok", 1L, 10L, None, 10L, [json::field("private", json::JsonValue::JBool(true))]),
+  ] }
+  let root = "v1/devices/"
+  let now = 2000000000L
+  for dev in ["a", "b", "c", "stale", "missing"] {
+    let dir = root + dev + "/profiles/work/"
+    let _ = srv.seed(dir + "open_tabs.json", zan_sync_core::stringify_open_tabs_doc(doc))
+    let _ = srv.seed(dir + "tabs.json", "{\"updated_at_ms\":1999999999,\"tabs\":[{\"url\":\"https://example.org/stale\"}]}")
+    let heartbeat = match dev { "b" => "1999999998"; "stale" => "1"; _ => "1999999997" }
+    if dev != "missing" {
+      let _ = srv.seed(root + dev + "/meta.json", "{\"platform\":\"macos\",\"updated_at_ms\":2000000000,\"open_tabs_bucket_heartbeat_ms\":{\"profiles/work/\":" + heartbeat + "}}")
+    }
+  }
+  let closed = zan_sync_core::make_open_tab_tombstone_entry("close", 50L, 50L)
+  let _ = srv.seed(root + "c/profiles/work/open_tabs.json", zan_sync_core::stringify_open_tabs_doc(zan_sync_core::OpenTabsDoc::{ ..doc, open_tabs: [closed] }))
+  let _ = srv.seed(root + "b/profiles/work/open_tabs.json", zan_sync_core::stringify_open_tabs_doc(zan_sync_core::OpenTabsDoc::{ ..doc, open_tabs: [live, row("close", "ok", "https://example.org/closed")] }))
+  for dev in ["stale", "missing"] {
+    let _ = srv.seed(root + dev + "/profiles/work/open_tabs.json", zan_sync_core::stringify_open_tabs_doc(zan_sync_core::OpenTabsDoc::{ ..doc, open_tabs: [row("gone", "ok", "https://example.org/gone")] }))
+  }
+  let _ = srv.seed(root + "c/profiles/work/spaces.json", "{\"spaces\":[{\"id\":\"hidden\",\"incognito\":true,\"updated_at_ms\":20}]}")
+  let _ = srv.seed(root + "legacy/profiles/work/tabs.json", "{\"tabs\":[{\"url\":\"https://example.org/legacy\",\"pinned\":true}]}")
+  let out = must_sync(run_drive_sync_cycle(DriveSyncInput::{ ..profile_input(), now_ms: now }, fn(r) { srv.handle(r) }))
+  debug_assert(out.other_devices.length() == 2, "one Today projection and one legacy peer")
+  for dev in out.other_devices {
+    debug_assert(dev.tabs.length() == 1, "closed and stale rows never revive")
+    if dev.device_id == "legacy" { debug_assert(dev.tabs[0].pinned == Some(true), "legacy pin remains visible") }
+    else { debug_assert(dev.device_id == "b" && dev.tabs[0].url == "https://example.com", "most recent bucket heartbeat") }
+  }
+}
+
+test "empty Today suppresses a newer legacy list" {
+  let srv = MockDriveServer::new()
+  let _ = srv.seed("v1/devices/mac/meta.json", "{\"updated_at_ms\":8000}")
+  let _ = srv.seed("v1/devices/mac/open_tabs.json", zan_sync_core::stringify_open_tabs_doc(zan_sync_core::empty_open_tabs_doc()))
+  let _ = srv.seed("v1/devices/mac/tabs.json", "{\"updated_at_ms\":8000,\"tabs\":[{\"url\":\"https://example.org\"}]}")
+  let out = must_sync(run_drive_sync_cycle(profile_input(), fn(r) { srv.handle(r) }))
+  for dev in out.other_devices { debug_assert(dev.tabs.is_empty(), "empty is authoritative") }
+}
+
+test "history alone cannot hide peers with tabs, and moved Spaces stay with their new profile" {
+  let srv = MockDriveServer::new()
+  let _ = srv.seed("v1/devices/mac/deletes.jsonl", "")
+  let _ = srv.seed("v1/devices/mac/profile_index.json", "{\"schema_version\":1,\"primary_profile_id\":\"main\",\"updated_at_ms\":4,\"profiles\":[{\"id\":\"work\",\"name\":\"Work\",\"updated_at_ms\":2},{\"id\":\"main\",\"name\":\"Main\",\"updated_at_ms\":2}],\"space_owners\":[{\"id\":\"moved\",\"profile_id\":\"main\",\"updated_at_ms\":4}]}")
+  let _ = srv.seed("v1/devices/mac/profiles/work/spaces.json", "{\"spaces\":[{\"id\":\"moved\",\"updated_at_ms\":2},{\"id\":\"here\",\"updated_at_ms\":2}],\"pinnedTabs\":[{\"id\":\"gone\",\"space_id\":\"moved\",\"url\":\"https://example.org\",\"updated_at_ms\":2}]}")
+  let _ = srv.seed("v1/devices/mac/profiles/work/tabs.json", "{\"tabs\":[{\"url\":\"https://example.org\",\"space_id\":\"moved\"},{\"url\":\"https://example.com\",\"space_id\":\"here\"}]}")
+  let out = must_sync(run_drive_sync_cycle(profile_input(), fn(r) { srv.handle(r) }))
+  debug_assert(out.profiles.active == "work" && out.profiles.available == [("", "Main"), ("work", "Work")], "prefer snapshots")
+  let spaces = out.remote_spaces[0].1
+  debug_assert(spaces.spaces.length() == 1 && spaces.spaces[0].id == "here" && spaces.pinned_tabs.is_empty(), "hide stale space and pin")
+  debug_assert(out.other_devices[0].tabs.length() == 1 && out.other_devices[0].tabs[0].space_id == Some("here"), "hide stale tabs")
+}
+
+test "auto discovery can follow a new root, explicit selection and queued root edits survive restart" {
+  let store = MobileSyncStore::signed_out(device_id="phone")
+  let srv = MockDriveServer::new()
+  let _ = srv.seed("v1/devices/mac/profiles/work/tabs.json", "{}")
+  let run = fn(binding : Option[String]) {
+    must_sync(run_drive_sync_cycle(profile_input(), fn(req) { srv.handle(req) }, selected_bucket=binding.unwrap_or(""), keep_root=binding == Some(""))).profiles
+  }
+  store.profiles = run(None)
+  debug_assert(store.profiles.active == "work", "only non-root data")
+  let _ = srv.seed("v1/devices/mac/tabs.json", "{}")
+  store.profiles = run(store.profile_binding(false))
+  debug_assert(store.profiles.active == "", "new root takes precedence")
+  let restore = fn() {
+    let next = MobileSyncStore::signed_out(device_id="phone")
+    let _ = must_ok(next.merge_pending_pins_envelope(store.encode_pending_pins_envelope("lin@example.com"), "lin@example.com"))
+    next.profile_binding(false)
+  }
+  store.switch_profile("work")
+  debug_assert(run(restore()).active == "work", "explicit binding")
+  store.sign_out()
+  store.profiles = run(None)
+  let _ = must_ok(store.pin_url_to_space("https://example.com", "Pin", "lab", 1L))
+  debug_assert(restore() == Some(""), "restored root pin stays on root")
+}
+
+test "empty default yields to live secondary and catalog entries without files remain selectable" {
+  let srv = MockDriveServer::new()
+  let _ = srv.seed("v1/devices/mac/index.json", "{\"schema_version\":1,\"primary_profile_id\":\"main\",\"updated_at_ms\":3,\"profiles\":[{\"id\":\"main\",\"name\":\"Home\",\"updated_at_ms\":3},{\"id\":\"empty\",\"name\":\"Empty\",\"updated_at_ms\":3},{\"id\":\"work\",\"name\":\"work\",\"updated_at_ms\":3}],\"space_owners\":[]}")
+  let _ = srv.seed("v1/devices/mac/spaces.json", "{\"spaces\":[{\"id\":\"gone\",\"updated_at_ms\":2,\"deleted_at_ms\":2}]}")
+  let _ = srv.seed("v1/devices/mac/tabs.json", "{}")
+  let _ = srv.seed("v1/devices/mac/profiles/work/tabs.json", "{\"tabs\":[{\"url\":\"https://example.com\"}]}")
+  let out = must_sync(run_drive_sync_cycle(profile_input(), fn(req) { srv.handle(req) }))
+  debug_assert(out.profiles.active == "work" && out.profiles.available == [("", "Home"), ("empty", "Empty"), ("work", "work")], "live before empty")
+  let root = must_sync(run_drive_sync_cycle(profile_input(), fn(req) { srv.handle(req) }, keep_root=true))
+  debug_assert(root.profiles.active == "", "explicit root respected")
+}
+
+test "move preserves source tombstones and retires obsolete pin and edit without writing them" {
+  let srv = MockDriveServer::new()
+  let _ = srv.seed("v1/devices/mac/index.json", "{\"schema_version\":1,\"primary_profile_id\":\"main\",\"updated_at_ms\":4,\"profiles\":[{\"id\":\"work\",\"name\":\"work\",\"updated_at_ms\":2}],\"space_owners\":[{\"id\":\"lab\",\"profile_id\":\"work\",\"updated_at_ms\":4}]}")
+  let _ = srv.seed("v1/devices/mac/spaces.json", "{\"spaces\":[{\"id\":\"lab\",\"updated_at_ms\":4,\"deleted_at_ms\":4}],\"pinnedTabs\":[{\"id\":\"old\",\"space_id\":\"lab\",\"updated_at_ms\":4,\"deleted_at_ms\":4}]}")
+  let pin = pin_to_space("pin", "https://example.com", "One", "lab", 5L)
+  let edit = PendingSpaceEdit::{ id: "lab", name: Some(("Edit", 5L)), icon: None, color: None }
+  let unpin = must_ok(zan_sync_core::parse_spaces_doc("{\"pinnedTabs\":[{\"id\":\"old\",\"updated_at_ms\":6,\"deleted_at_ms\":6}]}")).pinned_tabs[0]
+  let out = must_sync(run_drive_sync_cycle(DriveSyncInput::{ ..profile_input(), pending_pins: [pin, unpin] }, fn(req) { srv.handle(req) }, keep_root=true, pending_space_edits=[edit]))
+  debug_assert(out.remote_spaces[0].1.spaces.length() == 1 && out.remote_spaces[0].1.pinned_tabs.length() == 1, "source tombstones retained")
+  debug_assert(out.uploaded_pin_sigs == [("pin", lww_entry_signature(pin)), ("old", lww_entry_signature(unpin))] && out.uploaded_space_sigs.length() == 1, "retired acknowledgements")
+  debug_assert(srv.entries.get("v1/devices/phone/spaces.json").is_none(), "no moved writes")
+}
+
+test "catalog ownership can select a target before its first snapshot" {
+  let srv = MockDriveServer::new()
+  let _ = srv.seed("v1/devices/mac/index.json", "{\"schema_version\":1,\"primary_profile_id\":\"main\",\"updated_at_ms\":4,\"profiles\":[{\"id\":\"main\",\"name\":\"Home\",\"updated_at_ms\":1},{\"id\":\"work\",\"name\":\"Work\",\"updated_at_ms\":2}],\"space_owners\":[{\"id\":\"lab\",\"profile_id\":\"work\",\"updated_at_ms\":4}]}")
+  let _ = srv.seed("v1/devices/mac/tabs.json", "{}")
+  let out = must_sync(run_drive_sync_cycle(profile_input(), fn(req) { srv.handle(req) }))
+  debug_assert(out.profiles.active == "work" && out.profiles.available == [("", "Home"), ("work", "Work")], "owner target selected")
+}
+
+test "deletion of the last profile never recreates a tombstoned root" {
+  let srv = MockDriveServer::new()
+  let _ = srv.seed("v1/devices/mac/index.json", "{\"schema_version\":1,\"primary_profile_id\":\"main\",\"updated_at_ms\":7,\"profiles\":[{\"id\":\"main\",\"updated_at_ms\":7,\"deleted_at_ms\":7}],\"space_owners\":[]}")
+  let _ = srv.seed("v1/devices/mac/tabs.json", "stale")
+  let out = must_sync(run_drive_sync_cycle(profile_input(), fn(req) { srv.handle(req) }, keep_root=true))
+  debug_assert(out.profiles.unlinked && out.profiles.available.is_empty() && srv.create_count + srv.patch_count == 0, "no surviving bucket, no writes")
+}

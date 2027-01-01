@@ -90,6 +90,8 @@ pub struct SyncedHistoryItem {
 
 pub struct DesktopSyncView {
   pub spaces : Array[SyncedSpace]
+  // Pin-only placeholders may display rows but cannot claim a retained Space.
+  pub live_space_ids : Map[String, Bool]
   pub deleted_space_ids : Array[String]
   pub tombstoned_pin_ids : Array[String]
   pub tombstoned_pin_urls : Map[String, Array[String]]
@@ -99,7 +101,7 @@ pub struct DesktopSyncView {
 }
 
 pub fn DesktopSyncView::empty() -> DesktopSyncView {
-  DesktopSyncView::{ spaces: [], deleted_space_ids: [], tombstoned_pin_ids: [], tombstoned_pin_urls: Map::new(), favorites: [], other_devices: [], recent_history: [] }
+  DesktopSyncView::{ spaces: [], live_space_ids: Map::new(), deleted_space_ids: [], tombstoned_pin_ids: [], tombstoned_pin_urls: Map::new(), favorites: [], other_devices: [], recent_history: [] }
 }
 
 #derive(Eq)
@@ -169,7 +171,13 @@ pub fn clear_sync_session(_current : DesktopSyncView) -> (SyncUiState, DesktopSy
 
 pub fn entry_is_incognito(raw_fields : Array[json::JsonField], space_id : String) -> Bool {
   if space_id == INCOGNITO_SPACE_ID { return true }
-  zan_sync_core::j_get_bool(raw_fields, "incognito") == Some(true) || zan_sync_core::j_get_bool(raw_fields, "is_incognito") == Some(true)
+  for key in ["private", "is_private", "incognito", "is_incognito", "isPrivate", "isIncognito"] {
+    match zan_sync_core::opt_bool(raw_fields, key, "privacy flag") {
+      Ok(None) | Ok(Some(false)) => ()
+      _ => return true
+    }
+  }
+  false
 }
 
 ///| Builds a minimal zero-PII isolation stub for a self-only incognito Space.
@@ -276,7 +284,7 @@ pub fn filter_other_devices_no_incognito(
     let tabs : Array[zan_sync_core::TabRecord] = []
     for t in dev.tabs {
       let sid = t.space_id.unwrap_or("")
-      if incog_ids.get(sid).is_some() || entry_is_incognito(t.extra, sid) { continue }
+      if incog_ids.get(sid).is_some() || entry_is_incognito(t.extra, sid) || !zan_sync_core::should_sync_url(t.url) { continue }
       tabs.push(t)
     }
     out.push(zan_sync_core::OtherDeviceTabs::{ ..dev, tabs })
@@ -412,7 +420,7 @@ pub fn project_desktop_sync_view(
     let tabs : Array[SyncedTab] = []
     for t in dev.tabs {
       let t_sid = t.space_id.unwrap_or("")
-      if incognito_space_ids.get(t_sid).is_some() || zan_sync_core::j_get_bool(t.extra, "incognito") == Some(true) || zan_sync_core::j_get_bool(t.extra, "is_incognito") == Some(true) {
+      if incognito_space_ids.get(t_sid).is_some() || entry_is_incognito(t.extra, t_sid) || !zan_sync_core::should_sync_url(t.url) {
         continue
       }
       tabs.push(SyncedTab::{
@@ -443,7 +451,7 @@ pub fn project_desktop_sync_view(
     })
   }
 
-  DesktopSyncView::{ spaces, deleted_space_ids, tombstoned_pin_ids, tombstoned_pin_urls, favorites, other_devices: devices, recent_history }
+  DesktopSyncView::{ spaces, live_space_ids: seen_space, deleted_space_ids, tombstoned_pin_ids, tombstoned_pin_urls, favorites, other_devices: devices, recent_history }
 }
 
 ///| Delegates to `zan_sync_core` single source of truth (`#1528`) for strict history visit parsing.
@@ -1102,6 +1110,9 @@ pub struct MobileSyncStore {
   pub mut device_id : String
   pub mut ui_state : SyncUiState
   pub mut view : DesktopSyncView
+  pub mut profiles : SyncProfiles
+  pub mut profile_selected : Bool
+  priv mut restored_root : Bool
   priv mut remote_spaces : Map[String, zan_sync_core::SpacesDoc]
   priv mut remote_bookmarks : Map[String, zan_sync_core::BookmarksDoc]
   priv mut global_incog_ids : Map[String, Bool]
@@ -1124,7 +1135,7 @@ pub struct MobileSyncStore {
 pub fn MobileSyncStore::signed_out(device_id~ : String = "") -> MobileSyncStore {
   MobileSyncStore::{
     device_id, ui_state: SyncUiState::SignedOut, view: DesktopSyncView::empty(),
-    remote_spaces: Map::new(), remote_bookmarks: Map::new(),
+    profiles: empty_sync_profiles(), profile_selected: false, restored_root: false, remote_spaces: Map::new(), remote_bookmarks: Map::new(),
     global_incog_ids: Map::new(), self_incog_spaces: Map::new(),
     local_pending_pins: [], local_pending_spaces: [], local_pending_bookmarks: [],
     local_pending_history_visits: [], local_pending_history_deletes: [],
@@ -1784,7 +1795,7 @@ pub fn MobileSyncStore::has_pending_mutations(self : MobileSyncStore) -> Bool {
 }
 
 pub fn MobileSyncStore::has_persisted_sync_state(self : MobileSyncStore) -> Bool {
-  self.has_pending_mutations() || !self.self_incog_spaces.is_empty()
+  self.profile_selected || self.profiles.active != "" || self.has_pending_mutations() || !self.self_incog_spaces.is_empty()
 }
 
 ///| Records a normal-mode history visit into `local_pending_history_visits` with its owning `space_id`.
@@ -1906,6 +1917,8 @@ pub fn MobileSyncStore::encode_pending_pins_envelope(self : MobileSyncStore, acc
     json::field("device_id", json::JsonValue::JStr(self.device_id)),
     json::field("spaces_doc", zan_sync_core::spaces_doc_to_json(build_mobile_spaces_delta(self.local_pending_pins, 0L, spaces=self.pending_spaces()))),
   ]
+  if self.has_known_profile() || self.profile_selected { zan_sync_core::jf_s(fs, "profile_bucket", self.profiles.active) }
+  if self.profile_selected { zan_sync_core::jf_b(fs, "profile_selected", true) }
   if !self.local_pending_spaces.is_empty() {
     let sp_arr : Array[json::JsonValue] = []
     for pe in self.local_pending_spaces { sp_arr.push(encode_pending_space_edit_obj(pe)) }
@@ -1997,6 +2010,10 @@ pub fn MobileSyncStore::restore_pending_pins_envelope(self : MobileSyncStore, ra
   let acc = zan_sync_core::j_get_str(fields, "account_key").unwrap_or("")
   let dev = zan_sync_core::j_get_str(fields, "device_id").unwrap_or("")
   if acc != expected_account_key || dev != self.device_id { return Err("pending pins account/device mismatch") }
+  let bucket = zan_sync_core::opt_str(fields, "profile_bucket", "pending pins")?.unwrap_or("")
+  let selected = zan_sync_core::opt_bool(fields, "profile_selected", "pending pins")?.unwrap_or(false)
+  if bucket != "" { let _ = zan_sync_core::validate_profile_id(bucket)? }
+  if self.profiles.active != "" && self.profiles.active != bucket { return Err("pending profile mismatch") }
   let sdoc_val = match zan_sync_core::j_get(fields, "spaces_doc") { Some(v) => v; None => return Err("missing spaces_doc") }
   let (bms, visits, deletes, self_incog) = decode_envelope_aux_mutations(fields)?
   let next_si : Map[String, Int64] = Map::new()
@@ -2013,6 +2030,9 @@ pub fn MobileSyncStore::restore_pending_pins_envelope(self : MobileSyncStore, ra
   self.local_pending_bookmarks = bms
   self.local_pending_history_visits = self.merge_pending_history_visits(visits, [])
   self.local_pending_history_deletes = deletes
+  self.profile_selected = selected
+  self.restored_root = bucket == "" && zan_sync_core::j_get(fields, "profile_bucket").is_some()
+  self.profiles = SyncProfiles::{ ..self.profiles, active: bucket }
   Ok(n)
 }
 
@@ -2053,6 +2073,10 @@ pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw 
   let acc = zan_sync_core::j_get_str(fields, "account_key").unwrap_or("")
   let dev = zan_sync_core::j_get_str(fields, "device_id").unwrap_or("")
   if acc != expected_account_key || dev != self.device_id { return Err("pending pins account/device mismatch") }
+  let bucket = zan_sync_core::opt_str(fields, "profile_bucket", "pending pins")?.unwrap_or("")
+  let selected = zan_sync_core::opt_bool(fields, "profile_selected", "pending pins")?.unwrap_or(false)
+  if bucket != "" { let _ = zan_sync_core::validate_profile_id(bucket)? }
+  if self.profiles.active != "" && self.profiles.active != bucket { return Err("pending profile mismatch") }
   let sdoc_val = match zan_sync_core::j_get(fields, "spaces_doc") { Some(v) => v; None => return Err("missing spaces_doc") }
   let (disk_bms, disk_visits, disk_deletes, disk_self_incog) = decode_envelope_aux_mutations(fields)?
   for pair in disk_self_incog {
@@ -2098,6 +2122,9 @@ pub fn MobileSyncStore::merge_pending_pins_envelope(self : MobileSyncStore, raw 
   if !disk_deletes.is_empty() { self.local_pending_history_deletes = merge_history_deletes_dedup(disk_deletes, self.local_pending_history_deletes) }
   self.advance_seq_past_pins(self.local_pending_pins)
   self.advance_seq_past_visits(self.local_pending_history_visits)
+  self.profile_selected = selected
+  self.restored_root = bucket == "" && zan_sync_core::j_get(fields, "profile_bucket").is_some()
+  self.profiles = SyncProfiles::{ ..self.profiles, active: bucket }
   self.reproject()
   Ok(self.local_pending_pins.length())
 }
@@ -2108,6 +2135,7 @@ pub fn MobileSyncStore::last_synced_ms(self : MobileSyncStore) -> Int64 { self.l
 
 ///| Clears local cached remote projections & sync watermark while keeping `device_id` and `local_pending_pins`.
 pub fn MobileSyncStore::clear_remote_cache(self : MobileSyncStore) -> Unit {
+  self.profiles = SyncProfiles::{ ..empty_sync_profiles(), active: self.profiles.active }
   self.remote_spaces = Map::new(); self.remote_bookmarks = Map::new(); self.other_devices = []
   self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
   self.last_synced_ms = 0L; self.last_sync_seq = 0
@@ -2122,6 +2150,9 @@ pub fn MobileSyncStore::reset_for_reauth(self : MobileSyncStore) -> Unit {
 ///| Signs out and clears all local synced projections, pending pins/bookmarks/history, and sync watermark.
 pub fn MobileSyncStore::sign_out(self : MobileSyncStore) -> Unit {
   let (st, empty_view) = clear_sync_session(self.view)
+  self.profiles = empty_sync_profiles()
+  self.profile_selected = false
+  self.restored_root = false
   self.ui_state = st; self.view = empty_view; self.remote_spaces = Map::new(); self.remote_bookmarks = Map::new()
   self.global_incog_ids = Map::new()
   self.self_incog_spaces = Map::new()
@@ -2129,4 +2160,43 @@ pub fn MobileSyncStore::sign_out(self : MobileSyncStore) -> Unit {
   self.local_pending_history_visits = []; self.local_pending_history_deletes = []
   self.other_devices = []; self.visit_buckets = Map::new(); self.delete_buckets = Map::new()
   self.last_synced_ms = 0L; self.last_sync_seq = 0
+}
+
+///| Count live peer Spaces after LWW and privacy filtering, excluding local
+///| defaults and placeholder Spaces synthesized for tombstoned pins.
+pub fn MobileSyncStore::remote_space_count(self : MobileSyncStore) -> Int {
+  let ids : Map[String, Bool] = Map::new()
+  for dev in self.remote_spaces.keys() {
+    if dev == self.device_id { continue }
+    if self.remote_spaces.get(dev) is Some(doc) {
+      for sp in doc.spaces { if sp.deleted_at_ms.is_none() { ids.set(sp.id, true) } }
+    }
+  }
+  for id in self.view.deleted_space_ids { let _ = ids.remove(id) }
+  let mut n = 0
+  for sp in self.view.spaces {
+    if ids.get(sp.id).is_some() { n += 1 }
+  }
+  n
+}
+
+pub fn MobileSyncStore::switch_profile(self : MobileSyncStore, id : String) -> Unit {
+  let previous = self.profiles
+  self.global_incog_ids.clear()
+  self.self_incog_spaces.clear()
+  self.clear_remote_cache()
+  self.profile_selected = true
+  self.profiles = SyncProfiles::{ ..previous, active: id }
+}
+
+///| A default is re-evaluated when peers appear. A user selection or
+///| outstanding data from a known profile must stay on its original path.
+pub fn MobileSyncStore::profile_binding(self : MobileSyncStore, scoped_tabs : Bool) -> Option[String] {
+  if self.profile_selected || scoped_tabs || !self.self_incog_spaces.is_empty() || (self.has_known_profile() && self.has_pending_mutations()) {
+    Some(self.profiles.active)
+  } else { None }
+}
+
+fn MobileSyncStore::has_known_profile(self : MobileSyncStore) -> Bool {
+  self.restored_root || self.profiles.active != "" || !self.profiles.available.is_empty()
 }

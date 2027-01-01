@@ -175,28 +175,31 @@ pub fn decode_mobile_tabs_json(raw : String) -> Result[Array[mobile_core::Mobile
   Ok(out)
 }
 
-pub fn encode_cursors_json(cursors : Map[String, (String, Int64)]) -> String {
-  let keys : Array[String] = []
-  for k in cursors.keys() { keys.push(k) }
-  zan_sync_core::sort_strings(keys)
-  let fs : Array[json::JsonField] = []
-  for k in keys {
-    if cursors.get(k) is Some((fid, off)) {
-      fs.push(json::field(k, json::JsonValue::JArr([json::JsonValue::JStr(fid), json::JsonValue::JInt(off)])))
-    }
-  }
-  json::stringify(json::JsonValue::JObj(fs))
+///| A history cursor is valid only in the profile that produced it. Keep
+///| the binding and cursors atomic across the worker boundary.
+#derive(Json)
+pub struct SyncCheckpoint {
+  #json(default = Map::new())
+  pub cursors : Map[String, (String, Int64)]
+  #json(default = mobile_core::empty_sync_profiles())
+  pub profiles : mobile_core::SyncProfiles
+  #json(default = None)
+  pub binding : Option[String]
 }
 
-pub fn decode_cursors_json(raw : String) -> Result[Map[String, (String, Int64)], String] {
-  let out : Map[String, (String, Int64)] = Map::new()
-  if zan_sync_core::trim_ws(raw) == "" { return Ok(out) }
-  for f in zan_sync_core::parse_obj(raw, "history_cursors")? {
-    guard f.value is json::JsonValue::JArr(a) && a.length() == 2 else { return Err("bad cursor " + f.key) }
-    guard (a[0], a[1]) is (json::JsonValue::JStr(fid), json::JsonValue::JInt(off)) else { return Err("bad cursor " + f.key) }
-    out.set(f.key, (fid, off))
+pub fn decode_sync_checkpoint(raw : String) -> Result[SyncCheckpoint, String] {
+  let decoded : Result[SyncCheckpoint, json::DecodeError] = json::from_str(raw)
+  let checkpoint = match decoded {
+    Ok(c) => c
+    Err(_) => return Err("invalid sync checkpoint")
   }
-  Ok(out)
+  if checkpoint.profiles.active != "" { let _ = zan_sync_core::validate_profile_id(checkpoint.profiles.active)? }
+  if checkpoint.binding is Some(id) && id != "" { let _ = zan_sync_core::validate_profile_id(id)? }
+  for pair in checkpoint.profiles.available {
+    if pair.0 != "" { let _ = zan_sync_core::validate_profile_id(pair.0)? }
+  }
+  if checkpoint.profiles.peers < 0 { return Err("negative peer count") }
+  Ok(checkpoint)
 }
 
 pub fn encode_sync_done_payload(worker_gen : Int, epoch : Int, sync_seq : Int, out : mobile_core::DriveSyncOutput) -> SyncDonePayload {
@@ -250,7 +253,7 @@ pub fn encode_sync_done_payload(worker_gen : Int, epoch : Int, sync_seq : Int, o
     uploaded_delete_keys_json: json::stringify(json::JsonValue::JArr(d_key_arr)),
     incognito_space_ids_json: json::stringify(json::JsonValue::JArr(incog_arr)),
     self_incognito_spaces_json: mobile_core::encode_self_incognito_spaces_pairs(out.self_incognito_spaces),
-    history_cursors_json: encode_cursors_json(out.history_cursors),
+    history_cursors_json: json::to_string(SyncCheckpoint::{ cursors: out.history_cursors, profiles: out.profiles, binding: None }),
   }
 }
 
@@ -274,7 +277,7 @@ fn decode_str_list(raw : String, ctx : String) -> Result[Array[String], String] 
   Ok(out)
 }
 
-fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_sync_core::SpacesDoc)], Array[(String, zan_sync_core::BookmarksDoc)], Array[zan_sync_core::OtherDeviceTabs], Array[(String, Bool, Array[zan_sync_core::HistoryVisit])], Array[(String, Bool, Array[zan_sync_core::HistoryDelete])], Array[String], Array[(String, String)], Array[(String, String)], Array[(String, String)], Array[String], Array[String], Array[String], Array[(String, Int64)], Map[String, (String, Int64)]), String] {
+fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_sync_core::SpacesDoc)], Array[(String, zan_sync_core::BookmarksDoc)], Array[zan_sync_core::OtherDeviceTabs], Array[(String, Bool, Array[zan_sync_core::HistoryVisit])], Array[(String, Bool, Array[zan_sync_core::HistoryDelete])], Array[String], Array[(String, String)], Array[(String, String)], Array[(String, String)], Array[String], Array[String], Array[String], Array[(String, Int64)], SyncCheckpoint), String] {
   let r_spaces : Array[(String, zan_sync_core::SpacesDoc)] = []
   for it in parse_jarr(p.remote_spaces_json, "remote_spaces")? {
     guard it is json::JsonValue::JArr(a) && a.length() == 2 && a[0] is json::JsonValue::JStr(id) else { return Err("bad remote_spaces") }
@@ -316,7 +319,7 @@ fn decode_sync_done_payload(p : SyncDonePayload) -> Result[(Array[(String, zan_s
   let u_dkeys = decode_str_list(p.uploaded_delete_keys_json, "delete_keys")?
   let incog_ids = decode_str_list(p.incognito_space_ids_json, "incognito_space_ids")?
   let self_incog = mobile_core::decode_self_incognito_spaces_pairs(p.self_incognito_spaces_json)?
-  Ok((r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_sp_sigs, u_bm_sigs, u_vids, u_dkeys, incog_ids, self_incog, decode_cursors_json(p.history_cursors_json)?))
+  Ok((r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_sp_sigs, u_bm_sigs, u_vids, u_dkeys, incog_ids, self_incog, decode_sync_checkpoint(p.history_cursors_json)?))
 }
 
 pub struct SyncWorkerGuard {
@@ -346,6 +349,7 @@ pub struct MobileAuthSyncController {
   priv mut diagnostic : Option[mobile_core::SyncDiag]
   priv mut tokens_dirty : Bool
   priv mut persistent_account_key : Option[String]
+  priv mut requested_bucket : Option[String]
   priv mut history_cursors : Map[String, (String, Int64)]
   priv mut last_history_count : Int
   priv mut ios_web_auth : Option[hostapi::WebAuth]
@@ -364,7 +368,7 @@ pub fn MobileAuthSyncController::new(config : mobile_core::MobileAuthConfig, dev
     platform, api_base, upload_base,
     epoch_atom: AtomicInt::new(0), worker_gen_atom: AtomicInt::new(0), active_worker_ops: AtomicInt::new(0), session_epoch: 0, next_sync_seq: 1, latest_dispatched_seq: 0, last_event_seq: 0,
     access_token: None, refresh_token: "", token_expires_at_ms: 0L, tokens_dirty: false, diagnostic: None,
-    persistent_account_key: None, history_cursors: Map::new(),
+    persistent_account_key: None, requested_bucket: None, history_cursors: Map::new(),
     last_history_count: 0, ios_web_auth: None, sync_worker: None,
     worker_gen: 0, sync_in_flight: false, sync_pending_followup: false,
     delete_in_flight: false,
@@ -512,6 +516,7 @@ pub fn MobileAuthSyncController::activate_session(
   let same_acc = next_acc.is_some() && next_acc == self.persistent_account_key
   let ep = self.advance_epoch()
   if same_acc { self.store.reset_for_reauth() } else { self.store.sign_out() }
+  self.requested_bucket = None
   self.history_cursors.clear()
   self.last_history_count = 0
   self.next_sync_seq = 1
@@ -632,7 +637,7 @@ pub fn MobileAuthSyncController::take_pending_sync_followup(self : MobileAuthSyn
   true
 }
 
-pub fn MobileAuthSyncController::request_sync(self : MobileAuthSyncController, normal_tabs : Array[mobile_core::MobileTab], now_ms : Int64) -> Bool {
+pub fn MobileAuthSyncController::request_sync(self : MobileAuthSyncController, normal_tabs : Array[mobile_core::MobileTab], now_ms : Int64, scoped_tabs~ : Bool = false) -> Bool {
   guard self.access_token is Some(tok) && self.sync_worker is Some(w) && mobile_core::validate_mobile_device_id(self.store.device_id).is_ok() else { return false }
   if self.delete_in_flight || self.has_active_worker_ops() {
     self.sync_pending_followup = true
@@ -657,7 +662,7 @@ pub fn MobileAuthSyncController::request_sync(self : MobileAuthSyncController, n
     pending_history_visits_json: self.store.encode_pending_history_visits_json(),
     pending_history_deletes_json: self.store.encode_pending_history_deletes_json(),
     self_incognito_spaces_json: self.store.encode_self_incognito_spaces_json(),
-    history_cursors_json: encode_cursors_json(self.history_cursors), now_ms,
+    history_cursors_json: json::to_string(SyncCheckpoint::{ cursors: self.history_cursors, profiles: mobile_core::empty_sync_profiles(), binding: self.store.profile_binding(scoped_tabs) }), now_ms,
   }
   self.store.ui_state = mobile_core::SyncUiState::Syncing
   if !w.send(SyncCmd::RunSync(req)) {
@@ -673,6 +678,7 @@ pub fn MobileAuthSyncController::request_sync(self : MobileAuthSyncController, n
 
 pub fn MobileAuthSyncController::clear_remote_cache(self : MobileAuthSyncController) -> Unit {
   self.store.clear_remote_cache()
+  self.requested_bucket = None
   self.history_cursors.clear()
   self.last_history_count = 0
 }
@@ -740,7 +746,7 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
     }
     SyncDone(p) => {
       if p.session_epoch != self.session_epoch || p.sync_seq <= self.last_event_seq { return SyncApplyOutcome::Ignored }
-      let (r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_sp_sigs, u_bm_sigs, u_vids, u_dkeys, incog_ids, self_incog, n_cur) = match decode_sync_done_payload(p) {
+      let (r_spaces, r_bms, o_devs, v_b, d_b, a_paths, u_sigs, u_sp_sigs, u_bm_sigs, u_vids, u_dkeys, incog_ids, self_incog, checkpoint) = match decode_sync_done_payload(p) {
         Ok(v) => v
         Err(_) => {
           if p.sync_seq <= self.store.last_sync_seq() { return SyncApplyOutcome::Ignored }
@@ -751,6 +757,13 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
           self.scheduler.on_sync_failure(now_ms, auth_expired=false)
           return SyncApplyOutcome::ErrorUpdated
         }
+      }
+      if checkpoint.profiles.unlinked {
+        if p.sync_seq <= self.store.last_sync_seq() { return SyncApplyOutcome::Ignored }
+        // The entire pending envelope belongs to the deleted profile. Reset
+        // only the store, keeping this controller's account and worker alive.
+        self.store.sign_out()
+        self.sync_pending_followup = !checkpoint.profiles.available.is_empty()
       }
       if !self.store.load_remote_snapshot(
         mobile_core::SyncUiState::Synced(p.synced_at_ms), r_spaces, o_devs,
@@ -764,7 +777,8 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
       ) { return SyncApplyOutcome::Ignored }
       self.last_event_seq = p.sync_seq
       self.sync_in_flight = false
-      self.history_cursors = n_cur
+      self.history_cursors = checkpoint.cursors
+      self.store.profiles = checkpoint.profiles
       self.last_history_count = self.store.view.recent_history.length()
       self.diagnostic = None
       self.scheduler.on_sync_success(now_ms)
@@ -840,9 +854,27 @@ pub fn MobileAuthSyncController::sign_out(self : MobileAuthSyncController) -> Op
   self.token_expires_at_ms = 0L
   self.tokens_dirty = false
   self.persistent_account_key = None
+  self.requested_bucket = None
   self.history_cursors.clear()
   self.last_history_count = 0
   self.last_event_seq = 0
   self.ios_web_auth = None
   match old_info { Some((fk, acc, dev)) => Some((ep, fk, acc, dev)); None => None }
+}
+
+///| Drain the old bucket before switching. In-flight callbacks still belong
+///| to the old selection until the last acknowledged mutation settles.
+fn MobileAuthSyncController::apply_requested_bucket(self : MobileAuthSyncController) -> Bool {
+  guard self.requested_bucket is Some(id) && !self.sync_in_flight && !self.store.has_pending_mutations() else { return false }
+  self.requested_bucket = None
+  if !self.has_bucket(id) { return false }
+  self.history_cursors.clear()
+  self.last_history_count = 0
+  self.store.switch_profile(id)
+  true
+}
+
+fn MobileAuthSyncController::has_bucket(self : MobileAuthSyncController, id : String) -> Bool {
+  for pair in self.store.profiles.available { if pair.0 == id { return true } }
+  false
 }
