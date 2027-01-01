@@ -1541,7 +1541,7 @@ struct Harness {
         }
       } else {
         if (eff.feature_enabled != cfg.feature_enabled ||
-            eff.enabled != (cfg.feature_enabled && cfg.enabled)) {
+            eff.enabled != cfg.enabled) {
           RecordViolation("I7", "EffectiveSyncPrefs projection mismatch");
         }
       }

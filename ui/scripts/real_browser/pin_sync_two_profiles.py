@@ -874,7 +874,13 @@ def _run_probe_body(
             if mock_info is not None:
                 mock_base_url, mock_state, mock_mod = mock_info
                 safe_base = validate_loopback_base_url(mock_base_url)
-                launch_extra["extra_args"] = [f"--zan-sync-loopback-base={safe_base}"]
+                # This probe signs two profiles in one UserDataDir into two distinct
+                # accounts (a@example.com & b@example.com) and asserts both upload,
+                # exercising the legacy per-profile mode / emergency kill-switch.
+                launch_extra["extra_args"] = [
+                    "--disable-features=ZanMultiProfileSync",
+                    f"--zan-sync-loopback-base={safe_base}",
+                ]
             else:
                 mock_base_url = mock_state = mock_mod = None
             with candidate_ctx(exe_path, lib_path) as (browser_exe, override):

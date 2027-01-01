@@ -616,7 +616,7 @@ class InstallSyncControllerCore {
     p.profile_id = std::string(local_profile_dir);
     if (!hydrated_) return p;
     p.feature_enabled = cfg_.feature_enabled;
-    p.enabled = cfg_.feature_enabled && cfg_.enabled;
+    p.enabled = cfg_.enabled;
     p.tabs = cfg_.tabs; p.history = cfg_.history; p.spaces = cfg_.spaces;
     p.bookmarks = cfg_.bookmarks; p.extensions = cfg_.extensions;
     return p;
@@ -1763,13 +1763,14 @@ class InstallSyncControllerCore {
         if (!cand.migrated && !pre_scan_explicitly_disabled && !cand.explicitly_disabled && any_legacy_prefs) {
           const ProfileScanObservation* primary_obs = nullptr;
           std::vector<const ProfileScanObservation*> active_obs;
+          int feature_only_count = 0;
           for (const auto& obs : pi.scan_observations) {
             if (!obs.has_legacy_sync_prefs) continue;
             const std::string oslug = MapProfileDirToSyncSlug(obs.local_profile_dir);
             if (!oslug.empty() && install_sync_detail::BucketIdEqualsIgnoreCase(oslug, resolved_primary))
               primary_obs = &obs;
-            if (obs.legacy_sync_prefs.feature_enabled && obs.legacy_sync_prefs.enabled)
-              active_obs.push_back(&obs);
+            if (obs.legacy_sync_prefs.feature_enabled && obs.legacy_sync_prefs.enabled) active_obs.push_back(&obs);
+            else if (obs.legacy_sync_prefs.feature_enabled) ++feature_only_count;
           }
           const ProfileScanObservation* selected = nullptr;
           if (primary_obs && primary_obs->legacy_sync_prefs.feature_enabled && primary_obs->legacy_sync_prefs.enabled) {
@@ -1777,9 +1778,11 @@ class InstallSyncControllerCore {
           } else if (active_obs.size() == 1) {
             selected = active_obs.front();
             if (cand.primary_profile_slug.empty()) {
-              const std::string sslug = MapProfileDirToSyncSlug(selected->local_profile_dir);
-              if (!sslug.empty()) resolved_primary = sslug;
+              if (const std::string sslug = MapProfileDirToSyncSlug(selected->local_profile_dir); !sslug.empty())
+                resolved_primary = sslug;
             }
+          } else if (active_obs.empty() && ((primary_obs && primary_obs->legacy_sync_prefs.feature_enabled) || feature_only_count == 1)) {
+            cand.feature_enabled = true;
           }
           if (selected) {
             const SyncPrefs& lp = selected->legacy_sync_prefs;
@@ -1897,10 +1900,8 @@ class InstallSyncControllerCore {
       case IntentKind::kSetFeatureEnabled: {
         if (!hydrated_) { *err = "not_hydrated"; return EvalOutcome::kReject; }
         if (!pi.bool_arg) {
-          if (!cand.feature_enabled && !cand.enabled && cand.explicitly_disabled && cand.migrated)
-            return EvalOutcome::kNoOpOk;
-          cand.feature_enabled = false; cand.enabled = false;
-          cand.explicitly_disabled = true; cand.migrated = true;
+          if (!cand.feature_enabled && cand.explicitly_disabled && cand.migrated) return EvalOutcome::kNoOpOk;
+          cand.feature_enabled = false; cand.explicitly_disabled = true; cand.migrated = true;
           return EvalOutcome::kPersist;
         }
         if (cand.feature_enabled && !cand.explicitly_disabled && cand.migrated) return EvalOutcome::kNoOpOk;
