@@ -1876,6 +1876,7 @@ def main():
                 launch,
                 until,
                 seed_compact_spaces,
+                manifest_path=args.manifest,
             )
             if sys.platform == "win32":
                 import win_gpu_fallback_probe

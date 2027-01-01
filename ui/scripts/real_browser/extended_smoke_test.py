@@ -156,6 +156,112 @@ class ExtendedSmokeHelpersTest(unittest.TestCase):
             {"mode": "zan-gpu", "window": "popup", "allow": "allow", "block": "block"},
         )
 
+    def test_permission_prompt_mode_rejects_chrome_fallback_on_0_6_14_and_newer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "engine-manifest.json"
+            manifest.write_text(json.dumps({"appVersion": "0.6.14"}), encoding="utf-8")
+            expected_mode = extended_smoke.expected_permission_prompt_mode(
+                manifest_path=manifest, env={}
+            )
+            self.assertEqual(expected_mode, "zan-gpu")
+
+            fallback_prompt = {"mode": "chrome-fallback", "allow": "a", "block": "b"}
+            with self.assertRaises(extended_smoke.SmokeFailure) as ctx:
+                extended_smoke.assert_permission_prompt_mode(fallback_prompt, expected_mode)
+            self.assertIn(
+                "expected mode=zan-gpu for appVersion>=0.6.14, got mode=chrome-fallback",
+                str(ctx.exception),
+            )
+            self.assertIn("silent fallback to native bubble is forbidden", str(ctx.exception))
+
+            extended_smoke.assert_permission_prompt_mode(
+                {"mode": "zan-gpu", "allow": "a", "block": "b"}, expected_mode
+            )
+
+    def test_permission_prompt_mode_allows_chrome_fallback_on_0_6_13(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "engine-manifest.json"
+            manifest.write_text(json.dumps({"appVersion": "0.6.13"}), encoding="utf-8")
+            expected_mode = extended_smoke.expected_permission_prompt_mode(
+                manifest_path=manifest, env={}
+            )
+            self.assertIsNone(expected_mode)
+
+            fallback_prompt = {"mode": "chrome-fallback", "allow": "a", "block": "b"}
+            extended_smoke.assert_permission_prompt_mode(fallback_prompt, expected_mode)
+
+            override_mode = extended_smoke.expected_permission_prompt_mode(
+                manifest_path=manifest,
+                env={"ZAN_REQUIRE_PERMISSION_PROMPT_MODE": "ZAN-GPU"},
+            )
+            self.assertEqual(override_mode, "zan-gpu")
+            with self.assertRaises(extended_smoke.SmokeFailure):
+                extended_smoke.assert_permission_prompt_mode(fallback_prompt, override_mode)
+
+    def test_permission_prompt_mode_fails_closed_on_missing_or_malformed_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist.json"
+            for env in ({}, {"ZAN_REQUIRE_PERMISSION_PROMPT_MODE": "ZAN-GPU"}):
+                with self.assertRaises(extended_smoke.SmokeFailure):
+                    extended_smoke.expected_permission_prompt_mode(manifest_path=missing, env=env)
+
+            manifest = Path(tmp) / "engine-manifest.json"
+            manifest.write_bytes(b"\xff\xfe\x00invalid-utf8")
+            for env in ({}, {"ZAN_REQUIRE_PERMISSION_PROMPT_MODE": "ZAN-GPU"}):
+                with self.assertRaises(extended_smoke.SmokeFailure):
+                    extended_smoke.expected_permission_prompt_mode(manifest_path=manifest, env=env)
+
+            manifest.write_text("{not-json", encoding="utf-8")
+            for env in ({}, {"ZAN_REQUIRE_PERMISSION_PROMPT_MODE": "ZAN-GPU"}):
+                with self.assertRaises(extended_smoke.SmokeFailure):
+                    extended_smoke.expected_permission_prompt_mode(manifest_path=manifest, env=env)
+
+            manifest.write_text(json.dumps({}), encoding="utf-8")
+            with self.assertRaises(extended_smoke.SmokeFailure):
+                extended_smoke.expected_permission_prompt_mode(manifest_path=manifest, env={})
+
+            for bad_version in (
+                None,
+                "",
+                False,
+                0,
+                "0.6.13garbage",
+                "0.6.13\n",
+                "\uff10.\uff16.\uff11\uff13",
+                "0.6.13-rc_1",
+            ):
+                manifest.write_text(json.dumps({"appVersion": bad_version}), encoding="utf-8")
+                with self.subTest(bad_version=bad_version):
+                    with self.assertRaises(extended_smoke.SmokeFailure):
+                        extended_smoke.expected_permission_prompt_mode(manifest_path=manifest, env={})
+
+    def test_permission_prompt_mode_forbids_env_relaxation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "engine-manifest.json"
+            manifest.write_text(json.dumps({"appVersion": "0.6.14"}), encoding="utf-8")
+            for bad_env in ("none", "ANY", "off", "0", "chrome-fallback", "invalid"):
+                with self.subTest(bad_env=bad_env):
+                    with self.assertRaises(extended_smoke.SmokeFailure):
+                        extended_smoke.expected_permission_prompt_mode(
+                            manifest_path=manifest,
+                            env={"ZAN_REQUIRE_PERMISSION_PROMPT_MODE": bad_env},
+                        )
+
+    def test_permission_prompt_mode_honors_custom_manifest_path_over_repo_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_manifest = Path(tmp) / "custom-manifest.json"
+            custom_manifest.write_text(json.dumps({"appVersion": "0.6.14-rc.1"}), encoding="utf-8")
+            self.assertEqual(
+                extended_smoke.expected_permission_prompt_mode(manifest_path=custom_manifest, env={}),
+                "zan-gpu",
+            )
+            previous = extended_smoke._ACTIVE_MANIFEST_PATH
+            extended_smoke._ACTIVE_MANIFEST_PATH = custom_manifest
+            try:
+                self.assertEqual(extended_smoke.expected_permission_prompt_mode(env={}), "zan-gpu")
+            finally:
+                extended_smoke._ACTIVE_MANIFEST_PATH = previous
+
 
 if __name__ == "__main__":
     unittest.main()
