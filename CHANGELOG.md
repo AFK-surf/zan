@@ -6,20 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.6.14] - 2027-01-01
+## [0.6.16] - 2027-01-01
 
 ### Added & Improved
-- **Native GPU permission prompts (#1892, #1896, #1898, #1899, #1902, #1915, #1920, #1929, #1931)**: Uses Zan's native GPU permission prompt card for supported permission requests (retaining native fallback for Web App, embedded, and quiet prompts), with camera/microphone device picker, preference ranking, live mic level meter, 52pt unclipped shadow room with dual-OS outer-ring click-through, dark-mode Liquid Glass contrast, PiP occlusion guard, cross-platform same-family activation cooldown fix (refs #1927), and strict `zan-gpu` single-click real-browser smoke gate.
+- **Native GPU permission prompts (#1892, #1896, #1898, #1899, #1902, #1915, #1920, #1929, #1931, #1936, #1944)**: Uses Zan's native GPU permission prompt card for supported permission requests (retaining native fallback for Web App, embedded, and quiet prompts), with camera/microphone device picker, preference ranking, live mic level meter, 52pt unclipped shadow room with dual-OS outer-ring click-through, dark-mode Liquid Glass contrast, PiP occlusion guard, cross-platform same-family activation cooldown fix (refs #1927), and strict `zan-gpu` single-click real-browser smoke gate.
 - **Desktop English & Simplified Chinese localization (#1894, #1897, #1900, #1901, #1903, #1906)**: Adds reactive `en` / `zh-Hans` localization across desktop browser UI surfaces (including Boost editor, Site Controls, Settings, and permission prompts) with live language switching and cross-restart persistence via `zan.ui_language` in Local State, and initializes installer and updater windows from the system locale (or `ZAN_UI_LOCALE`).
 - **Multi-profile single-account Sync enabled by default (#1921, #1923, #1924, #1928)**: Enables `kZanMultiProfileSync` by default (`--disable-features=ZanMultiProfileSync` kill-switch preserved) so optional Sync covers multiple isolated local profiles under one Google account, fixes Sync toggle off-to-on recovery and post-restart Settings visibility, and upgrades five-scope real-browser E2E to test default-ON staged switching.
 - **Sidebar, Site Controls & GitHub Live Folder polish (#1908, #1909, #1911, #1913, #1917, #1922)**: Moves toolbar extension overflow into Site Controls (removing the standalone puzzle button), adds a persistent sidebar Settings gear with Space menu fallback and footer tooltips, shows recovery actions for GitHub Live Folder errors, keeps live folder caches strictly local on device, speeds up `trace.settings_gear` real-browser smoke by 89.7% on macOS, and adds dark-launched Live Pages UI gated behind `livePagesV1`.
 
 ### Fixed
+- **Reliable first click on Windows permission prompts (#1936, #1944, refs #1934)**: Synchronizes Windows remote input view bounds after widget layout and avoids resetting the 500ms anti-clickjacking cooldown on 0px no-op anchor or bounds callbacks (including fractional DPI rounding), so the first click on an inactive permission card registers reliably.
 - **Little Zan download feedback (#1907, refs #1904)**: Restores download flight animation, dock button visibility, and toast feedback for Little Zan windows.
 - **Native bubble anchoring & Windows test stability (#1889, #1895, #1914)**: Anchors remaining native Chromium bubbles to Zan address surfaces and settles window layout/DWM frames in Windows padding pixel tests.
 
 ### Engine
-- Rebuilt `darwin-arm64` (`d2b87859`, `160.8 MiB` / `168,642,559 B`) and `win32-x64` (`d2b87859`, `211.1 MiB` / `221,316,810 B`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.14-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads to Sentry).
+- Rebuilt `darwin-arm64` (`b450a277`, `160.9 MiB` / `168,680,025 B`) and `win32-x64` (`b450a277`, `211.1 MiB` / `221,363,713 B`) release hosts on Chromium Stable `159.0.8154.113` (`0.6.16-m159.0.8154.113`, release profile, with macOS dSYM and Windows PDB symbol uploads to Sentry).
 
 ## [0.6.13] - 2027-01-01
 
