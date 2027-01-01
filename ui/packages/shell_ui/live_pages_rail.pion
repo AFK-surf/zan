@@ -149,13 +149,13 @@ pub fn live_pages_menu_actions(it : LivePageItem, can_pin_to_split : Bool) -> Ar
     },
     LivePageMenuAction::{
       id: "tab",
-      label: tr("Open as Tab", "在新标签页中打开"),
+      label: tr("Open as Tab", "在标签页中打开"),
       enabled: true,
       disabled_reason: "",
     },
     LivePageMenuAction::{
       id: "reload",
-      label: tr("Reload", "重新加载"),
+      label: tr("Reload", "刷新"),
       enabled: live,
       disabled_reason: cold_hint,
     },

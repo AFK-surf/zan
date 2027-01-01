@@ -490,14 +490,241 @@ def main() -> int:
     )
     assert res_repo.returncode == 0, f"real repo failed Win32 header check: {res_repo.stderr!r}"
 
-    # 12. Rule 4a Widevine boundary gate in check-pr-budget.sh (POSIX).
-    ran = 11
+    # 12. i18n glossary consistency gate (check_i18n_glossary.py).
+    test_i18n_glossary_gate()
+
+    # 13. Rule 4a Widevine boundary gate in check-pr-budget.sh (POSIX).
+    ran = 12
     if sys.platform != "win32":
         test_widevine_rule_4a()
-        ran = 12
+        ran = 13
 
     print(f"CHECK_PR_BUDGET_GATE_PASS ({ran}/{ran} cases)")
     return 0
+
+
+def test_i18n_glossary_gate() -> None:
+    import check_i18n_glossary
+
+    glossary_script = ROOT / "ui" / "scripts" / "check_i18n_glossary.py"
+
+    def write_pion(root: pathlib.Path, rel: str, content: str) -> None:
+        p = root / "ui" / "packages" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    wl = {
+        "Back": (frozenset({"后退", "返回"}), "nav vs wizard"),
+    }
+
+    # 1. Clean glossary (including whitelisted 2-variant polyseme and *_test.pion noise) passes.
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_clean_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Reload", "刷新")\n  tr("Back", "后退")\n  tr1("Close {0}", "关闭 {0}", x)\n}\n',
+        )
+        write_pion(
+            root,
+            "zan_shell/src/b.pion",
+            'fn g() {\n  shell_ui::tr("Reload", "刷新")\n  shell_ui::tr("Back", "返回")\n  shell_ui::tr_for(loc, "Close {0}", "关闭 {0}")\n}\n',
+        )
+        # *_test.pion must be ignored even if it introduces conflicting translations.
+        write_pion(
+            root,
+            "zan_shell/src/b_test.pion",
+            'test "t" {\n  shell_ui::tr("Reload", "重新加载")\n  shell_ui::tr("Back", "第三种")\n}\n',
+        )
+        assert check_i18n_glossary.find_violations(root, whitelist=wl) == []
+
+    # 2. Single-line conflict must fail red.
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_single_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Downloads", "下载")\n  tr("Back", "后退")\n  tr("Back", "返回")\n}\n',
+        )
+        write_pion(
+            root,
+            "zan_shell/src/b.pion",
+            'fn g() {\n  shell_ui::tr("Downloads", "下载内容")\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "'Downloads'" in violations[0] and "CONFLICT:" in violations[0], violations
+
+    # 3. Multi-line tr(\n  "Reload",\n  "重新加载"\n) conflicting with "刷新" must fail red.
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_multi_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr(\n    "Reload",\n    "重新加载"\n  )\n  tr("Back", "后退")\n  tr("Back", "返回")\n}\n',
+        )
+        write_pion(
+            root,
+            "zan_shell/src/b.pion",
+            'fn g() {\n  shell_ui::tr("Reload", "刷新")\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "'Reload'" in violations[0] and "CONFLICT:" in violations[0], violations
+
+    # 4. Whitelisted term with a 3rd unapproved translation must fail red.
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_third_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Back", "后退")\n  tr("Back", "返回")\n  tr("Back", "上一步")\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "WHITELIST_UNAPPROVED_VARIANT:" in violations[0] and "上一步" in violations[0], violations
+
+    # 5. Zombie whitelist entry (only 1 or 0 translations in source) must fail red.
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_zombie1_") as td:
+        root = pathlib.Path(td)
+        write_pion(root, "shell_ui/a.pion", 'fn f() {\n  tr("Back", "后退")\n}\n')
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "STALE_WHITELIST:" in violations[0] and "'Back'" in violations[0], violations
+
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_zombie0_") as td:
+        root = pathlib.Path(td)
+        write_pion(root, "shell_ui/a.pion", 'fn f() {\n  tr("Reload", "刷新")\n}\n')
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "STALE_WHITELIST:" in violations[0] and "'Back'" in violations[0], violations
+
+    # 6. Unicode/hex escapes (\u{...} and raw-byte \xHH) decode per Pion UTF-8 byte semantics.
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_unicode_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Back", "后退")\n  tr("Back", "返回")\n  tr("B\\u{61}ck", "上一步")\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "WHITELIST_UNAPPROVED_VARIANT:" in violations[0] and "上一步" in violations[0], violations
+
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_hex_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Back", "后退")\n  tr("Back", "返回")\n  tr("B\\x61ck", "上一步")\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "WHITELIST_UNAPPROVED_VARIANT:" in violations[0] and "上一步" in violations[0], violations
+
+    # Multi-byte UTF-8 via \xHH matches literal UTF-8 ("Save\xE2\x80\xA6" == "Save…").
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_hex_utf8_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Back", "后退")\n  tr("Back", "返回")\n  tr("Save…", "保存")\n  tr("Save\\xE2\\x80\\xA6", "另存")\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "CONFLICT:" in violations[0] and "'Save…'" in violations[0], violations
+
+    # Raw-byte \xHH forming an already-whitelisted Chinese string does not false-positive as a 3rd variant,
+    # and non-UTF-8 single byte \xA9 stays distinct from UTF-8 "©" (\xC2\xA9).
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_hex_exact_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Back", "\\xE5\\x90\\x8E退")\n  tr("Back", "返回")\n  tr("©", "版权")\n  tr("\\xA9", "其他")\n}\n',
+        )
+        assert check_i18n_glossary.find_violations(root, whitelist=wl) == []
+
+    # 7. Pion multiline raw strings (#|...), interpolated strings ("...\{...}"), and parenthesized args.
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_raw_ok_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  let doc =\n    #|tr("Back", "上一步")\n  tr("Back", "后退")\n  tr("Back", "返回")\n}\n',
+        )
+        assert check_i18n_glossary.find_violations(root, whitelist=wl) == []
+
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_raw_apos_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  let doc =\n    #|don\'t\n  tr("Back", "后退")\n  tr("Back", "返回")\n  tr("Back", "上一步")\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "WHITELIST_UNAPPROVED_VARIANT:" in violations[0] and "上一步" in violations[0], violations
+
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_raw_arg_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Back", "后退")\n  tr("Back", "返回")\n  tr(\n    #|Back\n    , "上一步"\n  )\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "WHITELIST_UNAPPROVED_VARIANT:" in violations[0] and "上一步" in violations[0], violations
+
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_interp_str_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Back", "后退")\n  tr("Back", "返回")\n  let s = "word=\\{tr("Back", "上一步")}"\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "WHITELIST_UNAPPROVED_VARIANT:" in violations[0] and "上一步" in violations[0], violations
+
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_parens_en_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Back", "后退")\n  tr("Back", "返回")\n  tr(("Back"), "上一步")\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "WHITELIST_UNAPPROVED_VARIANT:" in violations[0] and "上一步" in violations[0], violations
+
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_parens_zh_") as td:
+        root = pathlib.Path(td)
+        write_pion(
+            root,
+            "shell_ui/a.pion",
+            'fn f() {\n  tr("Back", "后退")\n  tr("Back", "返回")\n  tr("Back", ("上一步"))\n}\n',
+        )
+        violations = check_i18n_glossary.find_violations(root, whitelist=wl)
+        assert len(violations) == 1 and "WHITELIST_UNAPPROVED_VARIANT:" in violations[0] and "上一步" in violations[0], violations
+
+    # 8. Empty ui/packages/a.pion (0 bilingual calls) with default CLI must trigger STALE_WHITELIST.
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_empty_pkg_") as td:
+        root = pathlib.Path(td)
+        write_pion(root, "a.pion", "fn noop() -> Unit { () }\n")
+        res_empty = subprocess.run(
+            [sys.executable, str(glossary_script), "--root", str(root)],
+            capture_output=True,
+            text=True,
+        )
+        assert res_empty.returncode != 0 and "STALE_WHITELIST:" in res_empty.stderr, res_empty.stderr
+
+    # 9. CLI --root <dir> smoke (red on conflict) + real repo passes green.
+    with tempfile.TemporaryDirectory(prefix="zan_i18n_cli_") as td:
+        root = pathlib.Path(td)
+        write_pion(root, "shell_ui/a.pion", 'fn f() {\n  tr("Reload", "刷新")\n  tr("Reload", "重新加载")\n}\n')
+        res_bad = subprocess.run(
+            [sys.executable, str(glossary_script), "--root", str(root)],
+            capture_output=True,
+            text=True,
+        )
+        assert res_bad.returncode != 0 and "CONFLICT: 'Reload'" in res_bad.stderr, res_bad.stderr
+
+    res_repo = subprocess.run(
+        [sys.executable, str(glossary_script), "--root", str(ROOT)],
+        capture_output=True,
+        text=True,
+    )
+    assert res_repo.returncode == 0, f"real repo failed i18n glossary check: {res_repo.stderr!r}"
 
 
 def test_widevine_rule_4a() -> None:
@@ -514,6 +741,7 @@ def test_widevine_rule_4a() -> None:
             "ui/scripts/check_contrast_workarounds.py",
             "ui/scripts/check_macos_platform.py",
             "ui/scripts/check_zan_build_gn.py",
+            "ui/scripts/check_i18n_glossary.py",
             "engine/scripts/patch-manifest.mjs",
             "engine/scripts/patch-manifest.test.mjs",
             "engine/scripts/verify-child-probe-binding.mjs",

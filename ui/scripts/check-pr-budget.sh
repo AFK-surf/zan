@@ -534,6 +534,8 @@ PID_CXX=$!
     git -C "$ROOT" grep -nE '^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]+arc_legacy_folder_name[[:space:]]*\(' -- 'ui/*.pion' >&2
     exit 1
   fi
+  # 4o. Zero unapproved English-to-Chinese translation conflicts in ui/packages/**/*.pion.
+  python3 "$ROOT/ui/scripts/check_i18n_glossary.py" --root "$ROOT"
   LEGACY_HOST_HITS="$(git -C "$ROOT" grep -n 'LEGACY-HOST:' -- . ':!ui/scripts/check-pr-budget.sh' ':!ui/scripts/check_pr_budget_test.py' || true)"
   if [ -n "$LEGACY_HOST_HITS" ]; then
     LEGACY_HOST_COUNT="$(printf '%s\n' "$LEGACY_HOST_HITS" | wc -l | tr -d '[:space:]')"

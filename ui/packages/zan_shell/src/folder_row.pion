@@ -250,7 +250,7 @@ fn zan_folder_row(store : SidebarStore) -> shell_ui::ShellFolderRow {
         at,
         store.new_folder_field,
         fn() {
-          if live { shell_ui::tr("New Live Folder Feed", "新建实时文件夹订阅源") } else { shell_ui::tr("New Folder Name", "新建文件夹名称") }
+          if live { shell_ui::tr("New Live Folder Feed", "新建实时文件夹订阅源") } else { shell_ui::tr("New Folder Name", "新文件夹名称") }
         },
         fn() { zan_new_folder_close(store, commit=true) |> ignore },
         fn() { zan_new_folder_close(store, commit=false) |> ignore },

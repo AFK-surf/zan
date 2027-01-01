@@ -1025,7 +1025,7 @@ fn boost_all_rows(page : view::View, store : SidebarStore, dark_by~ : () -> Bool
       let _ = boost_text(words, fn() { boost_display_name(it.get()) }, ink=fn(d) { if it.get().enabled { shell_ui::shell_frame_ink(d) } else { shell_ui::shell_frame_ink_secondary(d) } }, dark_by=dark_by)
     })
     let _ = shell_ui::sk_switch(row, fn() { it.get().enabled }, fn(on) { boost_turn(store, it.untracked().host, on) }, fn() { shell_ui::tr1("Boost {0}", "增强 {0}", it.get().host) })
-    let _ = boost_icon_button(row, fn() { shell_ui::tr1("Delete Boost {0}", "删除 {0} 的增强", it.get().host) }, "trash", fn() { boost_delete(store, it.untracked().host) }, dark_by=dark_by)
+    let _ = boost_icon_button(row, fn() { shell_ui::tr1("Delete Boost {0}", "删除增强 {0}", it.get().host) }, "trash", fn() { boost_delete(store, it.untracked().host) }, dark_by=dark_by)
   }, at_once=true)
 }
 

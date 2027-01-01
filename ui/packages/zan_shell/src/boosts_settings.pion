@@ -443,7 +443,7 @@ fn build_zan_settings_boosts(parent : view::View, store : SidebarStore, q : () -
     card.show(fn() { total() == 0 }, at_once=true, fn(empty : view::View) -> Unit {
       let _ = empty.padding((24.0, 28.0, 24.0, 28.0)).gap(6.0).rigid().lines_up(Some(view::Along::Middle))
       let _ = shell_ui::shell_icon(empty, "palette", size=shell_ui::IC_LG, color_by=fn() { lg::surface_in(empty).ink_secondary })
-      <ui::Text in={empty} size={shell_ui::TX_BODY} weight={600} color_by=>{lg::surface_in(empty).ink} text_by=>{shell_ui::tr("No Boosts yet", "尚无增强")} />
+      <ui::Text in={empty} size={shell_ui::TX_BODY} weight={600} color_by=>{lg::surface_in(empty).ink} text_by=>{shell_ui::tr("No Boosts yet", "暂无增强")} />
       <ui::Text in={empty} size={shell_ui::TX_FOOTNOTE} wrap={true} center={true} color_by=>{lg::surface_in(empty).ink_secondary}
         text_by=>{shell_ui::tr("Open a site and choose Boost This Site in Site Controls or the Command Bar to change its colors, type and clutter. Every Boost you make shows up here.", "打开任意站点，在站点控制面板或命令栏中选择“增强此站点”，即可调整颜色、字体或隐藏页面元素。你创建的增强都会显示在这里。")} />
     })
