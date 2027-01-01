@@ -149,6 +149,20 @@ test "lww_merge_preserves_older_unknown_fields_both_orders_and_tombstone_boundar
   assert(deleted_again.spaces[0].deleted_at_ms == Some(250L), "t=250 tombstone wins")
 }
 
+test "live folder caches are stripped before merge and republication" {
+  let old = ok_or_fail(parse_spaces_doc("{\"folders\":[{\"id\":\"gh\",\"title\":\"Original\",\"updated_at_ms\":10,\"live\":{\"type\":\"github\",\"items\":[{\"title\":\"nested pull\"}],\"retryAfter\":42},\"items\":[{\"title\":\"cached pull\",\"url\":\"https://example.com/pull/1\"}],\"liveState\":{\"fetchedAt\":100,\"failed\":true},\"liveDismissed\":[\"example/repo#1\"]},{\"id\":\"rss\",\"live\":{\"type\":\"rss\",\"url\":\"https://example.com/feed\",\"lastError\":\"fetch failed\"}},{\"id\":\"static\",\"items\":[{\"title\":\"saved link\"}]}]}"), "parse old folder document")
+  let newer = ok_or_fail(parse_spaces_doc("{\"folders\":[{\"id\":\"gh\",\"title\":\"Renamed\",\"updated_at_ms\":20,\"live\":{\"type\":\"github\"}}]}"), "parse newer folder document")
+  for doc in [old, merge_spaces_docs([("old", old), ("new", newer)])] {
+    let wire = stringify_spaces_doc(doc)
+    assert(wire.contains("\"live\":{\"type\":\"github\"}"), "GitHub definition survives")
+    assert(wire.contains("\"live\":{\"type\":\"rss\",\"url\":\"https://example.com/feed\"}"), "RSS definition survives")
+    assert(wire.contains("saved link"), "static folder items survive")
+    assert(!wire.contains("cached pull") && !wire.contains("nested pull") && !wire.contains("/pull/1"), "feed entries stay local")
+    assert(!wire.contains("liveState") && !wire.contains("liveDismissed") && !wire.contains("example/repo"), "status and dismissals stay local")
+    assert(!wire.contains("retryAfter") && !wire.contains("lastError"), "only source configuration survives")
+  }
+}
+
 test "ignore_unknown_passthrough_all_v1_schemas_and_four_platforms" {
   for plat in ["macos", "windows", "ios", "android", "visionos"] {
     let raw = "{\"schema_version\":1,\"device_id\":\"d1\",\"device_name\":\"Phone\",\"platform\":\"" + plat + "\",\"app_version\":\"0.6.2\",\"updated_at_ms\":1000,\"future_flag\":42}"

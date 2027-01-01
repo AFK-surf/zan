@@ -421,6 +421,36 @@ fn validate_lww_known_fields(
   Ok(())
 }
 
+// Scrub older clients' live-folder caches before LWW carries unknown fields
+// forward or a cross-bucket move republishes the record.
+fn sanitize_synced_folder(entry : LwwEntry) -> LwwEntry {
+  let fields = entry.raw_fields
+  let live = match j_get_unique(fields, "live", "folder") {
+    Ok(Some(json::JsonValue::JObj(value))) => value
+    _ => return entry
+  }
+  let ty = opt_str(live, "type", "live folder").unwrap_or(None)
+  let url = opt_str(live, "url", "live folder").unwrap_or(None)
+  let definition : Array[json::JsonField] = []
+  if ty == Some("github") {
+    jf_s(definition, "type", "github")
+  } else if ty == Some("rss") && url is Some(address) && address != "" {
+    jf_s(definition, "type", "rss")
+    jf_s(definition, "url", address)
+  } else {
+    return entry
+  }
+  let kept : Array[json::JsonField] = []
+  for f in fields {
+    match f.key {
+      "items" | "liveState" | "liveDismissed" => ()
+      "live" => jf_v(kept, "live", json::JsonValue::JObj(definition))
+      _ => kept.push(f)
+    }
+  }
+  LwwEntry::{ ..entry, raw_fields: kept }
+}
+
 fn parse_lww_arr(
   fields : Array[json::JsonField], key : String, ctx : String, strip : Bool = false,
 ) -> Result[Array[LwwEntry], String] {
@@ -430,7 +460,7 @@ fn parse_lww_arr(
     for it in items {
       let entry = parse_lww_entry_value(it, strip_ext_secrets=strip)?
       let _ = validate_lww_known_fields(entry.raw_fields, key, item_ctx, entry.deleted_at_ms.is_some())?
-      out.push(entry)
+      out.push(if key == "folders" { sanitize_synced_folder(entry) } else { entry })
     }
   }
   Ok(out)

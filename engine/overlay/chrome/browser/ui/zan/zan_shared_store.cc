@@ -23,6 +23,7 @@
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/ui/zan/zan_boost_policy.h"
+#include "chrome/browser/ui/zan/zan_live_folder_sync_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_sync_bridge.h"
 
@@ -2497,7 +2498,8 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
                            std::map<std::string, base::DictValue>& live_map,
                            std::map<std::string, base::DictValue>& tomb_map,
                            std::set<std::string>& remote_won_set,
-                           const std::string* stamp_prof, bool col_changed) {
+                           const std::string* stamp_prof, bool col_changed,
+                           bool is_folder = false) {
     const int64_t ru = SafeIntMs(d, "updated_at_ms");
     const int64_t rd = SafeIntMs(d, "deleted_at_ms");
     const bool has_local = live_map.contains(id) || tomb_map.contains(id);
@@ -2533,6 +2535,11 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
     } else {
       tomb_map.erase(id);
       base::DictValue nl = d.Clone();
+      if (is_folder) {
+        if (auto local = live_map.find(id); local != live_map.end()) {
+          KeepLocalLiveFolderCache(local->second, nl);
+        }
+      }
       if (stamp_prof) nl.Set("profileId", *stamp_prof);
       nl.Remove("deleted_at_ms");
       live_map[id] = std::move(nl);
@@ -2857,7 +2864,7 @@ ZanSharedStore::IoWriteResult ZanSharedStore::MergeSyncedSpacesOnIo(
           });
       for (const std::string& id : inc_order) {
         if (apply_lww_inc(id, *inc_dedup[id], live, tombs, remote_won, nullptr,
-                          col_changed) &&
+                          col_changed, std::string_view(col) == "folders") &&
             live.contains(id) && !rank_map.contains(id)) {
           rank_map[id] = r++;
         }

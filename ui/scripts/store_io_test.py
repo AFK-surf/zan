@@ -42,6 +42,7 @@ def space_reply(name):
 HARNESS_CODE = (
     stubs.STD_INCLUDES
     + r"""#include "chrome/browser/ui/zan/zan_boost_policy.h"
+#include "chrome/browser/ui/zan/zan_live_folder_sync_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include <atomic>
 #include <cctype>
@@ -49,7 +50,6 @@ HARNESS_CODE = (
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-
 #if defined(_WIN32)
 #define ZAN_BUILDFLAG_IS_WIN 1
 #define ZAN_BUILDFLAG_IS_MAC 0
