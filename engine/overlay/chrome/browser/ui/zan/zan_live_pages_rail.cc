@@ -263,12 +263,32 @@ class ZanLivePagesRailView final : public views::View {
   }
 
   bool mounted() const { return surface_ > 0; }
+  bool IsSurfaceAvailable() const {
+    if (!mounted() || !loader_) return false;
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    if (loader_ != ZanInvarLoader::Get() &&
+        !ZanInvarLoader::RemoteIfLoaded()) {
+      return false;
+    }
+#endif
+    return true;
+  }
+  bool CanMountLoader() const {
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    auto* loader = ZanInvarLoader::ForSurface(live_pages_wire::kSurfaceKind);
+#else
+    auto* loader = ZanInvarLoader::Get();
+#endif
+    return loader && loader->is_loaded() && loader->attach_ex() &&
+           ShouldGateLivePages(kLivePagesHostRuntimeEnabled,
+                               loader->capabilities());
+  }
   BrowserWindowInterface* host_browser() const { return host_browser_.get(); }
 
   // Pure const query: zero side-effects, zero GetViewByID scan.
   bool ShouldShowRail() const {
     auto* pool = ActivePool();
-    return kLivePagesHostRuntimeEnabled && mounted() && pool &&
+    return kLivePagesHostRuntimeEnabled && IsSurfaceAvailable() && pool &&
            pool->HasActiveBoundFolder();
   }
 
@@ -325,18 +345,24 @@ class ZanLivePagesRailView final : public views::View {
     const bool bound = !!sidebar_;
     sidebar_ = std::move(sidebar);
     overlay_widget_ = overlay_widget ? overlay_widget->GetWeakPtr() : nullptr;
+    const bool prev_dark = dark_mode_;
     dark_mode_ = snapshot.FindBool("darkMode").value_or(false);
     RebindIfActiveBrowserChanged();
+    if (overlay_ && prev_dark != dark_mode_) overlay_->NotifyThemeChanged();
     auto* pool = ActivePool();
-    const bool want =
-        kLivePagesHostRuntimeEnabled && pool && pool->HasActiveBoundFolder();
-    if ((!bound && sidebar_) || want != mounted()) {
+    auto* bv = BrowserView::GetBrowserViewForBrowser(host_browser_.get());
+    const bool want = kLivePagesHostRuntimeEnabled && last_vertical_ &&
+                      !(bv && bv->IsFullscreen()) && sidebar_ &&
+                      sidebar_->IsAttached() && GetWidget() && pool &&
+                      pool->HasActiveBoundFolder() && CanMountLoader();
+    if ((!bound && sidebar_) || want != IsSurfaceAvailable()) {
       if (parent()) parent()->InvalidateLayout();
     }
     Push();
   }
 
   bool Prepare(bool vertical, bool fullscreen) {
+    last_vertical_ = vertical;
     RebindIfActiveBrowserChanged();
     auto* pool = ActivePool();
     const bool want = kLivePagesHostRuntimeEnabled && vertical && !fullscreen &&
@@ -346,7 +372,12 @@ class ZanLivePagesRailView final : public views::View {
       Release();
       return false;
     }
-    if (mounted()) return true;
+    if (IsSurfaceAvailable()) return true;
+    if (mounted()) {
+      auto alive = alive_weak_.GetWeakPtr();
+      Release();
+      if (!alive) return false;
+    }
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
     loader_ = ZanInvarLoader::ForSurface(live_pages_wire::kSurfaceKind);
 #else
@@ -385,17 +416,20 @@ class ZanLivePagesRailView final : public views::View {
     if (remote) {
       if (!host_->layer()) host_->SetPaintToLayer();
       host_->layer()->SetFillsBoundsOpaquely(false);
+      remote_fallback_sub_ = RegisterMacRemoteFallbackCallback(
+          base::BindRepeating(&ZanLivePagesRailView::OnRemoteFallback,
+                              alive_weak_.GetWeakPtr()));
     }
 #elif BUILDFLAG(IS_WIN)
     if (remote) {
       remote_fallback_sub_ = RegisterWinRemoteFallbackCallback(
-          base::BindRepeating(&ZanLivePagesRailView::OnWinRemoteFallback,
+          base::BindRepeating(&ZanLivePagesRailView::OnRemoteFallback,
                               alive_weak_.GetWeakPtr()));
     }
 #endif
     if (sidebar_) sidebar_->ScheduleCoalescedSnapshot();
     Push();
-    return mounted();
+    return IsSurfaceAvailable();
   }
 
   void OnPopupClosed(const PopupOrigin& origin,
@@ -557,10 +591,8 @@ class ZanLivePagesRailView final : public views::View {
     weak_.InvalidateWeakPtrs();
     last_json_.clear();
     pending_popup_closed_.reset();
-#if BUILDFLAG(IS_WIN)
-    remote_fallback_sub_ = {};
-#endif
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+    remote_fallback_sub_ = {};
     SyncRemoteLayer(loader_, id, nullptr, 0);
 #endif
     auto weak = alive_weak_.GetWeakPtr();
@@ -581,15 +613,18 @@ class ZanLivePagesRailView final : public views::View {
     }
     const bool rail_on_right =
         !IsSidebarSideRightActiveForBrowser(host_browser_.get());
-    int top_clear = 0;
+    constexpr bool kIsWin =
 #if BUILDFLAG(IS_WIN)
-    auto* bv = BrowserView::GetBrowserViewForBrowser(host_browser_.get());
-    if (rail_on_right && IsTopToolbarHiddenForBrowser(host_browser_.get()) &&
-        (!bv || !bv->IsFullscreen())) {
-      // Subtract view y() so UI does not double-pad native 34 DIP clearance.
-      top_clear = LivePagesMaxInt(0, kLivePagesWinTopClearanceDip - y());
-    }
+        true;
+#else
+        false;
 #endif
+    auto* bv = BrowserView::GetBrowserViewForBrowser(host_browser_.get());
+    // Subtract view y() so UI never double-pads native clearance.
+    const int top_clear = ComputeLivePagesRailTopClearanceDip(
+        kIsWin, rail_on_right,
+        IsTopToolbarHiddenForBrowser(host_browser_.get()),
+        bv && bv->IsFullscreen(), y());
     const std::string ov_pin =
         overlay_ && overlay_->IsOpen() ? overlay_->active_pin_id() : "";
     const std::string split_pin =
@@ -729,8 +764,8 @@ class ZanLivePagesRailView final : public views::View {
     SendReply(epoch, request, ok, result);
   }
 
-#if BUILDFLAG(IS_WIN)
-  void OnWinRemoteFallback() {
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+  void OnRemoteFallback() {
     remote_fallback_sub_ = {};
     if (!mounted() || !loader_ || loader_ == ZanInvarLoader::Get()) return;
     auto alive = alive_weak_.GetWeakPtr();
@@ -748,7 +783,7 @@ class ZanLivePagesRailView final : public views::View {
   std::unique_ptr<ZanLivePagesOverlay> overlay_;
   raw_ptr<views::NativeViewHost> host_ = nullptr;
   raw_ptr<ZanInvarLoader> loader_ = nullptr;
-#if BUILDFLAG(IS_WIN)
+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   base::CallbackListSubscription remote_fallback_sub_;
 #endif
   base::CallbackListSubscription profile_sub_;
@@ -758,6 +793,7 @@ class ZanLivePagesRailView final : public views::View {
   uint64_t surface_instance_ = 0;
   uint64_t profile_epoch_ = 0;
   bool active_bound_ = false;
+  bool last_vertical_ = true;
   bool dark_mode_ = false;
   std::string last_json_;
   std::optional<base::DictValue> pending_popup_closed_;
@@ -825,14 +861,16 @@ LivePagesRailLayoutResult PrepareLivePagesRailLayout(
     return {rail, gfx::Rect(), /*visible=*/false, 0, 0};
   }
   const bool rail_on_right = !sidebar_on_right;
-  int top_clear = 0;
+  constexpr bool kIsWin =
 #if BUILDFLAG(IS_WIN)
-  if (rail_on_right && !fullscreen &&
-      IsTopToolbarHiddenForBrowser(rail->host_browser())) {
-    top_clear =
-        LivePagesMaxInt(0, kLivePagesWinTopClearanceDip - visual_area.y());
-  }
+      true;
+#else
+      false;
 #endif
+  const int top_clear = ComputeLivePagesRailTopClearanceDip(
+      kIsWin, rail_on_right,
+      IsTopToolbarHiddenForBrowser(rail->host_browser()), fullscreen,
+      visual_area.y());
   const int w = kLivePagesRailWidthDip;
   const int x = rail_on_right ? (visual_area.right() - w) : visual_area.x();
   const int y = visual_area.y() + top_clear;
@@ -871,8 +909,10 @@ void AppendLivePagesSidebarSnapshot(BrowserWindowInterface* host_browser,
   auto* pool = ZanLivePagesPool::GetIfExists(active_browser->GetProfile());
   auto* rail = FindByHostBrowser(host_browser);
   const std::string bound_id = pool ? pool->bound_folder_id() : std::string();
-  const bool rail_ready = bound_id.empty() || (rail && rail->mounted());
-  snap.Set("livePagesEnabled", pool && pool->enabled() && rail_ready);
+  const bool rail_ready =
+      pool && pool->HasActiveBoundFolder() && rail &&
+      rail->IsSurfaceAvailable();
+  snap.Set("livePagesEnabled", rail_ready);
   snap.Set("livePagesBoundFolderId", bound_id);
 }
 

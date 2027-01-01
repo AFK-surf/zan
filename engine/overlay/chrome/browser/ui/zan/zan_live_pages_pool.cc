@@ -19,6 +19,8 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "components/performance_manager/public/graph/page_node.h"
 #include "components/performance_manager/public/performance_manager.h"
+#include "components/prefs/pref_registry_simple.h"
+#include "components/prefs/pref_service.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "components/sessions/core/session_id.h"
 #include "content/public/browser/navigation_controller.h"
@@ -42,11 +44,6 @@ Profile* RegularProfileOrNull(Profile* profile, bool allow_shutting_down) {
     return nullptr;
   }
   return profile;
-}
-
-bool IsLiveFolderRecord(const base::DictValue& dict) {
-  const std::string* live = dict.FindString("live");
-  return dict.FindDict("live") != nullptr || (live && !live->empty());
 }
 
 bool IsCapturingMedia(content::WebContents* wc) {
@@ -185,6 +182,11 @@ struct ZanLivePagesPool::Entry {
   std::unique_ptr<content::WebContents> warm_contents;
   std::unique_ptr<MountedObserver> mounted_observer;
 };
+
+void RegisterLivePagesProfilePrefs(PrefRegistrySimple* registry) {
+  if (!registry) return;
+  registry->RegisterBooleanPref(kLivePagesExplicitlyDisabledPref, false);
+}
 
 void MarkWebContentsAsLivePageCompanion(BrowserWindowInterface* browser,
                                         content::WebContents* wc,
@@ -333,6 +335,11 @@ ZanLivePagesPool::PendingOp::~PendingOp() = default;
 ZanLivePagesPool::ZanLivePagesPool(Profile* profile)
     : profile_(profile),
       pressure_reg_(base::MemoryPressureListenerTag::kLruRendererCache, this) {
+  if (PrefService* prefs = profile_ ? profile_->GetPrefs() : nullptr;
+      prefs && prefs->FindPreference(kLivePagesExplicitlyDisabledPref)) {
+    bind_state_.RestoreExplicitlyDisabled(
+        prefs->GetBoolean(kLivePagesExplicitlyDisabledPref));
+  }
   if (auto* disp = MediaCaptureDevicesDispatcher::GetInstance()) {
     media_indicator_ = disp->GetMediaStreamCaptureIndicator();
     if (media_indicator_) media_obs_.Observe(media_indicator_.get());
@@ -437,7 +444,7 @@ void ZanLivePagesPool::SyncFromStoreImpl(const base::ListValue& folders,
     const auto* id = dict ? dict->FindString("id") : nullptr;
     if (!id || id->empty()) continue;
     StoreFolderMeta meta;
-    meta.is_live = IsLiveFolderRecord(*dict);
+    meta.is_live = IsLiveFolderDictRecord(*dict);
     meta.live_pages = dict->FindBool("livePages").value_or(false);
     meta.updated_at_ms = dict->FindDouble("updated_at_ms").value_or(0.0);
     if (const auto* name = dict->FindString("name")) meta.name = *name;
@@ -505,19 +512,23 @@ void ZanLivePagesPool::BindFolderAsync(const std::string& folder_id,
 }
 
 void ZanLivePagesPool::UnbindFolderAsync(bool user_initiated, OpCallback cb) {
+  const uint64_t intent_seq = bind_state_.CaptureBindIntent();
   if (pending_write_) {
     PendingOp op;
     op.kind = PendingOpKind::kUnbind;
+    op.intent_seq = intent_seq;
     op.user_initiated = user_initiated;
     op.cb = std::move(cb);
     QueuePendingOp(std::move(op));
     return;
   }
-  StartUnbindWrite(user_initiated, std::move(cb));
+  StartUnbindWrite(user_initiated, intent_seq, std::move(cb));
 }
 
 void ZanLivePagesPool::SetEnabled(bool enabled) {
-  if (!bind_state_.SetEnabled(enabled)) return;
+  const bool changed = bind_state_.SetEnabled(enabled);
+  PersistExplicitlyDisabled();
+  if (!changed) return;
   RebuildBoundPinsFromStore();
 }
 
@@ -895,7 +906,7 @@ void ZanLivePagesPool::DrainQueuedOp() {
   if (op.kind == PendingOpKind::kBind) {
     StartBindWrite(op.folder_id, op.intent_seq, std::move(op.cb));
   } else {
-    StartUnbindWrite(op.user_initiated, std::move(op.cb));
+    StartUnbindWrite(op.user_initiated, op.intent_seq, std::move(op.cb));
   }
 }
 
@@ -931,7 +942,9 @@ void ZanLivePagesPool::StartBindWrite(const std::string& folder_id,
                      folder_id, clear_ids, intent_seq, std::move(cb)));
 }
 
-void ZanLivePagesPool::StartUnbindWrite(bool user_initiated, OpCallback cb) {
+void ZanLivePagesPool::StartUnbindWrite(bool user_initiated,
+                                        uint64_t intent_seq,
+                                        OpCallback cb) {
   std::vector<std::string> clear_ids;
   for (const auto& [id, meta] : store_folders_) {
     if (meta.live_pages || id == bind_state_.bound_folder_id) {
@@ -939,7 +952,8 @@ void ZanLivePagesPool::StartUnbindWrite(bool user_initiated, OpCallback cb) {
     }
   }
   if (clear_ids.empty()) {
-    bind_state_.ApplyUnbindCommit(user_initiated);
+    bind_state_.ApplyUnbindCommit(user_initiated, intent_seq);
+    PersistExplicitlyDisabled();
     RebuildBoundPinsFromStore();
     std::move(cb).Run({});
     return;
@@ -948,7 +962,7 @@ void ZanLivePagesPool::StartUnbindWrite(bool user_initiated, OpCallback cb) {
   WriteFolderFlagsPatch(
       {}, clear_ids, {},
       base::BindOnce(&ZanLivePagesPool::CommitUnbindWrite, weak_.GetWeakPtr(),
-                     clear_ids, user_initiated, std::move(cb)));
+                     clear_ids, user_initiated, intent_seq, std::move(cb)));
 }
 
 void ZanLivePagesPool::WriteFolderFlagsPatch(
@@ -1022,6 +1036,7 @@ void ZanLivePagesPool::CommitBindWrite(std::string folder_id,
     it->second.live_pages = true;
   }
   bind_state_.ApplyBindCommit(folder_id, intent_seq);
+  PersistExplicitlyDisabled();
   RebuildBoundPinsFromStore();
   std::move(cb).Run({});
   if (!self) return;
@@ -1031,6 +1046,7 @@ void ZanLivePagesPool::CommitBindWrite(std::string folder_id,
 
 void ZanLivePagesPool::CommitUnbindWrite(std::vector<std::string> cleared_ids,
                                          bool user_initiated,
+                                         uint64_t intent_seq,
                                          OpCallback cb,
                                          bool ok,
                                          std::string error) {
@@ -1048,7 +1064,8 @@ void ZanLivePagesPool::CommitUnbindWrite(std::vector<std::string> cleared_ids,
       cit->second.live_pages = false;
     }
   }
-  bind_state_.ApplyUnbindCommit(user_initiated);
+  bind_state_.ApplyUnbindCommit(user_initiated, intent_seq);
+  PersistExplicitlyDisabled();
   RebuildBoundPinsFromStore();
   std::move(cb).Run({});
   if (!self) return;
@@ -1105,6 +1122,15 @@ void ZanLivePagesPool::ReloadFromStoreAndDrain() {
             self->DrainQueuedOp();
           },
           weak_.GetWeakPtr()));
+}
+
+void ZanLivePagesPool::PersistExplicitlyDisabled() {
+  if (!profile_ || profile_->ShutdownStarted()) return;
+  if (PrefService* prefs = profile_->GetPrefs();
+      prefs && prefs->FindPreference(kLivePagesExplicitlyDisabledPref)) {
+    prefs->SetBoolean(kLivePagesExplicitlyDisabledPref,
+                      bind_state_.explicitly_disabled);
+  }
 }
 
 void ZanLivePagesPool::EnforceWarmLimit(size_t limit) {

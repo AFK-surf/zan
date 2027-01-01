@@ -1517,10 +1517,10 @@ index c44b3043039422be5b9138174bc2b858df7f2015..3ec9e0d715063f1d24f4dbedbfbc0ba5
    bool ReportingIsEnforcedByPolicy(bool* breakpad_enabled) override;
 
 diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
-index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..6dda28dfaba0847bbc89adcf16b335c0cdd3ea6a 100644
+index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..215b2ebbee753a6a63dee15b2f0449235d31ac6a 100644
 --- a/chrome/browser/prefs/browser_prefs.cc
 +++ b/chrome/browser/prefs/browser_prefs.cc
-@@ -2103,7 +2103,24 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
+@@ -2103,7 +2103,25 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
        policy::policy_prefs::kLocalNetworkAccessPermissionsPolicyDefaultEnabled,
        false);
  
@@ -1542,10 +1542,11 @@ index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..6dda28dfaba0847bbc89adcf16b335c0
 +#if !BUILDFLAG(IS_ANDROID)
 +namespace zan {
 +void RegisterDrmTabProfilePrefs(PrefRegistrySimple* registry);
++void RegisterLivePagesProfilePrefs(PrefRegistrySimple* registry);
 +}  // namespace zan
 +#endif  // !BUILDFLAG(IS_ANDROID)
  
-@@ -2648,6 +2665,9 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+@@ -2648,6 +2666,10 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
  #if BUILDFLAG(IS_ANDROID)
    tips::prefs::RegisterProfilePrefs(registry);
  #endif  // BUILDFLAG(IS_ANDROID)
@@ -1553,6 +1554,7 @@ index 4d70dcc51931db85172aa7c2d0f196eec5c1cec1..6dda28dfaba0847bbc89adcf16b335c0
    registry->RegisterBooleanPref(prefs::kStaticStorageQuotaEnabled, false);
 +#if !BUILDFLAG(IS_ANDROID)
 +  zan::RegisterDrmTabProfilePrefs(registry);
++  zan::RegisterLivePagesProfilePrefs(registry);
 +#endif  // !BUILDFLAG(IS_ANDROID)
  }
 diff --git a/chrome/common/chrome_content_client.cc b/chrome/common/chrome_content_client.cc

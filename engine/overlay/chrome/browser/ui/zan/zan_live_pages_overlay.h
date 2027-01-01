@@ -59,6 +59,7 @@ class ZanLivePagesOverlay final : public content::WebContentsDelegate,
   std::string_view PinToSplit(const std::string& pin_id = {});
   std::string_view OpenAsTab(const std::string& pin_id = {});
   void Reposition();
+  void NotifyThemeChanged();
 
   // content::WebContentsDelegate:
   content::WebContents* OpenURLFromTab(

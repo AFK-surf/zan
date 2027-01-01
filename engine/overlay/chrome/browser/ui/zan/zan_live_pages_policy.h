@@ -32,7 +32,7 @@ inline constexpr std::string_view kErrWindowUnavailable = "window_unavailable";
 
 }  // namespace live_pages_wire
 
-inline constexpr bool kLivePagesHostRuntimeEnabled = false;
+inline constexpr bool kLivePagesHostRuntimeEnabled = true;
 inline constexpr int kLivePagesRailWidthDip = 52;
 inline constexpr int kLivePagesGapDip = 8;
 inline constexpr int kLivePagesSplitDividerWidthDip = 10;
@@ -43,11 +43,30 @@ inline constexpr int kLivePagesCardHardFloorDip = 200;
 inline constexpr int kLivePagesCardCornerRadiusDip = 12;
 inline constexpr int kLivePagesBaseMinFloorDip = 320;
 inline constexpr int kLivePagesWinTopClearanceDip = 34;
-inline constexpr int kLivePagesWinCardTopDip = 42;
 inline constexpr size_t kLivePagesWarmPoolLimit = 3;
 
 inline constexpr int LivePagesMinInt(int a, int b) { return a < b ? a : b; }
 inline constexpr int LivePagesMaxInt(int a, int b) { return a > b ? a : b; }
+
+inline constexpr int ComputeLivePagesRailTopClearanceDip(
+    bool is_win,
+    bool rail_on_right,
+    bool top_toolbar_hidden,
+    bool fullscreen,
+    int container_top_dip) {
+  if (fullscreen || !top_toolbar_hidden || !is_win || !rail_on_right) return 0;
+  return LivePagesMaxInt(0, kLivePagesWinTopClearanceDip - container_top_dip);
+}
+
+inline constexpr int ComputeLivePagesCardTopInsetDip(bool is_win,
+                                                     bool rail_on_right,
+                                                     bool top_toolbar_hidden,
+                                                     bool fullscreen,
+                                                     int contents_top_dip) {
+  const int clearance = ComputeLivePagesRailTopClearanceDip(
+      is_win, rail_on_right, top_toolbar_hidden, fullscreen, contents_top_dip);
+  return clearance + kLivePagesGapDip;
+}
 
 inline constexpr bool ShouldGateLivePages(bool host_enabled,
                                           uint32_t ui_caps) {
@@ -248,6 +267,13 @@ inline LivePageUnreadInfo ParseLivePageUnreadFromTitle(std::string_view title) {
   return {};
 }
 
+template <typename DictLike>
+inline bool IsLiveFolderDictRecord(const DictLike& dict) {
+  if (dict.FindDict("live") != nullptr) return true;
+  const std::string* live = dict.FindString("live");
+  return live != nullptr && !live->empty();
+}
+
 inline constexpr bool IsBetterLivePagesWinner(double candidate_ts,
                                               std::string_view candidate_id,
                                               double current_ts,
@@ -262,6 +288,11 @@ struct LivePagesBindIntentState {
   bool explicitly_disabled = false;
   uint64_t intent_seq = 0;
   std::string bound_folder_id;
+
+  void RestoreExplicitlyDisabled(bool disabled) {
+    explicitly_disabled = disabled;
+    if (disabled) enabled = false;
+  }
 
   uint64_t CaptureBindIntent() const { return intent_seq; }
 
@@ -281,9 +312,11 @@ struct LivePagesBindIntentState {
     bound_folder_id = folder_id;
   }
 
-  void ApplyUnbindCommit(bool user_initiated) {
+  void ApplyUnbindCommit(bool user_initiated, uint64_t captured_seq) {
     bound_folder_id.clear();
-    if (user_initiated) explicitly_disabled = true;
+    if (user_initiated && captured_seq == intent_seq) {
+      explicitly_disabled = true;
+    }
     enabled = false;
   }
 

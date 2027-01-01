@@ -43,6 +43,7 @@ HARNESS_CODE = (
     stubs.STD_INCLUDES
     + r"""#include "chrome/browser/ui/zan/zan_boost_policy.h"
 #include "chrome/browser/ui/zan/zan_live_folder_sync_policy.h"
+#include "chrome/browser/ui/zan/zan_live_pages_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include <atomic>
 #include <cctype>
@@ -78,9 +79,7 @@ using std::string;
 namespace {
 string ReadFileText(const std::filesystem::path& p) {
   std::ifstream f(p, std::ios::binary);
-  if (!f) {
-    return string();
-  }
+  if (!f) return string();
   return string((std::istreambuf_iterator<char>(f)),
                 std::istreambuf_iterator<char>());
 }

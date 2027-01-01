@@ -24,6 +24,7 @@
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/ui/zan/zan_boost_policy.h"
 #include "chrome/browser/ui/zan/zan_live_folder_sync_policy.h"
+#include "chrome/browser/ui/zan/zan_live_pages_policy.h"
 #include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_sync_bridge.h"
 
@@ -516,12 +517,10 @@ std::string ApplyCollectionOps(
           const auto* id = d ? d->FindString("id") : nullptr;
           if (!id || id->empty() || !d->FindBool("livePages").value_or(false))
             continue;
-          const auto* live_s = d->FindString("live");
-          if (d->FindDict("live") || (live_s && !live_s->empty())) continue;
+          if (IsLiveFolderDictRecord(*d)) continue;
           live_pages_true_ids.insert(*id);
           const double ts = d->FindDouble("updated_at_ms").value_or(0.0);
-          if (disk_winner.empty() || ts > disk_winner_ts ||
-              (ts == disk_winner_ts && *id < disk_winner)) {
+          if (IsBetterLivePagesWinner(ts, *id, disk_winner_ts, disk_winner)) {
             disk_winner = *id;
             disk_winner_ts = ts;
           }
