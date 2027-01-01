@@ -118,9 +118,9 @@ pub fn shell_confirm_dialog(
   on_confirm : () -> Unit,
   on_cancel : () -> Unit,
   dark_by~ : () -> Bool,
-  act_words~ : () -> String = fn() { "Delete" },
+  act_words~ : () -> String = fn() { tr("Delete", "删除") },
   danger~ : () -> Bool = fn() { true },
-  cancel_label~ : () -> String = fn() { "Cancel" },
+  cancel_label~ : () -> String = fn() { tr("Cancel", "取消") },
   body_content? : (view::View) -> Unit,
   safe_default~ : Bool = false,
   confirm_disabled~ : () -> Bool = fn() { false },
@@ -177,7 +177,7 @@ pub fn shell_confirm_dialog(
             .lies_along(view::Lies::End)
             .gap(SP_8)
             .margin((SP_0, SP_12, SP_0, SP_0)) |> ignore
-            let _ = confirm_btn(foot, cancel_label, fn() { "Cancel" }, "esc", cancel)
+            let _ = confirm_btn(foot, cancel_label, fn() { tr("Cancel", "取消") }, "esc", cancel)
             if safe_default {
               let _ = confirm_btn(foot, act_label, act_words, "", confirm, neutral=true, disabled=confirm_disabled)
             } else {

@@ -1,0 +1,90 @@
+import "signals"
+
+test "i18n: parse_locale_tag handles Simplified, Traditional fallback, POSIX suffixes, and non-Chinese" {
+  // Simplified Chinese tags (mixed case, hyphen/underscore, POSIX encoding/modifier)
+  debug_assert(parse_locale_tag("zh") == Locale::ZhHans, "bare zh")
+  debug_assert(parse_locale_tag("zh-CN") == Locale::ZhHans, "zh-CN")
+  debug_assert(parse_locale_tag("zh-Hans") == Locale::ZhHans, "zh-Hans")
+  debug_assert(parse_locale_tag("zh-Hans-CN") == Locale::ZhHans, "zh-Hans-CN")
+  debug_assert(parse_locale_tag("zh_SG") == Locale::ZhHans, "zh_SG")
+  debug_assert(parse_locale_tag("ZH-HANS") == Locale::ZhHans, "ZH-HANS")
+  debug_assert(parse_locale_tag("zh_CN.UTF-8") == Locale::ZhHans, "zh_CN.UTF-8")
+  debug_assert(parse_locale_tag("zh-CN@posix") == Locale::ZhHans, "zh-CN@posix")
+  debug_assert(parse_locale_tag("  zh_Hans_SG  ") == Locale::ZhHans, "trimmed zh_Hans_SG")
+
+  // Traditional Chinese tags currently fall back to ZhHans (documented UX policy)
+  debug_assert(parse_locale_tag("zh-Hant") == Locale::ZhHans, "zh-Hant fallback")
+  debug_assert(parse_locale_tag("zh-TW") == Locale::ZhHans, "zh-TW fallback")
+  debug_assert(parse_locale_tag("zh-HK") == Locale::ZhHans, "zh-HK fallback")
+  debug_assert(parse_locale_tag("zh-MO") == Locale::ZhHans, "zh-MO fallback")
+
+  // Non-Chinese / empty / invalid tags fall back to En
+  debug_assert(parse_locale_tag("") == Locale::En, "empty")
+  debug_assert(parse_locale_tag("   ") == Locale::En, "whitespace")
+  debug_assert(parse_locale_tag("en") == Locale::En, "en")
+  debug_assert(parse_locale_tag("en-US") == Locale::En, "en-US")
+  debug_assert(parse_locale_tag("en_GB.UTF-8") == Locale::En, "en_GB.UTF-8")
+  debug_assert(parse_locale_tag("C") == Locale::En, "POSIX C")
+  debug_assert(parse_locale_tag("POSIX") == Locale::En, "POSIX")
+  debug_assert(parse_locale_tag("fr-FR") == Locale::En, "fr-FR")
+  debug_assert(parse_locale_tag("ja-JP") == Locale::En, "ja-JP")
+  debug_assert(parse_locale_tag("zhong") == Locale::En, "non-zh prefix")
+  // Malformed empty subtags must be rejected
+  debug_assert(parse_locale_tag("zh-") == Locale::En, "trailing hyphen zh-")
+  debug_assert(parse_locale_tag("zh_") == Locale::En, "trailing underscore zh_")
+  debug_assert(parse_locale_tag("zh--CN") == Locale::En, "empty subtag zh--CN")
+  debug_assert(parse_locale_tag("zh-CN-") == Locale::En, "trailing hyphen zh-CN-")
+}
+
+test "i18n: tr, tr1, tr2 preserve word order and avoid double substitution" {
+  debug_assert(tr_for(Locale::En, "Extensions", "扩展") == "Extensions", "tr_for En")
+  debug_assert(tr_for(Locale::ZhHans, "Extensions", "扩展") == "扩展", "tr_for ZhHans")
+
+  debug_assert(tr1_for(Locale::En, "Issued by {0}", "由 {0} 签发", "DigiCert") == "Issued by DigiCert", "tr1 En")
+  debug_assert(tr1_for(Locale::ZhHans, "Issued by {0}", "由 {0} 签发", "DigiCert") == "由 DigiCert 签发", "tr1 ZhHans")
+  debug_assert(tr1_for(Locale::ZhHans, "{0} cookies", "{0} 个 Cookie", "3") == "3 个 Cookie", "tr1 cookies ZhHans")
+
+  debug_assert(
+    tr2_for(Locale::ZhHans, "Use “{0}” for “{1}”?", "要将“{1}”切换为“{0}”吗？", "工作", "日常") == "要将“日常”切换为“工作”吗？",
+    "tr2 reordered ZhHans",
+  )
+  // Single-pass safety: `{1}` inside argument `a` must not be substituted with `b`.
+  debug_assert(
+    tr2_for(Locale::En, "A={0} B={1}", "甲={0} 乙={1}", "literal {1}", "second") == "A=literal {1} B=second",
+    "tr2 no double substitution",
+  )
+}
+
+test "i18n: LanguagePref::Auto vs explicit override and reactive signal updates" {
+  reset_locale_for_test()
+  // Default test semantic is En + Auto
+  debug_assert(current_locale() == Locale::En, "default locale is En")
+  debug_assert(language_pref() == LanguagePref::Auto, "default pref is Auto")
+
+  let label_c = signals::computed(fn(_prev) -> String { tr("Settings", "设置") })
+  debug_assert(label_c.get() == "Settings", "computed starts En")
+
+  // System locale drives Auto
+  init_system_locale("zh-Hans-CN")
+  debug_assert(system_locale() == Locale::ZhHans, "system locale updated")
+  debug_assert(current_locale() == Locale::ZhHans, "Auto follows system locale")
+  debug_assert(label_c.get() == "设置", "computed reacts to system locale")
+
+  // Explicit En overrides ZhHans system locale
+  set_language_pref(LanguagePref::En)
+  debug_assert(current_locale() == Locale::En, "explicit En overrides system ZhHans")
+  debug_assert(label_c.get() == "Settings", "computed reacts to explicit En")
+
+  // Explicit ZhHans overrides En system locale
+  set_system_locale("en-US")
+  set_locale(Locale::ZhHans)
+  debug_assert(current_locale() == Locale::ZhHans, "explicit ZhHans overrides system En")
+  debug_assert(label_c.get() == "设置", "computed reacts to explicit ZhHans")
+
+  // Returning to Auto follows En system locale
+  set_language_pref(LanguagePref::Auto)
+  debug_assert(current_locale() == Locale::En, "Auto follows updated system En")
+  debug_assert(label_c.get() == "Settings", "computed reacts back to En")
+
+  reset_locale_for_test()
+}

@@ -92,27 +92,27 @@ struct ZanAskWords {
 fn zan_ask_words(store : SidebarStore, what : ZanDeleteAsk, name : String) -> ZanAskWords {
   match what {
     ZanDeleteAsk::Space(_) => ZanAskWords::{
-      title: "Delete “" + name + "” Space?",
-      text: "This will delete all the tabs and folders inside it.",
-      act: "Delete", danger: true,
-      act_label: "Confirm Delete Space " + name,
-      cancel_label: "Cancel Delete Space",
+      title: shell_ui::tr1("Delete “{0}” Space?", "要删除“{0}”空间吗？", name),
+      text: shell_ui::tr("This will delete all the tabs and folders inside it.", "此操作将删除其中的所有标签页和文件夹。"),
+      act: shell_ui::tr("Delete", "删除"), danger: true,
+      act_label: shell_ui::tr1("Confirm Delete Space {0}", "确认删除空间 {0}", name),
+      cancel_label: shell_ui::tr("Cancel Delete Space", "取消删除空间"),
     }
     ZanDeleteAsk::Folder(_) => ZanAskWords::{
-      title: "Delete “" + name + "” Folder?",
-      text: "This will delete all the saved links and subfolders inside it. Open tabs stay open.",
-      act: "Delete", danger: true,
-      act_label: "Confirm Delete Folder " + name,
-      cancel_label: "Cancel Delete Folder",
+      title: shell_ui::tr1("Delete “{0}” Folder?", "要删除“{0}”文件夹吗？", name),
+      text: shell_ui::tr("This will delete all the saved links and subfolders inside it. Open tabs stay open.", "此操作将删除其中的所有已存链接和子文件夹，已打开的标签页将保持打开。"),
+      act: shell_ui::tr("Delete", "删除"), danger: true,
+      act_label: shell_ui::tr1("Confirm Delete Folder {0}", "确认删除文件夹 {0}", name),
+      cancel_label: shell_ui::tr("Cancel Delete Folder", "取消删除文件夹"),
     }
     ZanDeleteAsk::SpaceProfile(_, pid) => {
       let to = cs_profile_name(store, pid)
       ZanAskWords::{
-        title: "Use the “" + to + "” Profile for “" + name + "”?",
-        text: "Its tabs reload with that Profile’s sign-ins, extensions and Favorites. You may need to sign in to some sites again.",
-        act: "Set Profile", danger: false,
-        act_label: "Confirm Set Profile " + to,
-        cancel_label: "Cancel Set Profile",
+        title: shell_ui::tr2("Use the “{0}” Profile for “{1}”?", "要将“{1}”切换为“{0}”个人资料吗？", to, name),
+        text: shell_ui::tr("Its tabs reload with that Profile’s sign-ins, extensions and Favorites. You may need to sign in to some sites again.", "其中的标签页将使用该个人资料的登录状态、扩展与收藏重新加载，部分站点可能需要重新登录。"),
+        act: shell_ui::tr("Set Profile", "切换个人资料"), danger: false,
+        act_label: shell_ui::tr1("Confirm Set Profile {0}", "确认切换为个人资料 {0}", to),
+        cancel_label: shell_ui::tr("Cancel Set Profile", "取消切换个人资料"),
       }
     }
   }

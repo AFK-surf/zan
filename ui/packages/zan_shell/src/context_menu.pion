@@ -85,7 +85,12 @@ pub fn build_context_menu_surface(
       let unseen = fn() -> Bool { !was_let.get() && !let_show() }
       sidebar_menu_unseen.provide_is(layer, unseen)
       let _ = layer.hides(unseen)
-      let dismiss_label = if signals::untracked(kind_by) == "siteControls" { "Dismiss Site Controls" } else if signals::untracked(kind_by) == "drmCard" { "Dismiss System Playback" } else { "Dismiss Context Menu" }
+      let dismiss_label = fn() -> String {
+        let k = kind_by()
+        if k == "siteControls" { shell_ui::tr("Dismiss Site Controls", "关闭站点控制") }
+        else if k == "drmCard" { shell_ui::tr("Dismiss System Playback", "关闭系统播放卡片") }
+        else { shell_ui::tr("Dismiss Context Menu", "关闭上下文菜单") }
+      }
       let _ = layer.box(fn(scrim : view::View) -> Unit {
         let _ = scrim
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
@@ -93,7 +98,7 @@ pub fn build_context_menu_surface(
         // fully transparent (`0L`): a 1/255 alpha tint (`0x00000001L`) darkens white web pages by
         // Δ=-1 across the entire popup bounds, creating a visible rectangular box around the shadow.
         .ground(view::Live::Is(if own_window { 0L } else { 0x00000001L }))
-        .says(view::Live::Is(Some(view::said(view::Role::Button, label=dismiss_label))))
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=dismiss_label())) }))
         .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
         .on_press(fn() -> Unit { match outside { Some(f) => f(); None => dismiss(false) } })
         // (a secondary press on it closes the menu and, in the sidebar, asks what lies under it for its own: a right
@@ -347,7 +352,7 @@ fn build_tab_folder_menu_body(
     // Group 1: New Tab, Move to Folder, Split View
     sidebar_ctx_row(
       tm,
-      fn() { "New Tab" },
+      fn() { shell_ui::tr("New Tab", "新建标签页") },
       fn() { shell_ui::ICON_PLUS },
       fn() {
         close()
@@ -357,7 +362,7 @@ fn build_tab_folder_menu_body(
     tm.show(
       fn() { menu_tab_can_file(store, target_id_by) },
       at_once=true,
-      fn(fw : view::View) -> Unit { sidebar_ctx_opener(fw, MOVE_SUB_FOLDER) },
+      fn(fw : view::View) -> Unit { sidebar_ctx_opener(fw, MOVE_SUB_FOLDER, display=Some(fn() { shell_ui::tr("Move to Folder", "移至文件夹") })) },
     )
     sidebar_ctx_row(
       tm,
@@ -366,7 +371,7 @@ fn build_tab_folder_menu_body(
           Some(t) => t.in_split
           None => false
         }
-        if in_split { "Exit Split View" } else { "Add Split View" }
+        if in_split { shell_ui::tr("Exit Split View", "退出分屏视图") } else { shell_ui::tr("Add Split View", "添加分屏视图") }
       },
       fn() { shell_ui::ICON_SPLIT },
       fn() {
@@ -383,7 +388,7 @@ fn build_tab_folder_menu_body(
     // Group 2: Reload, Mute/Unmute, Add/Remove Favorites
     sidebar_ctx_row(
       tm,
-      fn() { "Reload Tab" },
+      fn() { shell_ui::tr("Reload Tab", "重新加载标签页") },
       fn() { shell_ui::ICON_RELOAD },
       fn() {
         match parse_tab_id_str(signals::untracked(target_id_by)) {
@@ -402,8 +407,8 @@ fn build_tab_folder_menu_body(
       tm,
       fn() {
         match get_tab() {
-          Some(t) if t.muted => "Unmute Tab"
-          _ => "Mute Tab"
+          Some(t) if t.muted => shell_ui::tr("Unmute Tab", "取消静音")
+          _ => shell_ui::tr("Mute Tab", "静音标签页")
         }
       },
       fn() {
@@ -445,7 +450,7 @@ fn build_tab_folder_menu_body(
       fn(fav_w : view::View) -> Unit {
         sidebar_ctx_row(
           fav_w,
-          fn() { if tab_fav_id() != "" { "Remove from Favorites" } else { "Add to Favorites" } },
+          fn() { if tab_fav_id() != "" { shell_ui::tr("Remove from Favorites", "取消收藏") } else { shell_ui::tr("Add to Favorites", "添加到收藏") } },
           fn() { if tab_fav_id() != "" { shell_ui::ICON_STAR_FILLED } else { shell_ui::ICON_STAR } },
           fn() {
             let existing = signals::untracked(tab_fav_id)
@@ -484,8 +489,8 @@ fn build_tab_folder_menu_body(
         pr,
         fn() {
           match get_tab() {
-            Some(t) if t.pinned => "Unpin Tab"
-            _ => "Pin Tab"
+            Some(t) if t.pinned => shell_ui::tr("Unpin Tab", "取消固定")
+            _ => shell_ui::tr("Pin Tab", "固定标签页")
           }
         },
         fn() { shell_ui::ICON_PIN },
@@ -504,23 +509,23 @@ fn build_tab_folder_menu_body(
         },
       )
     })
-    let pin_row_closing = fn(shut : (() -> Unit) -> Unit, shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
+    let pin_row_closing = fn(shut : (() -> Unit) -> Unit, shown : (TabItem) -> Bool, label : () -> String, icon : String, run : (TabItem) -> Unit) -> Unit {
       tm.show(fn() { get_tab() is Some(t) && t.pinned && shown(t) }, at_once=true, fn(w : view::View) -> Unit {
-        sidebar_ctx_row(w, fn() { label }, fn() { icon }, fn() {
+        sidebar_ctx_row(w, label, fn() { icon }, fn() {
           let tab = signals::untracked(get_tab)
           shut(fn() { if tab is Some(t) { run(t) } })
         })
       })
     }
-    let pin_row = fn(shown : (TabItem) -> Bool, label : String, icon : String, run : (TabItem) -> Unit) -> Unit {
+    let pin_row = fn(shown : (TabItem) -> Bool, label : () -> String, icon : String, run : (TabItem) -> Unit) -> Unit {
       pin_row_closing(fn(then_open) { close(); then_open() }, shown, label, icon, run)
     }
     let edits = fn(t : TabItem) -> Bool { store.snapshot.get().pin_edit_capable && t.essential_id == "" }
-    pin_row(fn(t) { tab_pin_home(t) != "" }, "Reset Pinned Tab", shell_ui::ICON_UNDO, fn(t) { (store.invoke)("resetPinnedTab", json_obj_int("id", t.id)) })
+    pin_row(fn(t) { tab_pin_home(t) != "" }, fn() { shell_ui::tr("Reset Pinned Tab", "还原固定标签页") }, shell_ui::ICON_UNDO, fn(t) { (store.invoke)("resetPinnedTab", json_obj_int("id", t.id)) })
     // (a pin stands for a page of the web alone)
     pin_row(
       fn(t) { edits(t) && tab_pin_home(t) != "" && (t.url.starts_with("https://") || t.url.starts_with("http://")) },
-      "Replace Pinned URL", shell_ui::ICON_LINK, fn(t) { (store.invoke)("replacePinnedUrl", json_obj_int("id", t.id)) },
+      fn() { shell_ui::tr("Replace Pinned URL", "替换固定链接") }, shell_ui::ICON_LINK, fn(t) { (store.invoke)("replacePinnedUrl", json_obj_int("id", t.id)) },
     )
     // (a pin with no page yet has no record to name; its field is the row's: a split's half and the Icon Rail have none)
     pin_row_closing(
@@ -529,7 +534,7 @@ fn build_tab_folder_menu_body(
         close_to_row(signals::untracked(get_tab) is Some(t) && zan_tab_target_space(sb, t) is Some(_), then_open)
       },
       fn(t) { edits(t) && t.pinned_url != "" && !t.in_split && !action_store().sidebar_rail_active.get() },
-      "Rename…", "pen", fn(t) {
+      fn() { shell_ui::tr("Rename…", "重命名…") }, "pen", fn(t) {
         let sb = action_store()
         match zan_tab_target_space(sb, t) {
           Some("") => pin_rename_open(sb, t)
@@ -541,10 +546,10 @@ fn build_tab_folder_menu_body(
         }
       },
     )
-    pin_row(fn(t) { !t.discarded }, "Unload Tab", shell_ui::ICON_CLOCK, fn(t) { (store.invoke)("unloadTab", json_obj_int("id", t.id)) })
+    pin_row(fn(t) { !t.discarded }, fn() { shell_ui::tr("Unload Tab", "休眠标签页") }, shell_ui::ICON_CLOCK, fn(t) { (store.invoke)("unloadTab", json_obj_int("id", t.id)) })
     sidebar_ctx_row(
       tm,
-      fn() { "Duplicate Tab" },
+      fn() { shell_ui::tr("Duplicate Tab", "复制标签页") },
       fn() { shell_ui::ICON_LAYERS },
       fn() {
         match parse_tab_id_str(signals::untracked(target_id_by)) {
@@ -565,14 +570,14 @@ fn build_tab_folder_menu_body(
       fn(cp_w : view::View) -> Unit {
         sidebar_ctx_row(
           cp_w,
-          fn() { "Copy URL" },
+          fn() { shell_ui::tr("Copy URL", "复制链接") },
           fn() { shell_ui::ICON_COPY },
           fn() {
             match parse_tab_id_str(signals::untracked(target_id_by)) {
               Some(tid) =>
                 match store.tab_by_id(tid) {
                   Some(t) if sidebar_url_is_copyable(t.url) =>
-                    (store.invoke)("copyText", json_obj_copy_url(t.url, "Copied current URL!"))
+                    (store.invoke)("copyText", json_obj_copy_url(t.url, shell_ui::tr("Copied current URL!", "已复制当前链接！")))
                   _ => ()
                 }
               None => ()
@@ -592,7 +597,7 @@ fn build_tab_folder_menu_body(
       fn(ar_w : view::View) -> Unit {
         sidebar_ctx_row(
           ar_w,
-          fn() { "Archive Tab" },
+          fn() { shell_ui::tr("Archive Tab", "归档标签页") },
           fn() { shell_ui::ICON_CLOCK },
           fn() {
             match parse_tab_id_str(signals::untracked(target_id_by)) {
@@ -606,7 +611,7 @@ fn build_tab_folder_menu_body(
     )
     sidebar_ctx_row(
       tm,
-      fn() { "Close Tab" },
+      fn() { shell_ui::tr("Close Tab", "关闭标签页") },
       fn() { shell_ui::ICON_CLOSE },
       fn() {
         match parse_tab_id_str(signals::untracked(target_id_by)) {
@@ -625,7 +630,7 @@ fn build_tab_folder_menu_body(
     )
     sidebar_ctx_row(
       tm,
-      fn() { "Reopen Closed Tab" },
+      fn() { shell_ui::tr("Reopen Closed Tab", "重新打开已关闭的标签页") },
       fn() { shell_ui::ICON_UNDO },
       fn() {
         close()
@@ -648,7 +653,7 @@ fn build_tab_folder_menu_body(
       tid > 0 && store.live_tab_ids.has(tid) && sidebar_url_is_copyable(store.tab_signal(tid).get().url)
     }
     fm.show(fn() { store.snapshot.get().folder_rename_capable && !action_store().sidebar_rail_active.get() }, at_once=true, fn(rn : view::View) -> Unit {
-      sidebar_ctx_row(rn, fn() { "Rename…" }, fn() { "pen" }, fn() {
+      sidebar_ctx_row(rn, fn() { shell_ui::tr("Rename…", "重命名…") }, fn() { "pen" }, fn() {
         let (fid, sb) = (signals::untracked(target_id_by), action_store())
         let target = zan_folder_target_space(sb, fid)
         close_to_row(target is Some(_), fn() {
@@ -661,9 +666,9 @@ fn build_tab_folder_menu_body(
             None => ()
           }
         })
-      }, a11y_by=Some(fn() { "Rename " + name() }))
+      }, a11y_by=Some(fn() { shell_ui::tr1("Rename {0}", "重命名 {0}", name()) }))
     })
-    sidebar_ctx_row(fm, fn() { "New Subfolder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
+    sidebar_ctx_row(fm, fn() { shell_ui::tr("New Subfolder", "新建子文件夹") }, fn() { shell_ui::ICON_FOLDER }, fn() {
       let (fid, sb) = (signals::untracked(target_id_by), action_store())
       let target = zan_folder_target_space(sb, fid)
       close_to_row(target is Some(_), fn() {
@@ -676,9 +681,9 @@ fn build_tab_folder_menu_body(
           None => ()
         }
       })
-    }, a11y_by=Some(fn() { "New Subfolder in " + name() }))
+    }, a11y_by=Some(fn() { shell_ui::tr1("New Subfolder in {0}", "在 {0} 中新建子文件夹", name()) }))
     fm.show(can_add_active, at_once=true, fn(add : view::View) {
-      sidebar_ctx_row(add, fn() { "Add Active Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
+      sidebar_ctx_row(add, fn() { shell_ui::tr("Add Active Tab", "添加当前标签页") }, fn() { shell_ui::ICON_PLUS }, fn() {
         let tid = store.active_tab_id.untracked()
         let fid = signals::untracked(target_id_by)
         if tid >= 0 && fid != "" {
@@ -687,12 +692,12 @@ fn build_tab_folder_menu_body(
           zan_move_tab_to_folder(store, tid, fid, target_sp)
         }
         close()
-      }, a11y_by=Some(fn() { "Add Tab to " + name() }))
+      }, a11y_by=Some(fn() { shell_ui::tr1("Add Tab to {0}", "添加标签页到 {0}", name()) }))
     })
     // (a live folder's: fetched again now, and said where the last fetch failed, which leaves the entries it had)
     fm.show(fn() { store.folder_signal(target_id_by()).get().live != "" }, at_once=true, fn(lr : view::View) -> Unit {
       let label = fn() -> String {
-        if store.folder_signal(target_id_by()).get().live == "failed" { "Couldn’t Refresh, Try Again" } else { "Refresh" }
+        if store.folder_signal(target_id_by()).get().live == "failed" { shell_ui::tr("Couldn’t Refresh, Try Again", "刷新失败，请重试") } else { shell_ui::tr("Refresh", "刷新") }
       }
       sidebar_ctx_row(lr, label, fn() { shell_ui::ICON_REFRESH }, fn() {
         let (fid, sb) = (signals::untracked(target_id_by), action_store())
@@ -703,11 +708,11 @@ fn build_tab_folder_menu_body(
     // (a group of its own in the danger ink, as the Space menu's Delete Space, and asked about again as that is, in
     // the window's dialog, delete_dialog.pion, whatever the folder holds: the menu closes and deletes nothing itself)
     sidebar_ctx_divider(fm)
-    sidebar_ctx_row(fm, fn() { "Delete Folder" }, fn() { "trash" }, fn() {
+    sidebar_ctx_row(fm, fn() { shell_ui::tr("Delete Folder", "删除文件夹") }, fn() { "trash" }, fn() {
       let fid = signals::untracked(target_id_by)
       close()
       zan_ask_delete_folder(store, fid)
-    }, a11y_by=Some(fn() { "Delete Folder " + name() }), danger=true)
+    }, a11y_by=Some(fn() { shell_ui::tr1("Delete Folder {0}", "删除文件夹 {0}", name()) }), danger=true)
     sidebar_enter_menu(fm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })
 
@@ -729,7 +734,7 @@ fn build_essential_menu_rows(
     fm.show(fn() { let f = get_fav(); f.tab_id >= 0 && !f.discarded }, at_once=true, fn(uw : view::View) -> Unit {
       sidebar_ctx_row(
         uw,
-        fn() { "Unload Tab" },
+        fn() { shell_ui::tr("Unload Tab", "休眠标签页") },
         fn() { shell_ui::ICON_CLOCK },
         fn() {
           let sb = action_store()
@@ -744,7 +749,7 @@ fn build_essential_menu_rows(
     fm.show(fn() { get_fav().tab_id >= 0 }, at_once=true, fn(rw : view::View) -> Unit {
       sidebar_ctx_row(
         rw,
-        fn() { "Reset Favorite" },
+        fn() { shell_ui::tr("Reset Favorite", "还原收藏") },
         fn() { shell_ui::ICON_UNDO },
         fn() {
           let sb = action_store()
@@ -759,7 +764,7 @@ fn build_essential_menu_rows(
     fm.show(fn() { let f = get_fav(); f.tab_id >= 0 && (f.audible || f.muted) }, at_once=true, fn(mw : view::View) -> Unit {
       sidebar_ctx_row(
         mw,
-        fn() { if get_fav().muted { "Unmute" } else { "Mute" } },
+        fn() { if get_fav().muted { shell_ui::tr("Unmute", "取消静音") } else { shell_ui::tr("Mute", "静音") } },
         fn() { if get_fav().muted { shell_ui::ICON_VOLUME } else { shell_ui::ICON_VOLUME_MUTE } },
         fn() {
           let sb = action_store()
@@ -773,7 +778,7 @@ fn build_essential_menu_rows(
     })
     sidebar_ctx_row(
       fm,
-      fn() { "Split View" },
+      fn() { shell_ui::tr("Split View", "分屏视图") },
       fn() { shell_ui::ICON_SPLIT },
       fn() {
         let sb = action_store()
@@ -787,14 +792,14 @@ fn build_essential_menu_rows(
     fm.show(fn() { sidebar_url_is_copyable(get_fav().url) }, at_once=true, fn(cp_w : view::View) -> Unit {
       sidebar_ctx_row(
         cp_w,
-        fn() { "Copy URL" },
+        fn() { shell_ui::tr("Copy URL", "复制链接") },
         fn() { shell_ui::ICON_COPY },
         fn() {
           let sb = action_store()
           let f = store.favorite_signal(signals::untracked(target_id_by)).untracked()
           close()
           if sidebar_url_is_copyable(f.url) {
-            (sb.invoke)("copyText", json_obj_copy_url(f.url, "Copied current URL!"))
+            (sb.invoke)("copyText", json_obj_copy_url(f.url, shell_ui::tr("Copied current URL!", "已复制当前链接！")))
           }
         },
       )
@@ -802,7 +807,7 @@ fn build_essential_menu_rows(
     sidebar_ctx_divider(fm)
     sidebar_ctx_row(
       fm,
-      fn() { "Remove from Favorites" },
+      fn() { shell_ui::tr("Remove from Favorites", "取消收藏") },
       fn() { shell_ui::ICON_STAR_FILLED },
       fn() {
         let sb = action_store()
@@ -826,7 +831,7 @@ fn build_essential_menu_rows(
     }
     sidebar_ctx_row(
       im,
-      fn() { "Open Tab" },
+      fn() { shell_ui::tr("Open Tab", "打开标签页") },
       fn() { shell_ui::ICON_EXTERNAL },
       fn() {
         let sb = action_store()
@@ -843,14 +848,14 @@ fn build_essential_menu_rows(
     im.show(fn() { sidebar_url_is_copyable(get_url()) }, at_once=true, fn(cp_w : view::View) -> Unit {
       sidebar_ctx_row(
         cp_w,
-        fn() { "Copy URL" },
+        fn() { shell_ui::tr("Copy URL", "复制链接") },
         fn() { shell_ui::ICON_COPY },
         fn() {
           let sb = action_store()
           let u = signals::untracked(get_url)
           close()
           if sidebar_url_is_copyable(u) {
-            (sb.invoke)("copyText", json_obj_copy_url(u, "Copied current URL!"))
+            (sb.invoke)("copyText", json_obj_copy_url(u, shell_ui::tr("Copied current URL!", "已复制当前链接！")))
           }
         },
       )
@@ -863,7 +868,7 @@ fn build_essential_menu_rows(
       }
     }
     im.show(fn() { entry_of() is Some(_) }, at_once=true, fn(rm_w : view::View) -> Unit {
-      sidebar_ctx_row(rm_w, fn() { "Remove from Folder" }, fn() { shell_ui::ICON_CLOSE }, fn() {
+      sidebar_ctx_row(rm_w, fn() { shell_ui::tr("Remove from Folder", "从文件夹移除") }, fn() { shell_ui::ICON_CLOSE }, fn() {
         let sb = action_store()
         let entry = signals::untracked(entry_of)
         close()

@@ -167,7 +167,7 @@ fn site_extension_grid(
       }, at_once=true)
       line.show(fn() { index == rows() - 1 }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = slot.width(fn() { Some(cell_w()) }).rigid()
-        site_action_tile(slot, fn() { "Manage Extensions" }, fn() { shell_ui::ICON_PLUS }, fn() {
+        site_action_tile(slot, fn() { shell_ui::tr("Manage Extensions", "管理扩展") }, fn() { shell_ui::ICON_PLUS }, fn() {
           close()
           (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
         }, dark_by=dark_by)
@@ -192,33 +192,33 @@ pub fn site_drm_row_visible(drm : shell_ui::DrmBadgeState) -> Bool {
 
 fn site_drm_row_subtitle(drm : shell_ui::DrmBadgeState) -> String {
   if drm.in_container {
-    "Using System Playback"
+    shell_ui::tr("Using System Playback", "正在使用系统播放")
   } else if drm.activating {
-    "Switching to System Playback"
+    shell_ui::tr("Switching to System Playback", "正在切换至系统播放")
   } else if drm.remembered == "never" {
-    "Never asks"
+    shell_ui::tr("Never asks", "不再询问")
   } else if drm.remembered == "site" {
-    "Automatic on this site"
+    shell_ui::tr("Automatic on this site", "此站点自动启用")
   } else if drm.remembered == "all" {
-    "Automatic on all sites"
+    shell_ui::tr("Automatic on all sites", "所有站点自动启用")
   } else if drm.can_reenter {
-    "Normal mode"
+    shell_ui::tr("Normal mode", "普通模式")
   } else {
-    "Asks when needed"
+    shell_ui::tr("Asks when needed", "需要时询问")
   }
 }
 
 fn site_drm_row_action(drm : shell_ui::DrmBadgeState) -> (String, String) {
   if drm.in_container {
-    ("Switch Back", "drmSwitchToChromium")
+    (shell_ui::tr("Switch Back", "切回普通模式"), "drmSwitchToChromium")
   } else if drm.activating {
-    ("Stay", "drmSwitchToChromium")
+    (shell_ui::tr("Stay", "保持"), "drmSwitchToChromium")
   } else if drm.remembered == "never" {
-    ("Ask Again", "drmForgetChoice")
+    (shell_ui::tr("Ask Again", "重新询问"), "drmForgetChoice")
   } else if drm.can_reenter {
-    ("Use", "drmRequestContainer")
+    (shell_ui::tr("Use", "启用"), "drmRequestContainer")
   } else if drm.remembered == "site" || drm.remembered == "all" {
-    ("Forget", "drmForgetChoice")
+    (shell_ui::tr("Forget", "清除记忆"), "drmForgetChoice")
   } else {
     ("", "")
   }
@@ -241,7 +241,7 @@ fn site_drm_row(section : view::View, store : SidebarStore, close : () -> Unit, 
             color_by=fn() { shell_ui::shell_frame_ink(dark_by()) },
           )
         })
-        site_row_words(main, fn() { "System Playback" }, [(fn() { site_drm_row_subtitle(store.active_drm.get()) }, site_line_ink(dark_by))], dark_by=dark_by)
+        site_row_words(main, fn() { shell_ui::tr("System Playback", "系统播放") }, [(fn() { site_drm_row_subtitle(store.active_drm.get()) }, site_line_ink(dark_by))], dark_by=dark_by)
       })
       row.show(fn() { site_drm_row_action(store.active_drm.get()).0 != "" }, at_once=true, fn(end : view::View) -> Unit {
         let _ = end.row(true).gap(4.0).rigid().lines_up(Some(view::Along::Middle))
@@ -270,15 +270,15 @@ fn site_drm_row(section : view::View, store : SidebarStore, close : () -> Unit, 
   })
 }
 
-fn site_section_title(section : view::View, text : String, dark_by~ : () -> Bool) -> Unit {
+fn site_section_title(section : view::View, text : () -> String, dark_by~ : () -> Bool) -> Unit {
   let _ = section.box(fn(title : view::View) -> Unit {
     let _ = title.row(true).height(16.0).margin((0.0, 0.0, 0.0, 2.0)).rigid().lines_up(Some(view::Along::Middle))
-    let _ = <ui::Text in={title} text={text} size={11.0} weight={500} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} />.allow_ellipsis(true)
+    let _ = <ui::Text in={title} text_by=>{text()} size={11.0} weight={500} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} />.allow_ellipsis(true)
   })
 }
 
 /// A section of the panel: its divider across the card's whole width, then its title ("" none) and its rows.
-fn site_section(parent : view::View, title : String, rows : (view::View) -> Unit, dark_by~ : () -> Bool) -> Unit {
+fn site_section(parent : view::View, title : () -> String, rows : (view::View) -> Unit, dark_by~ : () -> Bool) -> Unit {
   let _ = parent.box(fn(sec : view::View) -> Unit {
     let _ = sec.rigid()
     let _ = sec.box(fn(line : view::View) -> Unit {
@@ -286,7 +286,7 @@ fn site_section(parent : view::View, title : String, rows : (view::View) -> Unit
     })
     let _ = sec.box(fn(body : view::View) -> Unit {
       let _ = body.padding((site_pad, 8.0, site_pad, 8.0)).gap(2.0).rigid()
-      if title != "" { site_section_title(body, title, dark_by=dark_by) }
+      if signals::untracked(title) != "" { site_section_title(body, title, dark_by=dark_by) }
       rows(body)
     })
   })
@@ -421,12 +421,12 @@ fn site_ctl_icon(row : view::View, label : () -> String, icon : String, run : (v
 }
 
 fn site_permission_label(key : String) -> String {
-  if key == "camera" { "Camera" }
-  else if key == "microphone" { "Microphone" }
-  else if key == "geolocation" { "Location" }
-  else if key == "notifications" { "Notifications" }
-  else if key == "clipboard" { "Clipboard" }
-  else if key == "auto_pip" { "Auto PiP" }
+  if key == "camera" { shell_ui::tr("Camera", "摄像头") }
+  else if key == "microphone" { shell_ui::tr("Microphone", "麦克风") }
+  else if key == "geolocation" { shell_ui::tr("Location", "位置") }
+  else if key == "notifications" { shell_ui::tr("Notifications", "通知") }
+  else if key == "clipboard" { shell_ui::tr("Clipboard", "剪贴板") }
+  else if key == "auto_pip" { shell_ui::tr("Auto PiP", "自动画中画") }
   else { key }
 }
 
@@ -441,16 +441,16 @@ fn site_permission_icon(key : String) -> String {
 }
 
 fn site_permission_state_words(state : String) -> String {
-  if state == "allow" { "Allow" }
-  else if state == "block" { "Blocked" }
-  else { "Ask" }
+  if state == "allow" { shell_ui::tr("Allow", "允许") }
+  else if state == "block" { shell_ui::tr("Blocked", "已阻止") }
+  else { shell_ui::tr("Ask", "询问") }
 }
 
 fn site_pwa_action_title(state : String, name : String) -> String {
   if state == "installed" {
-    if name != "" { "Open in " + name } else { "Open in App" }
+    if name != "" { shell_ui::tr1("Open in {0}", "在 {0} 中打开", name) } else { shell_ui::tr("Open in App", "在应用中打开") }
   } else {
-    if name != "" { "Install " + name } else { "Install App" }
+    if name != "" { shell_ui::tr1("Install {0}", "安装 {0}", name) } else { shell_ui::tr("Install App", "安装应用") }
   }
 }
 
@@ -491,7 +491,7 @@ fn site_permission_row(slot : view::View, store : SidebarStore, perm_by : () -> 
       let _ = ctls.box(fn(rs : view::View) -> Unit {
         let _ = rs.width(site_ctl_h).height(site_ctl_h).rigid()
         rs.show(fn() { perm_by().is_non_default }, at_once=true, fn(reset : view::View) -> Unit {
-          let _ = site_ctl_icon(reset, fn() { "Reset " + site_permission_label(perm_by().key) }, shell_ui::ICON_UNDO, fn(_) {
+          let _ = site_ctl_icon(reset, fn() { shell_ui::tr1("Reset {0}", "重置{0}", site_permission_label(perm_by().key)) }, shell_ui::ICON_UNDO, fn(_) {
             let p = signals::untracked(perm_by)
             (store.invoke)("setSitePermission", json_obj_str2("key", p.key, "state", "ask"))
           }, dark_by=dark_by)
@@ -501,24 +501,39 @@ fn site_permission_row(slot : view::View, store : SidebarStore, perm_by : () -> 
   })
 }
 
+fn site_security_kind(url : String, level : String) -> String {
+  match classify_active_security(url, level, false) {
+    shell_ui::OmniboxSecurity::SecureHttps => "secure"
+    shell_ui::OmniboxSecurity::InsecureHttp => "not_secure"
+    _ => if url == "" || url.starts_with("chrome:") || url.starts_with("chrome-") || url.starts_with("about:") || url.starts_with("zan:") || url.starts_with("devtools:") { "internal" } else { "info" }
+  }
+}
+
+fn site_foot_kind(url : String, level : String, info : SiteInfo) -> String {
+  let state = site_connection_state(info.security.state, level)
+  if state == "secure" { "secure" }
+  else if state == "warning" || state == "insecure" { "not_secure" }
+  else if state == "internal" { "internal" }
+  else { site_security_kind(url, level) }
+}
+
+fn site_foot_words_for_kind(kind : String) -> String {
+  if kind == "secure" { shell_ui::tr("Secure", "安全") }
+  else if kind == "not_secure" { shell_ui::tr("Not Secure", "不安全") }
+  else if kind == "internal" { shell_ui::tr("Internal", "内部页面") }
+  else { shell_ui::tr("Site Info", "站点信息") }
+}
+
 /// What the foot says of the page: Chromium's verdict on a web page, `Internal` only for the browser's own pages,
 /// and no verdict where Chromium gives none (a page on localhost, a file).
 fn site_security_words(url : String, level : String) -> String {
-  match classify_active_security(url, level, false) {
-    shell_ui::OmniboxSecurity::SecureHttps => "Secure"
-    shell_ui::OmniboxSecurity::InsecureHttp => "Not Secure"
-    _ => if url == "" || url.starts_with("chrome:") || url.starts_with("chrome-") || url.starts_with("about:") || url.starts_with("zan:") || url.starts_with("devtools:") { "Internal" } else { "Site Info" }
-  }
+  site_foot_words_for_kind(site_security_kind(url, level))
 }
 
 /// The foot's word: the page's connection state over the older level (a page whose content
 /// is not all secure is Not Secure, as Chromium's address field says it); else as site_security_words.
 fn site_foot_words(url : String, level : String, info : SiteInfo) -> String {
-  let state = site_connection_state(info.security.state, level)
-  if state == "secure" { "Secure" }
-  else if state == "warning" || state == "insecure" { "Not Secure" }
-  else if state == "internal" { "Internal" }
-  else { site_security_words(url, level) }
+  site_foot_words_for_kind(site_foot_kind(url, level, info))
 }
 
 /// The panel's content, apart from where it hangs: `close` puts the panel away.
@@ -554,18 +569,18 @@ fn build_site_controls_card(
 
   let _ = card.box(fn(head : view::View) -> Unit {
     let _ = head.row(true).gap(site_gap).padding((site_pad, 10.0, site_pad, 8.0)).rigid()
-    site_action_tile(head, fn() { if is_fav() { "Remove Favorite" } else { "Add Favorite" } },
+    site_action_tile(head, fn() { if is_fav() { shell_ui::tr("Remove Favorite", "取消收藏") } else { shell_ui::tr("Add Favorite", "添加收藏") } },
       fn() { if is_fav() { shell_ui::ICON_STAR_FILLED } else { shell_ui::ICON_STAR } },
       fn() {
         let fid = signals::untracked(fn() { zan_active_favorite_id(store) })
         if fid != "" { (store.invoke)("removeFavorite", json_obj_str("id", fid)) } else { (store.invoke)("addFavorite", "{}") }
       }, dark_by=dark_by, lit=is_fav, disabled=fn() { !has_page() })
-    site_action_tile(head, fn() { "Copy URL" }, fn() { shell_ui::ICON_LINK }, fn() {
+    site_action_tile(head, fn() { shell_ui::tr("Copy URL", "复制链接") }, fn() { shell_ui::ICON_LINK }, fn() {
       close()
       (store.invoke)("copyCurrentUrl", "{}")
     }, dark_by=dark_by, disabled=fn() { !sidebar_url_is_copyable(url()) })
-    site_action_tile(head, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), dark_by=dark_by)
-    site_action_tile(head, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"), dark_by=dark_by)
+    site_action_tile(head, fn() { shell_ui::tr("Find in Page", "在页面中查找") }, fn() { shell_ui::ICON_SEARCH }, run("find"), dark_by=dark_by)
+    site_action_tile(head, fn() { shell_ui::tr("Developer Tools", "开发者工具") }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"), dark_by=dark_by)
   })
 
   // (all between the actions and the foot scrolls where the panel would outgrow its window: the actions and the foot
@@ -573,12 +588,12 @@ fn build_site_controls_card(
   let _ = card.box(fn(mid : view::View) -> Unit {
     let _ = mid.max_height(fn() { Some((avail_h() - store.top_inset.get().to_double() - site_panel_chrome_h).max(site_tile_h * 3.0)) }).clips(true).rigid()
     let _ = shell_ui::shell_scroll_box(mid, dark_by=dark_by, fn(body : view::View) -> Unit {
-      site_section(body, "Extensions", fn(section : view::View) -> Unit {
+      site_section(body, fn() { shell_ui::tr("Extensions", "扩展") }, fn(section : view::View) -> Unit {
         site_extension_grid(section, root, store, close, panel_w=card_w, height_limit=avail_h, room_w~, anchor_offset~, dark_by=dark_by)
       }, dark_by=dark_by)
 
       body.show(fn() { store.active_site_permissions.get().length() > 0 }, at_once=true, fn(slot : view::View) -> Unit {
-        site_section(slot, "Permissions", fn(section : view::View) -> Unit {
+        site_section(slot, fn() { shell_ui::tr("Permissions", "权限") }, fn(section : view::View) -> Unit {
           section.each(fn() { store.active_site_permissions.get() }, fn(p) { p.key }, fn(row, perm) {
             site_permission_row(row, store, fn() { perm.get() }, dark_by=dark_by)
           }, at_once=true)
@@ -587,14 +602,14 @@ fn build_site_controls_card(
 
       site_boosts_section(body, store, close, dark_by=dark_by)
 
-      site_section(body, "Settings", fn(section : view::View) -> Unit {
+      site_section(body, fn() { shell_ui::tr("Settings", "设置") }, fn(section : view::View) -> Unit {
         site_row(section, store, fn(row : view::View) -> Unit {
-          let _ = site_row_button(row, store, fn() { "Site Settings" }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b, lit_t, pressed) {
+          let _ = site_row_button(row, store, fn() { shell_ui::tr("Site Settings", "站点设置") }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b, lit_t, pressed) {
             site_row_disc(b, fn() { shell_ui::ICON_DRAWER }, dark_by=dark_by, lit=lit_t, pressed=pressed)
-            site_row_words(b, fn() { "Site Settings" }, [(fn() {
+            site_row_words(b, fn() { shell_ui::tr("Site Settings", "站点设置") }, [(fn() {
               match zan_site_of(url()) {
                 Some((_, host, port)) => if port == "" { host } else { host + ":" + port }
-                None => "All sites"
+                None => shell_ui::tr("All sites", "所有站点")
               }
             }, site_line_ink(dark_by))], dark_by=dark_by)
           }, dark_by=dark_by)
@@ -618,7 +633,7 @@ fn build_site_controls_card(
                 if store.active_pwa_state.get() == "installed" { shell_ui::ICON_EXTERNAL } else { shell_ui::ICON_DOWNLOAD }
               }, dark_by=dark_by, lit=lit_t, pressed=pressed)
               site_row_words(b, pwa_title, [(fn() {
-                if store.active_pwa_state.get() == "installed" { "Installed app" } else { "Web app" }
+                if store.active_pwa_state.get() == "installed" { shell_ui::tr("Installed app", "已安装的应用") } else { shell_ui::tr("Web app", "网页应用") }
               }, site_line_ink(dark_by))], dark_by=dark_by)
             }, dark_by=dark_by)
             row.show(fn() { site_pwa_can_uninstall(store) }, at_once=true, fn(end : view::View) -> Unit {
@@ -645,23 +660,26 @@ fn build_site_controls_card(
       let _ = foot.padding((site_pad, 8.0, site_pad, site_pad)).rigid()
       let _ = foot.box(fn(bar : view::View) -> Unit {
         let _ = bar.row(true).rigid().lines_up(Some(view::Along::Middle))
-        let state = fn() -> String { site_foot_words(url(), store.active_security_level.get(), store.site.info.get()) }
-        let _ = headless::button(bar, fn() { let words = state(); if words == "Site Info" { "Site Information" } else { "Site Information: " + words } }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
+        let kind = fn() -> String { site_foot_kind(url(), store.active_security_level.get(), store.site.info.get()) }
+        let state = fn() -> String { site_foot_words_for_kind(kind()) }
+        let _ = headless::button(bar, fn() {
+          if kind() == "info" { shell_ui::tr("Site Information", "站点信息") } else { shell_ui::tr1("Site Information: {0}", "站点信息：{0}", state()) }
+        }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
           let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
           let _ = b.row(true).height(28.0).padding((8.0, 0.0, 10.0, 0.0)).gap(6.0).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
           .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
           .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
           let _ = shell_ui::shell_icon_by(b, fn() {
-            let words = state()
-            if words == "Secure" { shell_ui::ICON_LOCK_FILLED } else if words == "Not Secure" { shell_ui::ICON_SHIELD_FILLED } else if words == "Internal" { shell_ui::ICON_GLOBE } else { shell_ui::ICON_INFO }
+            let k = kind()
+            if k == "secure" { shell_ui::ICON_LOCK_FILLED } else if k == "not_secure" { shell_ui::ICON_SHIELD_FILLED } else if k == "internal" { shell_ui::ICON_GLOBE } else { shell_ui::ICON_INFO }
           }, size=shell_ui::IC_COMPACT, color_by=fn() {
             let d = dark_by()
-            if state() == "Not Secure" { lg::surface_for(d).warning } else { shell_ui::shell_frame_ink(d) }
+            if kind() == "not_secure" { lg::surface_for(d).warning } else { shell_ui::shell_frame_ink(d) }
           })
           let _ = <ui::Text in={b} size={12.5} weight={500} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{state()} />
         })
         let _ = bar.box(fn(space : view::View) -> Unit { let _ = space.grow(1.0).basis(0.0).min_width(0.0) })
-        let _ = headless::button(bar, fn() { "Site Data and Permissions" }, fn(_) { open_url(zan_site_data_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
+        let _ = headless::button(bar, fn() { shell_ui::tr("Site Data and Permissions", "站点数据与权限") }, fn(_) { open_url(zan_site_data_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
           let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
           let _ = b.width(28.0).height(28.0).radius(site_tile_r).rigid().center()
           .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
@@ -705,7 +723,7 @@ fn build_site_controls_panel(
     let (id, keys) = match opener.v { Some(pair) => pair; None => return }
     let _ = layer.box(fn(outside) {
       let _ = outside.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-      .ground(0x00000001L).says(Some(view::said(.Button, label="Dismiss Site Controls")))
+      .ground(0x00000001L).says(fn() { Some(view::said(.Button, label=shell_ui::tr("Dismiss Site Controls", "关闭站点控制"))) })
       .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
       .on_press(close)
       // (a secondary press closes it and is asked of what lies under it: a tab's menu opens at once)
@@ -715,7 +733,7 @@ fn build_site_controls_panel(
       let _ = card.beside(id, side=.Bottom, along=.End, offset=4.0, padding=8.0)
       .width(fn() { Some(site_panel_width(root, store)) })
       .radius(site_panel_r).rigid()
-      .says(Some(view::said(.Dialog, label="Site Controls")))
+      .says(fn() { Some(view::said(.Dialog, label=shell_ui::tr("Site Controls", "站点控制"))) })
       .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
       .on_press(fn() { () })
       .ground(fn() { sidebar_menu_ground_for(dark_by()) })
@@ -809,7 +827,7 @@ fn build_site_controls_popup_card(
       let _ = card
       .width(fn() { Some(card_w()) })
       .radius(site_panel_r).rigid()
-      .says(Some(view::said(.Dialog, label="Site Controls")))
+      .says(fn() { Some(view::said(.Dialog, label=shell_ui::tr("Site Controls", "站点控制"))) })
       .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
       .on_press(fn() { () })
       .ground(fn() { sidebar_menu_ground_for(dark_by()) })

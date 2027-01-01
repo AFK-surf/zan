@@ -75,12 +75,12 @@ fn zan_pinned_row(store : SidebarStore) -> shell_ui::ShellPinnedRow {
         let f = ui::field(
           fw,
           name,
-          placeholder="Page title",
+          placeholder_by=fn() { shell_ui::tr("Page title", "页面标题") },
           font_size=shell_ui::TX_ROW,
           weight=shell_ui::TX_ROW_WEIGHT,
           max_lines=1,
           enter_sends=true,
-          label="Rename Pinned Tab",
+          label_by=fn() { shell_ui::tr("Rename Pinned Tab", "重命名固定标签页") },
           colors_by=fn() {
             let d = lg::is_dark_in(fw)
             (shell_ui::shell_frame_ink(d), shell_ui::shell_frame_ink_secondary(d), lg::surface_in(fw).accent)

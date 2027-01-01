@@ -138,13 +138,13 @@ pub fn zan_media_pick(
 ///| the one shown (`space_name`, empty for the shown Space or an Essential).
 pub fn zan_media_caption(t : TabItem, space_name : String) -> String {
   let state = if t.can_play_pause && !t.is_playing {
-    "Paused"
+    shell_ui::tr("Paused", "已暂停")
   } else if t.muted {
-    "Muted"
+    shell_ui::tr("Muted", "已静音")
   } else {
-    "Playing"
+    shell_ui::tr("Playing", "正在播放")
   }
-  if space_name == "" { state } else { state + " in " + space_name }
+  if space_name == "" { state } else { shell_ui::tr2("{0} in {1}", "{0} · {1}", state, space_name) }
 }
 
 fn zan_media_space_name(store : SidebarStore, t : TabItem) -> String {
@@ -397,7 +397,7 @@ fn build_media_bar(sb : view::View, store : SidebarStore, rail_place~ : Option[s
       let g = shell_ui::shell_wash(dark())
       if rail_place is Some(_) { lg::alpha(g, p_of()) } else { g }
     }))
-    .says(view::Live::Is(Some(view::said(view::Role::Group, label="Now Playing"))))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=shell_ui::tr("Now Playing", "正在播放"))) }))
     if rail_place is Some(at) && at.moves.v is Some(m) {
       m.reshapes(bar)
     }
@@ -405,7 +405,7 @@ fn build_media_bar(sb : view::View, store : SidebarStore, rail_place~ : Option[s
     // from its leading edge (its corners the card's), its icon 12pt in, out of the corner's reach.
     let _ = headless::button(
       bar,
-      fn() { "Go to " + title() },
+      fn() { shell_ui::tr1("Go to {0}", "切换至 {0}", title()) },
       fn(_e) -> Unit { (store.invoke)("activateTab", json_obj_int("id", cur().tab.id)) },
       fn(b : view::View, btn : headless::Button) -> Unit {
         let _ = b
@@ -561,7 +561,7 @@ fn build_media_bar(sb : view::View, store : SidebarStore, rail_place~ : Option[s
         let _ = slot.rigid()
         zan_media_btn(
           slot,
-          fn() { "Next Playing Tab, \{cur().index + 1} of \{cur().count}" },
+          fn() { shell_ui::tr2("Next Playing Tab, {0} of {1}", "下一个播放标签页，第 {0}/{1} 个", (cur().index + 1).to_string(), cur().count.to_string()) },
           fn() {
             let p = cur()
             let c = zan_media_candidates(
@@ -595,7 +595,7 @@ fn build_media_bar(sb : view::View, store : SidebarStore, rail_place~ : Option[s
         let _ = slot.rigid()
         zan_media_btn(
           slot,
-          fn() { if cur().tab.is_playing { "Pause Now Playing" } else { "Play Now Playing" } },
+          fn() { if cur().tab.is_playing { shell_ui::tr("Pause Now Playing", "暂停当前播放") } else { shell_ui::tr("Play Now Playing", "继续当前播放") } },
           fn() {
             let t = cur().tab
             let next_play = !t.is_playing
@@ -614,7 +614,7 @@ fn build_media_bar(sb : view::View, store : SidebarStore, rail_place~ : Option[s
       })
       zan_media_btn(
         actions,
-        fn() { if cur().tab.muted { "Unmute Now Playing" } else { "Mute Now Playing" } },
+        fn() { if cur().tab.muted { shell_ui::tr("Unmute Now Playing", "取消当前播放静音") } else { shell_ui::tr("Mute Now Playing", "静音当前播放") } },
         fn() {
           let t = cur().tab
           // Let play again: `bar_muted` holds until the host says unmuted, so the bar keeps its tab meanwhile.

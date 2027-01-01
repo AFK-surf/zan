@@ -136,18 +136,18 @@ fn build_app_menu_cards(
 
                 panel.show(ready, at_once=true, fn(u : view::View) -> Unit {
                   let _ = u.gap(view::Live::Is(CTX_ROW_GAP))
-                  watch_other(sidebar_menu_item(menu, u, fn() { if store.update_restarting.get() { "Restarting…" } else { "Restart to Update" } }, fn() { shell_ui::ICON_REFRESH }, fn() { close_action(); store.request_restart_to_update() },
+                  watch_other(sidebar_menu_item(menu, u, fn() { if store.update_restarting.get() { shell_ui::tr("Restarting…", "正在重启…") } else { shell_ui::tr("Restart to Update", "重启以更新") } }, fn() { shell_ui::ICON_REFRESH }, fn() { close_action(); store.request_restart_to_update() },
                     icon_ink=Some(fn(ic) { zan_menu_mark_ink(zan_menu_hue_ctx.get(ic), lg::is_dark_in(ic)) }))) |> ignore
                   sidebar_ctx_divider(u)
                 })
-                watch_other(sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), keys_by=main_keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" }))) |> ignore
+                watch_other(sidebar_menu_item(menu, panel, fn() { shell_ui::tr("New Tab", "新建标签页") }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), keys_by=main_keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { shell_ui::tr("Open a New Tab", "打开新标签页") }))) |> ignore
                 panel.show(fn() { store.can_open_window.get() }, at_once=true, fn(w : view::View) -> Unit {
-                  watch_other(sidebar_menu_item(menu, w, fn() { "New Window" }, fn() { shell_ui::ICON_TAB }, open_window(false), keys_by=main_keys_from(proto::shortcut_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W))) |> ignore
+                  watch_other(sidebar_menu_item(menu, w, fn() { shell_ui::tr("New Window", "新建窗口") }, fn() { shell_ui::ICON_TAB }, open_window(false), keys_by=main_keys_from(proto::shortcut_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W))) |> ignore
                 })
                 panel.show(fn() { store.can_open_incognito.get() }, at_once=true, fn(w : view::View) -> Unit {
-                  watch_other(sidebar_menu_item(menu, w, fn() { "New Private Window" }, fn() { shell_ui::ICON_EYE_OFF }, open_window(true), keys_by=main_keys_from(proto::shortcut_shift_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W))) |> ignore
+                  watch_other(sidebar_menu_item(menu, w, fn() { shell_ui::tr("New Private Window", "新建隐私窗口") }, fn() { shell_ui::ICON_EYE_OFF }, open_window(true), keys_by=main_keys_from(proto::shortcut_shift_mod_label(mac, "N"), ZAN_WINDOW_KEYS_W))) |> ignore
                 })
-                let reopen = watch_other(sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"), keys_by=main_keys_from(proto::shortcut_shift_mod_label(mac, "T"), ZAN_WINDOW_KEYS_W)))
+                let reopen = watch_other(sidebar_menu_item(menu, panel, fn() { shell_ui::tr("Reopen Closed Tab", "重新打开已关闭的标签页") }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"), keys_by=main_keys_from(proto::shortcut_shift_mod_label(mac, "T"), ZAN_WINDOW_KEYS_W)))
                 let reopen_id = reopen.id()
                 let find_id : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
                 sidebar_ctx_divider(panel)
@@ -157,29 +157,29 @@ fn build_app_menu_cards(
                   zan_menu_zoom_row(menu, z, store, fn(command) { (store.invoke)("executeCommand", json_obj_str("command", command)) }, run,
                     above=fn() { Some(reopen_id) }, below=fn() { find_id.v }, off_by=no_page, narrow_by=fn() { main_w_by() + 16.0 < 220.0 })
                 })
-                let find = watch_other(sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), keys_by=main_keys(proto::shortcut_mod_label(mac, "F"))))
+                let find = watch_other(sidebar_menu_item(menu, panel, fn() { shell_ui::tr("Find in Page", "在页面中查找") }, fn() { shell_ui::ICON_SEARCH }, run("find"), keys_by=main_keys(proto::shortcut_mod_label(mac, "F"))))
                 find_id.v = Some(find.id())
                 panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(pr : view::View) -> Unit {
-                  watch_other(sidebar_menu_item(menu, pr, fn() { "Print…" }, fn() { shell_ui::ICON_PRINTER }, run("print"), keys_by=main_keys(proto::shortcut_mod_label(mac, "P")),
-                    a11y_by=Some(fn() { "Print" }), off_by=no_page)) |> ignore
+                  watch_other(sidebar_menu_item(menu, pr, fn() { shell_ui::tr("Print…", "打印…") }, fn() { shell_ui::ICON_PRINTER }, run("print"), keys_by=main_keys(proto::shortcut_mod_label(mac, "P")),
+                    a11y_by=Some(fn() { shell_ui::tr("Print", "打印") }), off_by=no_page)) |> ignore
                 })
                 sidebar_ctx_divider(panel)
-                watch_other(sidebar_menu_item(menu, panel, fn() { "History" }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"), keys_by=main_keys(proto::shortcut_mod_label(mac, "H")))) |> ignore
-                watch_other(sidebar_menu_item(menu, panel, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"), keys_by=main_keys(proto::shortcut_mod_label(mac, "J")))) |> ignore
-                watch_other(sidebar_menu_item(menu, panel, fn() { "Extensions" }, fn() { shell_ui::ICON_ZAP }, run("openExtensions"))) |> ignore
+                watch_other(sidebar_menu_item(menu, panel, fn() { shell_ui::tr("History", "历史记录") }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"), keys_by=main_keys(proto::shortcut_mod_label(mac, "H")))) |> ignore
+                watch_other(sidebar_menu_item(menu, panel, fn() { shell_ui::tr("Downloads", "下载") }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"), keys_by=main_keys(proto::shortcut_mod_label(mac, "J")))) |> ignore
+                watch_other(sidebar_menu_item(menu, panel, fn() { shell_ui::tr("Extensions", "扩展") }, fn() { shell_ui::ICON_ZAP }, run("openExtensions"))) |> ignore
                 sidebar_ctx_divider(panel)
 
                 // `More Tools >` stays highlighted while its submenu is open; clicking or hovering opens the cascading card.
-                let more_row = sidebar_menu_item(menu, panel, fn() { "More Tools" }, fn() { shell_ui::ICON_MORE }, fn() {
+                let more_row = sidebar_menu_item(menu, panel, fn() { shell_ui::tr("More Tools", "更多工具") }, fn() { shell_ui::ICON_MORE }, fn() {
                   (cas.show)(APP_MENU_MORE, panel.tree.press_by_now() == Some(view::MenuBy::Keys))
                 }, opens=true, active_by=fn() { cas.open.get() == APP_MENU_MORE })
                 cas.opens_by(more_row, fn() { APP_MENU_MORE })
 
-                watch_other(sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"), keys_by=main_keys(proto::shortcut_mod_label(mac, ",")))) |> ignore
+                watch_other(sidebar_menu_item(menu, panel, fn() { shell_ui::tr("Settings", "设置") }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"), keys_by=main_keys(proto::shortcut_mod_label(mac, ",")))) |> ignore
                 panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(x : view::View) -> Unit {
                   let _ = x.gap(CTX_ROW_GAP)
                   sidebar_ctx_divider(x)
-                  watch_other(sidebar_menu_item(menu, x, fn() { "Exit Zan" }, fn() { shell_ui::ICON_DOOR }, run("exit"))) |> ignore
+                  watch_other(sidebar_menu_item(menu, x, fn() { shell_ui::tr("Exit Zan", "退出 Zan") }, fn() { shell_ui::ICON_DOOR }, run("exit"))) |> ignore
                 })
 
                 // Keep focus inside `am` (main + submenu combined): Tab moving out of `am` closes the menu.
@@ -208,7 +208,7 @@ fn build_app_menu_cards(
                   }
                 }, at_start=true)
               },
-              label=fn() { "Zan Menu" },
+              label=fn() { shell_ui::tr("Zan Menu", "Zan 菜单") },
               roving=true,
               on_close=fn() { if !(cas.shut)(true) { dismiss(true) } },
             )
@@ -218,7 +218,7 @@ fn build_app_menu_cards(
     })
 
     // 2. Cascading `More Tools` submenu card (no `< More Tools` return row; main menu stays visible).
-    cas.sub_card(am, store, places, list_max_h, 8.0, fn(_) { "More Tools Menu" }, fn(sub_body : view::View, _ : String) -> Unit {
+    cas.sub_card(am, store, places, list_max_h, 8.0, fn(_) { shell_ui::tr("More Tools Menu", "更多工具菜单") }, fn(sub_body : view::View, _ : String) -> Unit {
       let _ = headless::menu(
         sub_body,
         fn(panel : view::View, menu : headless::Menu) -> Unit {
@@ -226,9 +226,9 @@ fn build_app_menu_cards(
           let first = sidebar_menu_item(menu, panel,
             fn() {
               if store.top_toolbar_preferred_visible.get() || store.right_holds_toolbar() {
-                "Hide Top Toolbar"
+                shell_ui::tr("Hide Top Toolbar", "隐藏顶部工具栏")
               } else {
-                "Show Top Toolbar"
+                shell_ui::tr("Show Top Toolbar", "显示顶部工具栏")
               }
             },
             fn() { shell_ui::ICON_GRID }, fn() {
@@ -237,37 +237,37 @@ fn build_app_menu_cards(
             }, off_by=fn() { store.right_holds_toolbar() })
           let first_id = first.id()
           cas.sub_enter.v = Some(fn() { if panel.tree.view_of(first_id) is Some(r) { r.ask_focus(visible=true) |> ignore } })
-          sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), keys_by=sub_keys(proto::shortcut_save_page(mac))) |> ignore
+          sidebar_menu_item(menu, panel, fn() { shell_ui::tr("Save Page As…", "网页另存为…") }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), keys_by=sub_keys(proto::shortcut_save_page(mac))) |> ignore
           sidebar_ctx_divider(panel)
           panel.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(g : view::View) -> Unit {
             let _ = g.gap(view::Live::Is(CTX_ROW_GAP))
-            sidebar_menu_item(menu, g, fn() { "Bookmarks" }, fn() { shell_ui::ICON_BOOKMARK }, run("openBookmarks"), keys_by=sub_keys_from(proto::shortcut_shift_mod_label(mac, "O"), ZAN_WINDOW_KEYS_W)) |> ignore
-            sidebar_menu_item(menu, g, fn() { "Import Browser Data…" }, fn() { shell_ui::ICON_DOWNLOAD }, open_settings_at("import")) |> ignore
+            sidebar_menu_item(menu, g, fn() { shell_ui::tr("Bookmarks", "书签") }, fn() { shell_ui::ICON_BOOKMARK }, run("openBookmarks"), keys_by=sub_keys_from(proto::shortcut_shift_mod_label(mac, "O"), ZAN_WINDOW_KEYS_W)) |> ignore
+            sidebar_menu_item(menu, g, fn() { shell_ui::tr("Import Browser Data…", "导入浏览器数据…") }, fn() { shell_ui::ICON_DOWNLOAD }, open_settings_at("import")) |> ignore
             g.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(d : view::View) -> Unit {
-              sidebar_menu_item(menu, d, fn() { "Delete Browsing Data…" }, fn() { shell_ui::ICON_TRASH }, run("clearBrowsingData"),
-                keys_by=sub_keys_from(proto::shortcut_shift_mod_label(mac, "Del"), ZAN_WINDOW_KEYS_W), a11y_by=Some(fn() { "Delete Browsing Data" })) |> ignore
+              sidebar_menu_item(menu, d, fn() { shell_ui::tr("Delete Browsing Data…", "清除浏览数据…") }, fn() { shell_ui::ICON_TRASH }, run("clearBrowsingData"),
+                keys_by=sub_keys_from(proto::shortcut_shift_mod_label(mac, "Del"), ZAN_WINDOW_KEYS_W), a11y_by=Some(fn() { shell_ui::tr("Delete Browsing Data", "清除浏览数据") })) |> ignore
             })
             sidebar_ctx_divider(g)
           })
-          sidebar_menu_item(menu, panel, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"), keys_by=sub_keys_from(proto::shortcut_shift_mod_label(mac, "I"), ZAN_WINDOW_KEYS_W)) |> ignore
+          sidebar_menu_item(menu, panel, fn() { shell_ui::tr("Developer Tools", "开发者工具") }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"), keys_by=sub_keys_from(proto::shortcut_shift_mod_label(mac, "I"), ZAN_WINDOW_KEYS_W)) |> ignore
           panel.show(fn() { store.app_menu_v2.get() }, at_once=true, fn(tm : view::View) -> Unit {
-            sidebar_menu_item(menu, tm, fn() { "Task Manager" }, fn() { shell_ui::ICON_ACTIVITY }, run("taskManager"),
+            sidebar_menu_item(menu, tm, fn() { shell_ui::tr("Task Manager", "任务管理器") }, fn() { shell_ui::ICON_ACTIVITY }, run("taskManager"),
               keys_by=if mac { None } else { sub_keys_from("Shift+Esc", ZAN_WINDOW_KEYS_W) }) |> ignore
           })
-          sidebar_menu_item(menu, panel, fn() { "Keyboard Shortcuts" }, fn() { shell_ui::ICON_COMMAND }, fn() {
+          sidebar_menu_item(menu, panel, fn() { shell_ui::tr("Keyboard Shortcuts", "快捷键") }, fn() { shell_ui::ICON_COMMAND }, fn() {
             close_action()
             settings_page_open(action_store(), shell_ui::SETTINGS_TAB_SHORTCUTS, ov_scope="shortcuts")
           }) |> ignore
           panel.show(fn() { !ready() }, at_once=true, fn(c : view::View) -> Unit {
-            sidebar_menu_item(menu, c, fn() { "Check for Updates" }, fn() { shell_ui::ICON_REFRESH }, fn() {
+            sidebar_menu_item(menu, c, fn() { shell_ui::tr("Check for Updates", "检查更新") }, fn() { shell_ui::ICON_REFRESH }, fn() {
               close_action()
               (store.invoke)("checkForUpdates", "{}")
               (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "about"))
             }) |> ignore
           })
-          sidebar_menu_item(menu, panel, fn() { "About Zan" }, fn() { shell_ui::ICON_INFO }, open_settings_at("about")) |> ignore
+          sidebar_menu_item(menu, panel, fn() { shell_ui::tr("About Zan", "关于 Zan") }, fn() { shell_ui::ICON_INFO }, open_settings_at("about")) |> ignore
         },
-        label=fn() { "More Tools" },
+        label=fn() { shell_ui::tr("More Tools", "更多工具") },
         roving=true,
         on_close=fn() { (cas.shut)(true) |> ignore },
         close_key=ui::key_code_left,

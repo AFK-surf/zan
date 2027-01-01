@@ -313,7 +313,7 @@ fn MenuCascade::sub_menu(
   subs : MenuSubs, target_by : () -> String, own_window : Bool,
 ) -> Unit {
   let max_h = fn() -> Double { max_h().min((places.room)() - 2.0 * CTX_CARD_PAD).max(CTX_ROW_H) }
-  self.sub_card(am, store, places, max_h, shadow_room, fn(key) { (subs.name)(key) + " Menu" }, fn(body : view::View, key : String) -> Unit {
+  self.sub_card(am, store, places, max_h, shadow_room, fn(key) { shell_ui::tr1("{0} Menu", "{0}菜单", (subs.name)(key)) }, fn(body : view::View, key : String) -> Unit {
     body.on_focused_key(fn(k) { k.mods == 0 && k.code == ui::key_code_left && (self.shut)(true) }) |> ignore
     // (a node has one key handler: the arrows' is on a node of their own)
     let _ = body.box(fn(rows : view::View) -> Unit {
@@ -581,7 +581,7 @@ fn MenuCascade::sub_card(
           (self.over_sub)()
           if after is Some((cas, _)) { (cas.over_main)() }
         })
-        .says(view::said(view::Role::Region, label=label_of(key)))
+        .says(fn() { Some(view::said(view::Role::Region, label=label_of(key))) })
         // (seen once the window has room for all of it, and from then on)
         let seen = signals::signal(signals::untracked(places.fits))
         if !seen.untracked() {

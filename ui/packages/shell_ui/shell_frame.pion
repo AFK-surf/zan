@@ -2212,14 +2212,14 @@ fn build_today_clear(
         b.show(fn() { !shell_private_on() }, at_once=true, fn(arrow : view::View) -> Unit {
           let _ = shell_icon(arrow, ICON_ARROW_DOWN, size=IC_XS, color_by=ink)
         })
-        let _ = <ui::Text in={b} size={10.0} weight={500} color_by=>{ink()} text="Clear" />
+        let _ = <ui::Text in={b} size={10.0} weight={500} color_by=>{ink()} text_by=>{tr("Clear", "清除")} />
         if tips is Some(st) {
           st.add(
             b,
             fn() {
               let active_id = (model.active_tab_id)()
               let active_in_today = active_id != "" && (model.today_tab_ids)().contains(active_id)
-              let title = if active_in_today { "Clear unselected Today tabs" } else { "Clear Today tabs" }
+              let title = if active_in_today { tr("Clear unselected Today tabs", "清除未选中的今日标签页") } else { tr("Clear Today tabs", "清除今日标签页") }
               SidebarTipSpec::{ title, subtitle: "", caps: [] }
             },
             delay_ms=SIDEBAR_TIP_ACTION_DELAY_MS,
@@ -6586,7 +6586,7 @@ fn build_address_capsule(
               acts.show(fn() { model.active_tab_id() != "" }, at_once=true, fn(si : view::View) -> Unit {
                 let _ = si.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid()
                 let slot : signals::Ref[Option[view::View]] = ui::ref_new(None)
-                let button = shell_capsule_btn(si, fn() { model.dark() }, fn() { "Site Controls" }, fn() {
+                let button = shell_capsule_btn(si, fn() { model.dark() }, fn() { tr("Site Controls", "站点控制") }, fn() {
                   match slot.v { Some(b) => open(b, false); None => () }
                 }, active=controls_open, ready=ready_fn, fn(face : view::View, act_t : () -> Double) -> Unit {
                   let _ = shell_icon(face, ICON_DRAWER, size=IC_MD, color_by=fn() {
@@ -8758,7 +8758,7 @@ fn build_sidebar_contents(
         sidebar_plain_row(
           row_host,
           model,
-          fn() { "New Tab" },
+          fn() { tr("New Tab", "新建标签页") },
           fn() { emit(ShellIntent::NewTab) },
           fn(lead : view::View) -> Unit {
             let _ = shell_icon(lead, ICON_PLUS, size=IC_MD, color_by=fn() {

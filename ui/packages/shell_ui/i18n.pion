@@ -1,0 +1,179 @@
+///| Minimal, zero-dependency reactive i18n foundation for Zan desktop UI (`shell_ui` & `zan_shell`).
+///|
+///| Repo-wide Simplified Chinese glossary (keep consistent across all surfaces):
+///| - Space -> 空间 | Profile -> 个人资料 | Boost -> 增强 | Favorites -> 收藏
+///| - System Playback -> 系统播放 | Split View -> 分屏视图 | Live Folder -> 实时文件夹
+///| - Keep brand/standard terms in English: Cookie, Zan, Little Zan.
+
+import "signals"
+
+#derive(Eq)
+pub enum Locale {
+  En
+  ZhHans
+}
+
+#derive(Eq)
+pub enum LanguagePref {
+  Auto
+  En
+  ZhHans
+}
+
+// Default to `Locale::En` until the host bridge reports the OS locale via `init_system_locale`,
+// keeping all existing English unit tests and `en-US` CI browser runs 100% deterministic.
+let system_locale_sig : signals::Signal[Locale] = signals::signal(Locale::En)
+let language_pref_sig : signals::Signal[LanguagePref] = signals::signal(LanguagePref::Auto)
+
+let i18n_ascii_lower : String = "abcdefghijklmnopqrstuvwxyz"
+
+fn ascii_lower_norm_tag(raw : String) -> String {
+  let trimmed = raw.trim()
+  let sb = StringBuilder()
+  let n = trimmed.length()
+  for i in 0..<n {
+    let b = trimmed.code_unit_at(i)
+    // Strip POSIX encoding (`.UTF-8`), modifier (`@euro`), or whitespace suffixes.
+    if b == 46 || b == 64 || b == 32 || b == 9 {
+      break
+    }
+    if b >= 65 && b <= 90 {
+      sb.write_string(i18n_ascii_lower.slice(b - 65, b - 64))
+    } else if b == 95 {
+      sb.write_string("-")
+    } else {
+      sb.write_string(trimmed.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+///| Parses a BCP-47 or POSIX locale tag (e.g. `zh-CN`, `zh-Hans-CN`, `zh_SG.UTF-8`, `en-US`)
+///| into a supported `Locale`.
+///|
+///| Policy for Traditional Chinese tags (`zh-Hant`, `zh-TW`, `zh-HK`, `zh-MO`): currently falls back
+///| to `Locale::ZhHans` to prioritize Chinese readability until a dedicated Traditional pack exists.
+pub fn parse_locale_tag(tag : String) -> Locale {
+  let norm = ascii_lower_norm_tag(tag)
+  if norm == "zh" {
+    return Locale::ZhHans
+  }
+  if !norm.starts_with("zh-") {
+    return Locale::En
+  }
+  // Reject malformed empty subtags such as "zh-", "zh--CN", or "zh-CN-".
+  let n = norm.length()
+  if n <= 3 || norm.code_unit_at(n - 1) == 45 {
+    return Locale::En
+  }
+  for i in 2..<(n - 1) {
+    if norm.code_unit_at(i) == 45 && norm.code_unit_at(i + 1) == 45 {
+      return Locale::En
+    }
+  }
+  Locale::ZhHans
+}
+
+pub fn system_locale() -> Locale {
+  system_locale_sig.get()
+}
+
+pub fn language_pref() -> LanguagePref {
+  language_pref_sig.get()
+}
+
+pub fn current_locale() -> Locale {
+  match language_pref_sig.get() {
+    LanguagePref::Auto => system_locale_sig.get()
+    LanguagePref::En => Locale::En
+    LanguagePref::ZhHans => Locale::ZhHans
+  }
+}
+
+pub fn set_system_locale(tag : String) -> Unit {
+  let next = parse_locale_tag(tag)
+  if system_locale_sig.untracked() != next {
+    system_locale_sig.set(next)
+  }
+}
+
+pub fn init_system_locale(tag : String) -> Unit {
+  set_system_locale(tag)
+}
+
+pub fn set_language_pref(pref : LanguagePref) -> Unit {
+  if language_pref_sig.untracked() != pref {
+    language_pref_sig.set(pref)
+  }
+}
+
+pub fn set_locale(loc : Locale) -> Unit {
+  let pref = match loc {
+    Locale::En => LanguagePref::En
+    Locale::ZhHans => LanguagePref::ZhHans
+  }
+  set_language_pref(pref)
+}
+
+pub fn reset_locale_for_test() -> Unit {
+  system_locale_sig.set(Locale::En)
+  language_pref_sig.set(LanguagePref::Auto)
+}
+
+pub fn tr_for(loc : Locale, en : String, zh : String) -> String {
+  match loc {
+    Locale::En => en
+    Locale::ZhHans => zh
+  }
+}
+
+pub fn tr(en : String, zh : String) -> String {
+  tr_for(current_locale(), en, zh)
+}
+
+fn format_args(template : String, a : String, b : Option[String]) -> String {
+  let sb = StringBuilder()
+  let n = template.length()
+  let mut i = 0
+  let mut run = 0
+  while i < n {
+    if i + 2 < n && template.code_unit_at(i) == 123 && template.code_unit_at(i + 2) == 125 {
+      let mid = template.code_unit_at(i + 1)
+      if mid == 48 {
+        if i > run { sb.write_string(template.slice(run, i)) }
+        sb.write_string(a)
+        i += 3
+        run = i
+        continue
+      }
+      if mid == 49 {
+        if b is Some(bv) {
+          if i > run { sb.write_string(template.slice(run, i)) }
+          sb.write_string(bv)
+          i += 3
+          run = i
+          continue
+        }
+      }
+    }
+    i += 1
+  }
+  if run < n { sb.write_string(template.slice(run, n)) }
+  sb.to_string()
+}
+
+pub fn tr1_for(loc : Locale, en : String, zh : String, a : String) -> String {
+  format_args(tr_for(loc, en, zh), a, None)
+}
+
+pub fn tr1(en : String, zh : String, a : String) -> String {
+  tr1_for(current_locale(), en, zh, a)
+}
+
+pub fn tr2_for(loc : Locale, en : String, zh : String, a : String, b : String) -> String {
+  format_args(tr_for(loc, en, zh), a, Some(b))
+}
+
+pub fn tr2(en : String, zh : String, a : String, b : String) -> String {
+  tr2_for(current_locale(), en, zh, a, b)
+}

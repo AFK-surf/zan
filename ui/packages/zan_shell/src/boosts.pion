@@ -1469,9 +1469,9 @@ fn site_boosts_section(parent : view::View, store : SidebarStore, close : () -> 
       let _ = body.padding((site_pad, 8.0, site_pad, 8.0)).gap(2.0).rigid()
       let _ = body.box(fn(head : view::View) -> Unit {
         let _ = head.row(true).height(18.0).margin((0.0, 0.0, 0.0, 2.0)).rigid().lines_up(Some(view::Along::Middle))
-        let _ = <ui::Text in={head} text="Boosts" size={11.0} weight={500} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} />
+        let _ = <ui::Text in={head} text_by=>{shell_ui::tr("Boosts", "增强")} size={11.0} weight={500} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} />
         boost_grow(head)
-        let _ = headless::button(head, fn() { "Manage Boosts" }, fn(_) {
+        let _ = headless::button(head, fn() { shell_ui::tr("Manage Boosts", "管理增强") }, fn(_) {
           if !(store.overlay_open.untracked() && store.overlay_intent.untracked() == "siteControls") {
             close()
           }
@@ -1481,7 +1481,7 @@ fn site_boosts_section(parent : view::View, store : SidebarStore, close : () -> 
           let _ = b.height(18.0).padding((5.0, 0.0, 5.0, 0.0)).radius(4.0).rigid().center()
           .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
           .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) })
-          let _ = <ui::Text in={b} text="Manage" size={11.0} weight={500} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} />
+          let _ = <ui::Text in={b} text_by=>{shell_ui::tr("Manage", "管理")} size={11.0} weight={500} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} />
         })
       })
       site_boost_row(body, store, close, dark_by=dark_by)
@@ -1496,7 +1496,7 @@ fn site_boost_row(section : view::View, store : SidebarStore, close : () -> Unit
   let host = fn() { store.active_boost_host.get() }
   let found = fn() { boost_find(store, host()) }
   site_row(section, store, fn(row : view::View) -> Unit {
-    let _ = site_row_button(row, store, fn() { if found() is Some(_) { "Edit Boost" } else { "Boost This Site" } }, fn(_) {
+    let _ = site_row_button(row, store, fn() { if found() is Some(_) { shell_ui::tr("Edit Boost", "编辑增强") } else { shell_ui::tr("Boost This Site", "增强此站点") } }, fn(_) {
       let popup_open = store.context_menu_kind.untracked() == "siteControls" && store.popup.presented.untracked()
       if !(store.overlay_open.untracked() && store.overlay_intent.untracked() == "siteControls") {
         close()
@@ -1521,14 +1521,14 @@ fn site_boost_row(section : view::View, store : SidebarStore, close : () -> Unit
         }
       })
       site_row_words(b, fn() {
-        match found() { Some(f) => boost_display_name(f); None => "Boost This Site" }
+        match found() { Some(f) => boost_display_name(f); None => shell_ui::tr("Boost This Site", "增强此站点") }
       }, [(fn() {
-        match found() { Some(f) => if f.enabled { "Enabled" } else { "Disabled" }; None => "Create Boost" }
+        match found() { Some(f) => if f.enabled { shell_ui::tr("Enabled", "已开启") } else { shell_ui::tr("Disabled", "已关闭") }; None => shell_ui::tr("Create Boost", "创建增强") }
       }, site_line_ink(dark_by))], dark_by=dark_by)
     }, dark_by=dark_by)
     row.show(fn() { found() is Some(_) }, at_once=true, fn(end : view::View) -> Unit {
       site_row_ctls(end, store, fn(sw : view::View) -> Unit {
-        let _ = shell_ui::sk_switch(sw, fn() { match found() { Some(f) => f.enabled; None => false } }, fn(on) { boost_turn(store, host(), on) }, fn() { "Boost " + host() })
+        let _ = shell_ui::sk_switch(sw, fn() { match found() { Some(f) => f.enabled; None => false } }, fn(on) { boost_turn(store, host(), on) }, fn() { shell_ui::tr1("Boost {0}", "增强 {0}", host()) })
       })
     })
   })

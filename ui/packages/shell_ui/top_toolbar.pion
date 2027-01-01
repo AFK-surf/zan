@@ -527,7 +527,7 @@ fn build_top_toolbar_address(
   emit : (TopToolbarIntent) -> Unit,
 ) -> Unit {
   let dark_by = fn() { th.bg_dark.get() }
-  let _ = headless::button(parent, fn() { "Address Bar" }, fn(v : view::View) -> Unit {
+  let _ = headless::button(parent, fn() { tr("Address Bar", "地址栏") }, fn(v : view::View) -> Unit {
     let (x, y, w, h) = v.placed_window_now()
     emit(TopToolbarIntent::FocusAddressBar(x, y, w, h))
   }, fn(b : view::View, btn : headless::Button) -> Unit {
@@ -631,7 +631,7 @@ fn build_top_toolbar_copy_btn(
       })
       face.show(show_word, at_once=true, fn(word : view::View) -> Unit {
         let _ = word.rigid().points(false)
-        let _ = <ui::Text in={word} size={11.5} weight={500} lines={1} color_by=>{th.copied_ink.get()} text={"Copied"} />
+        let _ = <ui::Text in={word} size={11.5} weight={500} lines={1} color_by=>{th.copied_ink.get()} text_by=>{tr("Copied", "已复制")} />
       })
     })
   })
@@ -836,7 +836,7 @@ pub fn build_top_toolbar(
     let _ = bar.fill().row(true).height(TOP_TOOLBAR_H)
     .padding(fn() { let l = layout_c.get(); (l.lead, SP_0, l.trail, SP_0) })
     .lines_up(Some(view::Along::Middle)).moves_window(true)
-    .says(Some(view::said(view::Role::Toolbar, label="Top Address Toolbar")))
+    .says(fn() { Some(view::said(view::Role::Toolbar, label=tr("Top Address Toolbar", "顶部地址工具栏"))) })
 
     let gap_l_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
     let addr_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
@@ -847,7 +847,7 @@ pub fn build_top_toolbar(
       let _ = nav.row(true).rigid().lines_up(Some(view::Along::Middle)).moves_window(false)
       nav.show(fn() { layout_c.get().show_app_menu }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = slot.rigid().moves_window(false)
-        let app_btn = top_toolbar_icon_btn(slot, th, btn_w_c, fn() { "Zan Menu" }, fn() { ICON_MORE }, fn(v) {
+        let app_btn = top_toolbar_icon_btn(slot, th, btn_w_c, fn() { tr("Zan Menu", "Zan 菜单") }, fn() { ICON_MORE }, fn(v) {
           let (x, y, w, h) = v.placed_window_now()
           emit(TopToolbarIntent::OpenAppMenu(x, y, w, h))
         })
@@ -860,12 +860,12 @@ pub fn build_top_toolbar(
       })
       nav.show(fn() { layout_c.get().show_sidebar_toggle }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = slot.rigid().moves_window(false)
-        let _ = top_toolbar_icon_btn(slot, th, btn_w_c, fn() { "Toggle Sidebar" }, fn() { ICON_SIDEBAR }, fn(_v) { emit(TopToolbarIntent::ToggleSidebar) })
+        let _ = top_toolbar_icon_btn(slot, th, btn_w_c, fn() { tr("Toggle Sidebar", "切换侧边栏") }, fn() { ICON_SIDEBAR }, fn(_v) { emit(TopToolbarIntent::ToggleSidebar) })
       })
-      let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { "Back" }, fn() { ICON_BACK }, fn(_v) { emit(TopToolbarIntent::GoBack) }, disabled=fn() { !can_back_s.get() })
-      let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { "Forward" }, fn() { ICON_FORWARD }, fn(_v) { emit(TopToolbarIntent::GoForward) }, disabled=fn() { !can_forward_s.get() })
+      let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { tr("Back", "后退") }, fn() { ICON_BACK }, fn(_v) { emit(TopToolbarIntent::GoBack) }, disabled=fn() { !can_back_s.get() })
+      let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { tr("Forward", "前进") }, fn() { ICON_FORWARD }, fn(_v) { emit(TopToolbarIntent::GoForward) }, disabled=fn() { !can_forward_s.get() })
       let _ = top_toolbar_icon_btn(nav, th, btn_w_c,
-        fn() { if stops_loading() { "Stop Loading" } else { "Reload" } },
+        fn() { if stops_loading() { tr("Stop Loading", "停止加载") } else { tr("Reload", "重新加载") } },
         fn() { if stops_loading() { ICON_CLOSE } else { ICON_RELOAD } },
         fn(_v) {
           if signals::untracked(stops_loading) { emit(TopToolbarIntent::StopLoading) } else { reload_spin.spin(); emit(TopToolbarIntent::Reload) }
@@ -925,10 +925,10 @@ pub fn build_top_toolbar(
       right.show(fn() { layout_c.get().show_split }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = slot.rigid().moves_window(false)
         let _ = top_toolbar_icon_btn(slot, th, btn_w_c,
-          fn() { let (_, cnt) = split_s.get(); if cnt > 1 { "Split View (\{cnt} panes)" } else { "Split View" } },
+          fn() { let (_, cnt) = split_s.get(); if cnt > 1 { tr1("Split View ({0} panes)", "分屏视图（{0} 栏）", cnt.to_string()) } else { tr("Split View", "分屏视图") } },
           fn() { ICON_SPLIT }, fn(_v) { emit(TopToolbarIntent::ToggleSplitView) }, active=fn() { split_s.get().0 })
       })
-      let _ = top_toolbar_icon_btn(right, th, btn_w_c, fn() { "Site Controls" }, fn() { ICON_DRAWER }, fn(v) {
+      let _ = top_toolbar_icon_btn(right, th, btn_w_c, fn() { tr("Site Controls", "站点控制") }, fn() { ICON_DRAWER }, fn(v) {
         let (x, y, w, h) = v.placed_window_now()
         emit(TopToolbarIntent::OpenSiteControls(x, y, w, h))
       })
@@ -938,7 +938,7 @@ pub fn build_top_toolbar(
       right.show(fn() { layout_c.get().show_more }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = slot.rigid().moves_window(false)
         let _ = top_toolbar_icon_btn(slot, th, btn_w_c,
-          fn() { let n = layout_c.get().overflow_ext_count; if n > 0 { "Extensions (\{n} more)" } else { "Extensions" } },
+          fn() { let n = layout_c.get().overflow_ext_count; if n > 0 { tr1("Extensions ({0} more)", "扩展（还有 {0} 个）", n.to_string()) } else { tr("Extensions", "扩展") } },
           // (`…` is the Zan Menu's; beside it, two of the same glyph would open two things)
           fn() { if spans_s.get() { ICON_EXTENSIONS } else { ICON_MORE } }, fn(v) {
             let (x, y, w, h) = v.placed_window_now()

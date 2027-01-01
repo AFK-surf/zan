@@ -51,7 +51,7 @@ fn drm_card_host_label(drm : shell_ui::DrmBadgeState, tab_url : String) -> Strin
   let raw = if drm.prompt_url != "" { drm.prompt_url } else { tab_url }
   match zan_site_of(raw) {
     Some((_, host, _)) if host != "" => host
-    _ => "this site"
+    _ => shell_ui::tr("this site", "此站点")
   }
 }
 
@@ -234,17 +234,20 @@ fn drm_card_primary_btn(
 fn drm_info_copy(drm : shell_ui::DrmBadgeState) -> (String, String) {
   let vis = shell_ui::drm_badge_visual(drm)
   if vis == "playing" {
-    ("Using System Playback", drm_card_os_label(drm) + " is playing this protected video. Extensions don’t run here.")
+    (
+      shell_ui::tr("Using System Playback", "正在使用系统播放"),
+      shell_ui::tr1("{0} is playing this protected video. Extensions don’t run here.", "{0} 正在播放此受保护视频，扩展不会在此运行。", drm_card_os_label(drm)),
+    )
   } else if vis == "activating" {
-    ("Switching to System Playback", "The first time takes a little longer.")
+    (shell_ui::tr("Switching to System Playback", "正在切换至系统播放"), shell_ui::tr("The first time takes a little longer.", "首次切换可能需要稍等片刻。"))
   } else if drm.fallback_reason == "container-crashed" {
-    ("System Playback stopped", "You’re back in normal mode. It won’t retry on its own.")
+    (shell_ui::tr("System Playback stopped", "系统播放已停止"), shell_ui::tr("You’re back in normal mode. It won’t retry on its own.", "已切回普通模式，不会自动重试。"))
   } else if drm.fallback_reason == "activation-failed" {
-    ("System Playback couldn’t start", "You’re back in normal mode. It won’t retry on its own.")
+    (shell_ui::tr("System Playback couldn’t start", "无法启动系统播放"), shell_ui::tr("You’re back in normal mode. It won’t retry on its own.", "已切回普通模式，不会自动重试。"))
   } else if drm.fallback_reason == "prompt-dismissed" {
-    ("This video needs System Playback", "The page will reload.")
+    (shell_ui::tr("This video needs System Playback", "此视频需要使用系统播放"), shell_ui::tr("The page will reload.", "页面将重新加载。"))
   } else {
-    ("You’re in normal mode", "Protected videos may not play here.")
+    (shell_ui::tr("You’re in normal mode", "当前处于普通模式"), shell_ui::tr("Protected videos may not play here.", "受保护视频可能无法在此播放。"))
   }
 }
 
@@ -288,7 +291,7 @@ pub fn build_drm_card_body(
       lines={2}
       wrap
       color_by=>{shell_ui::shell_frame_ink(dark_by())}
-      text={"This video needs System Playback"}
+      text_by=>{shell_ui::tr("This video needs System Playback", "此视频需要使用系统播放")}
     />
     let _ = pv.box(fn(sub : view::View) -> Unit {
       let _ = sub.margin((0.0, 3.0, 0.0, 0.0)).rigid()
@@ -300,9 +303,9 @@ pub fn build_drm_card_body(
         color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())}
         text_by=>{
           if store.is_off_the_record.get() {
-            "The page will reload and you’ll need to sign in again. Extensions don’t run there."
+            shell_ui::tr("The page will reload and you’ll need to sign in again. Extensions don’t run there.", "页面将重新加载，您需要重新登录。扩展不会在其中运行。")
           } else {
-            "The page will reload. Extensions don’t run there."
+            shell_ui::tr("The page will reload. Extensions don’t run there.", "页面将重新加载，扩展不会在其中运行。")
           }
         }
       />
@@ -312,7 +315,11 @@ pub fn build_drm_card_body(
     let _ = pv.box(fn(sep : view::View) -> Unit {
       let _ = sep.height(1.0).margin((0.0, 12.0, 0.0, 12.0)).rigid().ground(fn() { zan_menu_divider(dark_by()) })
     })
-    let seg_keys : Array[(String, String)] = [("none", "No"), ("site", "This Site"), ("all", "All Sites")]
+    let seg_keys : Array[(String, () -> String)] = [
+      ("none", fn() { shell_ui::tr("No", "不记住") }),
+      ("site", fn() { shell_ui::tr("This Site", "此站点") }),
+      ("all", fn() { shell_ui::tr("All Sites", "所有站点") }),
+    ]
     let seg_views : signals::Ref[Array[Option[view::NodeId]]] = signals::ref_new([None, None, None])
     let _ = pv.box(fn(rem_row : view::View) -> Unit {
       let _ = rem_row
@@ -326,7 +333,7 @@ pub fn build_drm_card_body(
         weight={500}
         lines={1}
         color_by=>{shell_ui::shell_frame_ink(dark_by())}
-        text={"Remember"}
+        text_by=>{shell_ui::tr("Remember", "记住选择")}
       />
       rem_row.show(fn() { !narrow_by() }, at_once=true, fn(sp : view::View) -> Unit {
         let _ = sp.grow(1.0).basis(0.0).min_width(0.0)
@@ -338,7 +345,7 @@ pub fn build_drm_card_body(
           .radius(8.0)
           .rigid()
           .ground(fn() { shell_ui::shell_wash(dark_by()) })
-          .says(Some(view::said(view::Role::RadioGroup, label="Remember")))
+          .says(fn() { Some(view::said(view::Role::RadioGroup, label=shell_ui::tr("Remember", "记住选择"))) })
         for idx, pair in seg_keys {
           let (opt_val, lbl) = pair
           let rb = seg.box(fn(b : view::View) -> Unit {
@@ -373,7 +380,7 @@ pub fn build_drm_card_body(
                 }
               })
               .says(fn() {
-                Some(view::said(view::Role::Radio, label=lbl, check=if active() { view::Check::On } else { view::Check::Off }, selected=active()))
+                Some(view::said(view::Role::Radio, label=lbl(), check=if active() { view::Check::On } else { view::Check::Off }, selected=active()))
               })
             let _ = <ui::Text
               in={b}
@@ -384,7 +391,7 @@ pub fn build_drm_card_body(
                 let d = dark_by()
                 if active() { shell_ui::shell_frame_ink(d) } else { shell_ui::shell_frame_ink_secondary(d) }
               }
-              text={lbl}
+              text_by=>{lbl()}
             />
           })
           seg_views.v[idx] = Some(rb.id())
@@ -423,13 +430,13 @@ pub fn build_drm_card_body(
           let sel = remember_sel.get()
           let (drm, tab_url, _) = resolved()
           if sel == "none" {
-            "You’ll be asked again next time."
+            shell_ui::tr("You’ll be asked again next time.", "下次仍会询问您。")
           } else if store.is_off_the_record.get() {
-            "Remembered in this tab only, until it closes."
+            shell_ui::tr("Remembered in this tab only, until it closes.", "仅在此标签页关闭前记住。")
           } else if sel == "site" {
-            "Applies to protected videos on " + drm_card_host_label(drm, tab_url) + "."
+            shell_ui::tr1("Applies to protected videos on {0}.", "适用于 {0} 上的受保护视频。", drm_card_host_label(drm, tab_url))
           } else {
-            "Protected videos will switch on their own."
+            shell_ui::tr("Protected videos will switch on their own.", "受保护视频将自动切换播放。")
           }
         }
       />
@@ -439,7 +446,7 @@ pub fn build_drm_card_body(
     let _ = pv.box(fn(acts : view::View) -> Unit {
       let _ = acts.row(true).gap(8.0).margin((0.0, 12.0, 0.0, 0.0)).rigid()
       let _ = drm_card_secondary_btn(acts, fn() {
-        if remember_sel.get() == "site" { "Never on This Site" } else { "Not Now" }
+        if remember_sel.get() == "site" { shell_ui::tr("Never on This Site", "此站点永不启用") } else { shell_ui::tr("Not Now", "暂不") }
       }, fn() {
         let sel = remember_sel.untracked()
         let (drm, _, tab_id) = signals::untracked(resolved)
@@ -449,7 +456,7 @@ pub fn build_drm_card_body(
         }
         close()
       }, dark_by=dark_by)
-      let _ = drm_card_primary_btn(acts, fn() { "Use System Playback" }, fn() {
+      let _ = drm_card_primary_btn(acts, fn() { shell_ui::tr("Use System Playback", "使用系统播放") }, fn() {
         let sel = remember_sel.untracked()
         let (drm, _, tab_id) = signals::untracked(resolved)
         if drm.prompt_id > 0 {
@@ -505,11 +512,11 @@ pub fn build_drm_card_body(
             lines={1}
             color_by=>{shell_ui::shell_frame_ink(dark_by())}
             text_by=>{
-              if drm_by().remembered == "all" { "Automatic on all sites" } else { "Automatic on this site" }
+              if drm_by().remembered == "all" { shell_ui::tr("Automatic on all sites", "所有站点自动启用") } else { shell_ui::tr("Automatic on this site", "此站点自动启用") }
             }
           />.allow_ellipsis(true)
         })
-        let _ = site_ctl_pill(mrow, fn() { "Forget" }, fn() { "Forget" }, fn(_) {
+        let _ = site_ctl_pill(mrow, fn() { shell_ui::tr("Forget", "清除记忆") }, fn() { shell_ui::tr("Forget", "清除记忆") }, fn(_) {
           let (_, _, tab_id) = signals::untracked(resolved)
           (store.invoke)("drmForgetChoice", drm_json_tab_only(tab_id))
         }, dark_by=dark_by)
@@ -523,7 +530,7 @@ pub fn build_drm_card_body(
         let _ = slot.grow(1.0).basis(0.0).min_width(0.0).row(true)
         let _ = drm_card_primary_btn(slot, fn() {
           let r = drm_by().fallback_reason
-          if r == "container-crashed" || r == "activation-failed" { "Retry" } else { "Use System Playback" }
+          if r == "container-crashed" || r == "activation-failed" { shell_ui::tr("Retry", "重试") } else { shell_ui::tr("Use System Playback", "使用系统播放") }
         }, fn() {
           let (_, _, tab_id) = signals::untracked(resolved)
           (store.invoke)("drmRequestContainer", drm_json_tab_only(tab_id))
@@ -537,9 +544,9 @@ pub fn build_drm_card_body(
         let _ = slot.grow(1.0).basis(0.0).min_width(0.0).row(true)
         let _ = drm_card_secondary_btn(slot, fn() {
           if shell_ui::drm_badge_visual(drm_by()) == "activating" {
-            "Stay in Normal Mode"
+            shell_ui::tr("Stay in Normal Mode", "保持普通模式")
           } else {
-            "Switch Back to Normal"
+            shell_ui::tr("Switch Back to Normal", "切回普通模式")
           }
         }, fn() {
           let (_, _, tab_id) = signals::untracked(resolved)
@@ -580,7 +587,7 @@ fn build_drm_card_panel(
     let _ = layer.box(fn(outside) {
       let _ = outside.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
         .ground(0x00000001L)
-        .says(Some(view::said(.Button, label="Dismiss System Playback")))
+        .says(fn() { Some(view::said(.Button, label=shell_ui::tr("Dismiss System Playback", "关闭系统播放卡片"))) })
         .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
         .on_press(fn() { close() })
         .on_menu(fn(m : view::Menu) -> Unit {
@@ -601,7 +608,7 @@ fn build_drm_card_panel(
       let _ = card.beside(id, side=.Bottom, along=.Start, offset=6.0, padding=8.0)
         .width(fn() { Some(card_w()) })
         .radius(DRM_CARD_R).rigid()
-        .says(Some(view::said(.Dialog, label="System Playback")))
+        .says(fn() { Some(view::said(.Dialog, label=shell_ui::tr("System Playback", "系统播放"))) })
         .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
         .on_press(fn() { () })
         .ground(fn() { sidebar_menu_ground_for(dark_by()) })
@@ -685,7 +692,7 @@ fn build_drm_card_popup(
       let _ = card
         .width(fn() { Some(card_w()) })
         .radius(DRM_CARD_R).rigid()
-        .says(Some(view::said(.Dialog, label="System Playback")))
+        .says(fn() { Some(view::said(.Dialog, label=shell_ui::tr("System Playback", "系统播放"))) })
         .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
         .on_press(fn() { () })
         .ground(fn() { sidebar_menu_ground_for(dark_by()) })
