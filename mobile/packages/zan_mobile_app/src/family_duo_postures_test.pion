@@ -617,7 +617,7 @@ test "duo: Android 3-button landscape (safe_right=48 / safe_bottom=48) keeps New
 
     let plus = match r.at("New Tab") { Some(b) => b; None => panic("android-3btn-bottom: missing New Tab") }
     debug_assert(plus.1 + plus.3 <= h - bottom + 0.5, "android-3btn-bottom: New Tab bottom \{plus.1 + plus.3} collides with 48dp nav bar (limit \{h - bottom})")
-    debug_assert(r.bottom_inset() == 116.0, "android-3btn-bottom: expected expanded inset 116 (12+56+48), got \{r.bottom_inset()}")
+    debug_assert(r.page_foot() == h - 116.0 && r.bottom_inset() == 0.0, "page ends above 116pt dock")
 
     r.drags(0.0, 140.0, tall=h - 24.0)
     debug_assert(r.folded(), "android-3btn-bottom: failed to fold")
@@ -703,11 +703,11 @@ test "duo: standard iPhone 393x852 (safe_top=59, safe_bottom=34) aligns bar and 
   debug_assert((tabs.0 - (393.0 - (plus.0 + plus.2))).abs() <= 1.0, "iphone393: reading bar not centered")
   // Address capsule (44pt tall) centered in 56pt row above under=28 => bottom at 852 - 28 - 6 = 818 (34pt from bottom).
   debug_assert(((site.1 + site.3) - (852.0 - 34.0)).abs() <= 0.5, "iphone393: address capsule bottom \{site.1 + site.3} != 818")
-  debug_assert(r.bottom_inset() == 96.0, "iphone393: expanded bottom inset expected 96, got \{r.bottom_inset()}")
+  debug_assert(r.page_foot() == 852.0 - 96.0 && r.bottom_inset() == 0.0, "page ends above 96pt dock")
   r.sound("iphone393 reading")
 
   r.drags(0.0, 140.0, tall=852.0 - 59.0)
-  debug_assert(r.folded() && r.bottom_inset() == 52.0, "iphone393: folded bottom inset expected 52, got \{r.bottom_inset()}")
+  debug_assert(r.folded() && r.page_foot() == 852.0 - 52.0 && r.bottom_inset() == 0.0, "page ends above 52pt dock")
   let show_tb = match r.at("Show Toolbar") { Some(b) => b; None => panic("iphone393: missing Show Toolbar") }
   debug_assert(((show_tb.0 + show_tb.2 / 2.0) - 393.0 / 2.0).abs() <= 0.5, "iphone393: folded pill not centered")
   let pill = match duo_find_folded_pill_rect(r) { Some(b) => b; None => panic("iphone393: missing folded pill") }
@@ -716,4 +716,34 @@ test "duo: standard iPhone 393x852 (safe_top=59, safe_bottom=34) aligns bar and 
   r.sound("iphone393 folded")
   r.t.dispose()
   assert_all_views_closed(r.t, "iphone393")
+}
+
+test "duo: pinned pages stay inside the safe viewport while scrolling" {
+  for pose in [duo_pose_outer84(), duo_pose_land()] {
+    for android in [false, true] {
+      let r = duo_rig(pose, android~, at=1, scale=1.3)
+      for i in 1..=4 {
+        let _ = r.state.pin_url_to_space("https://docs.example.net/section/\{i}", "Section \{i}", "space-work")
+      }
+      r.rest()
+      let limit = pose.w - pose.right
+      let tag = pose.name + " pins"
+      let first = match r.at("Section 1") { Some(b) => b; None => panic(tag + ": no pins") }
+      duo_assert_chrome_and_right(r, limit, tag)
+      let y = first.1 + first.3 / 2.0
+      r.t.touch(0, 300.0, y)
+      for i in 1..=12 {
+        r.t.touch(1, 300.0 - i.to_double() * 22.0, y)
+        r.t.frame()
+        duo_assert_chrome_and_right(r, limit, tag + " scrolling")
+      }
+      r.t.touch(2, 36.0, y)
+      r.rest()
+      let last = match r.at("Section 4") { Some(b) => b; None => panic(tag + ": last pin not reachable") }
+      let end = if pose.expect_split { duo_expect_two_pane(r, tag) } else { limit }
+      debug_assert(last.0 >= 0.0 && last.0 + last.2 <= end + 0.5, tag + ": last pin outside Spaces")
+      duo_assert_chrome_and_right(r, limit, tag + " scrolled")
+      r.t.dispose()
+    }
+  }
 }

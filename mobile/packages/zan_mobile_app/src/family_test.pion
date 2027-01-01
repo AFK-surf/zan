@@ -1534,10 +1534,12 @@ test "family: Page tray menu rows stack with zero vertical gap and keep at least
     r.go("tap More\nwait 700")
     let find_row = match r.at("Find in Page") { Some(rc) => rc; None => panic("Find in Page missing in Page tray") }
     let move_row = match r.at("Move to Another Space") { Some(rc) => rc; None => panic("Move to Another Space missing in Page tray") }
-    let vertical_gap = move_row.1 - (find_row.1 + find_row.3)
+    let pin = match r.at("Pin to Space") { Some(rc) => rc; None => panic("missing pin action") }
+    debug_assert(pin.3 >= 44.0 && (pin.1 - find_row.1 - find_row.3).abs() <= 0.5, "pin follows find")
+    let vertical_gap = move_row.1 - (pin.1 + pin.3)
     debug_assert(find_row.3 >= 44.0, "Find in Page touch height >= 44pt: \{find_row.3}")
     debug_assert(move_row.3 >= 44.0, "Move to Another Space touch height >= 44pt: \{move_row.3}")
-    debug_assert(vertical_gap.abs() <= 0.5, "Find in Page and Move to Another Space sit flush with 0pt gap, got \{vertical_gap}")
+    debug_assert(vertical_gap.abs() <= 0.5, "Pin to Space and Move to Another Space sit flush with 0pt gap, got \{vertical_gap}")
     r.sound("tray compact menu rows \{dark}")
     r.t.dispose()
   }
@@ -1599,5 +1601,58 @@ test "family: pressing the final point inside the address edits it" {
   r.t.tap(d.0 + d.2 - 1.0, d.1 + d.3 / 2.0)
   r.rest()
   debug_assert(r.state.active_search_field().focused() && !r.shows("Refresh"), "label \{d.0}..\{d.0 + d.2}, More \{m.0}..\{m.0 + m.2}, Refresh \{r.shows("Refresh")}")
+  r.t.dispose()
+}
+
+test "family: Cancel keeps the dock as search retreats, yielding to a new keyboard" {
+  for android in [false, true] {
+    let r = family_rig(android~)
+    r.press("docs.example.net")
+    r.keyboard(393.0, 852.0, 300.0)
+    r.press("Cancel")
+    for inset in [300.0, 260.0, 110.0, 0.0] {
+      r.keyboard(393.0, 852.0, inset)
+      debug_assert(r.shows("More") && r.page_foot() == 756.0 - inset, "reading dock follows Cancel at \{inset}")
+    }
+    r.keyboard(393.0, 852.0, 300.0)
+    debug_assert(!r.shows("More") && r.page_foot() == 552.0, "page editor owns keyboard")
+    r.keyboard(393.0, 852.0, 0.0)
+    r.press("New Tab")
+    r.keyboard(393.0, 852.0, 300.0)
+    r.press("Cancel")
+    r.keyboard(393.0, 852.0, 100.0)
+    r.keyboard(393.0, 852.0, 240.0)
+    debug_assert(!r.shows("More"), "new keyboard interrupts dismissal")
+    r.t.dispose()
+  }
+}
+
+test "family: editing a long address with a non-BMP character replaces the entire selection" {
+  let r = family_rig(pages=0)
+  let url = "https://docs.example.net/guide/chapters/🌍/notes?topic=extra-long-words-for-the-address-field"
+  family_open(r.t, r.state, url, "Guide")
+  r.rest()
+  r.press("docs.example.net")
+  let field = r.state.normal_search_field
+  debug_assert(field.focused() && field.text() == url && field.selection() == (0, 93), "the entire URL in UTF-16, including the surrogate pair")
+  r.t.type_text("z")
+  r.rest()
+  debug_assert(field.text() == "z", "one character replaces the selected URL")
+  r.t.dispose()
+}
+
+test "family: the Space editor takes over a keyboard still leaving search" {
+  let r = family_rig()
+  r.press("docs.example.net")
+  r.keyboard(393.0, 852.0, 260.0)
+  r.press("Cancel")
+  r.press("3 tabs")
+  debug_assert(r.shows("Settings"), "the dock stays while search is dismissing")
+  r.press("Work")
+  debug_assert(r.shows("Edit Space"), "editor opened")
+  r.press("Close")
+  debug_assert(!r.shows("Settings"), "the keyboard belongs to the editor at the same height")
+  r.keyboard(393.0, 852.0, 0.0)
+  debug_assert(r.shows("Settings"), "the dock returns when the keyboard leaves")
   r.t.dispose()
 }

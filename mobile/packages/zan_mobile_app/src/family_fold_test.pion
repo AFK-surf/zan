@@ -2,6 +2,7 @@
 ///| moves it.
 
 import "mobile_audit"
+import "mobile_core"
 import "signals"
 import "ui"
 
@@ -26,57 +27,58 @@ fn FamilyRig::page_foot(self : FamilyRig) -> Double {
   match self.t.view_stands(self.view()) { Some((_, _, _, foot, _)) => foot; None => panic("no page") }
 }
 
-///| The active page's current bottom scroll content inset as told to its host.
 fn FamilyRig::bottom_inset(self : FamilyRig) -> Double {
   self.t.browser_bottom_inset(self.view().id())
 }
 
+fn FamilyRig::dock(self : FamilyRig, height : Double) -> Bool {
+  let (_, h) = self.t.size()
+  self.bottom_inset() == 0.0 && (self.page_foot() - (h - height)).abs() < 0.5
+}
+
 test "fold: a slow drag down past the bar's height folds it to the site's name, 12 back up unfolds it" {
   let r = family_rig()
-  let whole = r.page_foot()
-  debug_assert(whole == 852.0 && r.bottom_inset() == 96.0, "whole: page extends to screen foot with 96pt bottom inset: foot=\{whole} inset=\{r.bottom_inset()}")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
   r.drags(0.0, 92.0)
   debug_assert(!r.folded() && r.shows("New Tab"), "within the bar's own height it stays")
   r.drags(92.0, 124.0)
   debug_assert(r.folded() && !r.shows("New Tab") && !r.shows("3 tabs"), "folded: the name alone")
-  debug_assert(r.page_foot() == whole, "folding never resizes the page view: \{r.page_foot()} vs \{whole}")
-  debug_assert(r.bottom_inset() == 52.0, "folded bottom inset shrinks by 44pt to 52: \{r.bottom_inset()}")
+  debug_assert(r.dock(52.0), "52pt dock without extra inset")
   let name = match r.at("Show Toolbar") { Some((_, y, _, h)) => y + h / 2.0; None => panic("no name") }
-  debug_assert(name > whole - r.bottom_inset() && name < 852.0, "the folded pill floats within the 52pt inset band: \{name}")
+  debug_assert(name > r.page_foot() && name < 852.0, "the folded pill stays inside the dock: \{name}")
   r.sound("folded")
   r.drags(124.0, 116.0)
   debug_assert(r.folded(), "8 up is a finger's own shake")
   r.drags(116.0, 108.0)
   debug_assert(!r.folded() && r.shows("New Tab") && r.shows("More"), "12 up brings the bar back")
-  debug_assert(r.page_foot() == whole && r.bottom_inset() == 96.0, "unfolded: page stays full-height and bottom inset returns to 96: \{r.bottom_inset()}")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
   r.t.dispose()
 }
 
-test "fold: page extends behind floating bar whole or folded with dynamic bottom inset and zero reflow across navigations" {
+test "fold: page viewport tracks the dock across navigations" {
   let r = family_rig()
-  let whole = r.page_foot()
-  let vh = whole - 59.0
-  debug_assert(whole == 852.0 && r.bottom_inset() == 96.0, "whole: full height with 96pt inset")
-  // (830 of page in 793 of viewport + 96 bottom inset: 133 to go)
+  let vh = r.page_foot() - 59.0
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
+  // 830pt document in a 697pt viewport has 133pt to go.
   r.drags(0.0, 128.0, step=2.0, content=830.0, tall=vh)
-  debug_assert(r.folded() && r.page_foot() == whole && r.bottom_inset() == 52.0, "folded: full height with 52pt inset")
-  // (same viewport height; folded inset shrinks max scroll to 89 and page settles there without unfolding)
-  r.scrolls(89.0, content=830.0, tall=vh, dragging=false)
+  debug_assert(r.folded() && r.dock(52.0), "52pt dock without extra inset")
+  // The taller folded viewport reduces that to 89pt.
+  r.scrolls(89.0, content=830.0, tall=r.page_foot() - 59.0, dragging=false)
   r.rest()
-  debug_assert(r.folded() && r.bottom_inset() == 52.0, "settled scroll turns nothing")
+  debug_assert(r.folded() && r.dock(52.0), "52pt dock without extra inset")
   r.press("Show Toolbar")
-  debug_assert(!r.folded() && r.page_foot() == whole && r.bottom_inset() == 96.0, "opened by a press: inset restores to 96")
-  r.scrolls(89.0, content=830.0, tall=vh, dragging=false)
+  debug_assert(!r.folded() && r.dock(96.0), "96pt dock without extra inset")
+  r.scrolls(89.0, content=830.0, tall=r.page_foot() - 59.0, dragging=false)
   r.drags(89.0, 128.0, step=2.0, content=830.0, tall=vh)
-  debug_assert(r.folded() && r.bottom_inset() == 52.0, "re-folds cleanly to 52pt inset")
+  debug_assert(r.folded() && r.dock(52.0), "52pt dock without extra inset")
   // (the same view goes to a short page)
   let nv = r.view()
   r.t.browser_follows(nv.id(), "https://www.example.com/short")
   r.t.browser_page(nv.id(), title="Short", loading=false)
   r.rest()
-  debug_assert(r.page_foot() == whole && r.bottom_inset() == 52.0, "short page retains full height and folded inset")
+  debug_assert(r.dock(52.0), "52pt dock without extra inset")
   r.press("Show Toolbar")
-  debug_assert(!r.folded() && r.page_foot() == whole && r.bottom_inset() == 96.0, "unfolded on short page restores 96pt inset")
+  debug_assert(!r.folded() && r.dock(96.0), "96pt dock without extra inset")
   r.t.dispose()
 }
 
@@ -168,11 +170,10 @@ test "fold: the word a host says as the finger lifts, the page where it was, end
 
 test "fold: the bounce at either end, a page of no known height, and its end do not flip the bar" {
   let r = family_rig()
-  let vh = r.page_foot() - 59.0
-  r.drags(0.0, 200.0, tall=vh)
+  r.drags(0.0, 200.0, tall=r.page_foot() - 59.0)
   debug_assert(r.folded(), "folded")
-  // (the end: 4000 + 48 folded bottom inset less 793 in sight = 3255; past it the page bounces back)
-  let end = 4000.0 + r.bottom_inset() - vh
+  let vh = r.page_foot() - 59.0
+  let end = 4000.0 - vh
   r.scrolls(end, tall=vh)
   for y in [end + 40.0, end + 60.0, end + 30.0, end] { r.scrolls(y, dragging=false, tall=vh) }
   r.rest()
@@ -245,67 +246,59 @@ test "fold: 600 reports of a page under a finger lay nothing out but the two tur
   }
 }
 
-test "bottom inset: page penetrates transparent floating bar and final long-page item scrolls clear and tappable above bar" {
-  for safe_b in [34.0, 0.0] {
-    let state = MobileAppState::new(clock=fn() { 1000L })
-    let t = ui::Tester::tree(fn(root) {
-      mobile_tokens::provide_safe_area(root, 59.0, safe_b)
-      app_root_with_state(root, state, dark=fn() { false })
-    }, w=393.0, h=852.0, platform=1)
-    family_open(t, state, "https://docs.example.net/guide", "Field guide")
-    state.shell_tab.set(0)
-    t.frame()
-    let _ = mobile_audit::walk_on(t, 60)
-    let r = FamilyRig::{ t, state }
-    let nv = r.view()
-    let whole_inset = if safe_b > 0.0 { 96.0 } else { 80.0 }
-    let folded_inset = if safe_b > 0.0 { 52.0 } else { 36.0 }
-
-    // Web view extends all the way to the screen bottom behind the floating bar.
-    let (vx0, vy0, vx1, vy1, shown) = match t.view_stands(nv) { Some(b) => b; None => panic("no browser view") }
-    debug_assert(shown && vx0 == 0.0 && vx1 == 393.0 && (vy0 - 59.0).abs() < 0.6 && (vy1 - 852.0).abs() < 0.6, "browser must fill to bottom: \{vy0}..\{vy1}")
-    debug_assert(t.browser_bottom_inset(nv.id()) == whole_inset, "initial inset \{t.browser_bottom_inset(nv.id())} != \{whole_inset}")
-
-    // Floating bar must not paint an opaque full-width slab over the bottom band.
-    let mut opaque_band = false
-    for r in t.drawn_rects() {
-      let (_, ry, rw, rh, col) = r
-      if rw >= 390.0 && ry >= 852.0 - whole_inset - 1.0 && rh >= 30.0 && rh <= whole_inset + 2.0 && (col & 0xFFL) > 0L {
-        opaque_band = true
+test "bottom inset: even fixed content ends above both bars with no extra scroll space" {
+  for style in [mobile_core::UiStyle::Family, mobile_core::UiStyle::Tactile] {
+    for dark in [false, true] {
+      for size in [(393.0, 852.0), (375.0, 812.0)] {
+        let r = family_rig(w=size.0, h=size.1, dark~, boot=fn(state) { state.set_ui_style(style) })
+        debug_assert(r.page_foot() == size.1 - 96.0 && r.bottom_inset() == 0.0, "expanded viewport")
+        r.drags(0.0, 160.0, tall=r.page_foot() - 59.0)
+        debug_assert(r.folded() && r.page_foot() == size.1 - 52.0 && r.bottom_inset() == 0.0, "folded viewport")
+        r.t.dispose()
+      }
+      for pose in duo_poses() {
+        let r = duo_rig(pose, dark~)
+        r.state.set_ui_style(style)
+        r.rest()
+        let under = duo_expected_under(pose.bottom, false)
+        debug_assert(r.dock(68.0 + under), pose.name + " expanded viewport")
+        r.drags(0.0, 160.0, tall=r.page_foot() - pose.top)
+        let folded = if pose.bottom >= 44.0 { 48.0 + pose.bottom } else { 24.0 + under }
+        debug_assert(r.folded() && r.dock(folded), pose.name + " folded viewport")
+        r.t.dispose()
       }
     }
-    debug_assert(!opaque_band, "floating reading bar must not draw a full-width opaque backdrop slab")
+  }
+}
 
-    // Long-page final item (44pt tall at document bottom 2400pt) scrolls clear above the floating bar when scrolled to max.
-    let viewport_h = vy1 - vy0
-    let doc_h = 2400.0
-    let item_h = 44.0
-    let max_scroll_whole = doc_h + t.browser_bottom_inset(nv.id()) - viewport_h
-    let final_item_bottom_whole = vy0 + doc_h - max_scroll_whole
-    let final_item_top_whole = final_item_bottom_whole - item_h
-    let bar_keys_top = match r.at("New Tab") { Some((_, y, _, _)) => y; None => panic("no New Tab") }
-    debug_assert(final_item_bottom_whole <= bar_keys_top && final_item_top_whole >= vy0, "whole bar: final item [\{final_item_top_whole}, \{final_item_bottom_whole}] must sit clear above bar top \{bar_keys_top}")
-
-    // Folded bar shrinks inset so no excessive blank gap remains while keeping the final item clear above the pill.
-    r.drags(0.0, 140.0, content=doc_h, tall=viewport_h)
-    debug_assert(r.folded() && t.browser_bottom_inset(nv.id()) == folded_inset, "folded inset \{t.browser_bottom_inset(nv.id())} != \{folded_inset}")
-    let max_scroll_folded = doc_h + t.browser_bottom_inset(nv.id()) - viewport_h
-    let final_item_bottom_folded = vy0 + doc_h - max_scroll_folded
-    let pill_top = match r.at("Show Toolbar") { Some((_, y, _, _)) => y; None => panic("no folded pill") }
-    debug_assert(final_item_bottom_folded <= pill_top + 12.0 && final_item_bottom_folded == 852.0 - folded_inset, "folded bar: final item bottom \{final_item_bottom_folded} aligns with folded inset \{folded_inset} (pill top \{pill_top})")
-
-    t.dispose()
+test "fold: one address on every frame through reversal and reduced motion" {
+  for reduced in [false, true] {
+    let r = family_rig()
+    r.t.set_reduce_motion(reduced)
+    r.drags(0.0, 112.0)
+    for i in 0..<54 {
+      if i == 0 || i == 14 { r.scrolls(140.0) }
+      if i == 5 || i == 33 { r.scrolls(112.0) }
+      r.t.frame(ms=1000.0 / 60.0)
+      // The card in Spaces also names this host, above the dock. Count drawn
+      // words in the entire toolbar region, including inaccessible ones.
+      let mut count = 0
+      for word in r.t.words() { if word.0 == "docs.example.net" && word.2 > 756.0 { count += 1 } }
+      debug_assert(count == 1, "frame \{i}: \{count} addresses")
+      let compact = i < 5 || (i >= 14 && i < 33)
+      debug_assert(r.shows("Show Toolbar") == compact && r.shows("More") != compact, "frame \{i}: exactly one active toolbar")
+    }
+    r.t.dispose()
   }
 }
 
 test "bottom inset: keyboard and find-in-page coordinate without double-counting or obscuring input" {
   let r = family_rig()
   let nv = r.view()
-  debug_assert(r.bottom_inset() == 96.0, "initial expanded inset 96")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
 
-  // Fold, then open keyboard: bar hides, fold resets, inset clears to 0 (no double-stacking above keyboard).
   r.drags(0.0, 160.0)
-  debug_assert(r.folded() && r.bottom_inset() == 52.0, "folded inset 52")
+  debug_assert(r.folded() && r.dock(52.0), "52pt dock without extra inset")
   r.keyboard(393.0, 852.0, 300.0)
   debug_assert(!r.shows("New Tab") && !r.shows("Show Toolbar"), "bar hidden while keyboard is up")
   debug_assert(r.bottom_inset() == 0.0, "keyboard open clears bottom inset to 0: \{r.bottom_inset()}")
@@ -314,40 +307,36 @@ test "bottom inset: keyboard and find-in-page coordinate without double-counting
     _ => panic("browser missing while keyboard open")
   }
 
-  // Dismiss keyboard: bar returns unfolded and inset restores to 96.
   r.keyboard(393.0, 852.0, 0.0)
-  debug_assert(!r.folded() && r.bottom_inset() == 96.0, "keyboard close restores 96: \{r.bottom_inset()}")
+  debug_assert(!r.folded() && r.dock(96.0), "96pt dock without extra inset")
 
-  // Fold again, then open Find in Page: bar unfolds to 96 and find bar sits above the web view.
   r.drags(0.0, 160.0)
-  debug_assert(r.folded() && r.bottom_inset() == 52.0, "re-folded to 52")
+  debug_assert(r.folded() && r.dock(52.0), "52pt dock without extra inset")
   r.state.open_find()
   r.rest()
-  debug_assert(!r.folded() && r.shows("Close find") && r.bottom_inset() == 96.0, "find open unfolds bar and sets inset 96: \{r.bottom_inset()}")
+  debug_assert(!r.folded() && r.shows("Close find") && r.dock(96.0), "96pt dock without extra inset")
   let find_rect = match r.at("Close find") { Some(b) => b; None => panic("no find bar") }
   match r.t.view_stands(nv) {
     Some((_, vy0, _, vy1, true)) => {
       debug_assert(vy0 >= find_rect.1 + find_rect.3 - 0.6, "browser starts below find bar: vy0=\{vy0}, find_bottom=\{find_rect.1 + find_rect.3}")
-      debug_assert((vy1 - 852.0).abs() < 0.6, "browser still extends to screen foot with find open: \{vy1}")
+      debug_assert((vy1 - 756.0).abs() < 0.6, "browser stays clear of dock with find open: \{vy1}")
     }
     _ => panic("browser missing with find open")
   }
 
-  // Keyboard opens while Find in Page is active: inset drops to 0, find bar stays visible above browser.
   r.keyboard(393.0, 852.0, 300.0)
   debug_assert(r.shows("Close find") && !r.shows("New Tab") && r.bottom_inset() == 0.0, "find + keyboard: find visible, bar hidden, inset 0")
 
-  // Keyboard dismisses while Find in Page stays open: inset restores to 96.
   r.keyboard(393.0, 852.0, 0.0)
-  debug_assert(r.shows("Close find") && r.bottom_inset() == 96.0, "find without keyboard: inset restores to 96")
+  debug_assert(r.shows("Close find") && r.dock(96.0), "96pt dock without extra inset")
 
   r.state.close_find()
   r.rest()
-  debug_assert(!r.shows("Close find") && r.bottom_inset() == 96.0, "closing find keeps inset 96")
+  debug_assert(!r.shows("Close find") && r.dock(96.0), "96pt dock without extra inset")
   r.t.dispose()
 }
 
-test "bottom inset: tab switches, incognito, new tab, and dual-pane transitions isolate per-tab insets with zero bleed" {
+test "bottom inset: switching tabs, privacy and panes keeps the dock outside the active browser" {
   let r = family_rig(pages=2)
   let tabs = r.state.visible_tab_ids()
   let tab_a = tabs[1]
@@ -355,71 +344,66 @@ test "bottom inset: tab switches, incognito, new tab, and dual-pane transitions 
   debug_assert(r.state.active_tab_id() == Some(tab_a), "starts on second opened tab")
   let nv_a = match r.state.browser_for(tab_a) { Some(v) => v; None => panic("no nv_a") }
   let nv_b = match r.state.browser_for(tab_b) { Some(v) => v; None => panic("no nv_b") }
-  debug_assert(r.t.browser_bottom_inset(nv_a.id()) == 96.0, "tab A starts at 96")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
 
-  // Fold tab A (52), then switch to tab B: tab B gets 96 and subsequent changes on B never touch A.
   r.drags(0.0, 160.0)
-  debug_assert(r.t.browser_bottom_inset(nv_a.id()) == 52.0, "tab A folded to 52")
+  debug_assert(r.dock(52.0), "52pt dock without extra inset")
   let calls_a_before = r.t.browser_bottom_inset_calls(nv_a.id())
   r.state.select_tab(tab_b)
   r.rest()
-  debug_assert(r.t.browser_bottom_inset(nv_b.id()) == 96.0, "tab B receives fresh unfolded inset 96")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
   r.drags(0.0, 160.0)
-  debug_assert(r.t.browser_bottom_inset(nv_b.id()) == 52.0, "tab B folds to 52")
+  debug_assert(r.dock(52.0), "52pt dock without extra inset")
   r.keyboard(393.0, 852.0, 280.0)
   debug_assert(r.t.browser_bottom_inset(nv_b.id()) == 0.0, "tab B keyboard clears to 0")
   r.keyboard(393.0, 852.0, 0.0)
-  debug_assert(r.t.browser_bottom_inset(nv_b.id()) == 96.0, "tab B restores to 96")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
   debug_assert(r.t.browser_bottom_inset_calls(nv_a.id()) == calls_a_before, "inactive tab A must receive zero inset updates while tab B changes")
 
-  // Switch back to tab A: stale 52 is immediately updated to current 96.
   r.state.select_tab(tab_a)
   r.rest()
-  debug_assert(r.t.browser_bottom_inset(nv_a.id()) == 96.0, "returning to tab A refreshes inset from stale 52 to 96")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
 
-  // Open an incognito tab: gets 96, folds to 52, keyboard clears to 0, leaving normal tab A untouched.
   let calls_a_before_incog = r.t.browser_bottom_inset_calls(nv_a.id())
   family_open(r.t, r.state, "https://private.example.com/page", "Private", incognito=true)
   r.rest()
   let nv_incog = r.view()
-  debug_assert(r.t.browser_bottom_inset(nv_incog.id()) == 96.0, "incognito tab starts at 96")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
   r.drags(0.0, 160.0)
-  debug_assert(r.t.browser_bottom_inset(nv_incog.id()) == 52.0, "incognito tab folds to 52")
+  debug_assert(r.dock(52.0), "52pt dock without extra inset")
   r.keyboard(393.0, 852.0, 280.0)
   debug_assert(r.t.browser_bottom_inset(nv_incog.id()) == 0.0, "incognito keyboard clears to 0")
   r.keyboard(393.0, 852.0, 0.0)
-  debug_assert(r.t.browser_bottom_inset(nv_incog.id()) == 96.0, "incognito restores to 96")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
   debug_assert(r.t.browser_bottom_inset_calls(nv_a.id()) == calls_a_before_incog, "incognito changes must not bleed to normal tab A")
 
-  // Exit incognito and create a brand-new normal tab via New Tab flow: new tab gets 96 immediately.
   r.state.set_incognito(false)
   r.rest()
-  debug_assert(r.t.browser_bottom_inset(nv_a.id()) == 96.0, "normal tab active at 96 after leaving incognito")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
   r.go("tap New Tab\nwait 600\ntype zan.bz\nenter\nwait 600")
   let nv_new = r.view()
-  debug_assert(nv_new.id() != nv_a.id() && r.t.browser_bottom_inset(nv_new.id()) == 96.0, "newly opened tab receives 96 inset immediately")
+  debug_assert(nv_new.id() != nv_a.id() && r.dock(96.0), "96pt dock without extra inset")
 
-  // Unfold to dual-pane landscape (951x669) and back to portrait (669x951): full-height browser and live inset sync.
   r.t.resize(951.0, 669.0)
   r.rest()
   match r.t.view_stands(nv_new) {
-    Some((vx0, _, _, vy1, true)) => debug_assert(vx0 > 200.0 && (vy1 - 669.0).abs() < 0.6, "dual-pane browser fills right pane to bottom: vx0=\{vx0} vy1=\{vy1}")
+    Some((vx0, _, _, vy1, true)) => debug_assert(vx0 > 200.0 && (vy1 - 573.0).abs() < 0.6, "dual-pane browser stops above right dock: vx0=\{vx0} vy1=\{vy1}")
     _ => panic("dual-pane browser missing")
   }
-  debug_assert(r.t.browser_bottom_inset(nv_new.id()) == 96.0, "dual-pane unfolded inset 96")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
   r.drags(0.0, 160.0)
-  debug_assert(r.t.browser_bottom_inset(nv_new.id()) == 52.0, "dual-pane folded inset 52")
+  debug_assert(r.dock(52.0), "52pt dock without extra inset")
   r.keyboard(951.0, 669.0, 260.0)
   debug_assert(r.t.browser_bottom_inset(nv_new.id()) == 0.0, "dual-pane keyboard clears inset to 0")
   r.keyboard(951.0, 669.0, 0.0)
-  debug_assert(r.t.browser_bottom_inset(nv_new.id()) == 96.0, "dual-pane keyboard dismiss restores 96")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
   r.t.resize(669.0, 951.0)
   r.rest()
   match r.t.view_stands(nv_new) {
-    Some((vx0, _, _, vy1, true)) => debug_assert(vx0 == 0.0 && (vy1 - 951.0).abs() < 0.6, "portrait browser fills single column to bottom: vx0=\{vx0} vy1=\{vy1}")
+    Some((vx0, _, _, vy1, true)) => debug_assert(vx0 == 0.0 && (vy1 - 855.0).abs() < 0.6, "portrait browser stops above dock: vx0=\{vx0} vy1=\{vy1}")
     _ => panic("portrait browser missing")
   }
-  debug_assert(r.t.browser_bottom_inset(nv_new.id()) == 96.0, "portrait restores 96 inset")
+  debug_assert(r.dock(96.0), "96pt dock without extra inset")
   r.t.dispose()
 }
 
@@ -436,9 +420,9 @@ test "WKWebView reverse drag at the end opens after 12" {
   r.drags(0.0, 160.0, content=2400.0, tall=r.page_foot() - 59.0)
   debug_assert(r.folded(), "fold first")
   let vh = r.page_foot() - 59.0
-  r.drags(160.0, 1655.0, step=5.0, content=2400.0, tall=vh)
-  r.scrolls(1655.0, dragging=false, content=2400.0, tall=vh)
-  r.drags(1655.0, 1643.0, content=2400.0, tall=vh)
+  r.drags(160.0, 1659.0, step=5.0, content=2400.0, tall=vh)
+  r.scrolls(1659.0, dragging=false, content=2400.0, tall=vh)
+  r.drags(1659.0, 1647.0, content=2400.0, tall=vh)
   debug_assert(!r.folded(), "reverse drag at end in viewport \{vh}")
   r.t.dispose()
 }
@@ -446,10 +430,10 @@ test "WKWebView reverse drag at the end opens after 12" {
 test "Android shrinking document tail after fold does not count as a reverse drag" {
   let r = family_rig(android=true)
   let vh = r.page_foot() - 59.0
-  r.drags(0.0, 116.0, content=830.0 + 92.0, tall=vh)
+  r.drags(0.0, 116.0, content=826.0, tall=vh)
   debug_assert(r.folded(), "fold at 116")
   let next = r.page_foot() - 59.0
-  r.scrolls(85.0, content=830.0 + 48.0, tall=next, dragging=false)
+  r.scrolls(85.0, content=782.0, tall=next, dragging=false)
   r.rest()
   debug_assert(r.folded(), "new maximum scroll offset is not user input")
   r.t.dispose()
@@ -470,9 +454,9 @@ test "fold: upward inertia without tail shrink and reverse momentum exceeding sh
   // 2. Android with tail shrink (max_scroll 129 -> 85): upward movement well past new max (to 68) still opens.
   let r2 = family_rig(android=true)
   let vh2 = r2.page_foot() - 59.0
-  r2.drags(0.0, 116.0, content=830.0 + 92.0, tall=vh2)
+  r2.drags(0.0, 116.0, content=826.0, tall=vh2)
   debug_assert(r2.folded(), "android: folded at 116 before shrink")
-  r2.scrolls(68.0, content=830.0 + 48.0, tall=vh2, dragging=false)
+  r2.scrolls(68.0, content=782.0, tall=vh2, dragging=false)
   r2.rest()
   debug_assert(!r2.folded(), "android: upward inertia 17pt beyond shrunk max (85 -> 68) must still open the bar")
   r2.t.dispose()
@@ -500,5 +484,51 @@ test "short drag after IME cycle starts with a fresh position" {
   r.scrolls(201.0, tall=r.page_foot() - 59.0)
   r.rest()
   debug_assert(r.shows("New Tab") && !r.folded(), "stale pre-IME scroll position")
+  r.t.dispose()
+}
+
+test "dock: the dark surface and rule end at the page and fading keys stay beside the pill" {
+  let r = family_rig(dark=true)
+  let check = fn() {
+    let top = r.page_foot()
+    let mut surface = false
+    let mut rule = false
+    for d in r.t.drawn() {
+      if d.w != 393.0 || d.y != top || d.alpha < 1.0 { continue }
+      if d.h == 852.0 - top && d.ground != 0xFF000000L && d.ground != 0L { surface = true }
+      if d.h == 0.5 && d.ground != 0L { rule = true }
+    }
+    debug_assert(surface && rule, "dock at \{top}: surface \{surface}, rule \{rule}")
+  }
+  check()
+  r.drags(0.0, 112.0)
+  r.scrolls(140.0)
+  r.t.frame()
+  check()
+  let pill = match duo_find_folded_pill_rect(r) { Some(rect) => rect; None => panic("no address pill") }
+  let mut keys = 0
+  for d in r.t.drawn() {
+    if d.y < r.page_foot() || d.alpha <= 0.0 || d.alpha >= 1.0 || d.w != d.h || d.radius < d.w / 2.0 || d.ground == 0L { continue }
+    debug_assert((d.y + d.h / 2.0 - pill.1 - pill.3 / 2.0).abs() < 0.5 && d.y + d.h <= pill.1 + pill.3 + 0.5, "key \{d.y}+\{d.h}, pill \{pill.1}+\{pill.3}")
+    keys += 1
+  }
+  debug_assert(keys == 2, "two fading keys: \{keys}")
+  r.t.dispose()
+}
+
+test "dock: tactile keeps the same square plate when folded and behind the Page tray" {
+  let r = family_rig(boot=fn(app) { app.set_ui_style(.Tactile) })
+  let plate = fn(top : Double) -> Int64 {
+    for d in r.t.drawn() {
+      if d.w == 393.0 && d.y == top && d.h == 852.0 - top && d.radius == 0.0 && d.alpha == 1.0 && d.ground != 0L { return d.ground }
+    }
+    panic("no opaque plate at \{top}")
+  }
+  let base = plate(756.0)
+  r.drags(0.0, 140.0)
+  debug_assert(plate(800.0) == base, "folded plate")
+  r.press("Show Toolbar")
+  r.press("More")
+  debug_assert(r.shows("Page") && plate(756.0) == base, "menu keeps plate")
   r.t.dispose()
 }

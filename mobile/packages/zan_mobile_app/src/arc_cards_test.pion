@@ -1211,12 +1211,12 @@ test "review: unchanged step nudge while dragging keeps the card under the finge
   debug_assert(r.middle() == 1 && before.2 == after.2 && (after.0 - before.0 - 5.0).abs() <= 1.0, "settled \{r.middle()}, x \{before.0} -> \{after.0}, width \{before.2} -> \{after.2}")
   r.t.dispose()
 
-  // Also cover unhinged portrait width micro-nudge (393 -> 393.5) mid-drag.
-  let p = family_rig(w=393.0, h=852.0, pages=2, at=1)
+  // Also cover unhinged portrait width micro-nudge (392.5 -> 393, both round down to 282pt) mid-drag.
+  let p = family_rig(w=392.5, h=852.0, pages=2, at=1)
   p.t.touch(0, 140.0, 420.0)
   for i in 1..=8 { p.t.touch(1, 140.0 + i.to_double() * 12.0, 420.0); p.t.frame() }
   let pb = match p.at("Tab 2, Harbour walks") { Some(a) => a; None => panic("missing portrait card") }
-  p.t.resize(393.5, 852.0)
+  p.t.resize(393.0, 852.0)
   p.rest()
   let pa = match p.at("Tab 2, Harbour walks") { Some(a) => a; None => panic("missing portrait card after nudge") }
   for i in 1..=5 { p.t.touch(1, 236.0 + i.to_double() * 12.0, 420.0); p.t.frame() }

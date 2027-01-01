@@ -29,6 +29,8 @@ struct FamilyState {
   space_put : signals::Signal[String]
   searching : signals::Signal[Bool]
   kbd_dismissed : signals::Signal[Bool]
+  returning : signals::Signal[Bool]
+  keyboard : () -> Double
   new_tab : signals::Ref[Bool]
   prefill : signals::Ref[String]
   undo : signals::Ref[Int]
@@ -57,11 +59,21 @@ fn FamilyState::new(root : view::View, app : MobileAppState, dark : () -> Bool) 
   let space = fn() { let _ = app.space_rev.get(); app.space_store.v.active_space() }
   let searching = signals::signal(false)
   let kbd_dismissed = signals::signal(false)
+  let space_sheet = mobile_ui::SheetHost::new()
+  let returning = signals::signal(false)
+  let keyboard = root.memo(fn() { root.keyboard_inset() })
+  let previous = signals::ref_new(0.0)
+  // Cancel gives the shrinking window back to reading. A new keyboard rise belongs
+  // to the next editor, even when it interrupts dismissal before reaching zero.
+  root.reacts(fn() { (keyboard(), searching.get() || app.find_open() || space_sheet.is_open()) }, fn(now) {
+    if now.0 == 0.0 || now.0 > previous.v || now.1 { returning.set(false) }
+    previous.v = now.0
+  })
   let dark_now = family_look(root, fn() { dark() || app.is_incognito() })
   FamilyState::{
     app, stack: nav::NavController::new("spaces", FamilyRoute::Browse), tray: mobile_ui::TrayHost::new(), toasts: mobile_ui::ToastHost::new(),
-    space_sheet: mobile_ui::SheetHost::new(), editing: signals::signal(""), space_name: ui::Field::new(), space_icon_tab: signals::signal(0), space_tab_touched: signals::ref_new(false), space_put: signals::signal(""),
-    searching, kbd_dismissed, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false), fold: FamilyFold::new(),
+    space_sheet, editing: signals::signal(""), space_name: ui::Field::new(), space_icon_tab: signals::signal(0), space_tab_touched: signals::ref_new(false), space_put: signals::signal(""),
+    searching, kbd_dismissed, returning, keyboard, new_tab: signals::ref_new(false), prefill: signals::ref_new(""), undo: signals::ref_new(0), turns: signals::ref_new(false), beside: signals::signal(false), fold: FamilyFold::new(),
     here: family_look(root, fn() { space().id }), accent: family_look(root, fn() { family_accent(space().palette, dark_now()) }), dark: dark_now,
     search_here: root.memo(fn() { searching.get() || app.active_tab_id() is None }),
     tactile: family_look(root, fn() { let _ = app.settings_rev.get(); app.manager.v.settings.ui_style == mobile_core::UiStyle::Tactile }),
@@ -108,21 +120,17 @@ fn FamilyFold::open(self : FamilyFold, anew~ : Bool = false) -> Unit {
 ///| faster: a page that stops, turns or leaps has ended it, and what it does next is its own script's. The one word a
 ///| host says as the finger lifts, the page still where it was, is no stop: what the page runs on by comes after it,
 ///| and where the finger's own pace was never heard, the first step of that only sets it.
-fn FamilyFold::scrolled(self : FamilyFold, id : String, at : ui::BrowserScroll, reads : Bool, bottom_inset : Double) -> Unit {
+fn FamilyFold::scrolled(self : FamilyFold, id : String, at : ui::BrowserScroll, reads : Bool) -> Unit {
   if !reads { return }
-  // iOS WKWebView reports raw contentSize and adds scrollable tail via contentInset.bottom;
-  // Android WebView injects tail space into the document so content_height already includes bottom_inset.
-  let extra = if ui::platform() == 1 { bottom_inset } else { 0.0 }
-  let most = if at.content_height > 0.0 { (at.content_height + extra - at.viewport_height).max(0.0) } else { at.y }
+  let most = if at.content_height > 0.0 { (at.content_height - at.viewport_height).max(0.0) } else { at.y }
   let bound = if at.content_height > 0.0 { most } else { -1.0 }
   let y = at.y.max(0.0).min(most)
   let was = self.seen.v
   self.seen.v = Some((id, y, at.viewport_height, at.dragging, bound))
   if at.y <= 0.0 { return self.open() }
   let (last, held, prev_most) = match was { Some((tab, last, tall, held, prev_most)) if tab == id && tall == at.viewport_height => (last, held, prev_most); _ => { self.travel.v = 0.0; self.dragged.v = at.dragging; self.step.v = -1.0; return } }
-  // When the scrollable upper bound shrinks (e.g. folded bottom inset or Android tail spacer shrinking after fold),
-  // passive clamping from the old tail region down to the new bound only updates the baseline rather than counting as
-  // a reverse gesture; upward movement clearly beyond the shrunk bound still preserves real reverse intent.
+  // A shorter document can clamp the offset. Only travel beyond its new
+  // end counts toward a reverse gesture.
   let shrunk_clamp = prev_most >= 0.0 && bound >= 0.0 && bound < prev_most && last > bound
   let base = if shrunk_clamp { bound } else { last }
   let dy = y - base
@@ -164,6 +172,10 @@ fn FamilyState::tabs_here(self : FamilyState) -> Array[mobile_core::MobileTab] {
 }
 
 fn FamilyState::tab(self : FamilyState) -> Option[mobile_core::MobileTab] { self.store().tabs.active_tab() }
+
+fn FamilyState::keyboard_replaces_bar(self : FamilyState) -> Bool {
+  (self.keyboard)() > 0.0 && !self.returning.get()
+}
 
 fn FamilyState::on_search(self : FamilyState) -> Bool { (self.search_here)() }
 
@@ -246,6 +258,7 @@ fn FamilyState::search_done(self : FamilyState) -> Unit {
 }
 
 fn FamilyState::search_ended(self : FamilyState) -> Unit {
+  self.returning.set(signals::untracked(self.keyboard) > 0.0)
   self.kbd_dismissed.set(true)
   self.app.set_startup_search_intent(false)
   self.turn(fn() { self.app.set_input_error(""); self.search_done() })
@@ -451,11 +464,10 @@ fn family_shell(root : view::View, app : MobileAppState, dark : () -> Bool, shie
       let reads = win.memo(fn() { ui::browser_scroll_supported() && win.keyboard_inset() == 0.0 && app.shell_tab.get() == 0 && !s.on_search() && !app.find_open() && !s.tray.is_open() && app.active_banner_key() == "" })
       app.page_scrolled.v = fn(id, at) {
         let reading = signals::untracked(fn() { reads() && app.active_tab_id() == Some(id) })
-        let inset = signals::untracked(fn() { family_browser_bottom_inset(win, s) })
-        s.fold.scrolled(id, at, reading, inset)
+        s.fold.scrolled(id, at, reading)
       }
       win.reacts(reads, fn(_on) { s.fold.open() }, at_start=false)
-      win.reacts(fn() { app.active_stage_key() }, fn(_key) { s.fold.open(anew=true) }, at_start=false)
+      win.reacts(fn() { app.active_stage_key() }, fn(_key) { s.returning.set(false); s.fold.open(anew=true) }, at_start=false)
       win.owns(fn() { app.page_scrolled.v = fn(_id, _at) { } })
       win.reacts(fn() { app.undo_token() }, fn(token) { if s.undo.v != 0 && s.undo.v != token { s.toasts.hide() } }, at_start=false)
       win.switch_by(incognito_blocked, fn(host, blocked) {
