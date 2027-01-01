@@ -1,0 +1,498 @@
+///| Comprehensive tests for Live Pages PR 2 (pure UI, Mock host, dual-review regressions):
+///| - Legacy-host silent degradation (no `livePagesV1`, with `livePagesEnabled:true`/`livePagesBoundFolderId` present!)
+///| - Error-routing isolation: `setTabPinned -> invalid_pin` stays legacy; `bindLivePagesFolder -> folder_not_found` bilingual
+///| - Independent `live_pages_rail` failed invoke reply routing + cleanup on `forget_surface`
+///| - `OpenSettings` sends `initialQuery` (not `query`); `bindLivePagesFolder` sends ONLY `folderId`; no `unpinLivePageToOverlay`
+///| - Non-empty bound folder with open tabs: exclusive hide keeps internal index without leaking to Pinned/Today
+///| - 52 DIP rail: Win11 `34 DIP` clearance, light/dark, left/right, `loading`/`crashed` close-on-click, En/ZhHans
+///| - 70-item `fanout_limit=64` stress + bounded scroll keeping Settings button inside 640 DIP
+///| - `contrast_faults == 0`, `corner_faults == 0`, real `laid == 0` after state pushback
+///| - Settings folder picker: dynamic add/remove on `each` `slot`, excludes live folders, Chinese "文件夹" wording
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn lp_sample_snap(
+  rail_on_right~ : Bool = true,
+  top_clearance~ : Int = 0,
+  dark~ : Bool = false,
+) -> String {
+  "{\"version\":1,\"enabled\":true,\"railOnRight\":\{rail_on_right},\"railWidthDip\":52,\"topClearanceDip\":\{top_clearance},\"cardWidthDip\":420,\"boundFolderId\":\"f-live\",\"boundFolderName\":\"Live\",\"activeOverlayPinId\":\"p-float\",\"pinnedSplitPinId\":\"p-pin\",\"canPinToSplit\":true,\"darkMode\":\{dark},\"items\":[" +
+    "{\"pinId\":\"p-cold\",\"url\":\"https://calendar.example.com/\",\"title\":\"Calendar\",\"state\":\"cold\",\"audible\":false,\"capturingMedia\":false,\"unreadCount\":9,\"hasUnreadDot\":true,\"activeInOverlay\":false,\"pinnedInSplit\":false}," +
+    "{\"pinId\":\"p-warm\",\"url\":\"https://slack.example.com/\",\"title\":\"(7) Slack\",\"state\":\"warm\",\"audible\":false,\"capturingMedia\":false,\"unreadCount\":7,\"hasUnreadDot\":true,\"activeInOverlay\":false,\"pinnedInSplit\":false}," +
+    "{\"pinId\":\"p-99\",\"url\":\"https://mail.example.com/\",\"title\":\"Mail\",\"state\":\"warm\",\"audible\":true,\"capturingMedia\":false,\"unreadCount\":142,\"hasUnreadDot\":true,\"activeInOverlay\":false,\"pinnedInSplit\":false}," +
+    "{\"pinId\":\"p-dot\",\"url\":\"https://linear.example.com/\",\"title\":\"Linear\",\"state\":\"warm\",\"audible\":false,\"capturingMedia\":false,\"unreadCount\":0,\"hasUnreadDot\":true,\"activeInOverlay\":false,\"pinnedInSplit\":false}," +
+    "{\"pinId\":\"p-float\",\"url\":\"https://meet.example.com/\",\"title\":\"Weekly Sync\",\"state\":\"floating\",\"audible\":true,\"capturingMedia\":true,\"unreadCount\":0,\"hasUnreadDot\":false,\"activeInOverlay\":true,\"pinnedInSplit\":false}," +
+    "{\"pinId\":\"p-pin\",\"url\":\"https://docs.example.com/\",\"title\":\"Docs\",\"state\":\"pinned\",\"audible\":false,\"capturingMedia\":false,\"unreadCount\":0,\"hasUnreadDot\":false,\"activeInOverlay\":false,\"pinnedInSplit\":true}," +
+    "{\"pinId\":\"p-load\",\"url\":\"https://notion.example.com/\",\"title\":\"Notion\",\"state\":\"loading\",\"audible\":false,\"capturingMedia\":false,\"unreadCount\":0,\"hasUnreadDot\":false,\"activeInOverlay\":false,\"pinnedInSplit\":false}," +
+    "{\"pinId\":\"p-err\",\"url\":\"https://status.example.com/\",\"title\":\"Status\",\"state\":\"error\",\"audible\":false,\"capturingMedia\":false,\"unreadCount\":0,\"hasUnreadDot\":false,\"activeInOverlay\":false,\"pinnedInSplit\":false}," +
+    "{\"pinId\":\"p-crash\",\"url\":\"https://figma.example.com/\",\"title\":\"Figma\",\"state\":\"crashed\",\"audible\":false,\"capturingMedia\":false,\"unreadCount\":0,\"hasUnreadDot\":false,\"activeInOverlay\":false,\"pinnedInSplit\":false}" +
+    "]}"
+}
+
+fn lp_sidebar_json(
+  capable~ : Bool = false,
+  enabled~ : Bool = false,
+  bound_id~ : String = "",
+  dark~ : Bool = false,
+  include_lp_fields~ : Bool = true,
+  extra_folders~ : String = "",
+  extra_tabs~ : String = "",
+) -> String {
+  let caps = if capable { "\"hostCaps\":{\"livePagesV1\":true}," } else { "\"hostCaps\":{}," }
+  let lp_fields = if include_lp_fields {
+    "\"livePagesEnabled\":\{enabled},\"livePagesBoundFolderId\":\"\{bound_id}\","
+  } else {
+    ""
+  }
+  "{\"windowId\":\"w-lp\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/\",\"darkMode\":\{dark},\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"sidebarSide\":\"left\",\{caps}\{lp_fields}" +
+    "\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}]," +
+    "\"spaces\":[{\"id\":\"s0\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"favorites\":[]," +
+    "\"folders\":[" +
+      "{\"id\":\"f-plain\",\"name\":\"Workbench\",\"spaceId\":\"s0\",\"items\":[]}," +
+      "{\"id\":\"f-live-feed\",\"name\":\"GitHub PRs\",\"spaceId\":\"s0\",\"live\":\"ok\",\"items\":[]}" +
+      extra_folders +
+    "]," +
+    "\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"s0\"}" + extra_tabs + "]}"
+}
+
+fn lp_many_items(n : Int, active_idx~ : Int = 0) -> Array[shell_ui::LivePageItem] {
+  let out : Array[shell_ui::LivePageItem] = []
+  for i in 0..<n {
+    let st = if i == active_idx { shell_ui::LivePageState::Floating }
+      else if i % 5 == 0 { shell_ui::LivePageState::Cold }
+      else if i % 7 == 0 { shell_ui::LivePageState::Error }
+      else { shell_ui::LivePageState::Warm }
+    out.push(shell_ui::LivePageItem::{
+      pin_id: "p-\{i}",
+      url: "https://s\{i}.example.com/",
+      title: "App \{i}",
+      state: st,
+      audible: i % 11 == 0,
+      capturing_media: i % 19 == 0,
+      unread_count: if st == shell_ui::LivePageState::Cold { 3 } else { i % 120 },
+      has_unread_dot: i % 3 == 0,
+      active_in_overlay: i == active_idx,
+      pinned_in_split: i == 1,
+    })
+  }
+  out
+}
+
+test "live_pages: parser fail-closed, 7 states, RPC contract, error scoping, and 8 bilingual codes" {
+  shell_ui::reset_locale_for_test()
+  debug_assert(parse_live_pages_rail_json("") is None, "empty -> None")
+  debug_assert(parse_live_pages_rail_json("{bad") is None, "malformed -> None")
+  debug_assert(parse_live_pages_rail_json("{\"version\":2,\"items\":[]}") is None, "version != 1 -> None")
+  debug_assert(parse_live_pages_rail_json("{\"enabled\":true,\"items\":[]}") is None, "missing version -> None")
+
+  let st = match parse_live_pages_rail_json(lp_sample_snap(top_clearance=34)) {
+    Some(s) => s
+    None => panic("valid v1 snapshot must parse")
+  }
+  debug_assert(st.version == 1 && st.enabled && st.rail_on_right, "top-level flags")
+  debug_assert(st.rail_width_dip == 52.0 && st.top_clearance_dip == 34.0, "geometry")
+  debug_assert(st.items.length() == 9, "all 9 sample items parsed")
+  debug_assert(shell_ui::live_pages_badge_text(st.items[0].state, st.items[0].unread_count) == "", "cold suppresses unread count")
+  debug_assert(!shell_ui::live_pages_shows_unread_dot(st.items[0]), "cold suppresses unread dot")
+  debug_assert(shell_ui::live_pages_badge_text(st.items[1].state, st.items[1].unread_count) == "7", "warm count 7")
+  debug_assert(shell_ui::live_pages_badge_text(st.items[2].state, st.items[2].unread_count) == "99+", "count > 99 -> 99+")
+  debug_assert(shell_ui::live_pages_shows_unread_dot(st.items[3]), "unread dot shown when count == 0")
+  debug_assert(st.items[4].state == shell_ui::LivePageState::Floating, "floating")
+  debug_assert(st.items[5].state == shell_ui::LivePageState::Pinned, "pinned")
+  debug_assert(st.items[6].state == shell_ui::LivePageState::Loading, "loading")
+  debug_assert(st.items[7].state == shell_ui::LivePageState::Error, "error")
+  debug_assert(st.items[8].state == shell_ui::LivePageState::Crashed, "crashed")
+
+  // Tightened PR #1916 command contract + OpenSettings uses `initialQuery` (NOT `query`).
+  let (sm, sp) = live_pages_cmd_payload(shell_ui::LivePagesIntent::OpenSettings)
+  debug_assert(sm == "openCommandOverlay" && sp.contains("\"initialQuery\":\"Live Pages\"") && !sp.contains("\"query\":"), "OpenSettings uses initialQuery: " + sp)
+  debug_assert(live_pages_cmd_payload(shell_ui::LivePagesIntent::OpenLivePage("p1", "https://a.test/")) == ("openLivePage", "{\"pinId\":\"p1\",\"url\":\"https://a.test/\"}"), "openLivePage")
+  debug_assert(live_pages_cmd_payload(shell_ui::LivePagesIntent::CloseOverlay) == ("closeLivePageOverlay", "{}"), "closeLivePageOverlay")
+
+  // Error scoping (P1-1): legacy `setTabPinned -> invalid_pin` stays original; Live Pages RPCs localize before generic branches.
+  shell_ui::set_locale(shell_ui::Locale::ZhHans)
+  debug_assert(format_invoke_error("setTabPinned", "\"invalid_pin\"") == "setTabPinned failed: invalid_pin", "legacy setTabPinned invalid_pin untouched")
+  debug_assert(format_invoke_error("bindLivePagesFolder", "\"folder_not_found\"") == "该文件夹已不存在。", "ZhHans folder_not_found localized")
+  shell_ui::set_locale(shell_ui::Locale::En)
+  debug_assert(format_invoke_error("bindLivePagesFolder", "\"folder_not_found\"") == "That folder no longer exists.", "En folder_not_found localized")
+
+  // All 8 error codes in En and ZhHans.
+  let codes = ["invalid_pin", "already_split", "no_base_tab", "not_live", "folder_not_found", "live_folder_conflict", "capability_missing", "window_unavailable"]
+  for c in codes {
+    shell_ui::set_locale(shell_ui::Locale::En)
+    let en = format_live_pages_error(c)
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    let zh = format_live_pages_error(c)
+    debug_assert(en != "" && zh != "" && en != zh, "bilingual error for " + c)
+  }
+  shell_ui::reset_locale_for_test()
+}
+
+test "live_pages: legacy host mixed-version silent degradation (ignores enabled/bound fields, 0 RPCs, folder & menu safe)" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let t = sim_tree(store, w=640.0)
+    // Legacy host fixture keeps `livePagesEnabled:true` and `livePagesBoundFolderId:"f-plain"` WITHOUT `hostCaps.livePagesV1`.
+    store.apply_snapshot(parse_snapshot_json(lp_sidebar_json(capable=false, enabled=true, bound_id="f-plain", include_lp_fields=true)))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(!store.live_pages_capable.get(), "legacy host not capable")
+    debug_assert(store.folder_ids.get().contains("f-plain"), "bound folder stays visible in main sidebar on legacy host")
+    debug_assert(store.status_notice.get() == "", "no error banner on legacy host")
+    debug_assert(!ov_live_pages_visible(store), "Settings Live Pages entry hidden on legacy host")
+    let sp = zan_space_page(store, "s0")
+    debug_assert(sp.folders.length() == 2, "Library space view keeps both folders on legacy host")
+    // Right-click folder -> actual accessible label `Move Workbench to Live Pages` must NOT appear on legacy host.
+    let (x, y, _w, h) = t.get(view::Role::Button, label="Workbench").rect
+    t.right_click(x + 40.0, y + h / 2.0)
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Button, label="Move Workbench to Live Pages") is None, "folder menu hides Move Workbench to Live Pages on legacy host")
+    debug_assert(calls.is_empty(), "0 Live Pages RPCs on legacy host: " + calls.join(","))
+    t.dispose()
+  })
+}
+
+test "live_pages: non-empty bound folder hides its open tabs from Pinned/Today and routes independent rail replies" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    // 1. Independent `live_pages_rail` surface routing & failed invoke reply handling.
+    let wid = 9292
+    forget_surface(wid)
+    let _ = resolve_surface_builder(wid, "live_pages_rail")
+    debug_assert(live_pages_rails_by_wid.contains(wid) && !stores_by_wid.contains(wid), "live_pages_rail must never mount sidebar")
+    let pending : Map[Int64, String] = Map::new()
+    pending[77L] = "openLivePage"
+    pending[78L] = "openLivePage"
+    live_pages_pending_by_wid[wid] = pending
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    debug_assert(live_pages_rail_invoke_reply(wid, 77L, false, "\"invalid_pin\""), "reply consumed by live_pages_rail")
+    let err = match live_pages_errors_by_wid.get(wid) { Some(s) => s.untracked(); None => "" }
+    debug_assert(err == "该实时页面已不可用。", "rail failure reply formatted in locale, got: " + err)
+    debug_assert(live_pages_rail_invoke_reply(wid, 78L, true, "{}"), "ok reply consumed")
+    let cleared = match live_pages_errors_by_wid.get(wid) { Some(s) => s.untracked(); None => "missing" }
+    debug_assert(cleared == "", "ok reply clears rail error")
+    forget_surface(wid)
+    debug_assert(!live_pages_pending_by_wid.contains(wid) && !live_pages_errors_by_wid.contains(wid), "forget_surface cleans rail reply maps")
+    shell_ui::reset_locale_for_test()
+
+    // 2. Non-empty bound folder with BOTH pinned and unpinned open tabs: no leakage to Pinned/Today.
+    let extra_tabs =
+      ",{\"id\":10,\"title\":\"Slack\",\"url\":\"https://slack.example/\",\"pinned\":true,\"folderId\":\"f-plain\",\"spaceId\":\"s0\"}" +
+      ",{\"id\":11,\"title\":\"Mail\",\"url\":\"https://mail.example/\",\"pinned\":false,\"folderId\":\"f-plain\",\"spaceId\":\"s0\"}"
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let t = sim_tree(store, w=720.0)
+    store.apply_snapshot(parse_snapshot_json(lp_sidebar_json(capable=true, enabled=true, bound_id="f-plain", extra_tabs=extra_tabs)))
+    t.run_for(200.0)
+    t.draw()
+    debug_assert(!store.folder_ids.get().contains("f-plain"), "bound folder hidden when capable+enabled")
+    debug_assert(store.folder_ids.get().contains("f-live-feed"), "unbound live folder remains visible")
+    debug_assert(!store.pinned_ids.get().contains(10), "bound folder pinned open tab must NOT leak into main Pinned")
+    debug_assert(!store.unpinned_ids.get().contains(11), "bound folder unpinned open tab must NOT leak into main Today")
+    debug_assert(store.tabs_by_id.v.contains(10) && store.tabs_by_id.v.contains(11), "internal tab index preserved")
+    // Also verify a newly added tab inside the already-hidden folder (folders_same == true) does not leak.
+    let extra_tabs_2 = extra_tabs + ",{\"id\":12,\"title\":\"Linear\",\"url\":\"https://linear.example/\",\"pinned\":true,\"folderId\":\"f-plain\",\"spaceId\":\"s0\"}"
+    store.apply_snapshot(parse_snapshot_json(lp_sidebar_json(capable=true, enabled=true, bound_id="f-plain", extra_tabs=extra_tabs_2)))
+    t.run_for(120.0)
+    debug_assert(!store.pinned_ids.get().contains(12), "new tab in hidden bound folder must NOT leak into main Pinned")
+    let sp = zan_space_page(store, "s0")
+    debug_assert(sp.folders.length() == 1 && sp.folders[0].0.id == "f-live-feed", "Library space view also hides bound folder")
+    // Disabling restores the folder AND its tabs inside folder_tab_signals.
+    store.apply_snapshot(parse_snapshot_json(lp_sidebar_json(capable=true, enabled=false, bound_id="f-plain", extra_tabs=extra_tabs_2)))
+    t.run_for(120.0)
+    debug_assert(store.folder_ids.get().contains("f-plain"), "disabling restores bound folder")
+    let ftabs = match store.folder_tab_signals.get("f-plain") { Some(s) => s.untracked(); None => [] }
+    debug_assert(ftabs.contains(10) && ftabs.contains(11) && ftabs.contains(12), "restored folder retains all open tabs")
+    t.dispose()
+  })
+}
+
+test "live_pages: 52 DIP rail (Win11 34 DIP, light/dark, left/right, loading/crashed close, corner==0, laid==0, 70-item fanout<=64)" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    for cfg in [(false, true, 34), (true, false, 0), (true, true, 34)] {
+      let (dark, right, clr) = cfg
+      let sent : Array[(String, String)] = []
+      let state = signals::signal(match parse_live_pages_rail_json(lp_sample_snap(rail_on_right=right, top_clearance=clr, dark=dark)) {
+        Some(s) => s
+        None => panic("parse failed")
+      })
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          let _ = root.fill().ground(if dark { 0x1C1C1DFFL } else { 0xEBEAE6FFL })
+          let _ = root.box(fn(inner : view::View) -> Unit {
+            build_live_pages_rail_surface(inner, state, fn(m, p) { sent.push((m, p)) })
+          })
+        },
+        w=52.0, h=640.0, platform=if clr > 0 { 1 } else { 0 }, theme=lg::ui_theme,
+      )
+      t.run_for(150.0)
+      t.draw()
+      let first = t.get(view::Role::Button, label="Calendar, Not loaded")
+      debug_assert(first.rect.1 >= clr.to_double() + 12.0 - 0.5, "Win11 top clearance respected: y=" + first.rect.1.to_string())
+      debug_assert(t.contrast_faults().is_empty(), "rail contrast faults: " + t.contrast_faults().join("; "))
+      debug_assert(t.corner_faults().is_empty(), "rail corner faults: " + t.corner_faults().join("; "))
+      // Clicking pinned item sends `openLivePage` (NEVER `unpinLivePageToOverlay`).
+      t.click(view::Role::Button, label="Docs, Pinned to Split View")
+      t.run_for(16.0)
+      debug_assert(sent.length() == 1 && sent[0].0 == "openLivePage", "pinned click emits openLivePage")
+      // Push back selected/active state, then assert real `laid == 0` across animation frames.
+      guard ui::view_tree() is Some(vt) else { panic("no tree") }
+      let cur = state.untracked()
+      let next_items : Array[shell_ui::LivePageItem] = []
+      for it in cur.items {
+        if it.pin_id == "p-float" { next_items.push(shell_ui::LivePageItem::{ ..it, active_in_overlay: false, state: shell_ui::LivePageState::Warm }) }
+        else if it.pin_id == "p-warm" { next_items.push(shell_ui::LivePageItem::{ ..it, active_in_overlay: true, state: shell_ui::LivePageState::Floating }) }
+        else { next_items.push(it) }
+      }
+      state.set(shell_ui::LivePagesRailState::{ ..cur, active_overlay_pin_id: "p-warm", items: next_items })
+      t.run_for(16.0)
+      let after_push_laid = vt.work().laid
+      t.run_for(16.0); t.run_for(16.0); t.run_for(16.0); t.run_for(16.0)
+      debug_assert(vt.work().laid == after_push_laid, "selection transition frames keep laid == 0")
+      // Clicking an active `loading` or `crashed` overlay emits `closeLivePageOverlay`.
+      let cur2 = state.untracked()
+      let crash_items : Array[shell_ui::LivePageItem] = []
+      for it in cur2.items {
+        if it.pin_id == "p-load" { crash_items.push(shell_ui::LivePageItem::{ ..it, active_in_overlay: true }) }
+        else if it.pin_id == "p-crash" { crash_items.push(shell_ui::LivePageItem::{ ..it, active_in_overlay: true }) }
+        else { crash_items.push(it) }
+      }
+      state.set(shell_ui::LivePagesRailState::{ ..cur2, items: crash_items })
+      t.run_for(40.0)
+      t.click(view::Role::Button, label="Notion, Loading…")
+      t.run_for(20.0)
+      t.click(view::Role::Button, label="Figma, Page crashed")
+      t.run_for(20.0)
+      debug_assert(sent.length() == 3 && sent[1].0 == "closeLivePageOverlay" && sent[2].0 == "closeLivePageOverlay", "loading/crashed active overlay close on click")
+      // Settings footer button sends `initialQuery`.
+      t.click(view::Role::Button, label="Live Pages Settings")
+      t.run_for(20.0)
+      debug_assert(sent[3].0 == "openCommandOverlay" && sent[3].1.contains("\"initialQuery\":\"Live Pages\""), "footer Settings sends initialQuery")
+      for cmd in sent { debug_assert(cmd.0 != "unpinLivePageToOverlay", "forbidden RPC emitted") }
+      // Bilingual hot-switch.
+      shell_ui::set_locale(shell_ui::Locale::ZhHans)
+      t.run_for(60.0)
+      t.draw()
+      debug_assert(t.query(view::Role::Button, label="Calendar，未加载") is Some(_), "ZhHans live switch on rail tile")
+      debug_assert(t.contrast_faults().is_empty(), "ZhHans contrast faults: " + t.contrast_faults().join("; "))
+      shell_ui::reset_locale_for_test()
+      t.dispose()
+    }
+
+    // 70-item real fanout_limit=65 stress (bounded 640 DIP scroll + tail click + tall 2800 DIP viewport).
+    let stress_sent : Array[(String, String)] = []
+    let stress_state = signals::signal(shell_ui::LivePagesRailState::{
+      ..shell_ui::LivePagesRailState::empty(),
+      enabled: true,
+      top_clearance_dip: 34.0,
+      items: lp_many_items(70, active_idx=0),
+    })
+    let st = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.fill().ground(0xEBEAE6FFL)
+        let _ = root.box(fn(inner : view::View) -> Unit {
+          build_live_pages_rail_surface(inner, stress_state, fn(m, p) { stress_sent.push((m, p)) })
+        })
+      },
+      w=52.0, h=640.0, platform=1, theme=lg::ui_theme, fanout_limit=65,
+    )
+    st.run_for(120.0)
+    st.draw()
+    // Flip dark mode, mirroring, and active item under real fanout_limit=65.
+    let s0 = stress_state.untracked()
+    stress_state.set(shell_ui::LivePagesRailState::{ ..s0, dark_mode: true })
+    st.draw()
+    stress_state.set(shell_ui::LivePagesRailState::{ ..s0, dark_mode: false, rail_on_right: false })
+    st.draw()
+    stress_state.set(shell_ui::LivePagesRailState::{ ..s0, items: lp_many_items(70, active_idx=3) })
+    st.draw()
+    debug_assert(st.fanout_faults().is_empty(), "70-item rail fanout faults: " + st.fanout_faults().join("; "))
+    // Bounded scroll: Settings footer button remains visible inside 640 DIP viewport!
+    let foot = st.get(view::Role::Button, label="Live Pages Settings").rect
+    debug_assert(foot.1 + foot.3 <= 640.5, "Settings footer button clipped/pushed out by 70 items: y=" + foot.1.to_string())
+    // Scroll down to tail item (App 69) and click it verifying emitted pinId == "p-69".
+    st.wheel(26.0, 260.0, 4000.0)
+    st.run_for(120.0)
+    st.draw()
+    st.click(view::Role::Button, label="App 69, 69 unread")
+    st.run_for(200.0)
+    st.draw()
+    debug_assert(
+      stress_sent.length() == 1 && stress_sent[0].0 == "openLivePage" && stress_sent[0].1.contains("\"pinId\":\"p-69\""),
+      "tail click must emit openLivePage p-69, got: " + (if stress_sent.is_empty() { "none" } else { stress_sent[0].0 + ":" + stress_sent[0].1 }),
+    )
+    debug_assert(st.fanout_faults().is_empty(), "70-item post-scroll fanout faults: " + st.fanout_faults().join("; "))
+    debug_assert(st.contrast_faults().is_empty(), "70-item contrast faults: " + st.contrast_faults().join("; "))
+    debug_assert(st.corner_faults().is_empty(), "70-item corner faults: " + st.corner_faults().join("; "))
+    st.dispose()
+
+    // Large viewport (h=2800): all 70 rows simultaneously live still keep fanout <= 64.
+    let tall_state = signals::signal(shell_ui::LivePagesRailState::{
+      ..shell_ui::LivePagesRailState::empty(),
+      enabled: true,
+      top_clearance_dip: 34.0,
+      items: lp_many_items(70, active_idx=0),
+    })
+    let st_tall = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.fill().ground(0xEBEAE6FFL)
+        let _ = root.box(fn(inner : view::View) -> Unit {
+          build_live_pages_rail_surface(inner, tall_state, fn(_m, _p) { () })
+        })
+      },
+      w=52.0, h=2800.0, platform=1, theme=lg::ui_theme, fanout_limit=65,
+    )
+    st_tall.run_for(120.0)
+    st_tall.draw()
+    let ts0 = tall_state.untracked()
+    tall_state.set(shell_ui::LivePagesRailState::{ ..ts0, dark_mode: true })
+    st_tall.draw()
+    tall_state.set(shell_ui::LivePagesRailState::{ ..ts0, dark_mode: false, rail_on_right: false })
+    st_tall.draw()
+    tall_state.set(shell_ui::LivePagesRailState::{ ..ts0, items: lp_many_items(70, active_idx=5) })
+    st_tall.draw()
+    debug_assert(st_tall.fanout_faults().is_empty(), "70-item tall viewport fanout faults: " + st_tall.fanout_faults().join("; "))
+    st_tall.dispose()
+  })
+}
+
+test "live_pages: Settings picker dynamic slot lifecycle, excludes live folders, Chinese wording, and folder menu bind" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let t = sim_tree(store, w=720.0)
+    store.apply_snapshot(parse_snapshot_json(lp_sidebar_json(capable=true, enabled=false, bound_id="")))
+    t.run_for(200.0)
+    t.draw()
+    let (fx, fy, _fw, fh) = t.get(view::Role::Button, label="Workbench").rect
+    t.right_click(fx + 40.0, fy + fh / 2.0)
+    t.run_for(500.0)
+    t.click(view::Role::Button, label="Move Workbench to Live Pages")
+    t.run_for(200.0)
+    debug_assert(calls == ["bindLivePagesFolder:{\"folderId\":\"f-plain\"}"], "menu bind sends ONLY folderId: " + calls.join(","))
+
+    calls.clear()
+    let (lx, ly, _lw, lh) = t.get(view::Role::Button, label="GitHub PRs").rect
+    t.right_click(lx + 40.0, ly + lh / 2.0)
+    t.run_for(500.0)
+    debug_assert(t.query(view::Role::Button, label="Move GitHub PRs to Live Pages") is None, "live folder must NOT show Move to Live Pages")
+    t.key(ui::key_escape)
+    t.run_for(120.0)
+    t.dispose()
+
+    for dark in [false, true] {
+      let scalls : Array[String] = []
+      let sstore = sim_store(scalls)
+      let raw = lp_sidebar_json(capable=true, enabled=true, bound_id="f-plain", dark=dark).replace(
+        "\"tabs\":[",
+        "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"general\",\"initialQuery\":\"Live Pages\"},\"tabs\":[",
+      )
+      let st = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          build_overlay_view(root, sstore)
+        },
+        w=1080.0, h=720.0, platform=0, theme=lg::ui_theme,
+      )
+      sstore.apply_snapshot(parse_snapshot_json(raw))
+      st.run_for(200.0)
+      st.draw()
+      debug_assert(st.query(view::Role::Switch, label="Live Pages Bar: On") is Some(_), "Settings Live Pages switch shown")
+      debug_assert(st.contrast_faults().is_empty(), "Settings contrast faults: " + st.contrast_faults().join("; "))
+      st.click(view::Role::TextField, label="Filter Settings")
+      st.type_text("Live Pages")
+      st.run_for(120.0)
+      st.draw()
+      st.click(view::Role::Button, label="Folder: Workbench")
+      st.run_for(250.0)
+      st.draw()
+      debug_assert(sstore.live_pages_menu_open.get(), "live_pages_menu_open must be true after click")
+      debug_assert(st.query(view::Role::Button, label="GitHub PRs") is None, "Settings picker must exclude live folder")
+      // Dynamically add & remove a folder while menu is open to verify rows live on `each` `slot`.
+      let raw_add = lp_sidebar_json(
+        capable=true, enabled=true, bound_id="f-plain", dark=dark,
+        extra_folders=",{\"id\":\"f-extra\",\"name\":\"Design\",\"spaceId\":\"s0\",\"items\":[]}",
+      ).replace("\"tabs\":[", "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"general\",\"initialQuery\":\"Live Pages\"},\"tabs\":[")
+      sstore.apply_snapshot(parse_snapshot_json(raw_add))
+      st.run_for(120.0)
+      st.draw()
+      debug_assert(st.query(view::Role::Button, label="Design") is Some(_), "dynamic folder appears in picker")
+      sstore.apply_snapshot(parse_snapshot_json(raw))
+      st.run_for(120.0)
+      st.draw()
+      debug_assert(st.query(view::Role::Button, label="Design") is None, "removed folder disappears cleanly from picker slot")
+      debug_assert(st.contrast_faults().is_empty(), "Settings picker contrast faults: " + st.contrast_faults().join("; "))
+      scalls.clear()
+      st.click(view::Role::Button, label="None (Return to Sidebar)")
+      st.run_for(120.0)
+      debug_assert(scalls == ["unbindLivePagesFolder:{}"], "picker unbinds cleanly: " + scalls.join(","))
+      // Verify Chinese terminology uses "文件夹" (not "分组") after modal menu dismisses.
+      shell_ui::set_locale(shell_ui::Locale::ZhHans)
+      st.run_for(80.0)
+      st.draw()
+      debug_assert(st.query(view::Role::Button, label="文件夹：Workbench") is Some(_), "ZhHans trigger uses 文件夹")
+      shell_ui::reset_locale_for_test()
+      st.dispose()
+    }
+  })
+}
+
+test "live_pages: Settings 100-folder virtualized picker (fanout_limit=65, external bind update, scroll & click)" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let sb = StringBuilder()
+    for i in 0..<100 {
+      sb.write_string(",{\"id\":\"f-\{i}\",\"name\":\"Folder \{i}\",\"spaceId\":\"s0\",\"items\":[]}")
+    }
+    let extra = sb.to_string()
+    let calls : Array[String] = []
+    let store = sim_store(calls)
+    let raw0 = lp_sidebar_json(capable=true, enabled=true, bound_id="f-0", extra_folders=extra).replace(
+      "\"tabs\":[",
+      "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"general\",\"initialQuery\":\"Live Pages\"},\"tabs\":[",
+    )
+    let st = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+      w=1080.0, h=720.0, platform=0, theme=lg::ui_theme, fanout_limit=65,
+    )
+    store.apply_snapshot(parse_snapshot_json(raw0))
+    st.run_for(200.0)
+    st.click(view::Role::TextField, label="Filter Settings")
+    st.type_text("Live Pages")
+    st.run_for(120.0)
+    st.click(view::Role::Button, label="Folder: Folder 0")
+    st.run_for(250.0)
+    st.draw()
+    debug_assert(store.live_pages_menu_open.get(), "100-folder picker opened")
+    debug_assert(st.query(view::Role::Button, label="GitHub PRs") is None, "live folder excluded from 100-folder picker")
+    // External bind change while picker is open must keep fanout <= 64 and update selection.
+    let raw2 = lp_sidebar_json(capable=true, enabled=true, bound_id="f-2", extra_folders=extra).replace(
+      "\"tabs\":[",
+      "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"general\",\"initialQuery\":\"Live Pages\"},\"tabs\":[",
+    )
+    store.apply_snapshot(parse_snapshot_json(raw2))
+    st.run_for(120.0)
+    st.draw()
+    debug_assert(st.query(view::Role::Button, label="Folder 2: Selected") is Some(_), "external bind updates selection")
+    // Scroll down to Folder 99 inside the menu and pick it.
+    let menu_r = st.get(view::Role::Menu, label="Choose a Folder").rect
+    st.wheel(menu_r.0 + menu_r.2 / 2.0, menu_r.1 + menu_r.3 / 2.0, 4000.0)
+    st.run_for(120.0)
+    st.draw()
+    calls.clear()
+    st.click(view::Role::Button, label="Folder 99")
+    st.run_for(120.0)
+    debug_assert(calls == ["bindLivePagesFolder:{\"folderId\":\"f-99\"}"], "100-folder scroll click binds f-99 only: " + calls.join(","))
+    debug_assert(st.fanout_faults().is_empty(), "100-folder picker fanout faults: " + st.fanout_faults().join("; "))
+    debug_assert(st.contrast_faults().is_empty(), "100-folder picker contrast faults: " + st.contrast_faults().join("; "))
+    st.dispose()
+  })
+}
