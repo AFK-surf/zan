@@ -1,0 +1,446 @@
+///| Live Pages rail (`kind = "live_pages_rail"`, PDR-018, pure UI, 52 DIP canvas).
+///| Mirrors opposite the main sidebar (`rail_on_right`), reserves `top_clearance_dip` (34 DIP on Win11 borderless
+///| right rail), shows all 7 lifecycle states in a bounded scrollable column, keeps zero dead/out-of-canvas
+///| widgets, and keeps fanout <= 64 via broadcast derived signals.
+
+import "dmath"
+import "headless"
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+pub let LIVE_PAGES_RAIL_W : Double = 52.0
+pub let LIVE_PAGES_TILE_SIZE : Double = 32.0
+pub let LIVE_PAGES_TILE_R : Double = 8.0
+pub let LIVE_PAGES_ICON_SIZE : Double = 16.0
+pub let LIVE_PAGES_PAD_TOP : Double = 12.0
+
+let LP_BADGE_RED : Int64 = 0xD13438FFL
+let LP_SURFACE_LIGHT : Int64 = 0xEBEAE6FFL
+let LP_SURFACE_DARK : Int64 = 0x1C1C1DFFL
+
+#derive(Eq)
+pub enum LivePageState {
+  Cold
+  Warm
+  Floating
+  Pinned
+  Loading
+  Error
+  Crashed
+}
+
+pub fn live_page_state_from_str(s : String) -> LivePageState {
+  match s {
+    "cold" => LivePageState::Cold
+    "warm" => LivePageState::Warm
+    "floating" => LivePageState::Floating
+    "pinned" => LivePageState::Pinned
+    "loading" => LivePageState::Loading
+    "error" => LivePageState::Error
+    "crashed" => LivePageState::Crashed
+    _ => LivePageState::Cold
+  }
+}
+
+#derive(Eq)
+pub struct LivePageItem {
+  pub pin_id : String
+  pub url : String
+  pub title : String
+  pub state : LivePageState
+  pub audible : Bool
+  pub capturing_media : Bool
+  pub unread_count : Int
+  pub has_unread_dot : Bool
+  pub active_in_overlay : Bool
+  pub pinned_in_split : Bool
+}
+
+#derive(Eq)
+pub struct LivePagesRailState {
+  pub version : Int
+  pub enabled : Bool
+  pub rail_on_right : Bool
+  pub rail_width_dip : Double
+  pub top_clearance_dip : Double
+  pub card_width_dip : Double
+  pub bound_folder_id : String
+  pub bound_folder_name : String
+  pub active_overlay_pin_id : String
+  pub pinned_split_pin_id : String
+  pub can_pin_to_split : Bool
+  pub dark_mode : Bool
+  pub items : Array[LivePageItem]
+}
+
+pub fn LivePagesRailState::empty() -> LivePagesRailState {
+  LivePagesRailState::{
+    version: 1,
+    enabled: false,
+    rail_on_right: true,
+    rail_width_dip: LIVE_PAGES_RAIL_W,
+    top_clearance_dip: 0.0,
+    card_width_dip: 420.0,
+    bound_folder_id: "",
+    bound_folder_name: "",
+    active_overlay_pin_id: "",
+    pinned_split_pin_id: "",
+    can_pin_to_split: true,
+    dark_mode: false,
+    items: [],
+  }
+}
+
+///| User intents emitted by the Live Pages rail surface.
+///| No `UnpinToOverlay` exists (PR #1916 Astra R1 tightening); clicking a pinned item emits `OpenLivePage`.
+pub enum LivePagesIntent {
+  OpenLivePage(String, String)
+  CloseOverlay
+  OpenSettings
+}
+
+///| Formats unread badge text; returns `""` when cold or no positive count.
+pub fn live_pages_badge_text(state : LivePageState, unread_count : Int) -> String {
+  if state == LivePageState::Cold || unread_count <= 0 { "" }
+  else if unread_count > 99 { "99+" }
+  else { unread_count.to_string() }
+}
+
+pub fn live_pages_shows_unread_dot(it : LivePageItem) -> Bool {
+  it.state != LivePageState::Cold && it.has_unread_dot && it.unread_count <= 0
+}
+
+pub fn live_pages_item_label(it : LivePageItem) -> String {
+  let t = it.title.trim()
+  if t != "" { t } else if it.url.trim() != "" { it.url.trim() } else { tr("Live Page", "实时页面") }
+}
+
+pub fn live_pages_status_text(it : LivePageItem) -> String {
+  if it.capturing_media { tr("Using microphone and camera", "正在使用麦克风和摄像头") }
+  else if it.audible { tr("Playing audio", "正在播放声音") }
+  else if it.state == LivePageState::Crashed { tr("Page crashed", "页面已崩溃") }
+  else if it.state == LivePageState::Error { tr("Failed to load", "加载失败") }
+  else if it.state == LivePageState::Loading { tr("Loading…", "加载中…") }
+  else if it.state == LivePageState::Cold { tr("Not loaded", "未加载") }
+  else if it.pinned_in_split || it.state == LivePageState::Pinned { tr("Pinned to Split View", "已固定到分屏") }
+  else if it.unread_count > 0 {
+    let label = if it.unread_count > 99 { "99+" } else { it.unread_count.to_string() }
+    tr1("{0} unread", "{0} 条未读", label)
+  } else if it.has_unread_dot { tr("New activity", "有新动态") }
+  else { "" }
+}
+
+pub fn live_pages_pin_disabled_tooltip() -> String {
+  tr("Split View already has two panes. Open it as a tab instead.", "已有两栏分屏，无法再固定。可在主标签页中打开。")
+}
+
+fn lp_host_label(url : String) -> String {
+  let (h, p) = shell_url_parts(url.trim())
+  if h != "" { h } else if p != "" { p } else { url.trim() }
+}
+
+fn lp_halo(dark : Bool) -> Int64 { if dark { LP_SURFACE_DARK } else { LP_SURFACE_LIGHT } }
+fn lp_active_bg(dark : Bool) -> Int64 { if dark { 0xFFFFFF40L } else { 0xFFFFFFF2L } }
+fn lp_active_edge(dark : Bool) -> (Double, Int64) {
+  if dark { (lg::hairline_w, 0xFFFFFF38L) } else { (lg::hairline_w, 0x0E161E24L) }
+}
+
+fn lp_tile_a11y(it : LivePageItem) -> String {
+  let name = live_pages_item_label(it)
+  let st = live_pages_status_text(it)
+  if st == "" { name } else { tr2("{0}, {1}", "{0}，{1}", name, st) }
+}
+
+fn lp_status_badge(tile : view::View, it : () -> LivePageItem, dark : () -> Bool) -> Unit {
+  let show_badge = fn() {
+    let x = it()
+    x.capturing_media || x.audible || x.state == LivePageState::Error || x.state == LivePageState::Crashed
+  }
+  tile.show(show_badge, at_once=true, fn(b : view::View) -> Unit {
+    let strong = fn() {
+      let cur = it()
+      cur.capturing_media || cur.state == LivePageState::Error || cur.state == LivePageState::Crashed
+    }
+    let _ = b.over_at((None, None, Some(-1.0), Some(-1.0))).width(14.0).height(14.0).radius(7.0).center().points(false)
+      .ground(fn() {
+        let cur = it()
+        if cur.state == LivePageState::Error || cur.state == LivePageState::Crashed { LP_BADGE_RED }
+        else if cur.capturing_media { if dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL } }
+        else if dark() { 0x2C2C32FFL } else { 0xFFFFFFFFL }
+      })
+      .edge(fn() {
+        let s = strong()
+        (if s { 1.5 } else { 0.5 }, if s { lp_halo(dark()) } else if dark() { 0xFFFFFF40L } else { 0x00000028L })
+      })
+    let icon_name = fn() {
+      let cur = it()
+      if cur.state == LivePageState::Error || cur.state == LivePageState::Crashed { "alert-circle" }
+      else if cur.capturing_media { "camera" }
+      else { ICON_VOLUME_FILLED }
+    }
+    let icon_ink = fn() {
+      let cur = it()
+      if cur.state == LivePageState::Error || cur.state == LivePageState::Crashed { 0xFFFFFFFFL }
+      else if cur.capturing_media { if dark() { 0x1C1C1EFFL } else { 0xFFFFFFFFL } }
+      else if dark() { 0xF2F2F7FFL } else { 0x1C1C1EFFL }
+    }
+    let _ = shell_icon_by(b, icon_name, size=IC_XS, color_by=icon_ink)
+  })
+}
+
+fn lp_unread_badge(tile : view::View, it : () -> LivePageItem, dark : () -> Bool) -> Unit {
+  tile.show(fn() { live_pages_badge_text(it().state, it().unread_count) != "" }, at_once=true, fn(b : view::View) -> Unit {
+    let _ = b.over_at((None, Some(-3.0), Some(-5.0), None)).height(14.0).min_width(14.0).padding((SP_4, 0.0, SP_4, 0.0))
+      .radius(7.0).center().points(false).ground(LP_BADGE_RED).edge(fn() { (1.5, lp_halo(dark())) })
+    let _ = <ui::Text in={b} size={10.0} weight={600} lines={1} color_by=>{0xFFFFFFFFL}
+      text_by=>{live_pages_badge_text(it().state, it().unread_count)} />
+  })
+  tile.show(fn() { live_pages_shows_unread_dot(it()) }, at_once=true, fn(d : view::View) -> Unit {
+    let _ = d.over_at((None, Some(-1.0), Some(-1.0), None)).width(8.0).height(8.0).radius(4.0).points(false)
+      .ground(LP_BADGE_RED).edge(fn() { (1.5, lp_halo(dark())) })
+  })
+}
+
+///| Builds one rail tile inside the 52 DIP canvas. Subscribes only to its own `item_by` plus broadcast `dark`/`on_right`.
+fn lp_rail_tile(
+  slot : view::View,
+  item_by : () -> LivePageItem,
+  item_now : () -> LivePageItem,
+  dark : () -> Bool,
+  on_right : () -> Bool,
+  emit : (LivePagesIntent) -> Unit,
+  favicon_scope : () -> String,
+) -> Unit {
+  let is_active = fn() {
+    let it = item_by()
+    it.active_in_overlay || it.pinned_in_split || it.state == LivePageState::Floating || it.state == LivePageState::Pinned
+  }
+  let is_pinned = fn() {
+    let it = item_by()
+    it.pinned_in_split || it.state == LivePageState::Pinned
+  }
+  let activate = fn() -> Unit {
+    let it = item_now()
+    if it.pin_id == "" { return }
+    // Active floating overlay (including loading/error/crashed while open) closes on click;
+    // clicking a pinned item emits OpenLivePage to focus the existing split pane (never unpins to overlay).
+    if it.active_in_overlay && !it.pinned_in_split && it.state != LivePageState::Pinned {
+      emit(LivePagesIntent::CloseOverlay)
+    } else {
+      emit(LivePagesIntent::OpenLivePage(it.pin_id, it.url))
+    }
+  }
+  let _ = slot.width(LIVE_PAGES_RAIL_W).center()
+  let _ = headless::button(
+    slot,
+    fn() { lp_tile_a11y(item_by()) },
+    fn(_) { activate() },
+    fn(tile : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_fade_asym(tile, fn() { btn.hovered() || btn.pressed() })
+      let act_t = shell_fade(tile, is_active, duration_ms=120.0)
+      let _ = tile.width(LIVE_PAGES_TILE_SIZE).height(LIVE_PAGES_TILE_SIZE).rigid().center()
+        .radius(LIVE_PAGES_TILE_R)
+        .ground(fn() {
+          let base = lg::alpha(shell_wash_hover(dark()), hover_t())
+          let a = act_t()
+          if a <= 0.0 { base } else { shell_mix_rgba(base, lp_active_bg(dark()), a) }
+        })
+        .edge(fn() {
+          let a = act_t()
+          if a <= 0.0 { (0.0, 0x00000000L) } else { let (w, c) = lp_active_edge(dark()); (w, lg::alpha(c, a)) }
+        })
+        .shadow(fn() {
+          let a = act_t()
+          if a <= 0.0 { (0.0, 0.0, 0x00000000L) } else { let (bl, dy, c) = shell_row_lift(dark()); (bl, dy, lg::alpha(c, a)) }
+        })
+        .shadow_outside(true)
+      let _ = tile.says_over(fn(s) { view::Said::{ ..s, selected: Some(is_active()) } })
+      shell_focus_ring(tile, fn() { btn.focus_shown() }, LIVE_PAGES_TILE_R, dark_by=dark)
+      shell_press(tile, fn() { btn.pressed() }, sink=0.04)
+
+      // Pinned side tick faces the page edge (mirrors automatically with `rail_on_right`).
+      tile.show(is_pinned, at_once=true, fn(tick : view::View) -> Unit {
+        let _ = tick.over_at(fn() {
+          if on_right() { (Some(-6.0), Some(8.0), None, None) }
+          else { (None, Some(8.0), Some(-6.0), None) }
+        }).width(2.0).height(16.0).radius(1.0).points(false)
+          .ground(fn() { shell_frame_ink(dark()) })
+      })
+
+      let _ = tile.box(fn(icon_wrap : view::View) -> Unit {
+        let _ = icon_wrap.width(LIVE_PAGES_ICON_SIZE).height(LIVE_PAGES_ICON_SIZE).center().points(false)
+        let _ = shell_favicon_tile(
+          icon_wrap,
+          fn() { item_by().url },
+          size=LIVE_PAGES_ICON_SIZE,
+          ground_by=fn() {
+            match item_by().state {
+              LivePageState::Cold => if dark() { 0x4A5058FFL } else { 0x626870FFL }
+              LivePageState::Loading => if dark() { 0x3E454EFFL } else { 0x525862FFL }
+              _ => shell_site_letter_ground(lp_host_label(item_by().url))
+            }
+          },
+          scope_by=favicon_scope,
+          alone=false,
+          dark_by=dark,
+        )
+      })
+      lp_unread_badge(tile, item_by, dark)
+      lp_status_badge(tile, item_by, dark)
+    },
+  )
+}
+
+fn lp_footer_btn(
+  parent : view::View,
+  label : () -> String,
+  icon : String,
+  dark : () -> Bool,
+  on_press : () -> Unit,
+) -> Unit {
+  let _ = headless::button(parent, label, fn(_) { on_press() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let ht = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+    let _ = b.width(LIVE_PAGES_TILE_SIZE).height(LIVE_PAGES_TILE_SIZE).rigid().center()
+      .radius(LIVE_PAGES_TILE_R)
+      .ground(fn() { lg::alpha(shell_wash_hover(dark()), ht()) })
+    shell_focus_ring(b, fn() { btn.focus_shown() }, LIVE_PAGES_TILE_R, dark_by=dark)
+    shell_press(b, fn() { btn.pressed() }, sink=0.04)
+    let _ = shell_icon(b, icon, size=LIVE_PAGES_ICON_SIZE, color_by=fn() { shell_frame_ink(dark()) })
+  })
+}
+
+///| Builds the complete `"live_pages_rail"` surface (52 DIP canvas, zero slab, bounded scroll, broadcast theme signals).
+pub fn build_live_pages_rail(
+  root : view::View,
+  state : signals::Signal[LivePagesRailState],
+  emit : (LivePagesIntent) -> Unit,
+  favicon_scope~ : () -> String = fn() { "" },
+  error_sig~ : Option[signals::Signal[String]] = None,
+) -> Unit {
+  let fallback_item = LivePageItem::{
+    pin_id: "",
+    url: "",
+    title: "",
+    state: LivePageState::Cold,
+    audible: false,
+    capturing_media: false,
+    unread_count: 0,
+    has_unread_dot: false,
+    active_in_overlay: false,
+    pinned_in_split: false,
+  }
+  let s0 = state.untracked()
+  let dark_s = signals::signal(s0.dark_mode)
+  dark_s.set_broadcast(true)
+  let on_right_s = signals::signal(s0.rail_on_right)
+  on_right_s.set_broadcast(true)
+  let top_clr_s = signals::signal(s0.top_clearance_dip)
+  let enabled_s = signals::signal(s0.enabled)
+  let item_sigs : Map[String, signals::Signal[LivePageItem]] = Map::new()
+  let sync_items = fn(items : Array[LivePageItem]) -> Array[String] {
+    let seen : Map[String, Bool] = Map::new()
+    let ids : Array[String] = []
+    for it in items {
+      seen[it.pin_id] = true
+      ids.push(it.pin_id)
+      match item_sigs.get(it.pin_id) {
+        Some(sig) => if sig.untracked() != it { sig.set(it) }
+        None => item_sigs[it.pin_id] = signals::signal(it)
+      }
+    }
+    let stale : Array[String] = []
+    for k in item_sigs.keys() {
+      if !seen.contains(k) { stale.push(k) }
+    }
+    for k in stale { item_sigs.remove(k) }
+    ids
+  }
+  let item_ids_s = signals::signal(sync_items(s0.items))
+  let lp_scroll = view::Scroll::new()
+  root.reacts(fn() {
+    let s = state.get()
+    (s.dark_mode, s.rail_on_right, s.top_clearance_dip, s.enabled)
+  }, fn(now : (Bool, Bool, Double, Bool)) -> Unit {
+    let (d, r, tc, en) = now
+    if dark_s.untracked() != d { dark_s.set(d) }
+    if on_right_s.untracked() != r { on_right_s.set(r) }
+    if top_clr_s.untracked() != tc { top_clr_s.set(tc) }
+    if enabled_s.untracked() != en { enabled_s.set(en) }
+  }, at_start=false)
+  root.reacts(fn() { state.get().items }, fn(next : Array[LivePageItem]) -> Unit {
+    let ids = sync_items(next)
+    let prev = item_ids_s.untracked()
+    let mut same = prev.length() == ids.length()
+    if same {
+      for i in 0..<ids.length() {
+        if prev[i] != ids[i] { same = false; break }
+      }
+    }
+    if !same { item_ids_s.set(ids) }
+  }, at_start=false)
+
+  let item_sig_of = fn(pid : String) -> signals::Signal[LivePageItem] {
+    match item_sigs.get(pid) {
+      Some(s) => s
+      None => {
+        let created = signals::signal(fallback_item)
+        item_sigs[pid] = created
+        created
+      }
+    }
+  }
+  let dark = fn() { dark_s.get() }
+  let on_right = fn() { on_right_s.get() }
+  let at = fn(share : Double) {
+    fn() {
+      let fg = lg::surface_for(dark()).ink
+      (fg & 0xFFFFFF00L) | ((fg & 0xFFL).to_double() * share).round().to_int64()
+    }
+  }
+  let bar = view::ScrollBar::{ ..ui::tree_scroll_bar(), ink: at(0.26), ink_held: at(0.45) }
+  lg::provide_dark_by(root, fn() { Some(dark()) })
+  let _ = root.fill().ground(0x00000000L)
+
+  root.show(fn() { enabled_s.get() }, at_once=true, fn(rail : view::View) -> Unit {
+    let _ = rail.fill().min_height(Some(0.0)).lines_up(Some(view::Along::Middle))
+      .padding(fn() { (0.0, dmath::max(0.0, top_clr_s.get()) + LIVE_PAGES_PAD_TOP, 0.0, SP_8) })
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Navigation, label=tr("Live Pages Bar", "实时页面栏"))) }))
+
+    let _ = rail.box(fn(vp : view::View) -> Unit {
+      let _ = vp.width(LIVE_PAGES_RAIL_W).grow(1.0).shrink(1.0).min_height(Some(0.0))
+        .scrolls_reused(
+          lp_scroll,
+          fn() { item_ids_s.get() },
+          fn(row_host : view::View, pid_by : () -> String) -> Unit {
+            let item_by = fn() -> LivePageItem {
+              let pid = pid_by()
+              if pid == "" { fallback_item } else { item_sig_of(pid).get() }
+            }
+            let item_now = fn() -> LivePageItem {
+              let pid = signals::untracked(pid_by)
+              if pid == "" { fallback_item } else { item_sig_of(pid).untracked() }
+            }
+            lp_rail_tile(row_host, item_by, item_now, dark, on_right, emit, favicon_scope)
+          },
+          est=LIVE_PAGES_TILE_SIZE,
+          gap=SP_4,
+          slop=ui::touch_slop(),
+          bar=bar,
+        )
+    })
+
+    let _ = rail.box(fn(foot : view::View) {
+      let _ = foot.rigid().lines_up(Some(view::Along::Middle)).padding((0.0, SP_4, 0.0, 0.0))
+      lp_footer_btn(foot, fn() { tr("Live Pages Settings", "实时页面设置") }, ICON_SETTINGS, dark, fn() { emit(LivePagesIntent::OpenSettings) })
+    })
+  })
+
+  if error_sig is Some(es) {
+    root.show(fn() { es.get() != "" }, at_once=true, fn(al : view::View) -> Unit {
+      let _ = al.over_at((Some(0.0), None, None, Some(0.0))).width(1.0).height(1.0).alpha(0.0).points(false)
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=es.get())) }))
+    })
+  }
+}

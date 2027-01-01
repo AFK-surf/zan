@@ -72,12 +72,14 @@ struct ParsedHostCaps {
   app_menu_v2 : Bool
   rail_in_place : Bool
   sidebar_side : Bool
+  live_pages : Bool
 }
 
 fn ParsedHostCaps::none() -> ParsedHostCaps {
   ParsedHostCaps::{
     space_tip_popup: false, app_menu_v2: false,
     rail_in_place: false, sidebar_side: false,
+    live_pages: false,
   }
 }
 
@@ -87,14 +89,16 @@ fn sj_host_caps(j : SnapJson) -> ParsedHostCaps {
   let mut sidebar_side = false
   let mut space_tip_popup = false
   let mut app_menu_v2 = false
+  let mut live_pages = false
   while sj_next_key(j) {
     if sj_key_eq(j, "spaceTipPopupV1") { space_tip_popup = sj_read_bool(j, false) }
     else if sj_key_eq(j, "appMenuV2") { app_menu_v2 = sj_read_bool(j, false) }
     else if sj_key_eq(j, "railInPlaceV1") { rail_in_place = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarSideV1") { sidebar_side = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "livePagesV1") { live_pages = sj_read_bool(j, false) }
     else { sj_skip(j) }
   }
-  ParsedHostCaps::{ space_tip_popup, app_menu_v2, rail_in_place, sidebar_side }
+  ParsedHostCaps::{ space_tip_popup, app_menu_v2, rail_in_place, sidebar_side, live_pages }
 }
 
 ///| How long the sidebar's own card waits unpainted for the host's popup to take the menu over (a few frames when all

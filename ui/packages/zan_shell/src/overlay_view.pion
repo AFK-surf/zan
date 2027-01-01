@@ -1382,6 +1382,30 @@ let ov_kw_default_browser : String = "general default browser; default web brows
 let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address toolbar; expand sidebar on hover 侧边栏与工具栏 侧边栏 工具栏 顶部地址栏 悬停展开侧边栏"
 let ov_kw_chrome_side : String = "sidebar position; left; right 侧边栏位置 左侧 右侧"
 let ov_kw_chrome_rail : String = "keep tab icons when collapsed; tab icons; collapsed; icon rail 折叠时保留标签图标 图标栏"
+let ov_kw_live_pages : String = "live pages; live pages bar; folder; rail 实时页面 实时页面栏 文件夹"
+
+fn ov_live_pages_visible(store : SidebarStore) -> Bool {
+  !store.is_off_the_record.get() && store.live_pages_capable.get()
+}
+
+fn ov_live_pages_folder_label(store : SidebarStore) -> String {
+  let fid = store.live_pages_bound_folder_id.get()
+  if fid == "" {
+    return shell_ui::tr("Choose a Folder", "选择文件夹")
+  }
+  for fl in store.snapshot.get().folders {
+    if fl.id == fid { return fl.name }
+  }
+  fid
+}
+
+fn ov_live_pages_candidates(store : SidebarStore) -> Array[FolderItem] {
+  let out : Array[FolderItem] = []
+  for fl in store.snapshot.get().folders {
+    if fl.live == "" { out.push(fl) }
+  }
+  out
+}
 
 fn ov_chrome_rail_visible(store : SidebarStore) -> Bool {
   store.top_toolbar_preferred_visible.get() || store.right_holds_toolbar()
@@ -1466,6 +1490,9 @@ fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   if !store.is_off_the_record.get() && store.auto_archive_tabs_after.get() is Some(_) && m(ov_kw_auto_archive) {
     return true
   }
+  if ov_live_pages_visible(store) && m(ov_kw_live_pages) {
+    return true
+  }
   if store.crash_reporting_enabled.get() is Some(_) && m(ov_kw_crash) {
     return true
   }
@@ -1483,6 +1510,7 @@ fn ov_clear_settings_submodes(store : SidebarStore) -> Unit {
   store.confirm_delete_folder_id.set("")
   store.atc_clear_edit()
   store.auto_archive_menu_open.set(false)
+  store.live_pages_menu_open.set(false)
   store.status_notice.set("")
   zan_space_edit_drop(store, "settings")
 }
@@ -1814,6 +1842,78 @@ fn build_zan_settings_extra_general(
       )
     },
     caption_by=fn() { shell_ui::tr("Sidebar & Toolbar", "侧边栏与工具栏") },
+  )
+
+  // 2b. Live Pages (Profile-scoped single folder opposite the sidebar; strictly gated on host capability).
+  shell_ui::shell_settings_group_dyn(
+    parent,
+    "Live Pages",
+    fn() { shell_ui::tr("Shown opposite the sidebar, in every Space of this Profile.", "显示在侧边栏对侧，此个人资料的所有空间共用。") },
+    fn() { ov_live_pages_visible(store) && matches(ov_kw_live_pages) },
+    fn(g : view::View) -> Unit {
+      let on = fn() { store.live_pages_enabled.get() }
+      shell_ui::shell_settings_row(
+        g,
+        shell_ui::ICON_SPLIT,
+        "Live Pages Bar",
+        fn(tr_v : view::View) -> Unit {
+          let _ = shell_ui::sk_switch(
+            tr_v,
+            on,
+            fn(next : Bool) -> Unit { (store.invoke)("setLivePagesEnabled", json_obj_bool("enabled", next)) },
+            fn() { if on() { shell_ui::tr("Live Pages Bar: On", "实时页面栏：开") } else { shell_ui::tr("Live Pages Bar: Off", "实时页面栏：关") } },
+          )
+        },
+        group=0,
+        label_by=fn() { shell_ui::tr("Live Pages Bar", "实时页面栏") },
+      )
+      g.show(on, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.gap(view::Live::Is(0.0))
+        shell_ui::shell_settings_rule(slot)
+        shell_ui::shell_settings_row(
+          slot,
+          shell_ui::ICON_FOLDER,
+          "Folder",
+          fn(tr_v : view::View) -> Unit {
+            let cur_label = fn() -> String { ov_live_pages_folder_label(store) }
+            let _ = headless::button(
+              tr_v,
+              fn() { shell_ui::tr1("Folder: {0}", "文件夹：{0}", cur_label()) },
+              fn(v : view::View) -> Unit {
+                if store.live_pages_menu_open.untracked() {
+                  store.live_pages_menu_open.set(false)
+                  return
+                }
+                store.live_pages_menu_anchor.set(v.placed_window_now())
+                store.live_pages_menu_open.set(true)
+              },
+              fn(b : view::View, btn : headless::Button) -> Unit {
+                let dark = fn() { lg::is_dark_in(b) }
+                let wash = shell_ui::sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() }, sink=0.02)
+                let _ = b.row(true).lines_up(Some(view::Along::Middle))
+                  .height(shell_ui::SK_CTRL_H).min_width(Some(96.0)).shrink(0.0)
+                  .padding((shell_ui::SP_10, 0.0, shell_ui::SP_10, 0.0)).gap(6.0)
+                  .radius(shell_ui::SP_8 - 1.0)
+                  .ground(fn() {
+                    let s = lg::surface_for(dark())
+                    shell_ui::shell_mix_rgba(shell_ui::sk_fill(dark()), s.row_hover, wash())
+                  })
+                  .edge(fn() { (0.5, if dark() { 0xFFFFFF22L } else { 0x0000001FL }) })
+                shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, shell_ui::SP_8 - 1.0, dark_by=dark)
+                let _ = <ui::Text in={b} size={shell_ui::TX_BODY} weight={500} lines={1}
+                  color_by=>{lg::surface_for(dark()).ink} text_by=>{cur_label()} />
+                let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=shell_ui::IC_SM,
+                  color_by=fn() { shell_ui::sk_ink_soft(dark()) })
+              },
+            )
+          },
+          group=0,
+          whole=true,
+          label_by=fn() { shell_ui::tr("Folder", "文件夹") },
+        )
+      })
+    },
+    caption_by=fn() { shell_ui::tr("Live Pages", "实时页面") },
   )
 
   // 2b. Little Zan external links routing (off by default, backed by `zan.little_zan_external_links`).
@@ -4310,6 +4410,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
           boosts_reset(store)
           sync_invalidate_delete_confirm(store)
           store.auto_archive_menu_open.set(false)
+          store.live_pages_menu_open.set(false)
           // (Import from Arc's window goes with it; an import under way goes on, found again on the way back in)
           if store.arc_import.untracked().step != 0 { arc_import_invalidate(store) }
         })
@@ -4397,6 +4498,11 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
             store.auto_archive_menu_open.set(false)
           }
         }
+        if tab == shell_ui::SETTINGS_TAB_GENERAL && !shell_ui::shell_settings_matches_filter(q, ov_kw_live_pages) {
+          if store.live_pages_menu_open.untracked() {
+            store.live_pages_menu_open.set(false)
+          }
+        }
         if tab == shell_ui::SETTINGS_TAB_GENERAL && !shell_ui::shell_settings_matches_filter(q, ov_kw_folders) {
           if store.confirm_delete_folder_id.untracked() != "" {
             store.confirm_delete_folder_id.set("")
@@ -4479,6 +4585,10 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
       // 0. If the Auto-Archive dropdown, Sync cloud-delete, or Sync account/profile switch confirm dialog is open over Settings, Escape closes it first.
       if store.auto_archive_menu_open.untracked() {
         store.auto_archive_menu_open.set(false)
+        return true
+      }
+      if store.live_pages_menu_open.untracked() {
+        store.live_pages_menu_open.set(false)
         return true
       }
       if sync_switch_dialog_open_untracked(store) {
@@ -4658,6 +4768,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore, page_in_canva
   sync_avatar_keep(root, store)
   // 7c. Auto-Archive Tabs floating dropdown menu, mounted over Settings so it is never clipped by cards or scroll view.
   build_zan_auto_archive_menu(root, store, model.dark)
+  build_zan_live_pages_folder_menu(root, store, model.dark)
   // 8. Import from Arc's window, in Settings' place (over it, its keys first).
   // (asked for by itself, scope "import", it closes the overlay; opened from Settings, it goes back there)
   build_arc_import_modal(root, store, fn() { ov_is_settings(store) && store.arc_import.get().step != 0 }, model.dark, fn() {
@@ -4813,6 +4924,199 @@ fn build_zan_auto_archive_menu(root : view::View, store : SidebarStore, dark : (
             },
           )
         }
+      })
+      shell_ui::shell_menu_reveal(card, fn() {
+        let (_, _, up, _) = place()
+        (1.0, if up { 1.0 } else { 0.0 })
+      }, body=inner)
+    })
+  })
+}
+
+/// Floating virtualized folder selector menu for Settings -> General -> Live Pages (excludes live folders).
+fn build_zan_live_pages_folder_menu(root : view::View, store : SidebarStore, dark : () -> Bool) -> Unit {
+  let is_open = fn() -> Bool {
+    store.live_pages_menu_open.get() && ov_is_settings(store) && ov_live_pages_visible(store) && store.live_pages_enabled.get()
+  }
+  let close = fn() -> Unit { store.live_pages_menu_open.set(false) }
+  let menu_w = 216.0
+  let pad = 5.0
+  let row_h = 28.0
+  let row_gap = 2.0
+  let edge_pad = 16.0
+  let fallback_folder = FolderItem::{ id: "", name: "", space_id: "", parent_id: "", collapsed: false, items: [], live: "" }
+  shell_ui::shell_menu_show(root, is_open, fn(m : view::View) -> Unit {
+    let _ = m.over(true).modal(is_open).on_key(fn(k : view::Key) -> Bool {
+      if k.mods == 0 && k.code == ui::key_escape {
+        view::transition(close)
+        return true
+      }
+      false
+    })
+  }, fn(m : view::View) -> Unit {
+    let bound_s = signals::signal(store.live_pages_bound_folder_id.untracked())
+    bound_s.set_broadcast(true)
+    let dark_s = signals::signal(signals::untracked(dark))
+    dark_s.set_broadcast(true)
+    let lp_dark = fn() { dark_s.get() }
+    let folder_sigs : Map[String, signals::Signal[FolderItem]] = Map::new()
+    let sync_folders = fn(cands : Array[FolderItem]) -> Array[String] {
+      let seen : Map[String, Bool] = Map::new()
+      let ids : Array[String] = [""]
+      for fl in cands {
+        seen[fl.id] = true
+        ids.push(fl.id)
+        match folder_sigs.get(fl.id) {
+          Some(sig) => if sig.untracked() != fl { sig.set(fl) }
+          None => folder_sigs[fl.id] = signals::signal(fl)
+        }
+      }
+      let stale : Array[String] = []
+      for k in folder_sigs.keys() {
+        if !seen.contains(k) { stale.push(k) }
+      }
+      for k in stale { folder_sigs.remove(k) }
+      ids
+    }
+    let folder_ids_s = signals::signal(sync_folders(signals::untracked(fn() { ov_live_pages_candidates(store) })))
+    m.reacts(fn() { store.live_pages_bound_folder_id.get() }, fn(v : String) -> Unit {
+      if bound_s.untracked() != v { bound_s.set(v) }
+    }, at_start=false)
+    m.reacts(dark, fn(d : Bool) -> Unit {
+      if dark_s.untracked() != d { dark_s.set(d) }
+    }, at_start=false)
+    m.reacts(fn() { ov_live_pages_candidates(store) }, fn(cands : Array[FolderItem]) -> Unit {
+      let ids = sync_folders(cands)
+      let prev = folder_ids_s.untracked()
+      let mut same = prev.length() == ids.length()
+      if same {
+        for i in 0..<ids.length() {
+          if prev[i] != ids[i] { same = false; break }
+        }
+      }
+      if !same { folder_ids_s.set(ids) }
+    }, at_start=false)
+    let folder_sig_of = fn(fid : String) -> signals::Signal[FolderItem] {
+      match folder_sigs.get(fid) {
+        Some(s) => s
+        None => {
+          let created = signals::signal(fallback_folder)
+          folder_sigs[fid] = created
+          created
+        }
+      }
+    }
+    let lp_scroll = view::Scroll::new()
+    let bar_at = fn(share : Double) {
+      fn() {
+        let fg = lg::surface_for(lp_dark()).ink
+        (fg & 0xFFFFFF00L) | ((fg & 0xFFL).to_double() * share).round().to_int64()
+      }
+    }
+    let bar = view::ScrollBar::{ ..ui::tree_scroll_bar(), ink: bar_at(0.26), ink_held: bar_at(0.45) }
+
+    let _ = m.box(fn(scrim : view::View) -> Unit {
+      let _ = scrim.over(true).on_press(fn() { view::transition(close) }).hides(true)
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=shell_ui::tr("Dismiss Live Pages Menu", "关闭实时页面菜单"))) }))
+    })
+    let _ = m.box(fn(card : view::View) -> Unit {
+      let viewport_wh = fn() -> (Double, Double) {
+        match root.laid_size_told() {
+          Some((w, h)) if w > 0.0 && h > 0.0 => (w, h)
+          _ => (root.window_w(), root.window_h())
+        }
+      }
+      let list_h = fn() -> Double {
+        let n = folder_ids_s.get().length().to_double()
+        let natural = (n * (row_h + row_gap) - row_gap).max(row_h)
+        let (_, wh) = viewport_wh()
+        let cap = if wh > 0.0 { (wh - edge_pad * 2.0 - pad * 2.0).max(row_h) } else { 320.0 }
+        natural.min(cap)
+      }
+      let place = fn() -> (Double, Double, Bool, Double) {
+        let (ax, ay, aw, ah) = store.live_pages_menu_anchor.get()
+        let (ww, wh) = viewport_wh()
+        let ch = list_h() + pad * 2.0
+        let x = (ax + aw - menu_w).min(ww - edge_pad - menu_w).max(edge_pad)
+        let y_below = ay + ah + 4.0
+        let up = wh > 0.0 && y_below + ch + edge_pad > wh
+        let raw_y = if up { ay - 4.0 - ch } else { y_below }
+        let y = if wh > 0.0 { raw_y.min(wh - edge_pad - ch).max(edge_pad) } else { raw_y.max(edge_pad) }
+        (x, y, up, ch)
+      }
+      let _ = card
+        .over_at(fn() { let (x, y, _, _) = place(); (Some(x), Some(y), None, None) })
+        .width(fn() { Some(menu_w) })
+        .rigid()
+        .padding((pad, pad, pad, pad))
+        .cursor(Some(view::Cursor::Arrow))
+      let card_room = fn() -> Double {
+        let (x, y, _, ch) = place()
+        let (ww, wh) = (card.window_w(), card.window_h())
+        if ww <= 0.0 || wh <= 0.0 { edge_pad }
+        else { x.min(ww - x - menu_w).min(y.min(wh - y - ch)).max(0.0) }
+      }
+      let _ = lg::liquid_panel_surface_decorate(card, radius=10.0,
+        solid=fn() { sidebar_menu_ground_for(lp_dark()) },
+        shadow=fn() { shell_ui::shell_popover_shadow(lp_dark(), room=card_room()) },
+        solid_edge=fn() { (0.5, shell_ui::shell_popover_edge_color(lp_dark())) })
+      let _ = card.box(fn(veil : view::View) -> Unit {
+        let _ = veil.over(view::Live::Is(true)).radius(view::Live::Is(10.0)).points(view::Live::Is(false))
+          .ground(view::Live::By(fn() { zan_menu_glass_veil(lp_dark()) }))
+      })
+      let inner = card.box(fn(b : view::View) -> Unit {
+        let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Menu, label=shell_ui::tr("Choose a Folder", "选择文件夹"))) }))
+        let _ = b.box(fn(vp : view::View) -> Unit {
+          let _ = vp.width(Some(menu_w - pad * 2.0)).height(fn() { Some(list_h()) }).min_height(Some(0.0))
+            .scrolls_reused(
+              lp_scroll,
+              fn() { folder_ids_s.get() },
+              fn(row_host : view::View, fid_by : () -> String) -> Unit {
+                let title_by = fn() -> String {
+                  let fid = fid_by()
+                  if fid == "" { shell_ui::tr("None (Return to Sidebar)", "无（移回侧边栏）") }
+                  else { folder_sig_of(fid).get().name }
+                }
+                let active = fn() -> Bool {
+                  let fid = fid_by()
+                  bound_s.get() == fid
+                }
+                let _ = headless::button(
+                  row_host,
+                  fn() { if active() { shell_ui::tr1("{0}: Selected", "{0}：已选择", title_by()) } else { title_by() } },
+                  fn(_v : view::View) -> Unit {
+                    let fid = signals::untracked(fid_by)
+                    if fid == "" { (store.invoke)("unbindLivePagesFolder", "{}") }
+                    else { (store.invoke)("bindLivePagesFolder", json_obj_str("folderId", fid)) }
+                    view::transition(close)
+                  },
+                  fn(r : view::View, btn : headless::Button) -> Unit {
+                    let wash_t = shell_ui::sk_face(r, fn() { btn.hovered() }, fn() { btn.pressed() }, sink=0.0)
+                    let _ = r.fills_across(true).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .height(view::Live::Is(Some(row_h))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+                      .radius(view::Live::Is(6.0)).gap(view::Live::Is(8.0))
+                      .ground(view::Live::By(fn() { lg::alpha(lg::surface_for(lp_dark()).row_hover, wash_t()) }))
+                    let _ = r.box(fn(slot : view::View) -> Unit {
+                      let _ = slot.width(view::Live::Is(Some(14.0))).height(view::Live::Is(Some(14.0))).center().rigid()
+                      slot.show(active, at_once=true, fn(chk : view::View) -> Unit {
+                        let _ = shell_ui::shell_icon(chk, shell_ui::ICON_CHECK, size=shell_ui::IC_SM,
+                          color_by=fn() { lg::surface_for(lp_dark()).accent }, weight=icons::IconWeight::Semibold)
+                      })
+                    })
+                    let _ = r.box(fn(lbl : view::View) -> Unit {
+                      let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                      let _ = <ui::Text in={lbl} size={13.0} weight={500} lines={1}
+                        color_by=>{lg::surface_for(lp_dark()).ink} text_by=>{title_by()} />.allow_ellipsis(view::Live::Is(true))
+                    })
+                  },
+                )
+              },
+              est=row_h,
+              gap=row_gap,
+              slop=ui::touch_slop(),
+              bar=bar,
+            )
+        })
       })
       shell_ui::shell_menu_reveal(card, fn() {
         let (_, _, up, _) = place()

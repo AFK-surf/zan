@@ -394,6 +394,9 @@ pub struct SidebarSnapshot {
   pub sidebar_side_capable : Bool
   pub sidebar_side_right : Bool
   pub sidebar_side_pref_right : Bool
+  pub live_pages_capable : Bool
+  pub live_pages_enabled : Bool
+  pub live_pages_bound_folder_id : String
   ///| The Library section last shown in this Profile (`zan.library_section`): `"downloads"`, `"spaces"`, `"boosts"`
   ///| or `"archive"`; `""` from a private window or an older host that says nothing (the section shown stays).
   pub library_section : String
@@ -493,6 +496,9 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_side_capable: false,
     sidebar_side_right: false,
     sidebar_side_pref_right: false,
+    live_pages_capable: false,
+    live_pages_enabled: false,
+    live_pages_bound_folder_id: "",
     library_section: "",
     window_width: 0,
     window_height: 0,
@@ -1677,6 +1683,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut sidebar_side_capable = false
   let mut sidebar_side_right = false
   let mut sidebar_side_pref_right : Option[Bool] = None
+  let mut live_pages_capable = false
+  let mut live_pages_enabled = false
+  let mut live_pages_bound_folder_id = ""
   let mut library_section = ""
   let mut window_width = 0
   let mut window_height = 0
@@ -1804,6 +1813,18 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
       sidebar_side_capable = hc.sidebar_side
       space_tip_popup_capable = hc.space_tip_popup
       app_menu_v2 = hc.app_menu_v2
+      live_pages_capable = hc.live_pages
+    }
+    else if sj_key_eq(j, "livePagesEnabled") { live_pages_enabled = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "livePagesBoundFolderId") { live_pages_bound_folder_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "livePages") {
+      if sj_begin_object(j) {
+        while sj_next_key(j) {
+          if sj_key_eq(j, "enabled") { live_pages_enabled = sj_read_bool(j, false) }
+          else if sj_key_eq(j, "boundFolderId") { live_pages_bound_folder_id = sj_read_str(j, "") }
+          else { sj_skip(j) }
+        }
+      }
     }
     else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
@@ -1904,6 +1925,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     rail_in_place_capable, rail_in_place, sidebar_expanded_width,
     sidebar_side_capable, sidebar_side_right,
     sidebar_side_pref_right: sidebar_side_pref_right.unwrap_or(sidebar_side_right),
+    live_pages_capable, live_pages_enabled, live_pages_bound_folder_id,
     library_section,
     window_width, window_height, sidebar_origin_x, sidebar_origin_y,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
@@ -2536,6 +2558,11 @@ pub struct SidebarStore {
   pub auto_archive_tabs_after : signals::Signal[Option[String]]
   pub auto_archive_menu_open : signals::Signal[Bool]
   pub auto_archive_menu_anchor : signals::Signal[(Double, Double, Double, Double)]
+  pub live_pages_capable : signals::Signal[Bool]
+  pub live_pages_enabled : signals::Signal[Bool]
+  pub live_pages_bound_folder_id : signals::Signal[String]
+  pub live_pages_menu_open : signals::Signal[Bool]
+  pub live_pages_menu_anchor : signals::Signal[(Double, Double, Double, Double)]
   pub default_browser_state : signals::Signal[Option[String]]
   pub default_browser_local_default : signals::Signal[Bool]
   pub default_browser_busy : signals::Signal[Bool]
@@ -3045,6 +3072,11 @@ pub fn SidebarStore::new(
     auto_archive_tabs_after: signals::signal(None),
     auto_archive_menu_open: signals::signal(false),
     auto_archive_menu_anchor: signals::signal((0.0, 0.0, 0.0, 0.0)),
+    live_pages_capable: signals::signal(false),
+    live_pages_enabled: signals::signal(false),
+    live_pages_bound_folder_id: signals::signal(""),
+    live_pages_menu_open: signals::signal(false),
+    live_pages_menu_anchor: signals::signal((0.0, 0.0, 0.0, 0.0)),
     default_browser_state: signals::signal(None),
     default_browser_local_default: signals::signal(false),
     default_browser_busy: signals::signal(false),
@@ -3622,6 +3654,15 @@ fn format_invoke_error(method : String, raw_payload : String, window_command~ : 
       "Couldn't sync right now."
     } else {
       "Couldn't start sign-in."
+    }
+  } else if is_live_pages_rpc(method) {
+    let lp_msg = format_live_pages_error(code)
+    if lp_msg != "" {
+      lp_msg
+    } else if code != "" && code != "null" {
+      "\{method} failed: \{code}"
+    } else {
+      "\{method} failed"
     }
   } else if code == "command_disabled" {
     if window_command == "newIncognitoWindow" { "Private windows are turned off on this computer" }
@@ -4760,8 +4801,13 @@ fn SidebarListView::sync_from(
     spaces_same &&
     snap.active_profile_id == prev.active_profile_id &&
     eff_space_id == self.last_eff_space.v
+  let lp_hide_same =
+    snap.live_pages_capable == prev.live_pages_capable &&
+    snap.live_pages_enabled == prev.live_pages_enabled &&
+    snap.live_pages_bound_folder_id == prev.live_pages_bound_folder_id
   let folders_same =
     scope_same &&
+    lp_hide_same &&
     snap.folders == prev.folders &&
     self.folder_signals.length() == snap.folders.length()
   let tabs_layout_same = folders_same && same_tab_layout(prev.tabs, snap.tabs)
@@ -4794,6 +4840,9 @@ fn SidebarListView::sync_from(
         if eff_space_id != "" && fl.space_id != "" && valid_spaces.contains(fl.space_id) && fl.space_id != eff_space_id {
           continue
         }
+        if live_pages_should_hide_folder(snap.live_pages_capable, snap.live_pages_enabled, snap.live_pages_bound_folder_id, fl.id) {
+          continue
+        }
         next_folders.push(fl.id)
       }
       let stale_folders : Array[String] = []
@@ -4819,8 +4868,19 @@ fn SidebarListView::sync_from(
     }
 
     let cur_folders = self.folder_ids.untracked()
+    let hidden_lp_folders : Map[String, Bool] = Map::new()
+    if snap.live_pages_capable && snap.live_pages_enabled && snap.live_pages_bound_folder_id != "" {
+      for fl in snap.folders {
+        if live_pages_should_hide_folder(snap.live_pages_capable, snap.live_pages_enabled, snap.live_pages_bound_folder_id, fl.id) {
+          hidden_lp_folders[fl.id] = true
+        }
+      }
+    }
     let tabs_by_folder : Map[String, Array[Int]] = Map::new()
     for fid in cur_folders {
+      tabs_by_folder[fid] = []
+    }
+    for fid in hidden_lp_folders.keys() {
       tabs_by_folder[fid] = []
     }
     let index : Map[Int, TabItem] = Map::new()
@@ -4865,6 +4925,16 @@ fn SidebarListView::sync_from(
       }
     }
     for fid in cur_folders {
+      let members = match tabs_by_folder.get(fid) {
+        Some(arr) => arr
+        None => []
+      }
+      match self.folder_tab_signals.get(fid) {
+        Some(sig) => set_int_array_if_changed(sig, members)
+        None => self.folder_tab_signals[fid] = signals::signal(members)
+      }
+    }
+    for fid in hidden_lp_folders.keys() {
       let members = match tabs_by_folder.get(fid) {
         Some(arr) => arr
         None => []
@@ -5325,8 +5395,13 @@ fn SidebarStore::apply_snapshot_inner(
     spaces_same &&
     snap.active_profile_id == prev.active_profile_id &&
     eff_space_id == prev_eff_space
+  let lp_hide_same =
+    snap.live_pages_capable == prev.live_pages_capable &&
+    snap.live_pages_enabled == prev.live_pages_enabled &&
+    snap.live_pages_bound_folder_id == prev.live_pages_bound_folder_id
   let folders_same =
     scope_same &&
+    lp_hide_same &&
     snap.folders == prev.folders &&
     self.folder_signals.length() == snap.folders.length()
   let tabs_layout_same = folders_same && same_tab_layout(prev.tabs, snap.tabs)
@@ -5366,6 +5441,9 @@ fn SidebarStore::apply_snapshot_inner(
         if eff_space_id != "" && fl.space_id != "" && valid_spaces.contains(fl.space_id) && fl.space_id != eff_space_id {
           continue
         }
+        if live_pages_should_hide_folder(snap.live_pages_capable, snap.live_pages_enabled, snap.live_pages_bound_folder_id, fl.id) {
+          continue
+        }
         next_folders.push(fl.id)
       }
       let stale_folders : Array[String] = []
@@ -5391,8 +5469,19 @@ fn SidebarStore::apply_snapshot_inner(
     }
 
     let cur_folders = self.folder_ids.untracked()
+    let hidden_lp_folders : Map[String, Bool] = Map::new()
+    if snap.live_pages_capable && snap.live_pages_enabled && snap.live_pages_bound_folder_id != "" {
+      for fl in snap.folders {
+        if live_pages_should_hide_folder(snap.live_pages_capable, snap.live_pages_enabled, snap.live_pages_bound_folder_id, fl.id) {
+          hidden_lp_folders[fl.id] = true
+        }
+      }
+    }
     let tabs_by_folder : Map[String, Array[Int]] = Map::new()
     for fid in cur_folders {
+      tabs_by_folder[fid] = []
+    }
+    for fid in hidden_lp_folders.keys() {
       tabs_by_folder[fid] = []
     }
     let index : Map[Int, TabItem] = Map::new()
@@ -5443,6 +5532,18 @@ fn SidebarStore::apply_snapshot_inner(
       }
     }
     for fid in cur_folders {
+      let members = match tabs_by_folder.get(fid) {
+        Some(arr) => arr
+        None => []
+      }
+      match self.folder_tab_signals.get(fid) {
+        Some(sig) => set_int_array_if_changed(sig, members)
+        None => {
+          self.folder_tab_signals[fid] = signals::signal(members)
+        }
+      }
+    }
+    for fid in hidden_lp_folders.keys() {
       let members = match tabs_by_folder.get(fid) {
         Some(arr) => arr
         None => []
@@ -5962,6 +6063,12 @@ fn SidebarStore::apply_snapshot_inner(
   self.auto_archive_tabs_after.set(snap.auto_archive_tabs_after)
   if (snap.auto_archive_tabs_after is None || snap.is_off_the_record) && self.auto_archive_menu_open.untracked() {
     self.auto_archive_menu_open.set(false)
+  }
+  self.live_pages_capable.set(snap.live_pages_capable)
+  self.live_pages_enabled.set(snap.live_pages_enabled)
+  self.live_pages_bound_folder_id.set(snap.live_pages_bound_folder_id)
+  if (!snap.live_pages_capable || !snap.live_pages_enabled || snap.is_off_the_record) && self.live_pages_menu_open.untracked() {
+    self.live_pages_menu_open.set(false)
   }
   self.default_browser_state.set(snap.default_browser_state)
   if snap.default_browser_state is Some(dbs) {

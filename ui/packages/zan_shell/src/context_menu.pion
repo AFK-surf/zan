@@ -705,6 +705,14 @@ fn build_tab_folder_menu_body(
         (sb.invoke)("refreshLiveFolder", json_obj_str("id", fid))
       }, a11y_by=Some(fn() { label() + " " + name() }))
     })
+    // (strictly gated on host capability + ordinary pinned folders only; never shown on legacy hosts or live folders)
+    fm.show(fn() { store.live_pages_capable.get() && !store.is_off_the_record.get() && store.folder_signal(target_id_by()).get().live == "" }, at_once=true, fn(lp : view::View) -> Unit {
+      sidebar_ctx_row(lp, fn() { shell_ui::tr("Move to Live Pages", "移至实时页面栏") }, fn() { shell_ui::ICON_SPLIT }, fn() {
+        let (fid, sb) = (signals::untracked(target_id_by), action_store())
+        close()
+        (sb.invoke)("bindLivePagesFolder", json_obj_str("folderId", fid))
+      }, a11y_by=Some(fn() { shell_ui::tr1("Move {0} to Live Pages", "将 {0} 移至实时页面栏", name()) }))
+    })
     // (a group of its own in the danger ink, as the Space menu's Delete Space, and asked about again as that is, in
     // the window's dialog, delete_dialog.pion, whatever the folder holds: the menu closes and deletes nothing itself)
     sidebar_ctx_divider(fm)

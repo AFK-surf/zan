@@ -1,0 +1,149 @@
+// Native GPU `"live_pages_rail"` surface (PR 2, pure UI, zero engine changes).
+// Strict mixed-version fail-open: malformed snapshots or `version != 1` return `None`.
+// Aligned with PR #1916 Astra R1 contract tightenings:
+//   1. No `unpinLivePageToOverlay` RPC (clicking a pinned icon sends `openLivePage`).
+//   2. `bindLivePagesFolder` sends ONLY `{"folderId": string}`.
+
+import "json"
+import "shell_ui"
+import "signals"
+import "view"
+
+#derive(Json)
+struct LpOpenParams { pinId : String; url : String }
+
+///| Exact Live Pages RPC whitelist so error formatting never alters legacy RPC error messages.
+pub fn is_live_pages_rpc(method : String) -> Bool {
+  match method {
+    "openLivePage"
+    | "closeLivePageOverlay"
+    | "pinLivePageToSplit"
+    | "openLivePageAsTab"
+    | "unloadLivePage"
+    | "reloadLivePage"
+    | "setLivePageCardWidth"
+    | "bindLivePagesFolder"
+    | "unbindLivePagesFolder"
+    | "setLivePagesEnabled"
+    | "openLivePageDevTools" => true
+    _ => false
+  }
+}
+
+///| Parses a Host -> UI `"live_pages_rail"` snapshot JSON (requires `version == 1`).
+pub fn parse_live_pages_rail_json(raw : String) -> Option[shell_ui::LivePagesRailState] {
+  let root = match json::parse(raw) {
+    Ok(v) if v is json::JsonValue::JObj(_) => v
+    _ => return None
+  }
+  let obj = match json::obj_get(root, "livePages") {
+    Some(inner) if inner is json::JsonValue::JObj(_) => inner
+    _ => root
+  }
+  let ver = match json::obj_get(obj, "version") {
+    Some(json::JsonValue::JInt(n)) => n.to_int()
+    _ => return None
+  }
+  if ver != 1 {
+    return None
+  }
+  let empty = shell_ui::LivePagesRailState::empty()
+  let items : Array[shell_ui::LivePageItem] = []
+  match json::obj_get(obj, "items") {
+    Some(json::JsonValue::JArr(arr)) => {
+      for it in arr {
+        if it is json::JsonValue::JObj(_) {
+          let pin_id = jv_str(it, "pinId", "")
+          if pin_id != "" {
+            let state = shell_ui::live_page_state_from_str(jv_str(it, "state", "cold"))
+            items.push(shell_ui::LivePageItem::{
+              pin_id,
+              url: jv_str(it, "url", ""),
+              title: jv_str(it, "title", ""),
+              state,
+              audible: jv_bool(it, "audible", false),
+              capturing_media: jv_bool(it, "capturingMedia", false),
+              unread_count: jv_int(it, "unreadCount", 0),
+              has_unread_dot: jv_bool(it, "hasUnreadDot", false),
+              active_in_overlay: jv_bool(it, "activeInOverlay", false),
+              pinned_in_split: jv_bool(it, "pinnedInSplit", false),
+            })
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  Some(shell_ui::LivePagesRailState::{
+    version: ver,
+    enabled: jv_bool(obj, "enabled", false),
+    rail_on_right: jv_bool(obj, "railOnRight", true),
+    rail_width_dip: jv_double_or(obj, "railWidthDip", empty.rail_width_dip),
+    top_clearance_dip: jv_double_or(obj, "topClearanceDip", 0.0),
+    card_width_dip: jv_double_or(obj, "cardWidthDip", empty.card_width_dip),
+    bound_folder_id: jv_str(obj, "boundFolderId", ""),
+    bound_folder_name: jv_str(obj, "boundFolderName", ""),
+    active_overlay_pin_id: jv_str(obj, "activeOverlayPinId", ""),
+    pinned_split_pin_id: jv_str(obj, "pinnedSplitPinId", ""),
+    can_pin_to_split: jv_bool(obj, "canPinToSplit", true),
+    dark_mode: jv_bool(obj, "darkMode", false),
+    items,
+  })
+}
+
+///| Formats all 8 PR #1916 Live Pages error codes in the current UI locale (`shell_ui::tr`).
+pub fn format_live_pages_error(code : String) -> String {
+  match code {
+    "invalid_pin" => shell_ui::tr("That Live Page is no longer available.", "该实时页面已不可用。")
+    "already_split" => shell_ui::live_pages_pin_disabled_tooltip()
+    "no_base_tab" => shell_ui::tr("Open a page first before pinning to Split View.", "请先打开一个页面再固定到分屏。")
+    "not_live" => shell_ui::tr("That page is not in Live Pages.", "该页面不在实时页面栏中。")
+    "folder_not_found" => shell_ui::tr("That folder no longer exists.", "该文件夹已不存在。")
+    "live_folder_conflict" => shell_ui::tr("Live Folders cannot be used as the Live Pages Bar.", "实时文件夹不能用作实时页面栏。")
+    "capability_missing" => shell_ui::tr("Live Pages requires a newer version of Zan.", "实时页面需要更新版本的 Zan。")
+    "window_unavailable" => shell_ui::tr("Window is unavailable right now.", "当前窗口不可用。")
+    _ => ""
+  }
+}
+
+///| Serializes a `LivePagesIntent` into `(method, params_json)`.
+pub fn live_pages_cmd_payload(intent : shell_ui::LivePagesIntent) -> (String, String) {
+  match intent {
+    shell_ui::LivePagesIntent::OpenLivePage(pin_id, url) =>
+      ("openLivePage", json::to_string(LpOpenParams::{ pinId: pin_id, url }))
+    shell_ui::LivePagesIntent::CloseOverlay =>
+      ("closeLivePageOverlay", "{}")
+    shell_ui::LivePagesIntent::OpenSettings =>
+      ("openCommandOverlay", json_obj_overlay_query("settings", "general", "Live Pages"))
+  }
+}
+
+///| Whether the main sidebar should exclusively hide `folder_id` (always `false` on legacy hosts).
+pub fn live_pages_should_hide_folder(
+  capable : Bool,
+  enabled : Bool,
+  bound_folder_id : String,
+  folder_id : String,
+) -> Bool {
+  capable && enabled && bound_folder_id != "" && folder_id == bound_folder_id
+}
+
+///| Mounts the `"live_pages_rail"` surface and dispatches commands via `invoke`.
+pub fn build_live_pages_rail_surface(
+  root : view::View,
+  state : signals::Signal[shell_ui::LivePagesRailState],
+  invoke : (String, String) -> Unit,
+  favicon_scope~ : () -> String = fn() { "" },
+  error_sig~ : Option[signals::Signal[String]] = None,
+) -> Unit {
+  shell_ui::build_live_pages_rail(
+    root,
+    state,
+    fn(intent : shell_ui::LivePagesIntent) -> Unit {
+      let (method, params) = live_pages_cmd_payload(intent)
+      invoke(method, params)
+    },
+    favicon_scope=favicon_scope,
+    error_sig=error_sig,
+  )
+}

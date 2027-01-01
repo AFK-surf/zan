@@ -78,6 +78,9 @@ let page_menus_by_wid : Map[Int, signals::Signal[PageMenuState]] = Map::new()
 let peek_rails_by_wid : Map[Int, signals::Signal[shell_ui::PeekRailState]] = Map::new()
 let drag_cards_by_wid : Map[Int, signals::Signal[shell_ui::DragCardState]] = Map::new()
 let permission_prompts_by_wid : Map[Int, signals::Signal[PermissionSurfaceState]] = Map::new()
+let live_pages_rails_by_wid : Map[Int, signals::Signal[shell_ui::LivePagesRailState]] = Map::new()
+let live_pages_pending_by_wid : Map[Int, Map[Int64, String]] = Map::new()
+let live_pages_errors_by_wid : Map[Int, signals::Signal[String]] = Map::new()
 let little_zan_bars_by_wid : Map[Int, signals::Signal[shell_ui::LittleZanState]] = Map::new()
 let top_toolbars_by_wid : Map[Int, signals::Signal[shell_ui::TopToolbarState]] = Map::new()
 let split_headers_by_wid : Map[Int, signals::Signal[shell_ui::SplitHeaderState]] = Map::new()
@@ -193,6 +196,9 @@ fn forget_surface(wid : Int) -> Unit {
   peek_rails_by_wid.remove(wid)
   drag_cards_by_wid.remove(wid)
   permission_prompts_by_wid.remove(wid)
+  live_pages_rails_by_wid.remove(wid)
+  live_pages_pending_by_wid.remove(wid)
+  live_pages_errors_by_wid.remove(wid)
   little_zan_bars_by_wid.remove(wid)
   top_toolbars_by_wid.remove(wid)
   split_headers_by_wid.remove(wid)
@@ -266,7 +272,18 @@ fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit 
   next_req_id.v = req + 1L
   match stores_by_wid.get(surface_id) {
     Some(store) => store.track_invoke(req, method, params=params_json)
-    None => ()
+    None =>
+      if live_pages_rails_by_wid.contains(surface_id) {
+        let pending = match live_pages_pending_by_wid.get(surface_id) {
+          Some(m) => m
+          None => {
+            let m : Map[Int64, String] = Map::new()
+            live_pages_pending_by_wid[surface_id] = m
+            m
+          }
+        }
+        pending[req] = method
+      }
   }
   let m_bytes = method.to_bytes()
   let p_bytes = params_json.to_bytes()
@@ -378,6 +395,31 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       zan_configure_desktop_tree(root)
       diagnostic_root(wid, root, kind)
       shell_ui::build_drag_card(root, card_sig)
+    }
+  }
+  if kind == "live_pages_rail" {
+    let lp_sig = match live_pages_rails_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(shell_ui::LivePagesRailState::empty())
+        live_pages_rails_by_wid[wid] = created
+        created
+      }
+    }
+    let err_sig = match live_pages_errors_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal("")
+        live_pages_errors_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      zan_configure_desktop_tree(root)
+      diagnostic_root(wid, root, kind)
+      build_live_pages_rail_surface(root, lp_sig, fn(method : String, params : String) -> Unit {
+        invoke_host(wid, method, params)
+      }, error_sig=Some(err_sig))
     }
   }
   if kind == "permission_prompt" {
@@ -580,6 +622,18 @@ fn register_attached_surface(wid : Int, kind : String, lease~ : Int = 0) -> Unit
     }
     return
   }
+  if kind == "live_pages_rail" {
+    if !live_pages_rails_by_wid.contains(wid) {
+      live_pages_rails_by_wid[wid] = signals::signal(shell_ui::LivePagesRailState::empty())
+    }
+    if !live_pages_pending_by_wid.contains(wid) {
+      live_pages_pending_by_wid[wid] = Map::new()
+    }
+    if !live_pages_errors_by_wid.contains(wid) {
+      live_pages_errors_by_wid[wid] = signals::signal("")
+    }
+    return
+  }
   if kind == "permission_prompt" {
     if !permission_prompts_by_wid.contains(wid) {
       permission_prompts_by_wid[wid] = signals::signal(PermissionSurfaceState::empty())
@@ -774,6 +828,16 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
     }
     None => ()
   }
+  match live_pages_rails_by_wid.get(surface_id) {
+    Some(lp_sig) => {
+      match parse_live_pages_rail_json(raw) {
+        Some(ls) => ui::in_window(surface_id, fn() -> Unit { lp_sig.set(ls) })
+        None => ()
+      }
+      return
+    }
+    None => ()
+  }
   match permission_prompts_by_wid.get(surface_id) {
     Some(perm_sig) => {
       match parse_permission_prompt_json(raw) {
@@ -885,6 +949,33 @@ fn route_snapshot(surface_id : Int, raw : String) -> Unit {
   }
 }
 
+fn live_pages_rail_invoke_reply(
+  surface_id : Int,
+  req_id : Int64,
+  ok : Bool,
+  raw : String,
+) -> Bool {
+  guard live_pages_pending_by_wid.get(surface_id) is Some(pending) else { return false }
+  guard pending.get(req_id) is Some(method) else { return false }
+  pending.remove(req_id)
+  let err_sig = match live_pages_errors_by_wid.get(surface_id) {
+    Some(s) => s
+    None => {
+      let created = signals::signal("")
+      live_pages_errors_by_wid[surface_id] = created
+      created
+    }
+  }
+  ui::in_window(surface_id, fn() -> Unit {
+    if ok {
+      if err_sig.untracked() != "" { err_sig.set("") }
+    } else {
+      err_sig.set(format_invoke_error(method, raw))
+    }
+  })
+  true
+}
+
 pub extern "C" fn zan_pion_invoke_reply(
   surface_id : Int,
   req_id : Int64,
@@ -898,7 +989,10 @@ pub extern "C" fn zan_pion_invoke_reply(
         store.handle_invoke_reply(req_id, ok != 0, raw)
       })
     }
-    None => ()
+    None => {
+      let raw = unsafe { cstr_to_str(json_cstr) }
+      let _ = live_pages_rail_invoke_reply(surface_id, req_id, ok != 0, raw)
+    }
   }
 }
 

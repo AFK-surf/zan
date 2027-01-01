@@ -375,7 +375,7 @@ pub fn zan_space_page(store : SidebarStore, sid : String) -> shell_ui::ShellSpac
   }
   let folders : Array[(shell_ui::ShellFolderItem, Array[shell_ui::ShellTabItem])] = []
   for fl in snap.folders {
-    if mine(fl.space_id) {
+    if mine(fl.space_id) && !live_pages_should_hide_folder(snap.live_pages_capable, snap.live_pages_enabled, snap.live_pages_bound_folder_id, fl.id) {
       let live = match held_live.get(fl.id) {
         Some(xs) => xs
         None => []
