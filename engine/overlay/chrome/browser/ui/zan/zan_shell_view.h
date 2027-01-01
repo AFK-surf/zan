@@ -138,7 +138,7 @@ class ZanShellView : public views::View,
   bool IsRailInPlaceActive() const;
   bool IsTopToolbarSpanActive() const;
   bool GetPopupGeometryOrigin(views::Widget** out_browser,
-                              gfx::Point* out_origin) const;
+                              gfx::Point* out_origin);
   bool IsRightSideActive() const;
   void SetLaidOutExpandedSurfaceWidthDip(int width_dip);
   int laid_out_expanded_surface_width_dip() const {
