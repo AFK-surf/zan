@@ -502,3 +502,14 @@ Rules:
 - **Why**: Both buttons opened the same panel. One entry leaves more room for pinned extensions and provides a single anchor for the panel.
 - **Consequences**: The existing Site Controls panel continues to offer all extensions, their badges, pinning, and Manage Extensions. Host routing remains compatible with older shells.
 - **Acceptance**: Approved 2027-01-01 (merged duplicate Extensions puzzle button into Site Controls).
+
+## PDR-020 — macOS left-docked spanning top toolbar with anchored sidebar toggle
+
+- **Status**: Accepted · **Date**: 2027-01-01
+- **Decision**:
+  - On macOS when the sidebar is docked on the left, not in fullscreen, not in a member browser, not in rail-in-place, and the native Top Address Toolbar is mounted and visible (`ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN`, bit 30), the top toolbar spans the full window width (`spansWindow = true`) and the sidebar starts directly below it (`y = top_toolbar_h`).
+  - The sidebar toggle `[|]` lives exclusively in the spanning top toolbar right of the macOS traffic lights (`x = lead`, locked to 32 DIP width) so it never moves, fades, flickers, or collides with the traffic lights during collapse or expand.
+  - Back, Forward, Reload, and the Address Bar are offset by a layout-native `nav_gap` driven by `VerticalTabStripRegionView`'s physical right edge (`sidebarEdgeX`), landing pixel-for-pixel at the expanded resting position and gliding smoothly to dock beside `[|]` on collapse. Narrow windows shrink `nav_gap` first to preserve URL/DRM/right controls; the empty band between `[|]` and `Back` is exported as a third native window-drag rect (`ToolbarDragRects` size 3) and factored into bubble anchoring.
+  - When `topToolbarVisible == false`, Windows (no left traffic lights), right-side sidebar, fullscreen, hover flyout (`nav_gap = 0`), and `rail_in_place` all remain 100% unchanged (Windows 25%/32pt toolbar glide is tracked as a separate follow-up).
+- **Why**: Counter-translating a toggle inside the sliding sidebar surface over an asynchronous Remote GPU pipeline (ADR-017) risks 1–2 frames of compositor lag into the traffic lights, breaks continuous Space gradient sampling, and requires per-frame full sidebar snapshots. Giving `[|]` a single stationary host in the spanning top toolbar eliminates dual-surface handoff completely while keeping per-frame updates limited to lightweight top-toolbar snapshots.
+- **Consequences**: `zan_top_toolbar_span_policy.h` owns the activation predicate and geometry math independently of `IsRailInPlaceActive`; older UI libraries without bit 30 and older hosts without `sidebarEdgeX` fail open to the prior baseline.

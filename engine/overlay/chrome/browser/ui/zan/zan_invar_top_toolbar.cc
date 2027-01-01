@@ -26,6 +26,7 @@
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar.h"
 #include "chrome/browser/ui/zan/zan_top_toolbar_host_policy.h"
+#include "chrome/browser/ui/zan/zan_top_toolbar_span_policy.h"
 #include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/views/controls/native/native_view_host.h"
@@ -194,6 +195,41 @@ class ZanInvarTopToolbar final : public views::View {
     info.sidebar_visible = state_.FindBool("sidebarVisible").value_or(false);
     info.spans_window = state_.FindBool("spansWindow").value_or(false);
     info.is_mac = state_.FindBool("isMac").value_or(!!BUILDFLAG(IS_MAC));
+    if (info.spans_window && info.is_mac) {
+      const int nav_edge = TopToolbarNavEdgeForBrowser(browser_.get());
+      info.has_sidebar_edge = nav_edge >= 0;
+      if (info.has_sidebar_edge) {
+        const bool in_split =
+            state_.FindBool("splitActive").value_or(false) ||
+            state_.FindInt("splitCount").value_or(0) > 1;
+        const auto* drm = state_.FindDict("activeDrm");
+        const auto* prompt = drm ? drm->FindDict("prompt") : nullptr;
+        const double prompt_id =
+            prompt ? prompt->FindDouble("id").value_or(0.0) : 0.0;
+        const std::string* remembered =
+            drm ? drm->FindString("remembered") : nullptr;
+        const bool in_container =
+            drm && drm->FindBool("inContainer").value_or(false);
+        const bool activating =
+            drm && drm->FindBool("activating").value_or(false);
+        const bool has_drm = IsTopToolbarDrmBadgeVisible(
+            in_split, in_container, activating, prompt_id,
+            drm && drm->FindBool("canReenter").value_or(false),
+            remembered ? std::string_view(*remembered) : std::string_view{});
+        info.drm_badge_w_dip = has_drm ? 26 : 0;
+        info.drm_may_expand =
+            !in_split && prompt_id <= 0.0 && (activating || in_container);
+        const auto* exts = state_.FindList("extensions");
+        info.extension_count = exts ? static_cast<int>(exts->size()) : 0;
+        const int lead = (std::max)(8, info.leading_caption_inset);
+        const int trail = (std::max)(8, info.trailing_caption_inset);
+        const int ext_cap = (std::min)(6, info.extension_count);
+        const int pref_content_w =
+            (6 + ext_cap) * 32 + 6 + info.drm_badge_w_dip + 88 + 8;
+        info.nav_gap_dip = ComputeSpanningTopToolbarNavGapDip(
+            nav_edge, lead, 32, trail, bounds.width(), pref_content_w);
+      }
+    }
     return info;
   }
 
@@ -411,6 +447,12 @@ class ZanInvarTopToolbar final : public views::View {
                  DockedSidebarClaimedGapForBrowser(browser_.get()));
     snapshot.Set("windowTranslucent",
                  IsWindowBackdropTranslucent(browser_.get()));
+    const int nav_edge = TopToolbarNavEdgeForBrowser(browser_.get());
+    if (nav_edge >= 0) {
+      snapshot.Set("sidebarEdgeX", nav_edge);
+    } else {
+      snapshot.Remove("sidebarEdgeX");
+    }
     if (auto theme = GetFrameThemeForBrowser(browser_.get()))
       ApplyFrameTheme(snapshot, *theme);
     auto json = base::WriteJson(snapshot);

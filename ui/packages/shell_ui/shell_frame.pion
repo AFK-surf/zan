@@ -9746,6 +9746,7 @@ pub fn build_embedded_sidebar(
   trailing_seam~ : Option[() -> Double] = None,
   show_address~ : Option[() -> Bool] = None,
   show_nav~ : Option[() -> Bool] = None,
+  under_toolbar_by~ : Option[() -> Bool] = None,
   lights_caption~ : Option[() -> Double] = None,
   on_drag_rect~ : Option[(Double, Double, Double, Double) -> Unit] = None,
   footer_slot~ : Option[(view::View, SidebarTips) -> Unit] = None,
@@ -10125,7 +10126,9 @@ pub fn build_embedded_sidebar(
   }
 
   let build_arc = fn(host : view::View, rp : Option[(RailPlace, view::View)]) -> Unit {
-    let under_toolbar = rp is Some(_)
+    let under_toolbar = fn() -> Bool {
+      rp is Some(_) || (match under_toolbar_by { Some(f) => f(); None => false })
+    }
     let tabs_scroll = match rp { Some((at, _)) => at.pin_list; None => view::Scroll::new() }
     let _ = host.box(fn(sb : view::View) -> Unit {
       // (8pt from the window edge to every row, as Zen's 6pt toolbox padding and 2pt tab margin; on the page side 2pt
@@ -10146,7 +10149,10 @@ pub fn build_embedded_sidebar(
         })
       })
       .padding(match rp {
-        None => view::Live::By(fn() { (SP_8, eff_top_inset(), eff_trailing_inset(), SP_6) })
+        None => view::Live::By(fn() {
+          let top_pad = if under_toolbar() { dmath::max(eff_top_inset(), SP_4) } else { eff_top_inset() }
+          (SP_8, top_pad, eff_trailing_inset(), SP_6)
+        })
         Some((at, _)) => view::Live::By(fn() {
           let (a, b) = shell_rail_pads(at, eff_trailing_inset())
           (a, eff_top_inset(), b, SP_6)
@@ -10160,11 +10166,21 @@ pub fn build_embedded_sidebar(
       let sb_hovered = signals::computed(fn(_prev) -> Bool { sb.pointed() || sb.pointed_in() })
 
       // Top row: macOS traffic-light clearance + flat nav controls + draggable spacer.
-      // (none under a spanning toolbar: its toggle and navigation live there, PDR-011)
-      if !under_toolbar {
+      // (none under a spanning toolbar: its toggle and navigation live there, PDR-011 / PDR-020)
+      if !(rp is Some(_)) {
+      match on_drag_rect {
+        Some(report_drag) => {
+          sb.reacts(under_toolbar, fn(ut : Bool) -> Unit {
+            if ut { report_drag(0.0, 0.0, 0.0, 0.0) }
+          }, at_start=false)
+        }
+        None => ()
+      }
+      sb.show(fn() { !under_toolbar() }, at_once=true, fn(top_host : view::View) -> Unit {
+      let _ = top_host.shrink(view::Live::Is(0.0))
       // Below the single-row width threshold, action buttons smoothly glide onto a second row
       // (same View nodes interpolated via `wrap_way`, zero unmount/remount or frame jumps).
-      let _ = sb.box(fn(top : view::View) -> Unit {
+      let _ = top_host.box(fn(top : view::View) -> Unit {
         let top_row2_h : Double = SP_32
         let top_row3_h : Double = 30.0
         let top_wrap_ms : Double = 180.0
@@ -10420,6 +10436,7 @@ pub fn build_embedded_sidebar(
           None => ()
         }
       })
+      })
       }
 
       let _ = sb.box(fn(tabs : view::View) -> Unit {
@@ -10484,10 +10501,17 @@ pub fn build_embedded_sidebar(
                   (c.build)(slot, fn() { (SP_0, SHELL_TOP_ROW_H) })
                 } else {
                   let _ = slot.over_at(view::Live::By(fn() {
-                    (Some(SP_0 - SP_8), Some(SP_0 - (toolbar_height() + lights_pad() + SP_4)),
+                    let top_off = if under_toolbar() {
+                      dmath::max(eff_top_inset(), SP_4)
+                    } else {
+                      toolbar_height() + lights_pad() + SP_4
+                    }
+                    (Some(SP_0 - SP_8), Some(SP_0 - top_off),
                       Some(SP_0 - eff_trailing_inset()), Some(SP_0 - SP_6))
                   }))
-                  (c.build)(slot, fn() { (lights_pad(), toolbar_height()) })
+                  (c.build)(slot, fn() {
+                    if under_toolbar() { (SP_0, SHELL_TOP_ROW_H) } else { (lights_pad(), toolbar_height()) }
+                  })
                 }
               })
             })

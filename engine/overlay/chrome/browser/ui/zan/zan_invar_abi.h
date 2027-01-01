@@ -104,6 +104,11 @@ extern "C" {
 // opposite-side companion rail). Reserved in PR 1a; runtime advertisement is
 // enabled in PR 1c once pool + overlay + rail + frameless windowing are ready.
 #define ZAN_INVAR_CAP_LIVE_PAGES (1u << 29)
+// The UI supports macOS left-docked spanning top toolbar (PDR-020): the top
+// toolbar spans the full window width, keeps `[|]` anchored right of the
+// traffic lights, and glides Back/Forward/Reload/URL with `sidebarEdgeX`.
+// Bidirectional mixed-version gate: hosts span only when this bit is set.
+#define ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN (1u << 30)
 
 typedef struct ZanInvarRect {
   float x;

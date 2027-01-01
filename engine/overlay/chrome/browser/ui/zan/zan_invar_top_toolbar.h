@@ -22,6 +22,11 @@ struct TopToolbarBubbleAnchorInfo {
   bool sidebar_visible = false;
   bool spans_window = false;
   bool is_mac = false;
+  bool has_sidebar_edge = false;
+  int nav_gap_dip = 0;
+  int drm_badge_w_dip = 0;
+  bool drm_may_expand = false;
+  int extension_count = 0;
 };
 void UpdateTopToolbar(BrowserWindowInterface* browser,
                       base::WeakPtr<ZanInvarSidebar> sidebar,

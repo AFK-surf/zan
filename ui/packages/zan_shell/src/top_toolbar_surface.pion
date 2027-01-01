@@ -152,6 +152,11 @@ pub fn parse_top_toolbar_json_preserving(
         can_go_back: jv_bool(m, "canGoBack", false), can_go_forward: jv_bool(m, "canGoForward", false),
         loading: jv_bool(m, "loading", false), is_secure,
         spans_window: jv_bool(m, "spansWindow", false), sidebar_visible: jv_bool(m, "sidebarVisible", true),
+        sidebar_edge_x: match json::obj_get(m, "sidebarEdgeX") {
+          Some(json::JsonValue::JInt(n)) => n.to_double()
+          Some(json::JsonValue::JFloat(d)) => d
+          _ => -1.0
+        },
         dark, is_mac, leading_caption_inset: lead, trailing_caption_inset: trail, leading_seam_inset: lead_seam,
         space_theme, frame_resolved, frame_bg, paper_noise: jv_bool(m, "paperNoise", true), is_paper,
         is_private: jv_bool(m, "isPrivate", jv_bool(m, "isOffTheRecord", false)),

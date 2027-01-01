@@ -390,6 +390,7 @@ pub struct SidebarSnapshot {
   ///| card grows, and the side it stands at.
   pub rail_in_place_capable : Bool
   pub rail_in_place : Bool
+  pub spans_window : Bool
   pub sidebar_expanded_width : Int
   pub sidebar_side_capable : Bool
   pub sidebar_side_right : Bool
@@ -492,6 +493,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     collapsed_icon_rail_width: 0,
     rail_in_place_capable: false,
     rail_in_place: false,
+    spans_window: false,
     sidebar_expanded_width: 0,
     sidebar_side_capable: false,
     sidebar_side_right: false,
@@ -1679,6 +1681,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut collapsed_icon_rail_width = 0
   let mut rail_in_place_capable = false
   let mut rail_in_place = false
+  let mut spans_window = false
   let mut sidebar_expanded_width = 0
   let mut sidebar_side_capable = false
   let mut sidebar_side_right = false
@@ -1783,6 +1786,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "collapsedIconRailPref") { collapsed_icon_rail_pref = sj_read_bool(j, false) }
     else if sj_key_eq(j, "collapsedIconRailWidth") { collapsed_icon_rail_width = sj_read_int(j, 0) }
     else if sj_key_eq(j, "railInPlace") { rail_in_place = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "spansWindow") { spans_window = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarExpandedWidth") { sidebar_expanded_width = sj_read_int(j, 0) }
     else if sj_key_eq(j, "sidebarSide") { sidebar_side_right = sj_read_str(j, "") == "right" }
     else if sj_key_eq(j, "sidebarSidePref") {
@@ -1922,7 +1926,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     crash_reporting_enabled, ui_language, window_close_tab_policy, auto_archive_tabs_after, default_browser_state,
     auto_pip_enabled, split_active, sidebar_width, sidebar_presentation, sidebar_docking,
     collapsed_icon_rail_pref, collapsed_icon_rail_width,
-    rail_in_place_capable, rail_in_place, sidebar_expanded_width,
+    rail_in_place_capable, rail_in_place, spans_window, sidebar_expanded_width,
     sidebar_side_capable, sidebar_side_right,
     sidebar_side_pref_right: sidebar_side_pref_right.unwrap_or(sidebar_side_right),
     live_pages_capable, live_pages_enabled, live_pages_bound_folder_id,
@@ -2665,6 +2669,7 @@ pub struct SidebarStore {
   pub collapsed_icon_rail_pref : signals::Signal[Bool]
   pub collapsed_icon_rail_width : signals::Signal[Int]
   pub rail_in_place : signals::Signal[Bool]
+  pub spans_window : signals::Signal[Bool]
   pub sidebar_expanded_width : signals::Signal[Int]
   pub rail_card_w_dip : signals::Signal[Int]
   pub sidebar_side_right : signals::Signal[Bool]
@@ -3016,6 +3021,8 @@ pub fn SidebarStore::new(
   // Low-frequency window/profile layout-mode switches (flip only on Settings toggle, never per animation frame).
   let rail_in_place = signals::signal(false)
   rail_in_place.set_broadcast(true)
+  let spans_window = signals::signal(false)
+  spans_window.set_broadcast(true)
   let sidebar_side_right = signals::signal(false)
   sidebar_side_right.set_broadcast(true)
   SidebarStore::{
@@ -3157,6 +3164,7 @@ pub fn SidebarStore::new(
     collapsed_icon_rail_pref: signals::signal(false),
     collapsed_icon_rail_width: signals::signal(0),
     rail_in_place,
+    spans_window,
     sidebar_expanded_width: signals::signal(0),
     rail_card_w_dip: signals::signal(244),
     sidebar_side_right,
@@ -6188,6 +6196,7 @@ fn SidebarStore::apply_snapshot_inner(
     self.unpin_expect_dock.set(true)
   }
   self.rail_in_place.set(next_rail_in_place)
+  self.spans_window.set(snap.spans_window || next_rail_in_place)
   self.sidebar_expanded_width.set(if snap.sidebar_expanded_width > 0 { snap.sidebar_expanded_width } else { 0 })
   self.rail_card_w_dip.set(if snap.sidebar_expanded_width > 0 {
     snap.sidebar_expanded_width

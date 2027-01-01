@@ -10723,9 +10723,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("topToolbarRequiresOwnWindow", GetActiveBrowser() != browser_);
   if (shell_view_) {
     const bool rail_in_place = shell_view_->IsRailInPlaceActive();
+    if (rail_in_place || shell_view_->IsMacTopToolbarSpanActive()) snap.Set("spansWindow", true);
     if (rail_in_place) {
       snap.Set("railInPlace", true);
-      snap.Set("spansWindow", true);
       // Horizontal-only page-facing shadow margin (`y`, height, top, bottom,
       // and window-edge side unchanged; right side shifts surface origin toward
       // the webpage by `shadowRoom`).
