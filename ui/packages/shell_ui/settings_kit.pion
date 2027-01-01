@@ -169,28 +169,28 @@ pub fn sk_button(
   b.min_width(view::Live::Is(Some(if min_w > ctrl_h { min_w } else { ctrl_h }))).shrink(view::Live::Is(0.0))
 }
 
-///| A segmented control of equal options: lg's flat segmented control (no lens), 28pt tall with 8pt corners, a radio
-///| group `said` names, each option `option_w` wide; the picked option's words in ink, the others a step quieter.
-pub fn sk_segmented(
+pub fn sk_segmented_by(
   parent : view::View,
-  options : Array[(String, String)],
+  options : Array[(String, () -> String)],
   value : () -> String,
   pick : (String) -> Unit,
-  said : String,
+  said : () -> String,
   option_w~ : Double = 58.0,
 ) -> view::View {
-  let titles : Array[String] = []
-  for opt in options {
-    titles.push(opt.1)
-  }
-  lg::liquid_segmented_node(
+  let v = lg::liquid_segmented_node(
     parent,
-    fn() { titles },
     fn() {
-      let v = value()
+      let titles : Array[String] = []
+      for opt in options {
+        titles.push((opt.1)())
+      }
+      titles
+    },
+    fn() {
+      let cur = value()
       let mut i = 0
       while i < options.length() {
-        if options[i].0 == v {
+        if options[i].0 == cur {
           return i
         }
         i += 1
@@ -209,7 +209,7 @@ pub fn sk_segmented(
     flat=true,
     lens=false,
     kind=headless::GroupKind::Radio,
-    said=said,
+    said=signals::untracked(said),
     render_item=fn(seg : view::View, i : Int, chosen : () -> Bool) -> Unit {
       let _ = <ui::Text
         in={seg}
@@ -220,10 +220,30 @@ pub fn sk_segmented(
           let s = lg::surface_in(seg)
           if chosen() { s.ink } else { s.ink_secondary }
         }
-        text={titles[i]}
+        text_by=>{(options[i].1)()}
       />
     },
   )
+  let _ = v.says(view::Live::By(fn() { Some(view::said(view::Role::RadioGroup, label=said(), vertical=false)) }))
+  v
+}
+
+///| A segmented control of equal options: lg's flat segmented control (no lens), 28pt tall with 8pt corners, a radio
+///| group `said` names, each option `option_w` wide; the picked option's words in ink, the others a step quieter.
+pub fn sk_segmented(
+  parent : view::View,
+  options : Array[(String, String)],
+  value : () -> String,
+  pick : (String) -> Unit,
+  said : String,
+  option_w~ : Double = 58.0,
+) -> view::View {
+  let opts : Array[(String, () -> String)] = []
+  for opt in options {
+    let lbl = opt.1
+    opts.push((opt.0, fn() { lbl }))
+  }
+  sk_segmented_by(parent, opts, value, pick, fn() { said }, option_w=option_w)
 }
 
 ///| A switch: lg's toggle at the desktop size (38 by 22, an 18pt round thumb, no lens), the accent as its on color. Off,
@@ -430,7 +450,7 @@ pub fn sk_avatar(
     // (under its picture no ground: the letter's color would show as a fringe round the picture's edge)
     .ground(view::Live::By(fn() { if pictured() { 0L } else { ground_by() } }))
     .says(view::Live::By(fn() {
-      Some(view::said(view::Role::Image, label=name_by() + (if active_by() { ", in use" } else { "" })))
+      Some(view::said(view::Role::Image, label=name_by() + (if active_by() { tr(", in use", "，使用中") } else { "" })))
     }))
     if photo_by is Some(_) {
       // (its picture is the round's own, its corners the round's: drawn only once decoded, which drawing it asks for)
@@ -499,6 +519,7 @@ pub fn sk_icon_button(
   on_press : () -> Unit,
   tips~ : Option[SkTips] = None,
   danger~ : Bool = false,
+  tip_by? : () -> String,
 ) -> view::View {
   let red : Option[() -> Int64] = if danger { Some(fn() { lg::surface_in(parent).danger }) } else { None }
   let b = lg::liquid_icon_button_node(
@@ -519,7 +540,7 @@ pub fn sk_icon_button(
   )
   // (its tip, on the button itself so the pointer and the keyboard's focus both open it)
   match tips {
-    Some(tt) => tt.add(b, tip)
+    Some(tt) => tt.add_by(b, match tip_by { Some(f) => f; None => fn() { tip } })
     None => ()
   }
   b
@@ -529,8 +550,8 @@ pub fn sk_icon_button(
 pub struct SkTips {
   group : headless::TooltipGroup[Int]
   armed : signals::Ref[Bool]
-  waiting : signals::Ref[Array[(view::View, String)]]
-  anchors : signals::Ref[Array[(Int, view::View, String)]]
+  waiting : signals::Ref[Array[(view::View, () -> String)]]
+  anchors : signals::Ref[Array[(Int, view::View, () -> String)]]
   next : signals::Ref[Int]
 }
 
@@ -546,7 +567,7 @@ pub fn SkTips::arm_by(self : SkTips, zone : view::View) -> Unit {
       self.armed.v = true
       for w in self.waiting.v {
         if w.0.alive() {
-          self.trigger(w.0, w.1)
+          self.trigger_by(w.0, w.1)
         }
       }
       self.waiting.v = []
@@ -556,14 +577,22 @@ pub fn SkTips::arm_by(self : SkTips, zone : view::View) -> Unit {
 
 ///| `node` shows `words` as its tip: now if the tips are armed, else once they are.
 pub fn SkTips::add(self : SkTips, node : view::View, words : String) -> Unit {
-  if self.armed.v { self.trigger(node, words) } else { self.waiting.v.push((node, words)) }
+  self.add_by(node, fn() { words })
+}
+
+pub fn SkTips::add_by(self : SkTips, node : view::View, words : () -> String) -> Unit {
+  if self.armed.v { self.trigger_by(node, words) } else { self.waiting.v.push((node, words)) }
 }
 
 ///| `node` shows `words` as its tip.
 pub fn SkTips::trigger(self : SkTips, node : view::View, words : String) -> Unit {
+  self.trigger_by(node, fn() { words })
+}
+
+pub fn SkTips::trigger_by(self : SkTips, node : view::View, words : () -> String) -> Unit {
   self.next.v = self.next.v + 1
   let key = 1000000 + self.next.v
-  let kept : Array[(Int, view::View, String)] = []
+  let kept : Array[(Int, view::View, () -> String)] = []
   for a in self.anchors.v {
     if a.1.alive() && !signals::untracked(fn() { a.1.leaving() }) {
       kept.push(a)
@@ -583,9 +612,9 @@ pub fn SkTips::layer(self : SkTips, layer : view::View) -> Unit {
           if a.0 == key {
             let words = a.2
             let anchor = a.1.id()
-            let _ = headless::tooltip_bubble(v, fn() { words }, fn(b : view::View) -> Unit {
+            let _ = headless::tooltip_bubble(v, words, fn(b : view::View) -> Unit {
               let _ = b.beside(anchor, side=view::Side::Left, along=view::Along::Middle, offset=SP_8, padding=SP_8).points(view::Live::Is(false))
-              let _ = lg::liquid_tooltip_bubble_node(b, fn() { words })
+              let _ = lg::liquid_tooltip_bubble_node(b, words)
             })
           }
         }

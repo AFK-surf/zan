@@ -678,6 +678,7 @@ pub fn shell_panel_header(
   leading~ : Option[(view::View) -> Unit] = None,
   trailing~ : (view::View) -> Unit = fn(_v) { () },
   close_ref? : signals::Ref[Option[view::View]],
+  close_label_by? : () -> String,
 ) -> view::View {
   parent.box(fn(hdr : view::View) -> Unit {
     let _ = hdr
@@ -711,7 +712,10 @@ pub fn shell_panel_header(
       })
     })
     trailing(hdr)
-    let close = shell_panel_close_btn(hdr, close_label, on_close)
+    let close = match close_label_by {
+      Some(f) => shell_panel_icon_btn(hdr, f, ICON_CLOSE, on_close)
+      None => shell_panel_close_btn(hdr, close_label, on_close)
+    }
     match close_ref {
       Some(r) => r.v = Some(close)
       None => ()

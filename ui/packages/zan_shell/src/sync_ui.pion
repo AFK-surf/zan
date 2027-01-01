@@ -215,6 +215,9 @@ pub fn sync_format_month_day(ms : Int64) -> String {
   let mp = (5L * doy + 2L) / 153L
   let day = (doy - (153L * mp + 2L) / 5L + 1L).to_int()
   let month = (mp + (if mp < 10L { 3L } else { -9L })).to_int()
+  if shell_ui::current_locale() == shell_ui::Locale::ZhHans {
+    return month.to_string() + "月" + day.to_string() + "日"
+  }
   let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
   let mon = if month >= 1 && month <= 12 { names[month - 1] } else { "Jan" }
   mon + " " + day.to_string()
@@ -224,21 +227,26 @@ pub fn sync_format_month_day(ms : Int64) -> String {
 pub fn sync_last_synced(last_sync_ms : Int64, now_ms : Double) -> String {
   if last_sync_ms <= 0L { return "" }
   let diff = now_ms - last_sync_ms.to_double()
-  "Last synced " + (
-    if diff < 60000.0 { "just now" }
-    else if diff < 3600000.0 { (diff / 60000.0).to_int().to_string() + " min ago" }
-    else if diff < 86400000.0 { (diff / 3600000.0).to_int().to_string() + " hr ago" }
-    else if diff < 172800000.0 { "yesterday" }
-    else { sync_format_month_day(last_sync_ms) }
-  )
+  let when = if diff < 60000.0 {
+    shell_ui::tr("just now", "刚刚")
+  } else if diff < 3600000.0 {
+    shell_ui::tr1("{0} min ago", "{0} 分钟前", (diff / 60000.0).to_int().to_string())
+  } else if diff < 86400000.0 {
+    shell_ui::tr1("{0} hr ago", "{0} 小时前", (diff / 3600000.0).to_int().to_string())
+  } else if diff < 172800000.0 {
+    shell_ui::tr("yesterday", "昨天")
+  } else {
+    sync_format_month_day(last_sync_ms)
+  }
+  shell_ui::tr1("Last synced {0}", "上次同步：{0}", when)
 }
 
 pub fn sync_format_device_ago(updated_at_ms : Int64, now_ms : Double) -> String {
   if updated_at_ms <= 0L { return "" }
   let diff = now_ms - updated_at_ms.to_double()
   if diff < 3600000.0 { "" }
-  else if diff < 86400000.0 { (diff / 3600000.0).to_int().to_string() + " hr ago" }
-  else if diff < 172800000.0 { "Yesterday" }
+  else if diff < 86400000.0 { shell_ui::tr1("{0} hr ago", "{0} 小时前", (diff / 3600000.0).to_int().to_string()) }
+  else if diff < 172800000.0 { shell_ui::tr("Yesterday", "昨天") }
   else { sync_format_month_day(updated_at_ms) }
 }
 
@@ -277,40 +285,40 @@ pub fn sync_face(s : SyncStatusState, sign_in_clicked~ : Bool = false, reauth_wa
 
 pub fn sync_face_title(f : SyncFace) -> String {
   match f {
-    SyncFace::Unavailable => "Sync isn't available"
-    SyncFace::Off => "Sync is off"
-    SyncFace::SignInFailed => "Sync is off"
-    SyncFace::SigningIn => "Waiting for Google…"
-    SyncFace::PausedWaiting => "Waiting for Google…"
-    SyncFace::DeviceOff => "Sync is off on this device"
-    SyncFace::Syncing => "Syncing…"
-    SyncFace::NotYetSynced => "Ready to sync"
-    SyncFace::Synced => "Up to date"
-    SyncFace::Paused => "Sync is paused"
-    SyncFace::Failing => "Couldn't sync"
+    SyncFace::Unavailable => shell_ui::tr("Sync isn't available", "同步不可用")
+    SyncFace::Off => shell_ui::tr("Sync is off", "同步已关闭")
+    SyncFace::SignInFailed => shell_ui::tr("Sync is off", "同步已关闭")
+    SyncFace::SigningIn => shell_ui::tr("Waiting for Google…", "正在等待 Google…")
+    SyncFace::PausedWaiting => shell_ui::tr("Waiting for Google…", "正在等待 Google…")
+    SyncFace::DeviceOff => shell_ui::tr("Sync is off on this device", "此设备的同步已关闭")
+    SyncFace::Syncing => shell_ui::tr("Syncing…", "正在同步…")
+    SyncFace::NotYetSynced => shell_ui::tr("Ready to sync", "准备就绪")
+    SyncFace::Synced => shell_ui::tr("Up to date", "已是最新")
+    SyncFace::Paused => shell_ui::tr("Sync is paused", "同步已暂停")
+    SyncFace::Failing => shell_ui::tr("Couldn't sync", "无法同步")
   }
 }
 
 ///| The line under the R2 `Sync` title: one calm status sentence, never leaking raw host error strings.
 pub fn sync_face_detail(f : SyncFace, s : SyncStatusState, now_ms~ : Double = ui::wall_ms()) -> String {
   let last = sync_last_synced(s.last_sync_ms, now_ms)
-  let then_last = fn(lead : String) -> String { if last == "" { lead } else { lead + " " + last + "." } }
+  let then_last = fn(lead : String) -> String { if last == "" { lead } else { lead + " " + last + shell_ui::tr(".", "。") } }
   match f {
-    SyncFace::Unavailable => "Google sign-in is unavailable in this version."
+    SyncFace::Unavailable => shell_ui::tr("Google sign-in is unavailable in this version.", "此版本暂不支持 Google 登录。")
     SyncFace::Off => {
       let le = s.last_account_email.trim()
-      if le != "" { "Last synced with " + le }
-      else { "Keep tabs, history, Spaces, and bookmarks in step across your devices." }
+      if le != "" { shell_ui::tr1("Last synced with {0}", "上次同步账号：{0}", le) }
+      else { shell_ui::tr("Keep tabs, history, Spaces, and bookmarks in step across your devices.", "在你的多台设备间同步标签页、历史记录、空间与书签。") }
     }
-    SyncFace::SignInFailed => "Sign-in wasn't completed. Try again when you're ready."
-    SyncFace::SigningIn => "Finish signing in with Google in your browser."
-    SyncFace::PausedWaiting => "Finish signing in with Google in your browser."
-    SyncFace::DeviceOff => "Nothing syncs while this is off."
-    SyncFace::Syncing => "Syncing…"
-    SyncFace::NotYetSynced => "This device hasn't synced yet."
+    SyncFace::SignInFailed => shell_ui::tr("Sign-in wasn't completed. Try again when you're ready.", "登录未完成，请稍后重试。")
+    SyncFace::SigningIn => shell_ui::tr("Finish signing in with Google in your browser.", "请在浏览器中完成 Google 登录。")
+    SyncFace::PausedWaiting => shell_ui::tr("Finish signing in with Google in your browser.", "请在浏览器中完成 Google 登录。")
+    SyncFace::DeviceOff => shell_ui::tr("Nothing syncs while this is off.", "关闭期间不会同步任何数据。")
+    SyncFace::Syncing => shell_ui::tr("Syncing…", "正在同步…")
+    SyncFace::NotYetSynced => shell_ui::tr("This device hasn't synced yet.", "此设备尚未同步。")
     SyncFace::Synced => last
-    SyncFace::Paused => "Paused. Sign in again to keep syncing."
-    SyncFace::Failing => then_last("Couldn't sync. Zan will keep trying.")
+    SyncFace::Paused => shell_ui::tr("Paused. Sign in again to keep syncing.", "已暂停，请重新登录以继续同步。")
+    SyncFace::Failing => then_last(shell_ui::tr("Couldn't sync. Zan will keep trying.", "同步失败，Zan 会继续重试。"))
   }
 }
 
@@ -322,18 +330,27 @@ pub fn sync_covers_footnote(sc : SyncScopesState, scopes_present~ : Bool = true)
   let all_on = sc.tabs && sc.history && sc.spaces && sc.bookmarks && sc.extensions
   let none_on = !sc.tabs && !sc.history && !sc.spaces && !sc.bookmarks && !sc.extensions
   if !scopes_present || all_on {
-    return "Sync covers your tabs, history, Spaces, bookmarks, and extension list, kept in your own Google Drive. Passwords and passkeys are never synced."
+    return shell_ui::tr(
+      "Sync covers your tabs, history, Spaces, bookmarks, and extension list, kept in your own Google Drive. Passwords and passkeys are never synced.",
+      "同步范围涵盖你的标签页、历史记录、空间、书签和扩展列表，数据保存在你自己的 Google Drive 中。密码和通行密钥绝不会同步。",
+    )
   }
   if none_on {
-    return "No sync categories are currently enabled. Passwords and passkeys are never synced."
+    return shell_ui::tr(
+      "No sync categories are currently enabled. Passwords and passkeys are never synced.",
+      "当前未启用任何同步类别。密码和通行密钥绝不会同步。",
+    )
   }
+  let zh = shell_ui::current_locale() == shell_ui::Locale::ZhHans
   let parts : Array[String] = []
-  if sc.tabs { parts.push("tabs") }
-  if sc.history { parts.push("history") }
-  if sc.spaces { parts.push("Spaces") }
-  if sc.bookmarks { parts.push("bookmarks") }
-  if sc.extensions { parts.push("extension list") }
-  let joined = if parts.length() == 1 {
+  if sc.tabs { parts.push(if zh { "标签页" } else { "tabs" }) }
+  if sc.history { parts.push(if zh { "历史记录" } else { "history" }) }
+  if sc.spaces { parts.push(if zh { "空间" } else { "Spaces" }) }
+  if sc.bookmarks { parts.push(if zh { "书签" } else { "bookmarks" }) }
+  if sc.extensions { parts.push(if zh { "扩展列表" } else { "extension list" }) }
+  let joined = if zh {
+    parts.join("、")
+  } else if parts.length() == 1 {
     parts[0]
   } else if parts.length() == 2 {
     parts[0] + " and " + parts[1]
@@ -349,20 +366,24 @@ pub fn sync_covers_footnote(sc : SyncScopesState, scopes_present~ : Bool = true)
     }
     sb.to_string()
   }
-  "Sync covers your " + joined + ", kept in your own Google Drive. Passwords and passkeys are never synced."
+  shell_ui::tr1(
+    "Sync covers your {0}, kept in your own Google Drive. Passwords and passkeys are never synced.",
+    "同步范围涵盖你的{0}，数据保存在你自己的 Google Drive 中。密码和通行密钥绝不会同步。",
+    joined,
+  )
 }
 
 ///| The face in a word, beside `Sync settings` in About.
 pub fn sync_face_word(f : SyncFace) -> String {
   match f {
     SyncFace::Unavailable => ""
-    SyncFace::Syncing => "On"
-    SyncFace::NotYetSynced => "On"
-    SyncFace::Synced => "On"
-    SyncFace::Paused => "Paused"
-    SyncFace::PausedWaiting => "Paused"
-    SyncFace::Failing => "Not syncing"
-    _ => "Off"
+    SyncFace::Syncing => shell_ui::tr("On", "已开启")
+    SyncFace::NotYetSynced => shell_ui::tr("On", "已开启")
+    SyncFace::Synced => shell_ui::tr("On", "已开启")
+    SyncFace::Paused => shell_ui::tr("Paused", "已暂停")
+    SyncFace::PausedWaiting => shell_ui::tr("Paused", "已暂停")
+    SyncFace::Failing => shell_ui::tr("Not syncing", "未同步")
+    _ => shell_ui::tr("Off", "已关闭")
   }
 }
 
@@ -632,8 +653,8 @@ fn json_obj_sync_set_scope(scope_name : String, enabled : Bool) -> String {
   jw_end(sb)
 }
 
-let ov_kw_sync : String = "sync on this device off not syncing start syncing sync again synced data google account drive sign in out sign out profiles combine rejoin pause status open tabs history spaces pinned folders bookmarks extension list devices delete data"
-let ov_kw_about_sync : String = "early access sync google drive other devices settings"
+let ov_kw_sync : String = "sync on this device off not syncing start syncing sync again synced data google account drive sign in out sign out profiles combine rejoin pause status open tabs history spaces pinned folders bookmarks extension list devices delete data 同步 谷歌 云端硬盘 登录 退出登录 重新登录 未同步 开始同步 重新同步 同步数据 个人资料 空间 标签页 历史记录 书签 扩展 扩展列表 设备 删除数据"
+let ov_kw_about_sync : String = "early access sync google drive other devices settings 抢先体验 同步 同步设置 其他设备 设置"
 
 fn ov_sync_has_match(q : String) -> Bool {
   shell_ui::shell_settings_matches_filter(q, ov_kw_sync)
@@ -698,7 +719,7 @@ fn sync_google_g_shapes(size : Double) -> Array[paint::Shape] {
 ///| Official Google Sign-In button (light `#FFFFFF`/`#747775`/`#1F1F1F`, dark `#131314`/`#8E918F`/`#E3E3E3`,
 ///| 12pt leading, 10pt gap, 28pt Zan button height & 7pt radius).
 fn sync_sign_in_button(parent : view::View, on_press : () -> Unit) -> Unit {
-  let _ = headless::button(parent, fn() { "Sign in with Google" }, fn(_v) { on_press() }, fn(b : view::View, btn : headless::Button) -> Unit {
+  let _ = headless::button(parent, fn() { shell_ui::tr("Sign in with Google", "使用 Google 登录") }, fn(_v) { on_press() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(shell_ui::SK_CTRL_H))).padding(view::Live::Is((shell_ui::SP_12, shell_ui::SP_0, shell_ui::SP_12, shell_ui::SP_0))).gap(view::Live::Is(shell_ui::SP_10)).radius(view::Live::Is(shell_ui::SP_8 - 1.0)).ground(view::Live::By(fn() {
       let d = lg::is_dark_in(b)
       if btn.pressed() { if d { 0x28292AFFL } else { 0xEFEFEFFFL } }
@@ -714,33 +735,36 @@ fn sync_sign_in_button(parent : view::View, on_press : () -> Unit) -> Unit {
     let _ = b.box(fn(g : view::View) -> Unit {
       let _ = g.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).shapes(view::Live::Is(sync_google_g_shapes(16.0)))
     })
-    let _ = <ui::Text in={b} size={shell_ui::TX_BODY} weight={500} lines={1} color_by=>{if lg::is_dark_in(b) { 0xE3E3E3FFL } else { 0x1F1F1FFFL }} text="Sign in with Google" />
+    let _ = <ui::Text in={b} size={shell_ui::TX_BODY} weight={500} lines={1} color_by=>{if lg::is_dark_in(b) { 0xE3E3E3FFL } else { 0x1F1F1FFFL }} text_by=>{shell_ui::tr("Sign in with Google", "使用 Google 登录")} />
   })
 }
 
 pub fn build_zan_about_sync_group(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
   let status = fn() -> SyncStatusState { store.sync_status.get() }
   let footnote = fn() -> String {
-    if sync_face(status()) == SyncFace::DeviceOff { sync_face_title(SyncFace::DeviceOff) + ". You're still signed in." }
-    else { "Adds Sync to Settings and Other Devices to Library." }
+    if sync_face(status()) == SyncFace::DeviceOff {
+      shell_ui::tr1("{0}. You're still signed in.", "{0}，但你仍处于登录状态。", sync_face_title(SyncFace::DeviceOff))
+    } else {
+      shell_ui::tr("Adds Sync to Settings and Other Devices to Library.", "在设置中添加“同步”，并在资源库中添加“其他设备”。")
+    }
   }
   shell_ui::shell_settings_group_dyn(parent, "Early Access", footnote, fn() { ov_about_sync_matches(store, q()) }, fn(g : view::View) -> Unit {
-    sync_scope_row(g, "cloud", "Sync with Google Drive", fn() { status().feature_enabled }, fn(on) { sync_set_feature(store, on) })
+    sync_scope_row(g, "cloud", fn() { shell_ui::tr("Sync with Google Drive", "使用 Google Drive 同步") }, fn() { status().feature_enabled }, fn(on) { sync_set_feature(store, on) })
     g.show(fn() { sync_status_ui_visible(status()) }, at_once=true, fn(slot : view::View) -> Unit {
       shell_ui::shell_settings_rule(slot)
-      shell_ui::shell_settings_press_row(slot, "Sync settings", "", "Sync settings", fn() { sync_face_word(sync_face(status())) }, fn() { zan_open_sync_settings(store) })
+      shell_ui::shell_settings_press_row(slot, "Sync settings", "", "Sync settings", fn() { sync_face_word(sync_face(status())) }, fn() { zan_open_sync_settings(store) }, a11y_by=fn() { shell_ui::tr("Sync settings", "同步设置") }, label_by=fn() { shell_ui::tr("Sync settings", "同步设置") })
     })
-  })
+  }, caption_by=fn() { shell_ui::tr("Early Access", "抢先体验") })
 }
 
 fn sync_set_feature(store : SidebarStore, on : Bool) -> Unit {
   (store.invoke)("syncSetFeatureEnabled", json_obj_bool("enabled", on))
 }
 
-fn sync_scope_row(g : view::View, icon_name : String, label : String, on : () -> Bool, on_change : (Bool) -> Unit) -> Unit {
-  shell_ui::shell_settings_row(g, icon_name, label, fn(tr : view::View) -> Unit {
-    let _ = shell_ui::shell_settings_toggle(tr, on, on_change, fn() { label })
-  })
+fn sync_scope_row(g : view::View, icon_name : String, label : () -> String, on : () -> Bool, on_change : (Bool) -> Unit) -> Unit {
+  shell_ui::shell_settings_row(g, icon_name, "", fn(tr_v : view::View) -> Unit {
+    let _ = shell_ui::shell_settings_toggle(tr_v, on, on_change, label)
+  }, label_by=label)
 }
 
 ///| The round mark a Sync row leads with, as wide as the account's avatar above it.
@@ -937,28 +961,28 @@ fn sync_exception_row(
       let it = item_by()
       if it.state == SyncProfileState::PausedMismatch {
         let em = it.paused_email.trim()
-        if em != "" { "Last synced with " + em } else { "Last synced with another account" }
+        if em != "" { shell_ui::tr1("Last synced with {0}", "上次同步账号：{0}", em) } else { shell_ui::tr("Last synced with another account", "上次与其他账号同步") }
       } else {
-        "Removed from sync on another device"
+        shell_ui::tr("Removed from sync on another device", "已在其他设备上移出同步")
       }
     },
-    fn(tr : view::View) -> Unit {
-      tr.pick(is_paused, at_once=true, fn(slot : view::View, paused : Bool) -> Unit {
+    fn(tr_v : view::View) -> Unit {
+      tr_v.pick(is_paused, at_once=true, fn(slot : view::View, paused : Bool) -> Unit {
         if paused {
           let _ = shell_ui::sk_button(
             slot,
-            fn() { "Start Syncing " + item_by().name },
+            fn() { shell_ui::tr1("Start Syncing {0}", "开始同步 {0}", item_by().name) },
             fn() { sync_open_profile_combine(store, signals::untracked(item_by)) },
             kind=shell_ui::SkButton::Secondary,
-            text_by=fn() { "Start Syncing…" },
+            text_by=fn() { shell_ui::tr("Start Syncing…", "开始同步…") },
           )
         } else {
           let _ = shell_ui::sk_button(
             slot,
-            fn() { "Sync Again " + item_by().name },
+            fn() { shell_ui::tr1("Sync Again {0}", "重新同步 {0}", item_by().name) },
             fn() { (store.invoke)("syncRejoinProfile", json_obj_str("profileId", signals::untracked(item_by).profile_id)) },
             kind=shell_ui::SkButton::Secondary,
-            text_by=fn() { "Sync Again" },
+            text_by=fn() { shell_ui::tr("Sync Again", "重新同步") },
           )
         }
       })
@@ -1016,8 +1040,8 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
   let can_delete_sig : signals::Signal[Bool] = signals::signal(sync_can_delete_cloud(store.sync_status.untracked()))
   let status_detail_sig : signals::Signal[String] = signals::signal("")
   let has_account_sig : signals::Signal[Bool] = signals::signal(false)
-  parent.reacts(fn() { (status(), sign_in_clicked.get(), reauth_waiting.get()) }, fn(triple : (SyncStatusState, Bool, Bool)) -> Unit {
-    let (st, sic, rw) = triple
+  parent.reacts(fn() { (status(), sign_in_clicked.get(), reauth_waiting.get(), shell_ui::current_locale()) }, fn(quad : (SyncStatusState, Bool, Bool, shell_ui::Locale)) -> Unit {
+    let (st, sic, rw, _loc) = quad
     let f = sync_face(st, sign_in_clicked=sic, reauth_waiting=rw)
     if face_sig.untracked() != f { face_sig.set(f) }
     let em = st.account_email.trim()
@@ -1060,7 +1084,7 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
     // 1. Main card: R1 account row (when signed in) + R2 Sync toggle/sign-in row + Covers / Privacy footnote.
     let g1_note = fn() -> String {
       if has_account() { sync_covers_footnote(scopes_sig.get(), scopes_present=scopes_present_sig.get()) }
-      else if configured_sig.get() { SYNC_PRIVACY_NOTE }
+      else if configured_sig.get() { shell_ui::tr(SYNC_PRIVACY_NOTE, "数据保存在你自己的 Google Drive 中，Zan 仅能访问自己的文件夹。密码和通行密钥绝不会同步。") }
       else { "" }
     }
     shell_ui::shell_settings_group_dyn(wrap, "", g1_note, fn() { true }, fn(g : view::View) -> Unit {
@@ -1092,13 +1116,13 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
             let _ = head.box(fn(ew : view::View) -> Unit {
               let _ = ew.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(shell_ui::SP_0))).min_width(view::Live::Is(Some(shell_ui::SP_0)))
               let _ = <ui::Text in={ew} size={shell_ui::TX_BODY} weight={500} lines={1} color_by=>{lg::surface_in(ew).ink} text_by=>{
-                if email() != "" { email() } else { "Signed in with Google" }
+                if email() != "" { email() } else { shell_ui::tr("Signed in with Google", "已使用 Google 登录") }
               } />.allow_ellipsis(view::Live::Is(true))
             })
           })
-          let _ = row.box(fn(tr : view::View) -> Unit {
-            let _ = tr.shrink(view::Live::Is(0.0))
-            let _ = shell_ui::sk_button(tr, fn() { "Sign Out" }, fn() {
+          let _ = row.box(fn(tr_v : view::View) -> Unit {
+            let _ = tr_v.shrink(view::Live::Is(0.0))
+            let _ = shell_ui::sk_button(tr_v, fn() { shell_ui::tr("Sign Out", "退出登录") }, fn() {
               nothing_asked()
               (store.invoke)("syncDisconnect", "{}")
             }, kind=shell_ui::SkButton::Secondary)
@@ -1111,7 +1135,7 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
       sync_row(
         g,
         fn(lw : view::View) -> Unit { sync_mark(lw, fn() { sync_face_icon(face()) }, fn() { sync_face_warns(face()) }) },
-        fn() { "Sync" },
+        fn() { shell_ui::tr("Sync", "同步") },
         fn() { status_detail_sig.get() },
         fn(act : view::View) -> Unit {
           act.pick(fn() { sync_face_action(face()) }, at_once=true, fn(at : view::View, kind : String) -> Unit {
@@ -1119,7 +1143,7 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
               let _ = shell_ui::shell_settings_toggle(at, fn() { feature_on_sig.get() }, fn(on) {
                 nothing_asked()
                 sync_set_feature(store, on)
-              }, fn() { "Sync" })
+              }, fn() { shell_ui::tr("Sync", "同步") })
             } else if kind == "google" {
               sync_sign_in_button(at, fn() {
                 sign_in_clicked.set(true)
@@ -1131,9 +1155,9 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
                 }
               })
             } else if kind == "waiting" {
-              let _ = shell_ui::sk_button(at, fn() { "Waiting…" }, fn() { () }, kind=shell_ui::SkButton::Secondary, disabled=fn() { true })
+              let _ = shell_ui::sk_button(at, fn() { shell_ui::tr("Waiting…", "请稍候…") }, fn() { () }, kind=shell_ui::SkButton::Secondary, disabled=fn() { true })
             } else if kind == "reauth" {
-              let _ = shell_ui::sk_button(at, fn() { "Sign In Again" }, fn() {
+              let _ = shell_ui::sk_button(at, fn() { shell_ui::tr("Sign In Again", "重新登录") }, fn() {
                 reauth_click_msg.v = signals::untracked(status).message
                 reauth_saw_syncing.set(false)
                 reauth_waiting.set(true)
@@ -1150,7 +1174,7 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
     shell_ui::shell_settings_group_dyn(
       wrap,
       "Not syncing",
-      fn() { "These profiles and everything in them stay on this device. To delete one, go to Profiles." },
+      fn() { shell_ui::tr("These profiles and everything in them stay on this device. To delete one, go to Profiles.", "这些个人资料及其中的所有数据仅保留在此设备上。如需删除，请前往“个人资料”。") },
       fn() { has_account() && !device_off() && has_exceptions_sig.get() },
       fn(g : view::View) -> Unit {
         // Per-exception `(item, is_first)` signals keep fan-out strictly O(1) without broadcast exemption.
@@ -1190,18 +1214,19 @@ pub fn build_zan_settings_sync(parent : view::View, store : SidebarStore, q : ()
           sync_exception_row(slot, store, fn() { row_by().0 })
         }, at_once=true)
       },
+      caption_by=fn() { shell_ui::tr("Not syncing", "未同步") },
     )
 
     // 3. G3: Delete synced cloud data (footnote only when disabled).
     let cloud_note = fn() -> String {
       if can_delete_sig.get() { "" }
-      else if device_off() { "Turn sync on to delete what's in Google Drive." }
-      else { "Available once sync is up to date." }
+      else if device_off() { shell_ui::tr("Turn sync on to delete what's in Google Drive.", "请先开启同步以删除 Google Drive 中的数据。") }
+      else { shell_ui::tr("Available once sync is up to date.", "同步完成后可用。") }
     }
     shell_ui::shell_settings_group_dyn(wrap, "", cloud_note, has_account, fn(g : view::View) -> Unit {
-      shell_ui::shell_settings_row(g, "cloud", "Synced data in Google Drive", fn(tr : view::View) -> Unit {
-        let _ = shell_ui::sk_button(tr, fn() { "Delete…" }, fn() { sync_open_delete_confirm(store) }, kind=shell_ui::SkButton::Secondary, disabled=fn() { !can_delete_sig.get() })
-      })
+      shell_ui::shell_settings_row(g, "cloud", "Synced data in Google Drive", fn(tr_v : view::View) -> Unit {
+        let _ = shell_ui::sk_button(tr_v, fn() { shell_ui::tr("Delete…", "删除…") }, fn() { sync_open_delete_confirm(store) }, kind=shell_ui::SkButton::Secondary, disabled=fn() { !can_delete_sig.get() })
+      }, label_by=fn() { shell_ui::tr("Synced data in Google Drive", "Google Drive 中的同步数据") })
     })
   })
 }
@@ -1260,10 +1285,10 @@ pub fn sync_confirm_delete_now(store : SidebarStore) -> Unit {
 pub fn build_zan_sync_delete_dialog(root : view::View, store : SidebarStore, dark_by : () -> Bool) -> Unit {
   let is_open = fn() { store.sync_confirm_delete_open.get() && store.sync_supported.get() && ov_is_settings(store) && sync_can_delete_cloud(store.sync_status.get()) && !sync_switch_dialog_open(store) }
   shell_ui::shell_confirm_dialog(
-    root, is_open, fn() { "Delete synced data?" },
-    fn() { "Zan's data in the Google Drive of " + store.sync_status.get().account_email.trim() + " will be removed, and this device will sign out. Nothing is removed from your devices." },
-    fn() { "Delete synced data" }, fn() { sync_confirm_delete_now(store) }, fn() { sync_close_delete_confirm(store) },
-    dark_by=dark_by, act_words=fn() { "Delete" }, danger=fn() { true }, cancel_label=fn() { "Cancel" },
+    root, is_open, fn() { shell_ui::tr("Delete synced data?", "删除同步数据？") },
+    fn() { shell_ui::tr1("Zan's data in the Google Drive of {0} will be removed, and this device will sign out. Nothing is removed from your devices.", "{0} 的 Google Drive 中的 Zan 数据将被移除，此设备也将退出登录。你的设备本地数据不会被删除。", store.sync_status.get().account_email.trim()) },
+    fn() { shell_ui::tr("Delete synced data", "删除同步数据") }, fn() { sync_confirm_delete_now(store) }, fn() { sync_close_delete_confirm(store) },
+    dark_by=dark_by, act_words=fn() { shell_ui::tr("Delete", "删除") }, danger=fn() { true }, cancel_label=fn() { shell_ui::tr("Cancel", "取消") },
   )
 }
 
@@ -1415,20 +1440,20 @@ pub fn sync_retry_switch_probe(store : SidebarStore) -> Unit {
 pub fn sync_probe_detail(sw : SyncAccountSwitchState) -> String {
   if sw.kind == "profile" {
     match sw.probe {
-      SyncProbeState::Checking => "Checking…"
-      SyncProbeState::HasData => "It stays its own profile and isn't merged into any other."
-      SyncProbeState::Empty => "It stays its own profile and isn't merged into any other."
-      SyncProbeState::Failed => "Couldn't check your account."
+      SyncProbeState::Checking => shell_ui::tr("Checking…", "正在检查…")
+      SyncProbeState::HasData => shell_ui::tr("It stays its own profile and isn't merged into any other.", "它将保持为独立个人资料，不会合并到其他个人资料。")
+      SyncProbeState::Empty => shell_ui::tr("It stays its own profile and isn't merged into any other.", "它将保持为独立个人资料，不会合并到其他个人资料。")
+      SyncProbeState::Failed => shell_ui::tr("Couldn't check your account.", "无法检查你的账号。")
     }
   } else {
     match sw.probe {
-      SyncProbeState::Checking => "Checking the new account for Zan data…"
+      SyncProbeState::Checking => shell_ui::tr("Checking the new account for Zan data…", "正在检查新账号中是否已有 Zan 数据…")
       SyncProbeState::HasData =>
-        if sw.device_count == 1 { "The new account already has Zan data from 1 device." }
-        else if sw.device_count > 1 { "The new account already has Zan data from " + sw.device_count.to_string() + " devices." }
-        else { "The new account already has Zan data." }
-      SyncProbeState::Empty => "The new account has no Zan data yet."
-      SyncProbeState::Failed => "Couldn't check the new account."
+        if sw.device_count == 1 { shell_ui::tr("The new account already has Zan data from 1 device.", "新账号中已有来自 1 台设备的 Zan 数据。") }
+        else if sw.device_count > 1 { shell_ui::tr1("The new account already has Zan data from {0} devices.", "新账号中已有来自 {0} 台设备的 Zan 数据。", sw.device_count.to_string()) }
+        else { shell_ui::tr("The new account already has Zan data.", "新账号中已有 Zan 数据。") }
+      SyncProbeState::Empty => shell_ui::tr("The new account has no Zan data yet.", "新账号中尚无 Zan 数据。")
+      SyncProbeState::Failed => shell_ui::tr("Couldn't check the new account.", "无法检查新账号。")
     }
   }
 }
@@ -1456,20 +1481,20 @@ pub fn build_zan_sync_switch_dialog(root : view::View, store : SidebarStore, dar
   let title_by = fn() -> String {
     let s = sw_by()
     if s.kind == "profile" {
-      "Sync “" + s.profile_name + "” with " + s.to_email.trim() + "?"
+      shell_ui::tr2("Sync “{0}” with {1}?", "将“{0}”与 {1} 同步？", s.profile_name, s.to_email.trim())
     } else {
-      "Sync with " + s.to_email.trim() + "?"
+      shell_ui::tr1("Sync with {0}?", "与 {0} 同步？", s.to_email.trim())
     }
   }
   let risk_text = fn() -> String {
     let s = sw_by()
     let from = s.from_email.trim()
     if s.kind == "profile" {
-      let lead = if from != "" { "This profile last synced with " + from + ". " } else { "This profile last synced with another account. " }
-      lead + "Its Spaces, tabs, bookmarks, and history will be added to your account, and that can't be undone. Nothing is deleted, here or in the old account."
+      let lead = if from != "" { shell_ui::tr1("This profile last synced with {0}. ", "此个人资料上次同步账号为 {0}。", from) } else { shell_ui::tr("This profile last synced with another account. ", "此个人资料上次与其他账号同步。") }
+      lead + shell_ui::tr("Its Spaces, tabs, bookmarks, and history will be added to your account, and that can't be undone. Nothing is deleted, here or in the old account.", "其中的空间、标签页、书签和历史记录都将添加到你的账号，且无法撤销。本机与旧账号中的数据都不会被删除。")
     } else {
-      let lead = if from != "" { "This device last synced with " + from + ". " } else { "" }
-      lead + "Everything synced here will be combined into the new account, and that can't be undone. Nothing is deleted, here or in the old account."
+      let lead = if from != "" { shell_ui::tr1("This device last synced with {0}. ", "此设备上次同步账号为 {0}。", from) } else { "" }
+      lead + shell_ui::tr("Everything synced here will be combined into the new account, and that can't be undone. Nothing is deleted, here or in the old account.", "此设备上的所有同步数据都将合并到新账号，且无法撤销。本机与旧账号中的数据都不会被删除。")
     }
   }
   let confirm_disabled = fn() -> Bool {
@@ -1483,13 +1508,13 @@ pub fn build_zan_sync_switch_dialog(root : view::View, store : SidebarStore, dar
       fn() { target_sig.get() == active_sig },
       title_by,
       risk_text,
-      fn() { "Combine and Sync" },
+      fn() { shell_ui::tr("Combine and Sync", "合并并同步") },
       fn() { sync_confirm_switch_dialog(store) },
       fn() { sync_cancel_switch_dialog(store) },
       dark_by=dark_by,
-      act_words=fn() { "Combine and Sync" },
+      act_words=fn() { shell_ui::tr("Combine and Sync", "合并并同步") },
       danger=fn() { false },
-      cancel_label=fn() { "Cancel" },
+      cancel_label=fn() { shell_ui::tr("Cancel", "取消") },
       safe_default=true,
       confirm_disabled=confirm_disabled,
       body_content=fn(card : view::View) -> Unit {
@@ -1527,7 +1552,7 @@ pub fn build_zan_sync_switch_dialog(root : view::View, store : SidebarStore, dar
                 let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(shell_ui::SP_0))).min_width(view::Live::Is(Some(shell_ui::SP_0)))
                 let _ = <ui::Text in={tw} size={shell_ui::TX_BODY} wrap color_by=>{lg::surface_in(tw).ink_secondary} text_by=>{sync_probe_detail(sw_by())} />
               })
-              let _ = shell_ui::sk_button(ps, fn() { "Try Again" }, fn() { sync_retry_switch_probe(store) }, kind=shell_ui::SkButton::Secondary, small=true)
+              let _ = shell_ui::sk_button(ps, fn() { shell_ui::tr("Try Again", "重试") }, fn() { sync_retry_switch_probe(store) }, kind=shell_ui::SkButton::Secondary, small=true)
             } else if pk == "has_data" {
               let emph = fn() -> Bool { sw_by().kind != "profile" }
               let _ = <ui::Text in={ps} size={shell_ui::TX_BODY} weight={500} wrap color_by=>{
@@ -1720,7 +1745,7 @@ pub fn zan_lib_device_empty(page : view::View, _store : SidebarStore, q : () -> 
   let _ = shell_ui::shell_icon(page, "laptop", size=shell_ui::IC_LG, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page)) })
   let _ = <ui::Text in={page} size={12.0} lines={2} wrap color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(page))} text_by=>{
     let s = q()
-    if s != "" { "No results for “" + s + "”" } else { "Sign in to Zan on another device to see its tabs here." }
+    if s != "" { shell_ui::tr1("No results for “{0}”", "未找到与“{0}”相关的结果", s) } else { shell_ui::tr("Sign in to Zan on another device to see its tabs here.", "在其他设备上登录 Zan 即可在此查看其标签页。") }
   } />
 }
 
@@ -1738,7 +1763,7 @@ pub fn zan_lib_device_row_for(host : view::View, store : SidebarStore, key_by : 
         let _ = hdr.box(fn(nw : view::View) -> Unit {
           let _ = nw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
           let _ = <ui::Text in={nw} size={12.0} weight={500} lines={1} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(nw))} text_by=>{
-            match dev() { Some(d) => if d.device_name.trim() != "" { d.device_name.trim() } else { "Other Device" }; None => "" }
+            match dev() { Some(d) => if d.device_name.trim() != "" { d.device_name.trim() } else { shell_ui::tr("Other Device", "其他设备") }; None => "" }
           } />.allow_ellipsis(view::Live::Is(true))
         })
         hdr.show(fn() { ago_by() != "" }, at_once=true, fn(ts : view::View) -> Unit {
@@ -1749,10 +1774,10 @@ pub fn zan_lib_device_row_for(host : view::View, store : SidebarStore, key_by : 
     } else if kind == "toggle" {
       let label_by = fn() {
         let k = key_by()
-        if k.starts_with("less:") { "Show less" }
+        if k.starts_with("less:") { shell_ui::tr("Show less", "收起") }
         else {
           let n = match sync_lookup_device_by_id(store, k.slice(5, k.length())) { Some(d) => d.tabs.length(); None => 0 }
-          "Show all (" + n.to_string() + ")"
+          shell_ui::tr1("Show all ({0})", "显示全部（{0}）", n.to_string())
         }
       }
       let _ = h.box(fn(row : view::View) -> Unit {
@@ -1764,7 +1789,7 @@ pub fn zan_lib_device_row_for(host : view::View, store : SidebarStore, key_by : 
       let title_by = fn() { match tab_by() { Some(t) => tab_title_words(t.title, t.url); None => "" } }
       let url_by = fn() { match tab_by() { Some(t) => t.url; None => "" } }
       zan_lib_row(
-        h, store, key_by, lit, fn() { "Open " + title_by() }, fn() { zan_lib_device_act(store, signals::untracked(key_by)) },
+        h, store, key_by, lit, fn() { shell_ui::tr1("Open {0}", "打开 {0}", title_by()) }, fn() { zan_lib_device_act(store, signals::untracked(key_by)) },
         fn(b) {
           let _ = shell_ui::shell_favicon_tile(b, url_by, size=ZAN_LIB_TILE, ground_by=fn() { shell_ui::shell_wash(lg::is_dark_in(b)) }, letter_ink_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b)) }, awaits_cached=true, scope_by=fn() { store.favicon_scope.get() })
         },

@@ -1,0 +1,244 @@
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+fn i18n_w2a_settings_snap(dark : Bool) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"darkMode\":\{dark},\"sidebarSideCapable\":true,\"defaultBrowserState\":\"not_default\",\"windowCloseTabPolicy\":\"keep_all\",\"autoArchiveTabsAfter\":\"24h\",\"crashReportingEnabled\":true,\"syncSupported\":true,\"syncStatus\":{\"featureEnabled\":true,\"configured\":true,\"enabled\":true,\"state\":\"synced\",\"accountEmail\":\"lin@example.com\",\"lastSyncMs\":1798770000000},\"boosts\":[{\"host\":\"example.com\",\"name\":\"Example\",\"enabled\":true,\"colorHex\":\"#3B82F6\",\"colorSaturation\":100,\"colorContrast\":50,\"colorLightness\":50,\"invert\":true,\"fontFamily\":\"\",\"fontSizePct\":110,\"textCase\":\"\",\"zappedSelectors\":[\".ad\"],\"customCss\":\"body{color:red;}\"}],\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  )
+}
+
+fn i18n_w2a_shows(t : ui::Tester, needle : String) -> Bool {
+  for w in t.words() {
+    if w.0.contains(needle) && w.5 > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+test "i18n wave2a: Settings General Language switcher hot-switches Follow System / English / 简体中文 with 0 contrast faults" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tag = if dark { "dark" } else { "light" }
+      shell_ui::reset_locale_for_test()
+      let calls : Array[(String, String)] = []
+      let store = SidebarStore::new(980 + (if dark { 1 } else { 0 }), fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+      lg::set_dark(Some(dark))
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=760.0, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+      t.set_frame_period(1000.0 / 60.0)
+      t.draw()
+      store.apply_snapshot(i18n_w2a_settings_snap(dark))
+      t.run_for(300.0)
+
+      // Default EN state & RadioGroup role preservation (P1-2)
+      debug_assert(i18n_w2a_shows(t, "Appearance"), tag + " EN: Appearance")
+      debug_assert(i18n_w2a_shows(t, "Theme"), tag + " EN: Theme")
+      debug_assert(i18n_w2a_shows(t, "Language"), tag + " EN: Language")
+      debug_assert(i18n_w2a_shows(t, "Follow System"), tag + " EN: Follow System")
+      debug_assert(i18n_w2a_shows(t, "English"), tag + " EN: English")
+      debug_assert(i18n_w2a_shows(t, "简体中文"), tag + " EN: 简体中文")
+      debug_assert(t.query(view::Role::RadioGroup, label="Theme") is Some(_), tag + " EN: Theme RadioGroup")
+      debug_assert(t.query(view::Role::RadioGroup, label="Language") is Some(_), tag + " EN: Language RadioGroup")
+      debug_assert(t.query(view::Role::Group, label="Theme") is None, tag + " EN: Theme must not degrade to Group")
+      debug_assert(t.query(view::Role::Group, label="Language") is None, tag + " EN: Language must not degrade to Group")
+      debug_assert(t.contrast_faults().length() == 0, tag + " EN contrast faults: " + t.contrast_faults().join(" ; "))
+
+      // Click 简体中文 radio -> immediate reactive switch without restart
+      t.click(view::Role::Radio, label="简体中文")
+      t.run_for(160.0)
+      debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, tag + ": pref ZhHans")
+      debug_assert(shell_ui::current_locale() == shell_ui::Locale::ZhHans, tag + ": locale ZhHans")
+      debug_assert(t.query(view::Role::RadioGroup, label="主题") is Some(_), tag + " ZH: 主题 RadioGroup")
+      debug_assert(t.query(view::Role::RadioGroup, label="语言") is Some(_), tag + " ZH: 语言 RadioGroup")
+      debug_assert(t.query(view::Role::Group, label="主题") is None, tag + " ZH: 主题 must not degrade to Group")
+      debug_assert(t.query(view::Role::Group, label="语言") is None, tag + " ZH: 语言 must not degrade to Group")
+      debug_assert(i18n_w2a_shows(t, "外观"), tag + " ZH: 外观")
+      debug_assert(i18n_w2a_shows(t, "主题"), tag + " ZH: 主题")
+      debug_assert(i18n_w2a_shows(t, "语言"), tag + " ZH: 语言")
+      debug_assert(i18n_w2a_shows(t, "跟随系统"), tag + " ZH: 跟随系统")
+      debug_assert(i18n_w2a_shows(t, "侧边栏与工具栏"), tag + " ZH: 侧边栏与工具栏")
+      debug_assert(i18n_w2a_shows(t, "默认浏览器"), tag + " ZH: 默认浏览器")
+      debug_assert(i18n_w2a_shows(t, "快捷键"), tag + " ZH: 快捷键")
+      debug_assert(i18n_w2a_shows(t, "关于"), tag + " ZH: 关于")
+      debug_assert(!i18n_w2a_shows(t, "Appearance"), tag + " ZH: no Appearance leftover")
+      debug_assert(t.contrast_faults().length() == 0, tag + " ZH contrast faults: " + t.contrast_faults().join(" ; "))
+
+      // Switch to Follow System with zh-CN then en-US system locale
+      shell_ui::set_system_locale("en-US")
+      t.click(view::Role::Radio, label="跟随系统")
+      t.run_for(160.0)
+      debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::Auto, tag + ": pref Auto")
+      debug_assert(shell_ui::current_locale() == shell_ui::Locale::En, tag + ": Auto follows en-US")
+      debug_assert(i18n_w2a_shows(t, "Appearance"), tag + ": Auto en-US shows Appearance")
+
+      shell_ui::set_system_locale("zh-CN")
+      t.draw()
+      debug_assert(shell_ui::current_locale() == shell_ui::Locale::ZhHans, tag + ": Auto follows zh-CN")
+      debug_assert(i18n_w2a_shows(t, "外观"), tag + ": Auto zh-CN shows 外观")
+
+      // Switch explicitly to English
+      t.click(view::Role::Radio, label="English")
+      t.run_for(160.0)
+      debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::En, tag + ": pref En")
+      debug_assert(shell_ui::current_locale() == shell_ui::Locale::En, tag + ": locale En")
+      debug_assert(i18n_w2a_shows(t, "Appearance"), tag + ": En shows Appearance")
+
+      t.dispose()
+    }
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "i18n wave2a: Settings bilingual search index hits in both EN and ZH across General, Sync, Boosts, Shortcuts, Import" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let store = SidebarStore::new(985, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(i18n_w2a_settings_snap(false))
+    for loc in [shell_ui::Locale::En, shell_ui::Locale::ZhHans] {
+      shell_ui::set_locale(loc)
+      for kw in ["language", "语言", "appearance", "外观", "theme", "主题", "侧边栏与工具栏", "import", "导入"] {
+        debug_assert(ov_general_has_match(store, kw), "General must match: " + kw)
+      }
+      for kw in ["sync", "同步", "书签"] {
+        debug_assert(ov_sync_has_match(kw), "Sync must match: " + kw)
+      }
+      for kw in ["boost", "增强", "saturation", "饱和度"] {
+        debug_assert(boosts_has_match(store, kw), "Boosts must match: " + kw)
+      }
+      let sat_boost = BoostItem::{ ..BoostItem::blank("sat.test"), color_saturation: 130 }
+      debug_assert(boost_found(sat_boost, "saturation", []), "Boost summary must match EN saturation in both locales")
+      debug_assert(boost_found(sat_boost, "饱和度", []), "Boost summary must match ZH 饱和度 in both locales")
+      for kw in ["import", "导入"] {
+        debug_assert(arc_import_matches(store, kw), "Import must match: " + kw)
+      }
+    }
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "i18n wave2a: Language segmented control stays unclipped and clickable at 639pt, 640pt, 680pt, and 1100pt" {
+  with_zan_test_globals(fn() {
+    for w in [639.0, 640.0, 680.0, 1100.0] {
+      shell_ui::reset_locale_for_test()
+      let store = SidebarStore::new(986, fn(_, _) { () }, fn(_, _, _, _) { () })
+      lg::set_dark(Some(false))
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=w, h=700.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+      t.set_frame_period(1000.0 / 60.0)
+      t.draw()
+      store.apply_snapshot(i18n_w2a_settings_snap(false))
+      t.run_for(300.0)
+
+      let dlg = t.get(view::Role::Dialog, label="Settings").rect
+      let card = t.get(view::Role::Group, label="Appearance").rect
+      for opt in ["Follow System", "English", "简体中文"] {
+        let r = t.get(view::Role::Radio, label=opt).rect
+        debug_assert(r.0 >= card.0 - 0.5 && r.0 + r.2 <= card.0 + card.2 + 0.5, "w=\{w} \{opt} clipped outside Appearance card")
+        debug_assert(r.0 + r.2 <= dlg.0 + dlg.2 + 0.5, "w=\{w} \{opt} clipped outside Settings dialog")
+      }
+      t.click(view::Role::Radio, label="简体中文")
+      t.run_for(160.0)
+      debug_assert(shell_ui::current_locale() == shell_ui::Locale::ZhHans, "w=\{w}: clicking 简体中文 must switch to ZhHans")
+      debug_assert(i18n_w2a_shows(t, "外观"), "w=\{w}: 外观 shown after click")
+      debug_assert(t.contrast_faults().length() == 0, "w=\{w}: contrast faults")
+      t.dispose()
+    }
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "i18n wave2a: Sync, SyncStrip, Boosts, Shortcuts and Import render Simplified Chinese cleanly with 0 contrast faults" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+
+    // Sync copy helpers
+    debug_assert(sync_face_title(SyncFace::Synced) == "已是最新", "sync synced zh")
+    debug_assert(sync_face_title(SyncFace::Paused) == "同步已暂停", "sync paused zh")
+    debug_assert(sync_strip_text(SyncStripKind::Reauth) == "同步已暂停", "strip reauth zh")
+    debug_assert(sync_strip_action_text(SyncStripKind::Failing) == "重试", "strip retry zh")
+    let cov = sync_covers_footnote(SyncScopesState::{ tabs: true, history: true, spaces: true, bookmarks: true, extensions: true })
+    debug_assert(cov.contains("同步范围涵盖") && cov.contains("密码和通行密钥绝不会同步"), "sync covers zh")
+
+    // Boosts & Import copy helpers
+    let b = BoostItem::{ ..BoostItem::blank("example.com"), invert: true, font_size_pct: 120, zapped_selectors: [".ad"], custom_css: "a{}" }
+    let bs = boost_summary(b)
+    debug_assert(bs.contains("智能深色") && bs.contains("已移除 1 项") && bs.contains("CSS\u{a0}1\u{a0}行"), "boost summary zh: " + bs)
+    debug_assert(arc_kind_label("bookmarks", "Bookmarks") == "书签", "arc kind bookmarks zh")
+    debug_assert(arc_kind_label("passwords", "Passwords") == "密码", "arc kind passwords zh")
+    let counts_zh = ArcCounts::{ ..arc_import_idle().counts, spaces: 4, pinned: 37, bookmarks: 50, archived: 20, settings: 7 }
+    let sum_zh = arc_summary(counts_zh)
+    debug_assert(sum_zh == "4 个空间 · 37 个标签页 · 50 条书签 · 20 个归档标签页 · 7 项设置", "arc_summary zh: " + sum_zh)
+    debug_assert(arc_kind_value(counts_zh, "spaces") == "4 个空间 · 37 个标签页", "arc_kind_value spaces zh")
+    debug_assert(arc_kind_value(counts_zh, "archive") == "20 个标签页 · 7 项设置", "arc_kind_value archive zh")
+    debug_assert(arc_status_label("") == "等待中" && arc_status_label("done") == "已完成", "arc status zh")
+    let bm_reason_zh = arc_bookmarks_reason("bookmarks_permission_denied")
+    let bm_sent_zh = arc_bookmarks_sentence("bookmarks_permission_denied")
+    debug_assert(bm_reason_zh == "权限被拒绝" && !bm_reason_zh.contains("Permission denied"), "bookmarks reason zh: " + bm_reason_zh)
+    debug_assert(bm_sent_zh.contains("权限被拒绝") && !bm_sent_zh.contains("were skipped"), "bookmarks sentence zh: " + bm_sent_zh)
+    let ext_done_zh = arc_ext_done_sentence(ArcImport::{ ..arc_import_idle(), ext_replied: true, ext_queued: 2, ext_data_imported: 2 })
+    debug_assert(ext_done_zh.contains("正在安装 2 个扩展") && !ext_done_zh.contains("Installing"), "ext done zh: " + ext_done_zh)
+
+    // Render Shortcuts, Boosts, Sync tabs & Auto-Archive menu in ZhHans and verify zero contrast faults
+    let store = SidebarStore::new(988, fn(_, _) { () }, fn(_, _, _, _) { () })
+    lg::set_dark(Some(false))
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=760.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t.set_frame_period(1000.0 / 60.0)
+    t.draw()
+    store.apply_snapshot(i18n_w2a_settings_snap(false))
+    t.run_for(300.0)
+
+    // Auto-Archive dropdown menu must show localized Chinese items
+    store.auto_archive_menu_anchor.set((400.0, 200.0, 120.0, 28.0))
+    store.auto_archive_menu_open.set(true)
+    t.run_for(120.0)
+    debug_assert(t.query(view::Role::Menu, label="自动归档标签页") is Some(_), "Auto-Archive menu ZH role/label")
+    debug_assert(i18n_w2a_shows(t, "12 小时后") && i18n_w2a_shows(t, "24 小时后") && i18n_w2a_shows(t, "7 天后"), "Auto-Archive menu ZH items")
+    debug_assert(!i18n_w2a_shows(t, "After 24 hours"), "Auto-Archive menu must not show English in ZH")
+    store.auto_archive_menu_open.set(false)
+    t.run_for(120.0)
+
+    t.click(view::Role::Button, label="快捷键")
+    t.run_for(200.0)
+    debug_assert(i18n_w2a_shows(t, "导航与标签页") && i18n_w2a_shows(t, "新建标签页"), "Shortcuts tab ZH")
+    debug_assert(t.contrast_faults().length() == 0, "Shortcuts ZH contrast")
+
+    // Bilingual Shortcuts search in both ZH and EN modes
+    t.click(.TextField, label="筛选设置")
+    for q in ["New Tab", "新建标签页", "Shortcuts", "快捷键"] {
+      t.key(ui::key_code_select_all)
+      t.key(ui::key_code_backspace)
+      t.type_text(q)
+      t.run_for(120.0)
+      debug_assert(i18n_w2a_shows(t, "新建标签页"), "Shortcuts ZH search must hit: " + q)
+    }
+    shell_ui::set_locale(shell_ui::Locale::En)
+    t.run_for(120.0)
+    t.click(.TextField, label="Filter Settings")
+    for q in ["New Tab", "新建标签页", "Shortcuts", "快捷键"] {
+      t.key(ui::key_code_select_all)
+      t.key(ui::key_code_backspace)
+      t.type_text(q)
+      t.run_for(120.0)
+      debug_assert(i18n_w2a_shows(t, "New Tab"), "Shortcuts EN search must hit: " + q)
+    }
+    t.key(ui::key_code_select_all)
+    t.key(ui::key_code_backspace)
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    t.run_for(120.0)
+
+    t.click(view::Role::Button, label="增强")
+    t.run_for(200.0)
+    debug_assert(i18n_w2a_shows(t, "站点") && i18n_w2a_shows(t, "已启用 1 · 共 1 项"), "Boosts tab ZH")
+    debug_assert(t.contrast_faults().length() == 0, "Boosts ZH contrast")
+
+    t.click(view::Role::Button, label="同步")
+    t.run_for(200.0)
+    debug_assert(i18n_w2a_shows(t, "退出登录") && i18n_w2a_shows(t, "Google Drive 中的同步数据"), "Sync tab ZH")
+    debug_assert(t.contrast_faults().length() == 0, "Sync ZH contrast")
+
+    t.dispose()
+    shell_ui::reset_locale_for_test()
+  })
+}
