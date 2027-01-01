@@ -285,8 +285,9 @@ fn build_peek_rail_button(
           .rigid()
           .width(view::Live::By(fn() {
             let s = state.get()
-            let measured = ui::measure_text_width(s.label, 12.0, weight=500)
-            Some(ui::measure_text_width(s.label, peek_rail_word_size(s, measured), weight=500))
+            let lbl = peek_rail_label_text(s.label)
+            let measured = ui::measure_text_width(lbl, 12.0, weight=500)
+            Some(ui::measure_text_width(lbl, peek_rail_word_size(s, measured), weight=500))
           }))
           .points(view::Live::Is(false))
           let _ = <ui::Text
@@ -295,18 +296,22 @@ fn build_peek_rail_button(
             weight={500}
             lines={1}
             color_by=>{peek_rail_ink(state.get(), flags(), confirm())}
-            text_by=>{state.get().label}
+            text_by=>{peek_rail_label_text(state.get().label)}
           />
           .allow_ellipsis(view::Live::Is(false))
           .words_look(view::Live::By(fn() {
             let s = state.get()
-            let size = peek_rail_word_size(s, ui::measure_text_width(s.label, 12.0, weight=500))
+            let size = peek_rail_word_size(s, ui::measure_text_width(peek_rail_label_text(s.label), 12.0, weight=500))
             view::WordsLook::of(size, weight=500, wrap=true, max_lines=1)
           }))
         })
       })
     }
   })
+}
+
+fn peek_rail_label_text(raw : String) -> String {
+  if raw == "Confirm" { tr("Confirm", "确认") } else { raw }
 }
 
 ///| Mounts Peek's native GPU floating action rail for `kind = "peek_rail"`.

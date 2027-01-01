@@ -26,15 +26,15 @@ pub fn zan_dl_status(it : DownloadItem, compact~ : Bool = false) -> String {
     got + " / " + total
   }
   if it.state == "in_progress" {
-    let head = if it.is_paused { "Paused" } else if it.percent >= 0 { "\{it.percent}%" } else { "Downloading" }
+    let head = if it.is_paused { shell_ui::tr("Paused", "已暂停") } else if it.percent >= 0 { "\{it.percent}%" } else { shell_ui::tr("Downloading", "正在下载") }
     if bytes == "" { head } else { head + " · " + bytes }
   } else if it.state == "complete" {
     let size = ov_format_update_bytes(if it.total_bytes > 0L { it.total_bytes } else { it.received_bytes })
-    if size == "" { "Completed" } else { "Completed · " + size }
+    if size == "" { shell_ui::tr("Completed", "已完成") } else { shell_ui::tr1("Completed · {0}", "已完成 · {0}", size) }
   } else if it.state == "cancelled" {
-    "Cancelled"
+    shell_ui::tr("Cancelled", "已取消")
   } else {
-    "Interrupted"
+    shell_ui::tr("Interrupted", "已中断")
   }
 }
 
@@ -88,9 +88,9 @@ pub fn zan_dl_foot_progress(b : view::View, store : SidebarStore) -> Unit {
       let p = store.downloads.get().aggregate_percent
       // (Invar's range is (min, now, max); with no size known, no range at all: an indeterminate bar)
       Some(if p >= 0 {
-        view::said(view::Role::ProgressBar, label="Downloading", range=(0.0, p.to_double(), 100.0), value="\{p}%")
+        view::said(view::Role::ProgressBar, label=shell_ui::tr("Downloading", "正在下载"), range=(0.0, p.to_double(), 100.0), value="\{p}%")
       } else {
-        view::said(view::Role::ProgressBar, label="Downloading")
+        view::said(view::Role::ProgressBar, label=shell_ui::tr("Downloading", "正在下载"))
       })
     }))
     zan_dl_line(slot, fn() { store.downloads.get().aggregate_percent }, fn() { lg::surface_in(slot).accent }, h=2.0)
@@ -140,23 +140,26 @@ fn zan_dl_word_w(word : String) -> Double {
 /// glyphs alone (either way their grounds end where the search does).
 fn zan_dl_hold_w(it : DownloadItem, narrow : Bool) -> Double {
   if !it.held() { 0.0 } else if narrow { 24.0 + 4.0 + 24.0 + 10.0 }
-  else { zan_dl_word_w(if it.hold == "keep" { "Keep" } else { "Review" }) + 4.0 + zan_dl_word_w("Discard") + 10.0 }
+  else {
+    let main_word = if it.hold == "keep" { shell_ui::tr("Keep", "保留") } else { shell_ui::tr("Review", "查看") }
+    zan_dl_word_w(main_word) + 4.0 + zan_dl_word_w(shell_ui::tr("Discard", "放弃")) + 10.0
+  }
 }
 
 /// A held download's buttons, side by side: Keep (or Review, where one press may not settle it) and Discard.
 fn zan_dl_hold_btns(acts : view::View, hold : String, narrow : Bool, name_by : () -> String, keep : () -> Unit, review : () -> Unit, discard : () -> Unit) -> Unit {
   if hold != "keep" && hold != "review" { return }
-  let (word, glyph, act) = if hold == "keep" { ("Keep", shell_ui::ICON_CHECK, keep) } else { ("Review", shell_ui::ICON_EXTERNAL, review) }
+  let (word_by, glyph, act) = if hold == "keep" { (fn() { shell_ui::tr("Keep", "保留") }, shell_ui::ICON_CHECK, keep) } else { (fn() { shell_ui::tr("Review", "查看") }, shell_ui::ICON_EXTERNAL, review) }
   let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).padding(view::Live::Is((0.0, 0.0, 10.0, 0.0)))
   // (Keep is filled in ink, as a settings row's one primary action is; Review, one press short of settling it, is not)
-  zan_dl_hold_btn(acts, word, glyph, narrow, name_by, act, solid=hold == "keep")
-  zan_dl_hold_btn(acts, "Discard", shell_ui::ICON_TRASH, narrow, name_by, discard)
+  zan_dl_hold_btn(acts, word_by, glyph, narrow, name_by, act, solid=hold == "keep")
+  zan_dl_hold_btn(acts, fn() { shell_ui::tr("Discard", "放弃") }, shell_ui::ICON_TRASH, narrow, name_by, discard)
 }
 
 /// A button of a held download's row: its word, 22pt tall, or where `narrow` its glyph on a 24pt disc;
 /// filled in ink where `solid`, else on a wash that stands clear of the lit row's own.
-fn zan_dl_hold_btn(parent : view::View, word : String, glyph : String, narrow : Bool, name_by : () -> String, act : () -> Unit, solid~ : Bool = false) -> Unit {
-  let _ = headless::button(parent, fn() { word + " " + name_by() }, fn(_v) { act() }, fn(b : view::View, btn : headless::Button) -> Unit {
+fn zan_dl_hold_btn(parent : view::View, word_by : () -> String, glyph : String, narrow : Bool, name_by : () -> String, act : () -> Unit, solid~ : Bool = false) -> Unit {
+  let _ = headless::button(parent, fn() { word_by() + " " + name_by() }, fn(_v) { act() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
     let h = if narrow { 24.0 } else { 22.0 }
     let ink = fn() {
@@ -164,7 +167,7 @@ fn zan_dl_hold_btn(parent : view::View, word : String, glyph : String, narrow : 
       if solid { if dark { 0x1C1C1EFFL } else { 0xFFFFFFFFL } } else { shell_ui::shell_frame_ink(dark) }
     }
     let _ = b
-    .width(view::Live::Is(Some(if narrow { h } else { zan_dl_word_w(word) })))
+    .width(view::Live::By(fn() { Some(if narrow { h } else { zan_dl_word_w(word_by()) }) }))
     .height(view::Live::Is(Some(h)))
     .radius(view::Live::Is(h / 2.0))
     .rigid()
@@ -182,7 +185,7 @@ fn zan_dl_hold_btn(parent : view::View, word : String, glyph : String, narrow : 
     if narrow {
       let _ = shell_ui::shell_icon_by(b, fn() { glyph }, size=shell_ui::IC_COMPACT, color_by=ink)
     } else {
-      let _ = <ui::Text in={b} size={11.0} weight={600} lines={1} color_by=>{ink()} text_by=>{word} />
+      let _ = <ui::Text in={b} size={11.0} weight={600} lines={1} color_by=>{ink()} text_by=>{word_by()} />
     }
   })
 }
@@ -216,17 +219,18 @@ let ZAN_DLP_MAX : Int = 5
 /// `2 weeks ago`, `3 months ago`, `1 year ago`.
 pub fn zan_dl_ago(ms_ago : Double) -> String {
   let s = (if ms_ago > 0.0 { ms_ago } else { 0.0 }) / 1000.0
-  let say = fn(n : Double, unit : String) -> String {
+  let say = fn(n : Double, unit : String, zh_unit : String) -> String {
     let k = n.floor().to_int()
-    if k <= 1 { "1 \{unit} ago" } else { "\{k} \{unit}s ago" }
+    let en = if k <= 1 { "1 \{unit} ago" } else { "\{k} \{unit}s ago" }
+    shell_ui::tr(en, "\{k} \{zh_unit}前")
   }
-  if s < 60.0 { "Just now" }
-  else if s < 3600.0 { say(s / 60.0, "minute") }
-  else if s < 86400.0 { say(s / 3600.0, "hour") }
-  else if s < 7.0 * 86400.0 { say(s / 86400.0, "day") }
-  else if s < 30.0 * 86400.0 { say(s / (7.0 * 86400.0), "week") }
-  else if s < 365.0 * 86400.0 { say(s / (30.0 * 86400.0), "month") }
-  else { say(s / (365.0 * 86400.0), "year") }
+  if s < 60.0 { shell_ui::tr("Just now", "刚刚") }
+  else if s < 3600.0 { say(s / 60.0, "minute", "分钟") }
+  else if s < 86400.0 { say(s / 3600.0, "hour", "小时") }
+  else if s < 7.0 * 86400.0 { say(s / 86400.0, "day", "天") }
+  else if s < 30.0 * 86400.0 { say(s / (7.0 * 86400.0), "week", "周") }
+  else if s < 365.0 * 86400.0 { say(s / (30.0 * 86400.0), "month", "个月") }
+  else { say(s / (365.0 * 86400.0), "year", "年") }
 }
 
 /// A preview row's second line: how far a running one has got, when a finished one came (`now`: the time of day in ms
@@ -234,11 +238,11 @@ pub fn zan_dl_ago(ms_ago : Double) -> String {
 pub fn zan_dl_peek_line(it : DownloadItem, now : Double) -> String {
   if it.note != "" { return it.note }
   if it.state == "in_progress" { return zan_dl_status(it, compact=true) }
-  if it.state == "cancelled" { return "Cancelled" }
-  if it.state != "complete" { return "Interrupted" }
+  if it.state == "cancelled" { return shell_ui::tr("Cancelled", "已取消") }
+  if it.state != "complete" { return shell_ui::tr("Interrupted", "已中断") }
   if it.updated_ms > 0L { return zan_dl_ago(now - it.updated_ms.to_double()) }
   let size = ov_format_update_bytes(if it.total_bytes > 0L { it.total_bytes } else { it.received_bytes })
-  if size == "" { "Completed" } else { size }
+  if size == "" { shell_ui::tr("Completed", "已完成") } else { size }
 }
 
 /// A file name's extension in lower case, or `upper` case ("" for none, or one longer than 5).
@@ -561,7 +565,7 @@ fn zan_dl_peek(root : view::View, store : SidebarStore, menu : DownloadMenu) -> 
         veil.set(if a <= 0.0 { (0.0, 0.0) } else { (ft + ch * a, (rp + 8.0) * a) })
       })
       lv.owns(fn() { veil.set((0.0, 0.0)) }) |> ignore
-      let _ = hc.card(lv, fn() { "Recent Downloads" }, fn(card : view::View) -> Unit {
+      let _ = hc.card(lv, fn() { shell_ui::tr("Recent Downloads", "最近下载") }, fn(card : view::View) -> Unit {
         let _ = card
         .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
         .height(view::Live::By(fn() { Some(card_h()) }))

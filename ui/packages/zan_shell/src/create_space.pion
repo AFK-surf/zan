@@ -340,7 +340,7 @@ fn cs_menu_card(layer : view::View, at : signals::Signal[(Double, Double, Bool, 
   }, fn(m : view::View) -> Unit {
     let _ = m.box(fn(scrim : view::View) -> Unit {
       let _ = scrim.over(true).on_press(fn() { view::transition(close) }).hides(true)
-      .says(Some(view::said(view::Role::Button, label="Dismiss")))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=shell_ui::tr("Dismiss", "关闭"))) }))
       // (a secondary press closes it and is asked of what lies under it: another column's or Space's menu opens at once)
       .on_menu(fn(m : view::Menu) -> Unit { view::transition(close); scrim.menu_behind(m) })
     })
@@ -473,8 +473,8 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
   card.reacts(fn() { page.get() }, fn(p : Int) -> Unit { if p != 0 { shown.set(p) } }, at_start=false)
   let _ = card.box(fn(tabs : view::View) -> Unit {
     let _ = tabs.row(true).rigid().gap(4.0)
-    for pg in [(1, "Emoji"), (2, "Icon")] {
-      let _ = cs_button(tabs, fn() { pg.1 }, fn(_v) { page.set(pg.0) }, fn(b, hover_t) {
+    for pg in [(1, fn() { shell_ui::tr("Emoji", "表情") }), (2, fn() { shell_ui::tr("Icon", "图标") })] {
+      let _ = cs_button(tabs, pg.1, fn(_v) { page.set(pg.0) }, fn(b, hover_t) {
         let on = fn() { shown.get() == pg.0 }
         let _ = b.height(24.0).padding((10.0, 0.0, 10.0, 0.0)).radius(12.0).center().rigid()
         .ground(fn() {
@@ -484,12 +484,12 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
         })
         let _ = <ui::Text in={b} size={12.0} weight={600} lines={1} color_by=>{
           if on() { 0xFFFFFFFFL } else { lg::surface_in(b).ink_secondary }
-        } text={pg.1} />
+        } text_by=>{(pg.1)()} />
       })
     }
   })
-  let cell = fn(grid : view::View, label : String, icon : String) -> Unit {
-    let _ = cs_button(grid, fn() { label }, fn(_v) { pick(icon) }, fn(b, hover_t) {
+  let cell = fn(grid : view::View, label_by : () -> String, icon : String) -> Unit {
+    let _ = cs_button(grid, label_by, fn(_v) { pick(icon) }, fn(b, hover_t) {
       let _ = b.width(CS_CELL).height(CS_CELL).radius(8.0).center().rigid()
       .ground(fn() {
         let d = lg::is_dark_in(b)
@@ -509,7 +509,8 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
       // (8pt round inside the card's 12pt, 8pt in, as its cells line up under it)
       let _ = fw.height(28.0).padding((8.0, 0.0, 8.0, 0.0)).radius(8.0)
       let _ = shell_ui::shell_icon(fw, shell_ui::ICON_SEARCH, size=shell_ui::IC_COMPACT, color_by=fn() { lg::surface_in(fw).ink_secondary })
-      let _ = ui::field(fw, query, placeholder="Search", font_size=12.0, max_lines=1, label=if which == 1 { "Search Emoji" } else { "Search Icons" },
+      let _ = ui::field(fw, query, placeholder="Search", placeholder_by=fn() { shell_ui::tr("Search", "搜索") }, font_size=12.0, max_lines=1, label=if which == 1 { "Search Emoji" } else { "Search Icons" },
+        label_by=fn() { if which == 1 { shell_ui::tr("Search Emoji", "搜索表情") } else { shell_ui::tr("Search Icons", "搜索图标") } },
         colors_by=fn() { let s = lg::surface_in(fw); (s.ink, s.ink_secondary, s.accent) })
       query.set("")
       query.focus()
@@ -538,7 +539,7 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
       let _ = list.height(fn() { Some(list_h()) }).clips(true).rigid()
       list.show(fn() { cells().length() == 0 }, at_once=true, fn(none : view::View) -> Unit {
         let _ = none.over(true).center().points(false)
-        let _ = <ui::Text in={none} size={12.0} lines={1} color_by=>{lg::surface_in(none).ink_secondary} text="No matches" />
+        let _ = <ui::Text in={none} size={12.0} lines={1} color_by=>{lg::surface_in(none).ink_secondary} text_by=>{shell_ui::tr("No matches", "无匹配项")} />
       })
       // (rows of as many cells as its width holds, made only as they are scrolled to: each row known by its first cell)
       let cols = fn() { match list.laid_size_told() { Some((lw, _)) => ((lw + CS_GRID_GAP) / (CS_CELL + CS_GRID_GAP)).floor().to_int().max(1); None => 6 } }
@@ -565,8 +566,11 @@ fn cs_icon_pages(card : view::View, page : signals::Signal[Int], query : ui::Fie
             }
             out
           }, fn(e) { e.0 }, fn(slot : view::View, e : signals::Signal[(String, String, String)]) -> Unit {
-            let (_, label, icon) = e.untracked()
-            cell(slot, label, icon)
+            let (_, _, icon) = e.untracked()
+            cell(slot, fn() {
+              let (k, lbl, _) = e.get()
+              if k == "none" { shell_ui::tr("No Icon", "无图标") } else { lbl }
+            }, icon)
           }, at_once=true)
         }, est=CS_CELL, gap=CS_GRID_GAP, slop=ui::touch_slop(), bar=ui::tree_scroll_bar()).fill()
       })
@@ -595,7 +599,7 @@ fn cs_icon_picker(layer : view::View, at : signals::Signal[(Double, Double, Bool
     }
   }
   cs_menu_card(layer, at, query, fn() { page.get() != 0 && on() }, close, w, fn(card : view::View) -> Unit {
-    let _ = card.says(Some(view::said(view::Role::Dialog, label="Space Icon")))
+    let _ = card.says(view::Live::By(fn() { Some(view::said(view::Role::Dialog, label=shell_ui::tr("Space Icon", "空间图标"))) }))
     cs_icon_pages(card, page, query, picked, pick, list_h=list_h)
   }, pad=8.0, arrow=true, on_escape=on_escape)
 }
@@ -612,7 +616,7 @@ fn cs_profile_menu(layer : view::View, store : SidebarStore) -> Unit {
   let cs = store.create_space
   let close = fn() { cs.profiles_open.set(false); store.sidebar_new_space_field.focus() }
   cs_menu_card(layer, cs.menu_at, cs.emoji_query, fn() { cs.profiles_open.get() }, close, fn() { cs_room(layer, 180.0) }, fn(card : view::View) -> Unit {
-    let _ = card.gap(CTX_ROW_GAP).says(Some(view::said(view::Role::Menu, label="Profiles")))
+    let _ = card.gap(CTX_ROW_GAP).says(view::Live::By(fn() { Some(view::said(view::Role::Menu, label=shell_ui::tr("Profiles", "个人资料"))) }))
     let arrows = sidebar_button_menu(card)
     for pid in store.profile_ids.untracked() {
       sidebar_ctx_row(card, fn() { cs_profile_name(store, pid) }, fn() {
@@ -691,7 +695,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
   }, at_start=false)
   layer.owns(fn() { zan_create_space_abort(store) }) |> ignore
   layer.reacts(fn() { store.new_space_open.get() }, fn(open) { if open { way.put(0.0) } }, at_start=false)
-  let _ = layer.padding((4.0, 0.0, 4.0, 6.0)).says(Some(view::said(view::Role::Region, label="Create a Space")))
+  let _ = layer.padding((4.0, 0.0, 4.0, 6.0)).says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=shell_ui::tr("Create a Space", "新建空间"))) }))
   let _ = layer.box(fn(form : view::View) -> Unit {
     let _ = form.fill().gap(8.0).alpha(fn() { 1.0 - (p() / 0.15).min(1.0) })
     .presses(fn() { cs.landing.get() is None })
@@ -700,12 +704,12 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
       let art = cs_art(head, accent)
       let _ = head.box(fn(title : view::View) -> Unit {
         let _ = title.rigid().margin((0.0, 16.0, 0.0, 10.0))
-        let _ = <ui::Text in={title} size={17.0} weight={600} center color_by=>{lg::surface_in(title).ink} text="Create a Space" />
+        let _ = <ui::Text in={title} size={17.0} weight={600} center color_by=>{lg::surface_in(title).ink} text_by=>{shell_ui::tr("Create a Space", "新建空间")} />
       })
       let _ = head.box(fn(desc : view::View) -> Unit {
         let _ = desc.max_width(Some(184.0)).rigid()
         let _ = <ui::Text in={desc} size={14.0} line={17.0} wrap center color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(desc))}
-          text="Separate your tabs for life, work, projects, and more." />
+          text_by=>{shell_ui::tr("Separate your tabs for life, work, projects, and more.", "按生活、工作、项目等场景整理你的标签页。")} />
       })
       // (where the landing card sets out from: the drawing, above the view's middle)
       layer.reacts(fn() { cs.landing.get() is Some(_) }, fn(on : Bool) -> Unit {
@@ -720,7 +724,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
       cs_row_look(row, strong=true)
       // (its 24pt button's 18pt ring in the marks' column)
       let _ = row.padding((CS_LEAD - 3.0, 0.0, 8.0, 0.0)).gap(CS_MARK_GAP - 3.0)
-      let _ = cs_button(row, fn() { "Space Icon" }, fn(v) {
+      let _ = cs_button(row, fn() { shell_ui::tr("Space Icon", "空间图标") }, fn(v) {
         cs_hang(layer, v, cs.menu_at, fn() { cs.profiles_open.set(false); cs.picker.set(if cs.picker.get() == 0 { 1 } else { 0 }) }, up_h=CS_PICKER_H, arrow=true)
       }, fn(b, hover_t) {
         let _ = b.width(24.0).height(24.0).radius(12.0).center().rigid()
@@ -729,7 +733,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
       })
       let _ = row.box(fn(fw : view::View) -> Unit {
         let _ = fw.grow(1.0).basis(Some(0.0)).min_width(Some(0.0))
-        let _ = ui::field(fw, field, placeholder="Space name…", font_size=13.0, weight=600, max_lines=1, enter_sends=true, label="Space Name",
+        let _ = ui::field(fw, field, placeholder="Space name…", placeholder_by=fn() { shell_ui::tr("Space name…", "空间名称…") }, font_size=13.0, weight=600, max_lines=1, enter_sends=true, label="Space Name", label_by=fn() { shell_ui::tr("Space Name", "空间名称") },
           colors_by=fn() { let s = lg::surface_in(fw); (s.ink, shell_ui::shell_frame_ink_secondary(lg::is_dark_in(fw)), s.accent) },
           submitted=fn(v : String) -> Unit { zan_submit_new_space(store, v) })
       })
@@ -737,9 +741,9 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
     let _ = form.box(fn(row : view::View) -> Unit {
       cs_row_look(row)
       cs_row_mark(row, shell_ui::ICON_PROFILE)
-      let _ = <ui::Text in={row} size={13.0} weight={600} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(row))} text="Profile" />
+      let _ = <ui::Text in={row} size={13.0} weight={600} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(row))} text_by=>{shell_ui::tr("Profile", "个人资料")} />
       // (the one picked, beside the word)
-      let _ = cs_button(row, fn() { "Profile: " + cs_profile_name(store, cs.profile.get()) }, fn(v) {
+      let _ = cs_button(row, fn() { shell_ui::tr1("Profile: {0}", "个人资料：{0}", cs_profile_name(store, cs.profile.get())) }, fn(v) {
         cs_hang(layer, v, cs.menu_at, fn() { cs.picker.set(0); cs.profiles_open.set(!cs.profiles_open.get()) })
       }, ring=CS_CHIP_H / 2.0, fn(b, hover_t) {
         let _ = b.row(true).lines_up(Some(view::Along::Middle)).height(CS_CHIP_H).margin((2.0, 0.0, 0.0, 0.0))
@@ -755,7 +759,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
       })
     })
     // Choose a Theme: the theme editor on the draft, beside the sidebar; the swatch shows the theme picked.
-    let _ = cs_button(form, fn() { "Choose a Theme" }, fn(_v) {
+    let _ = cs_button(form, fn() { shell_ui::tr("Choose a Theme", "选择主题") }, fn(_v) {
       cs.picker.set(0)
       cs.profiles_open.set(false)
       (store.invoke)("openCommandOverlay", json_obj_overlay("spaceThemeDraft", "all"))
@@ -765,7 +769,7 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
       cs_row_mark(b, shell_ui::ICON_THEME)
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(1.0).basis(Some(0.0)).min_width(Some(0.0)).clips(true)
-        let _ = <ui::Text in={tw} size={13.0} weight={600} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))} text="Choose a Theme" />
+        let _ = <ui::Text in={tw} size={13.0} weight={600} lines={1} color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(tw))} text_by=>{shell_ui::tr("Choose a Theme", "选择主题")} />
       })
       b.show(fn() { shell_ui::space_theme_draft_on(sid()) is Some(_) }, at_once=true, fn(sw : view::View) -> Unit {
         let _ = sw.width(12.0).height(12.0).radius(6.0).rigid().ground(accent)
@@ -774,13 +778,13 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
     })
     let _ = form.box(fn(room : view::View) -> Unit { let _ = room.grow(1.0).min_height(Some(0.0)) })
     form.show(fn() { store.status_notice.get() != "" }, at_once=true, fn(note : view::View) -> Unit {
-      let _ = note.rigid().says(Some(view::said(view::Role::Status, label="Create a Space")))
+      let _ = note.rigid().says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=shell_ui::tr("Create a Space", "新建空间"))) }))
       let _ = <ui::Text in={note} size={12.0} wrap center color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(note))}
-        text_by=>{store.status_notice.get()} />
+        text_by=>{zan_tr_notice(store.status_notice.get())} />
     })
     // Create Space (in the theme's color once a name is typed, pale till then) and Cancel.
     let empty = fn() { field.text().trim() == "" }
-    let _ = headless::button(form, fn() { "Create Space" }, fn(_v) { zan_submit_new_space(store, field.text()) }, disabled=empty,
+    let _ = headless::button(form, fn() { shell_ui::tr("Create Space", "创建空间") }, fn(_v) { zan_submit_new_space(store, field.text()) }, disabled=empty,
       fn(b : view::View, btn : headless::Button) -> Unit {
         let hover_t = shell_ui::shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !empty() })
         let _ = b.height(CS_FIELD_H).rigid().radius(shell_ui::SHELL_ROW_R).center()
@@ -792,12 +796,12 @@ pub fn build_create_space(layer : view::View, store : SidebarStore) -> Unit {
         shell_ui::shell_press(b, fn() { btn.pressed() && !empty() })
         let _ = <ui::Text in={b} size={13.0} weight={600} lines={1} color_by=>{
           if empty() { lg::alpha(0xFFFFFFFFL, if lg::is_dark_in(b) { 0.45 } else { 0.85 }) } else { 0xFFFFFFFFL }
-        } text="Create Space" />
+        } text_by=>{shell_ui::tr("Create Space", "创建空间")} />
       })
-    let _ = cs_button(form, fn() { "Cancel" }, fn(_v) { view::transition(fn() { zan_close_new_space(store) }, within=layer) }, ring=8.0, fn(b, hover_t) {
+    let _ = cs_button(form, fn() { shell_ui::tr("Cancel", "取消") }, fn(_v) { view::transition(fn() { zan_close_new_space(store) }, within=layer) }, ring=8.0, fn(b, hover_t) {
       let _ = b.height(28.0).rigid().radius(8.0).center()
       .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark_in(b)), hover_t()) })
-      let _ = <ui::Text in={b} size={12.0} weight={500} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b))} text="Cancel" />
+      let _ = <ui::Text in={b} size={12.0} weight={500} color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(b))} text_by=>{shell_ui::tr("Cancel", "取消")} />
     })
   })
   cs_picker(layer, store)

@@ -959,26 +959,26 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
         }
         let _ = words.box(fn(h : view::View) -> Unit {
           rise(h, 0)
-          let _ = h.words_runs(view::Live::By(fn() { [text::span("Welcome to Zan", weight=700)] }), look=view::WordsLook::of(26.0, weight=700, wrap=true))
+          let _ = h.words_runs(view::Live::By(fn() { [text::span(shell_ui::tr("Welcome to Zan", "欢迎使用 Zan"), weight=700)] }), look=view::WordsLook::of(26.0, weight=700, wrap=true))
           let _ = h.width(ob_hero_w - 56.0).words_centered(true)
           let _ = h.ink(view::Live::By(fn() { lg::surface_in(h).ink }))
         })
         let _ = words.box(fn(b : view::View) -> Unit {
           rise(b, 1)
-          let _ = b.width(ob_hero_w - 56.0).words_runs(view::Live::By(fn() { [text::span("A browser that keeps out of your way. Bring over your tabs, bookmarks and passwords, and pick up where you left off.")] }), look=view::WordsLook::of(15.0, line=22.0, wrap=true)).words_centered(true)
+          let _ = b.width(ob_hero_w - 56.0).words_runs(view::Live::By(fn() { [text::span(shell_ui::tr("A browser that keeps out of your way. Bring over your tabs, bookmarks and passwords, and pick up where you left off.", "一款不打扰你的浏览器。把标签页、书签和密码一起带过来，无缝接续你的工作。"))] }), look=view::WordsLook::of(15.0, line=22.0, wrap=true)).words_centered(true)
           let _ = b.ink(view::Live::By(fn() { lg::surface_in(b).ink_secondary }))
         })
         let _ = words.box(fn(bar : view::View) -> Unit {
           // Next across the foot, where and as wide as the import's Continue comes to be.
           let _ = bar.over(true, edges=(Some(ob_next_inset), None, Some(ob_next_inset), Some(24.0)))
           rise(bar, 2)
-          arc_button(bar, fn() { "Get Started" }, go_import, w=ob_hero_w - 2.0 * ob_next_inset)
+          arc_button(bar, fn() { shell_ui::tr("Get Started", "开始使用") }, go_import, w=ob_hero_w - 2.0 * ob_next_inset)
         })
       })
       // Back to the choice of browsers, from one browser's own step: small and quiet, in the window's other top corner.
       scene.show(fn() { importing.get() && arc_can_rechoose(store.arc_import.get()) }, fn(corner : view::View) -> Unit {
         let _ = corner.over(true, edges=(Some(12.0), Some(12.0), None, None))
-        let _ = headless::button(corner, fn() { "Back" }, fn(_) { arc_rechoose(store) }, fn(b : view::View, btn : headless::Button) -> Unit {
+        let _ = headless::button(corner, fn() { shell_ui::tr("Back", "返回") }, fn(_) { arc_rechoose(store) }, fn(b : view::View, btn : headless::Button) -> Unit {
           let _ = b.width(28.0).height(28.0).center().radius(8.0)
           .focus_ring(view::Live::By(fn() { let th = ui::tree_theme(); Some((th.focus_w, th.focus_gap, lg::surface_in(b).accent)) }))
           .ground(view::Live::By(fn() { if btn.hovered() { lg::alpha(lg::surface_in(b).ink, 0.06) } else { 0x00000000L } }))
@@ -1022,7 +1022,7 @@ pub fn build_onboarding(root : view::View, store : SidebarStore) -> Unit {
       })
     }
     {
-      let _ = headless::dialog(page, fn() { "Welcome to Zan" }, fn() { true }, fn() { if settled.untracked() && !signals::untracked(busy) { finish() } }, fn(scene : view::View, _d : headless::Dialog) -> Unit { body(scene) })
+      let _ = headless::dialog(page, fn() { shell_ui::tr("Welcome to Zan", "欢迎使用 Zan") }, fn() { true }, fn() { if settled.untracked() && !signals::untracked(busy) { finish() } }, fn(scene : view::View, _d : headless::Dialog) -> Unit { body(scene) })
     }
     // The scene draws in to the window as the desktop clears.
     let drawing_in = signals::ref_new(false)

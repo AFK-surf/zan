@@ -640,7 +640,7 @@ fn arc_ext_done_sentence(a : ArcImport) -> String {
   let poss_cap = fn(n : Int) { if n == 1 { "Its" } else { "Their" } }
   if a.ext_queued > 0 && a.ext_data_imported > 0 {
     let base = if a.ext_data_imported >= a.ext_queued {
-      shell_ui::tr2(" Installing {0} with {1} saved data.", " 正在安装 {0} 并恢复已保存的数据。", ext_n(a.ext_queued), poss(a.ext_queued))
+      shell_ui::tr2(" Installing {0} with {1} saved data.", " 正在安装 {0}并恢复已保存的数据。", ext_n(a.ext_queued), poss(a.ext_queued))
     } else {
       shell_ui::tr2(" Installing {0}, {1} with " + poss(a.ext_data_imported) + " saved data.", " 正在安装 {0}，其中 {1} 个将恢复已保存的数据。", ext_n(a.ext_queued), arc_num(a.ext_data_imported))
     }
@@ -2152,7 +2152,7 @@ fn arc_steps(left : view::View, store : SidebarStore, close : () -> Unit, edge~ 
   }, fn() {
     shell_ui::tr1(
       "Your Mac asks next for the password you log in with. Enter it, then click Always Allow. {0} stay on this Mac.",
-      "接下来你的 Mac 会请求输入登录密码。输入后请点击“始终允许”。{0} 仅保存在这台 Mac 本地。",
+      "接下来你的 Mac 会请求输入登录密码。输入后请点击“始终允许”。{0}仅保存在这台 Mac 本地。",
       arc_keychain_copy(store, st()).1,
     )
   }, fn(_b) { () }, fn(f : view::View) -> Unit {

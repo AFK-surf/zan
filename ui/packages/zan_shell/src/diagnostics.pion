@@ -108,6 +108,64 @@ fn diagnostic_wait(row : view::View, sid : Int, label : signals::Signal[String],
   }
 }
 
+///| Display-layer localization for standard `frame_log` status/error/summary strings (raw export data stays untouched).
+fn diagnostic_tr_message(raw : String) -> String {
+  if !(shell_ui::current_locale() is shell_ui::Locale::ZhHans) {
+    return raw
+  }
+  if raw == "Local diagnostics could not be read." { return "无法读取本地诊断信息。" }
+  if raw == "Diagnostics saved." { return "诊断信息已保存。" }
+  if raw == "Could not save the diagnostics file." { return "无法保存诊断文件。" }
+  if raw == "Diagnostics unavailable." { return "诊断信息不可用。" }
+  let mut s = raw
+  if s.contains(" slow frames (") {
+    let p0 = s.split(" slow frames (")[0]
+    s = "慢帧数：" + p0 + "（" + s.slice(p0.length() + 14, s.length())
+  } else if s.contains(" slow frame (") {
+    let p0 = s.split(" slow frame (")[0]
+    s = "慢帧数：" + p0 + "（" + s.slice(p0.length() + 13, s.length())
+  } else if s.contains(" slow frames") {
+    let p0 = s.split(" slow frames")[0]
+    s = "慢帧数：" + p0 + s.slice(p0.length() + 12, s.length())
+  } else if s.contains(" slow frame") {
+    let p0 = s.split(" slow frame")[0]
+    s = "慢帧数：" + p0 + s.slice(p0.length() + 11, s.length())
+  }
+  s
+  .replace(" (up to ", "（最高 ")
+  .replace(" ms), ", " ms），")
+  .replace(" (upper bound unavailable), ", "（上限不可用），")
+  .replace(" (upper bound unavailable)", "（上限不可用）")
+  .replace(" (historical; currently unavailable)", "（历史记录；当前不可用）")
+  .replace(": unavailable.", "：不可用。")
+  .replace("refresh rate unavailable", "刷新率不可用")
+  .replace(" UTC). Each entry includes time, surface, action, frame duration and budget. ", " UTC）。每条记录包含时间、界面、操作、帧耗时与预算。")
+  .replace(". Each entry includes time, surface, action, frame duration and budget. ", "。每条记录包含时间、界面、操作、帧耗时与预算。")
+  .replace(" to ", " 至 ")
+  .replace(" Dropped since launch: ", " 启动后丢弃：")
+  .replace(" Unreadable segments: ", " 无法读取的分段：")
+  .replace(" Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded): ", " 已恢复的浏览器界面卡顿（含队列延迟上下界、操作与调用栈；持续到浏览器退出的卡顿不会记录）：")
+  .replace(" Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded)：", " 已恢复的浏览器界面卡顿（含队列延迟上下界、操作与调用栈；持续到浏览器退出的卡顿不会记录）：")
+  .replace(" GPU probes (late reply including IPC, or interrupted without duration): ", " GPU 探测（含 IPC 延迟回复，或无耗时的中断）：")
+  .replace(" GPU probes (late reply including IPC, or interrupted without duration)：", " GPU 探测（含 IPC 延迟回复，或无耗时的中断）：")
+  .replace(" Renderer probes (late reply including IPC, or interrupted without duration): ", " 渲染进程探测（含 IPC 延迟回复，或无耗时的中断）：")
+  .replace(" Renderer probes (late reply including IPC, or interrupted without duration)：", " 渲染进程探测（含 IPC 延迟回复，或无耗时的中断）：")
+  .replace(" A timed child reply means no debugger was detected during observation.", " 计时子进程回复表示观察期间未检测到调试器。")
+  .replace(" Crash reports (time, version, process type and bytes): ", " 崩溃报告（时间、版本、进程类型与字节数）：")
+  .replace(" Crash reports (time, version, process type and bytes)：", " 崩溃报告（时间、版本、进程类型与字节数）：")
+  .replace(" Crash inventory read errors: ", " 崩溃清单读取错误：")
+  .replace(" Scan limit reached (512 entries or 256 recent reports).", " 已达到扫描上限（512 条或最近 256 份报告）。")
+  .replace(" Latest browser UI hang: ", " 最近一次浏览器界面卡顿：")
+  .replace(" Latest GPU probe: ", " 最近一次 GPU 探测：")
+  .replace(" Latest renderer probe: ", " 最近一次渲染进程探测：")
+  .replace(" Latest crash: ", " 最近一次崩溃：")
+  .replace(", at least ", "，至少 ")
+  .replace(", interrupted, ", "，已中断，")
+  .replace(", version ", "，版本 ")
+  .replace(" bytes.", " 字节。")
+  .replace(" Zan does not upload or send these records. Records stay in your Zan data directory. The export is saved where you choose.", " Zan 不会上传或发送这些记录。记录仅保留在你的 Zan 数据目录中，导出文件会保存到你选择的位置。")
+}
+
 fn build_diagnostics_row(g : view::View, store : SidebarStore) -> Unit {
   build_diagnostics_row_with(g, store, signals::signal(-2))
 }
@@ -123,7 +181,7 @@ fn build_diagnostics_row_with(g : view::View, store : SidebarStore, phase : sign
   shell_ui::shell_settings_row(g, "zap", "Local diagnostics", fn(tr : view::View) -> Unit {
     let name = fn() -> String {
       let p = phase.get()
-      if p == 1 { "Save file…" } else if p == 0 { "Preparing…" } else if p == 2 { "Saving…" } else { "Preview export" }
+      if p == 1 { shell_ui::tr("Save file…", "保存文件…") } else if p == 0 { shell_ui::tr("Preparing…", "正在准备…") } else if p == 2 { shell_ui::tr("Saving…", "正在保存…") } else { shell_ui::tr("Preview export", "预览导出内容") }
     }
     let _ = tr.owns(fn() { if phase.untracked() != -2 { unsafe { frame_log::forget(store.surface_id) } } })
     let _ = shell_ui::shell_settings_secondary(tr, name, fn() {
@@ -141,10 +199,10 @@ fn build_diagnostics_row_with(g : view::View, store : SidebarStore, phase : sign
       }
       diagnostic_wait(tr, store.surface_id, summary, phase)
     }, text_by=name)
-  }, group=1, whole=true, stack_by=stack_diag)
+  }, group=1, whole=true, stack_by=stack_diag, label_by=fn() { shell_ui::tr("Local diagnostics", "本地诊断") })
   g.show(fn() { summary.get() != "" }, at_once=true, fn(box : view::View) -> Unit {
     let _ = box.padding((12.0, 8.0, 12.0, 10.0))
-    diagnostic_summary(box, fn() { summary.get() })
+    diagnostic_summary(box, fn() { diagnostic_tr_message(summary.get()) })
   })
   g.show(fn() { phase.get() == 1 }, at_once=true, fn(box : view::View) -> Unit {
     let _ = box.padding((12.0, 0.0, 12.0, 10.0))
@@ -154,17 +212,17 @@ fn build_diagnostics_row_with(g : view::View, store : SidebarStore, phase : sign
 
 fn diagnostic_pages(box : view::View, page : signals::Signal[Int], count : Int, contents : (Int) -> String) -> Unit {
   diagnostic_summary(box, fn() {
-    "Export contents · " + (page.get() + 1).to_string() + " / " + count.to_string()
+    shell_ui::tr2("Export contents · {0} / {1}", "导出内容 · {0} / {1}", (page.get() + 1).to_string(), count.to_string())
   })
   diagnostic_summary(box, fn() { contents(page.get()).replace(",", ", ") })
   if count > 1 {
     let _ = box.box(fn(row : view::View) -> Unit {
       let _ = row.row(true).lines_up(Some(view::Along::Middle)).padding((0.0, 8.0, 0.0, 0.0)).gap(8.0)
       row.show(fn() { page.get() > 0 }, at_once=true, fn(prev : view::View) -> Unit {
-        let _ = shell_ui::shell_settings_secondary(prev, fn() { "Previous page" }, fn() { page.set(page.untracked() - 1) })
+        let _ = shell_ui::shell_settings_secondary(prev, fn() { shell_ui::tr("Previous page", "上一页") }, fn() { page.set(page.untracked() - 1) })
       })
       row.show(fn() { page.get() + 1 < count }, at_once=true, fn(next : view::View) -> Unit {
-        let _ = shell_ui::shell_settings_secondary(next, fn() { "Next page" }, fn() { page.set(page.untracked() + 1) })
+        let _ = shell_ui::shell_settings_secondary(next, fn() { shell_ui::tr("Next page", "下一页") }, fn() { page.set(page.untracked() + 1) })
       })
     })
   }

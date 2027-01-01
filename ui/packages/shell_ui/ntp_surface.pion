@@ -58,7 +58,7 @@ pub fn build_ntp_surface(
   let _ = root
   .fill()
   .clips(view::Live::Is(true))
-  .says(view::Live::Is(Some(view::said(view::Role::Region, label="New Tab"))))
+  .says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=tr("New Tab", "新标签页"))) }))
   let surface_translucent = fn() -> Bool {
     (model.window_translucent)()
   }

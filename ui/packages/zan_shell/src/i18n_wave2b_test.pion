@@ -1,0 +1,285 @@
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn i18n_w2b_shows(t : ui::Tester, needle : String) -> Bool {
+  for w in t.words() {
+    if w.0.contains(needle) {
+      return true
+    }
+  }
+  false
+}
+
+test "i18n wave2b: shell_ui surfaces (Little Zan, Split Header, Space Theme, Drag Card) hot-switch EN <-> ZH with preserved roles and 0 contrast faults" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+
+    // 1. drag_card_target_words EN <-> ZH
+    let dc_empty = shell_ui::DragCardState::empty()
+    let dc_named = shell_ui::DragCardState::{ ..dc_empty, target_window_title: "Work" }
+    debug_assert(shell_ui::drag_card_target_words(dc_empty) == "Move to Other Window", "drag card EN empty")
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    debug_assert(shell_ui::drag_card_target_words(dc_empty) == "移至其他窗口", "drag card ZH empty")
+    debug_assert(shell_ui::drag_card_target_words(dc_named) == "移至“Work”", "drag card ZH named")
+
+    // 2. Little Zan bar (560pt and narrow 340pt)
+    let lz_state = signals::signal(shell_ui::LittleZanState::{
+      ..shell_ui::LittleZanState::empty(),
+      url: "https://example.com/docs",
+      host: "example.com",
+      title: "Docs",
+      target_space_id: "sp1",
+      spaces: [
+        shell_ui::LittleZanSpace::{ id: "sp1", name: "Work", icon: "", accent_rgba: 0x0066CCFFL, active: true, theme: proto::space_theme_unset() },
+      ],
+    })
+    let lz_cb = shell_ui::LittleZanCallbacks::{
+      on_open_in_space: fn(_) { () },
+      on_copy_url: fn() { () },
+      on_close: fn() { () },
+      on_menu_open: fn(_, _, _) { () },
+      on_frame: fn(_) { () },
+      on_url_edit_open: fn(_) { () },
+      on_omnibox_query: fn(_, _) { () },
+      on_omnibox_stop: fn() { () },
+      on_navigate: fn(_) { () },
+      on_go_back: fn() { () },
+      on_go_forward: fn() { () },
+      on_minimize: fn() { () },
+      on_toggle_maximize: fn(_) { () },
+    }
+    lg::set_dark(Some(false))
+    let t_lz = ui::Tester::tree(fn(root) { shell_ui::build_little_zan_bar(root, lz_state, lz_cb) }, w=560.0, h=41.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t_lz.run_for(120.0)
+    debug_assert(t_lz.query(view::Role::Button, label="复制链接") is Some(_), "Little Zan ZH Copy URL")
+    debug_assert(t_lz.query(view::Role::Button, label="在 Work 中打开") is Some(_), "Little Zan ZH Open in Space")
+    debug_assert(t_lz.query(view::Role::Button, label="选择空间") is Some(_), "Little Zan ZH Choose Space")
+    debug_assert(i18n_w2b_shows(t_lz, "打开至 "), "Little Zan ZH visible prefix")
+    debug_assert(!i18n_w2b_shows(t_lz, "Open in "), "Little Zan ZH must not show English prefix")
+    debug_assert(t_lz.contrast_faults().length() == 0, "Little Zan ZH 560pt contrast")
+    t_lz.resize(340.0, 41.0)
+    t_lz.run_for(120.0)
+    debug_assert(t_lz.contrast_faults().length() == 0, "Little Zan ZH 340pt narrow contrast")
+    shell_ui::set_locale(shell_ui::Locale::En)
+    t_lz.run_for(120.0)
+    debug_assert(t_lz.query(view::Role::Button, label="Open in Work") is Some(_), "Little Zan EN hot-switch")
+    t_lz.dispose()
+
+    // 3. Split Header (split pane & peek modes)
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    let sh_state = signals::signal(shell_ui::SplitHeaderState::{
+      ..shell_ui::SplitHeaderState::empty(),
+      url: "https://example.com",
+      host: "example.com",
+      title: "Example",
+      active: true,
+      can_go_back: true,
+      can_go_forward: true,
+    })
+    let t_sh = ui::Tester::tree(fn(root) { shell_ui::build_split_header(root, sh_state, fn(_) { () }) }, w=520.0, h=36.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t_sh.run_for(120.0)
+    debug_assert(t_sh.query(view::Role::Toolbar, label="分屏标题栏") is Some(_), "Split Header ZH Toolbar role")
+    debug_assert(t_sh.query(view::Role::Button, label="后退") is Some(_), "Split Header ZH Back")
+    debug_assert(t_sh.query(view::Role::Button, label="复制链接") is Some(_), "Split Header ZH Copy Link")
+    debug_assert(t_sh.query(view::Role::Button, label="关闭分屏窗格") is Some(_), "Split Header ZH Close")
+    debug_assert(t_sh.contrast_faults().length() == 0, "Split Header ZH contrast")
+    sh_state.set(shell_ui::SplitHeaderState::{ ..sh_state.untracked(), peek: true })
+    t_sh.run_for(120.0)
+    debug_assert(t_sh.query(view::Role::Toolbar, label="速览标题栏") is Some(_), "Peek Header ZH Toolbar role")
+    debug_assert(t_sh.query(view::Role::Button, label="关闭速览") is Some(_), "Peek Header ZH Close")
+    t_sh.dispose()
+
+    // 4. Space Theme dialog (RadioGroup role preserved + localized sliders/buttons)
+    let open_st = signals::signal(true)
+    let t_st = ui::Tester::tree(fn(root) {
+      shell_ui::build_space_theme_editor(root, shell_ui::SpaceThemeEditorProps::{
+        open: fn() { open_st.get() },
+        space_id: fn() { "sp1" },
+        theme: fn() { proto::space_theme_unset() },
+        dark: fn() { false },
+        anchor: fn() { None },
+        on_change: fn(_, _) { () },
+        on_close: fn() { open_st.set(false) },
+      })
+    }, w=640.0, h=520.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t_st.run_for(160.0)
+    debug_assert(t_st.query(view::Role::Dialog, label="空间主题") is Some(_), "Space Theme ZH Dialog role")
+    debug_assert(t_st.query(view::Role::RadioGroup, label="外观") is Some(_), "Space Theme ZH RadioGroup role preserved")
+    debug_assert(t_st.query(view::Role::Radio, label="自动外观") is Some(_), "Space Theme ZH Auto radio")
+    debug_assert(t_st.query(view::Role::Slider, label="色彩强度") is Some(_), "Space Theme ZH Intensity slider")
+    debug_assert(t_st.query(view::Role::Slider, label="颗粒质感") is Some(_), "Space Theme ZH Grain slider")
+    debug_assert(t_st.query(view::Role::Button, label="添加颜色") is Some(_), "Space Theme ZH Add Color")
+    debug_assert(t_st.contrast_faults().length() == 0, "Space Theme ZH contrast")
+    t_st.dispose()
+
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "i18n wave2b: zan_shell surfaces (Downloads, Create Space, Library, Settings Profiles/Spaces/About, Command Bar, arc_import spacing) in ZH and EN" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+
+    // 1. Downloads status & relative time
+    let dl_run = DownloadItem::{ ..DownloadItem::none(), id: 1L, filename: "zan.dmg", state: "in_progress", percent: -1 }
+    let dl_pause = DownloadItem::{ ..dl_run, is_paused: true }
+    let dl_done = DownloadItem::{ ..dl_run, state: "complete", total_bytes: 1048576L }
+    let dl_cancel = DownloadItem::{ ..dl_run, state: "cancelled" }
+    let dl_fail = DownloadItem::{ ..dl_run, state: "interrupted" }
+    debug_assert(zan_dl_status(dl_run) == "正在下载", "dl status downloading ZH")
+    debug_assert(zan_dl_status(dl_pause) == "已暂停", "dl status paused ZH")
+    debug_assert(zan_dl_status(dl_done).starts_with("已完成 · "), "dl status completed ZH")
+    debug_assert(zan_dl_status(dl_cancel) == "已取消", "dl status cancelled ZH")
+    debug_assert(zan_dl_status(dl_fail) == "已中断", "dl status interrupted ZH")
+    debug_assert(zan_dl_ago(10000.0) == "刚刚", "dl ago just now ZH")
+    debug_assert(zan_dl_ago(300000.0) == "5 分钟前", "dl ago 5 min ZH")
+
+    // 2. arc_import P2 spacing fix (no stray spaces in Chinese)
+    let ext_done = arc_ext_done_sentence(ArcImport::{ ..arc_import_idle(), ext_replied: true, ext_queued: 2, ext_data_imported: 2 })
+    debug_assert(ext_done.contains("2 个扩展并恢复") && !ext_done.contains("扩展 并恢复"), "arc_import ext spacing fix: " + ext_done)
+
+    // 3. Library helper & Update status & Command actions in ZH
+    debug_assert(zan_lib_leads_on_label("spaces") == "设置", "Library leads_on spaces ZH")
+    debug_assert(zan_lib_leads_on_label("boosts") == "管理增强", "Library leads_on boosts ZH")
+    let up_up = UpdateStatusState::{ ..UpdateStatusState::empty(), state: "up-to-date" }
+    let up_chk = UpdateStatusState::{ ..UpdateStatusState::empty(), state: "checking" }
+    debug_assert(ov_update_status_label(up_up) == "已是最新", "Update up-to-date ZH")
+    debug_assert(ov_update_status_label(up_chk) == "正在检查…", "Update checking ZH")
+
+    // 4. Create Space at narrow 220pt sidebar width: zero English remnants & 0 contrast faults
+    let store_cs = SidebarStore::new(981, fn(_, _) { () }, fn(_, _, _, _) { () })
+    lg::set_dark(Some(false))
+    let t_cs = ui::Tester::tree(fn(root) { build_create_space(root, store_cs) }, w=220.0, h=560.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t_cs.run_for(120.0)
+    debug_assert(i18n_w2b_shows(t_cs, "新建空间") && i18n_w2b_shows(t_cs, "个人资料") && i18n_w2b_shows(t_cs, "选择主题") && i18n_w2b_shows(t_cs, "创建空间") && i18n_w2b_shows(t_cs, "取消"), "Create Space ZH copy")
+    debug_assert(!i18n_w2b_shows(t_cs, "Create a Space") && !i18n_w2b_shows(t_cs, "Choose a Theme"), "Create Space ZH must not show English")
+    debug_assert(t_cs.contrast_faults().length() == 0, "Create Space ZH 220pt contrast")
+    t_cs.dispose()
+
+    // 5. Settings Profiles, Spaces, About (including Diagnostics) in ZH with 0 contrast faults
+    let store_ov = SidebarStore::new(982, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_ov = ui::Tester::tree(fn(root) { build_overlay_view(root, store_ov) }, w=900.0, h=700.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t_ov.set_frame_period(1000.0 / 60.0)
+    t_ov.draw()
+    store_ov.apply_snapshot(i18n_w2a_settings_snap(false))
+    t_ov.run_for(300.0)
+
+    t_ov.click(view::Role::Button, label="个人资料")
+    t_ov.run_for(160.0)
+    debug_assert(i18n_w2b_shows(t_ov, "每个个人资料各自保存") && !i18n_w2b_shows(t_ov, "Each profile keeps"), "Settings Profiles ZH")
+    debug_assert(t_ov.contrast_faults().length() == 0, "Settings Profiles ZH contrast")
+
+    t_ov.click(view::Role::Button, label="空间")
+    t_ov.run_for(160.0)
+    debug_assert(t_ov.query(view::Role::TextField, label="新空间名称") is Some(_), "Settings Spaces ZH add input")
+    debug_assert(t_ov.contrast_faults().length() == 0, "Settings Spaces ZH contrast")
+
+    t_ov.click(view::Role::Button, label="关于")
+    t_ov.run_for(160.0)
+    debug_assert(i18n_w2b_shows(t_ov, "软件更新") && i18n_w2b_shows(t_ov, "版本") && i18n_w2b_shows(t_ov, "本地诊断") && i18n_w2b_shows(t_ov, "更新日志") && i18n_w2b_shows(t_ov, "欢迎引导"), "Settings About ZH copy")
+    debug_assert(!i18n_w2b_shows(t_ov, "Software Update") && !i18n_w2b_shows(t_ov, "Local diagnostics"), "Settings About ZH must not show English")
+    debug_assert(t_ov.contrast_faults().length() == 0, "Settings About ZH contrast")
+    t_ov.dispose()
+
+    // 6. R2 P1-1: OTR + disabled window capabilities produce identical filtered command count in EN & ZH (19 items, no space_theme/new_window)
+    let store_otr = SidebarStore::new(983, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store_otr.is_off_the_record.set(true)
+    store_otr.can_open_window.set(false)
+    store_otr.can_open_incognito.set(false)
+    shell_ui::set_locale(shell_ui::Locale::En)
+    let en_acts = ov_builtin_actions(store_otr)
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    let zh_acts = ov_builtin_actions(store_otr)
+    debug_assert(en_acts.length() == 19 && zh_acts.length() == 19, "OTR+no-win actions count must match EN & ZH (19)")
+    for a in zh_acts {
+      debug_assert(a.0 != "space_theme" && a.0 != "new_window" && a.0 != "new_incognito_window" && a.0 != "pin_tab" && a.0 != "import_arc", "OTR/cap filtered out: " + a.0)
+    }
+
+    // 7. R2 P1-2 & P1-3: Command Bar bilingual search (2-char CJK + English, no internal ID) & live hot-switch while open
+    let store_cmd = SidebarStore::new(984, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_cmd = ui::Tester::tree(fn(root) { build_overlay_view(root, store_cmd) }, w=900.0, h=600.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t_cmd.set_frame_period(1000.0 / 60.0)
+    t_cmd.draw()
+    store_cmd.apply_snapshot(parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"isOffTheRecord\":false,\"darkMode\":false,\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+    ))
+    t_cmd.run_for(200.0)
+    for pair in [("设置", "action:open_settings", "设置"), ("刷新", "action:reload", "刷新"), ("Settings", "action:open_settings", "设置"), ("Reload", "action:reload", "刷新")] {
+      let (items, _) = ov_build_omnibox_base_for_query(store_cmd, pair.0)
+      let mut hit_cmd = false
+      for it in items {
+        if it.category == proto::OmniSuggestCategory::Action && it.url == pair.1 && it.title == pair.2 {
+          hit_cmd = true
+        }
+      }
+      debug_assert(hit_cmd, "Command Bar ZH search must hit command row " + pair.0 + " -> " + pair.1)
+    }
+    // Must not match internal action_id directly
+    let (id_items, _) = ov_build_omnibox_base_for_query(store_cmd, "today_clear")
+    for it in id_items {
+      debug_assert(it.url != "action:today_clear", "Command Bar must not expose internal action_id")
+    }
+    // Live hot-switch while open: ZhHans -> En updates displayed command immediately without reopening
+    store_cmd.overlay_query_field.set("Settings")
+    t_cmd.run_for(120.0)
+    debug_assert(i18n_w2b_shows(t_cmd, "设置"), "Command Bar shows ZH command row before hot-switch")
+    shell_ui::set_locale(shell_ui::Locale::En)
+    t_cmd.run_for(120.0)
+    debug_assert(!i18n_w2b_shows(t_cmd, "设置") && i18n_w2b_shows(t_cmd, "Settings"), "Command Bar hot-switches to EN while open")
+    t_cmd.dispose()
+
+    // 8. R2 P1-3 & P2: Create Space empty-name submit shows Chinese notice & icon picker cell hot-switches No Icon <-> 无图标
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    let store_cs2 = SidebarStore::new(985, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_cs2 = ui::Tester::tree(fn(root) { build_create_space(root, store_cs2) }, w=240.0, h=560.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t_cs2.run_for(120.0)
+    zan_submit_new_space(store_cs2, "")
+    t_cs2.run_for(120.0)
+    debug_assert(i18n_w2b_shows(t_cs2, "请输入空间名称") && !i18n_w2b_shows(t_cs2, "Enter a space name"), "Create Space empty submit shows ZH notice")
+    t_cs2.click(view::Role::Button, label="空间图标")
+    t_cs2.run_for(120.0)
+    debug_assert(t_cs2.query(view::Role::Button, label="无图标") is Some(_), "Create Space icon picker shows ZH No Icon")
+    shell_ui::set_locale(shell_ui::Locale::En)
+    t_cs2.run_for(120.0)
+    debug_assert(t_cs2.query(view::Role::Button, label="No Icon") is Some(_), "Create Space icon picker hot-switches to EN No Icon")
+    debug_assert(i18n_w2b_shows(t_cs2, "Enter a space name"), "Create Space notice hot-switches to EN")
+    t_cs2.dispose()
+
+    // 9. R3: Sidebar empty address bar at 340pt in ZH (no Search... remnant) + Diagnostics user-facing messages
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    let store_sb = SidebarStore::new(986, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t_sb = ui::Tester::tree(fn(root) { build_sidebar_view(root, store_sb) }, w=340.0, h=640.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t_sb.run_for(160.0)
+    debug_assert(i18n_w2b_shows(t_sb, "搜索…") && !i18n_w2b_shows(t_sb, "Search..."), "Sidebar 340pt empty address bar ZH placeholder")
+    debug_assert(t_sb.query(view::Role::Button, label="地址栏") is Some(_), "Sidebar 340pt Address Bar ZH label")
+    debug_assert(t_sb.query(view::Role::Region, label="地址栏容器") is Some(_), "Sidebar 340pt Address Bar Host ZH label")
+    t_sb.dispose()
+
+    let diag_err = diagnostic_tr_message("Local diagnostics could not be read.")
+    debug_assert(diag_err == "无法读取本地诊断信息。" && !diag_err.contains("Local diagnostics"), "Diagnostics error ZH: " + diag_err)
+    debug_assert(diagnostic_tr_message("Diagnostics saved.") == "诊断信息已保存。", "Diagnostics saved ZH")
+    debug_assert(diagnostic_tr_message("Could not save the diagnostics file.") == "无法保存诊断文件。", "Diagnostics save err ZH")
+    debug_assert(diagnostic_tr_message("Diagnostics unavailable.") == "诊断信息不可用。", "Diagnostics unavailable ZH")
+    let sample_empty = "0 slow frames. Each entry includes time, surface, action, frame duration and budget. Zan 1.0, macOS, 200%, 120 Hz. 383 bytes. Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded): 0. GPU probes (late reply including IPC, or interrupted without duration): 0. Renderer probes (late reply including IPC, or interrupted without duration): 0. A timed child reply means no debugger was detected during observation. Crash reports (time, version, process type and bytes): unavailable. Zan does not upload or send these records. Records stay in your Zan data directory. The export is saved where you choose."
+    let sample_full = "1 slow frame (2027-01-01 to 2027-01-01 UTC). Each entry includes time, surface, action, frame duration and budget. Zan 1.0, Windows, 150%, refresh rate unavailable. 947 bytes. Dropped since launch: 2. Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded): 1. GPU probes (late reply including IPC, or interrupted without duration): 1. Renderer probes (late reply including IPC, or interrupted without duration): 1. A timed child reply means no debugger was detected during observation. Crash reports (time, version, process type and bytes): unavailable. Latest browser UI hang: 2027-01-01 06:07:46 UTC, at least 780 ms (upper bound unavailable), switch_tab. Latest GPU probe: 2027-01-01 06:07:46 UTC, 780 ms, open_menu. Latest renderer probe: 2027-01-01 06:07:46 UTC, interrupted, close_menu. Latest crash: 2027-01-01 06:07:46 UTC, browser, version 1.0, 2048 bytes. Zan does not upload or send these records. Records stay in your Zan data directory. The export is saved where you choose."
+    let sample_hist = "1 slow frame (2027-01-01 to 2027-01-01 UTC). Each entry includes time, surface, action, frame duration and budget. Zan 1.0, Windows, 150%, refresh rate unavailable. 1187 bytes. Dropped since launch: 2. Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded): 2 (historical; currently unavailable). GPU probes (late reply including IPC, or interrupted without duration): 1 (historical; currently unavailable). Renderer probes (late reply including IPC, or interrupted without duration): 1 (historical; currently unavailable). A timed child reply means no debugger was detected during observation. Crash reports (time, version, process type and bytes): unavailable. Latest browser UI hang: 2027-01-01 06:07:46 UTC, at least 780 ms (up to 800 ms), switch_tab. Latest GPU probe: 2027-01-01 06:07:46 UTC, 780 ms, open_menu. Latest renderer probe: 2027-01-01 06:07:46 UTC, interrupted, close_menu. Zan does not upload or send these records. Records stay in your Zan data directory. The export is saved where you choose."
+    let zh_empty = diagnostic_tr_message(sample_empty)
+    let zh_full = diagnostic_tr_message(sample_full)
+    let zh_hist = diagnostic_tr_message(sample_hist)
+    debug_assert(zh_empty.contains("慢帧数：0") && zh_empty.contains("持续到浏览器退出的卡顿不会记录") && zh_empty.contains("崩溃报告（时间、版本、进程类型与字节数）：不可用。"), "Diagnostics empty sample ZH: " + zh_empty)
+    debug_assert(zh_full.contains("慢帧数：1（2027-01-01 至 2027-01-01 UTC）。") && zh_full.contains("最近一次浏览器界面卡顿：") && zh_full.contains("至少 780 ms（上限不可用），") && zh_full.contains("最近一次 GPU 探测：") && zh_full.contains("最近一次渲染进程探测：") && zh_full.contains("，已中断，") && zh_full.contains("最近一次崩溃：") && zh_full.contains("，版本 1.0"), "Diagnostics full sample ZH: " + zh_full)
+    debug_assert(zh_hist.contains("至少 780 ms（最高 800 ms），") && zh_hist.contains("2（历史记录；当前不可用）") && zh_hist.contains("1（历史记录；当前不可用）"), "Diagnostics hist sample ZH: " + zh_hist)
+    for out in [zh_empty, zh_full, zh_hist] {
+      for bad in ["unavailable", "Latest ", "upper bound", "interrupted", " to ", "up 至", "up to", "historical", "slow frame", "does not upload", ", version ", "(", ")"] {
+        debug_assert(!out.contains(bad), "Diagnostics ZH must not leak '" + bad + "': " + out)
+      }
+    }
+
+    shell_ui::reset_locale_for_test()
+  })
+}

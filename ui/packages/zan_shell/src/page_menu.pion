@@ -824,7 +824,7 @@ fn build_page_menu_card_with(
     .rigid()
     .min_width(Some(PAGE_MENU_MIN_W))
     .max_width(Some(PAGE_MENU_MAX_W))
-    .says(Some(view::said(view::Role::Menu, label="Page Context Menu")))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Menu, label=shell_ui::tr("Page Context Menu", "页面右键菜单"))) }))
     .on_wheel(fn(_w) { () })
     // Each opening unfolds from the point the host opened it from (`pivot_x`, `pivot_y`: the pointer, a submenu its
     // parent row's side, wherever the card flipped or was held to the work area) as the sidebar's menus do: the

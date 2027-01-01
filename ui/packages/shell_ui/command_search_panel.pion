@@ -155,7 +155,7 @@ fn cmd_caption(parent : view::View, text_by : () -> String, dark_by? : () -> Boo
 }
 
 ///| One footer hint: keycaps then what they do. Keys `"up"` / `"down"` draw arrow glyphs.
-fn cmd_hint(parent : view::View, keys : Array[String], desc : String, dark_by? : () -> Bool) -> Unit {
+fn cmd_hint(parent : view::View, keys : Array[String], desc_by : () -> String, dark_by? : () -> Bool) -> Unit {
   let eff_dark = match dark_by {
     Some(f) => f
     None => fn() { lg::is_dark_in(parent) }
@@ -175,7 +175,7 @@ fn cmd_hint(parent : view::View, keys : Array[String], desc : String, dark_by? :
         }
       }
     })
-    let _ = <ui::Text in={hi} size={TX_CAPTION} color_by=>{lg::surface_for(eff_dark()).ink_secondary} text={desc} />
+    let _ = <ui::Text in={hi} size={TX_CAPTION} color_by=>{lg::surface_for(eff_dark()).ink_secondary} text_by=>{desc_by()} />
   })
 }
 
@@ -183,8 +183,8 @@ fn cmd_hint(parent : view::View, keys : Array[String], desc : String, dark_by? :
 ///| `lead_when` hides the leading hints when there is nothing to move to or act on.
 fn cmd_footer(
   parent : view::View,
-  lead : Array[(Array[String], String)],
-  trail : (Array[String], String),
+  lead : Array[(Array[String], () -> String)],
+  trail : (Array[String], () -> String),
   lead_when~ : () -> Bool = fn() { true },
   dark_by? : () -> Bool,
 ) -> Unit {
@@ -227,6 +227,8 @@ fn cmd_field_row(
   on_paste? : (String) -> String,
   on_clear? : () -> Unit,
   label~ : String = "",
+  placeholder_by? : () -> String,
+  label_by? : () -> String,
   dark_by? : () -> Bool,
 ) -> Unit {
   let eff_dark = match dark_by {
@@ -267,6 +269,7 @@ fn cmd_field_row(
         fw,
         field,
         placeholder=placeholder,
+        placeholder_by?=placeholder_by,
         font_size=TX_CALLOUT,
         max_lines=1,
         enter_sends=true,
@@ -279,13 +282,14 @@ fn cmd_field_row(
         edit?=edit,
         on_paste?=on_paste,
         label=label,
+        label_by?=label_by,
       )
     })
     match on_clear {
       Some(clear) =>
       in_row.show(fn() { field.text() != "" }, fn(cw : view::View) -> Unit {
         let _ = cw.rigid()
-        let _ = shell_panel_icon_btn(cw, fn() { "Clear" }, ICON_CLOSE, fn() {
+        let _ = shell_panel_icon_btn(cw, fn() { tr("Clear", "清除") }, ICON_CLOSE, fn() {
           // As lg's clear button: the press took the focus to Clear, which leaves with the text, so hand the
           // focus back to the field (typing, arrows and Escape all need it there).
           field.set("")
@@ -436,6 +440,17 @@ fn cmd_state_icon_label(item : Option[proto::TabSearchItem]) -> (String, String)
   }
 }
 
+fn cmd_tr_state_label(key : String) -> String {
+  if key == "Playing, Favorite, Pinned" { tr("Playing, Favorite, Pinned", "播放中、收藏、已固定") }
+  else if key == "Playing, Favorite" { tr("Playing, Favorite", "播放中、收藏") }
+  else if key == "Playing, Pinned" { tr("Playing, Pinned", "播放中、已固定") }
+  else if key == "Playing" { tr("Playing", "播放中") }
+  else if key == "Favorite, Pinned" { tr("Favorite, Pinned", "收藏、已固定") }
+  else if key == "Favorite" { tr("Favorite", "收藏") }
+  else if key == "Pinned" { tr("Pinned", "已固定") }
+  else { key }
+}
+
 fn cmd_state_slot_by(
   parent : view::View,
   state_by : () -> (String, String),
@@ -466,7 +481,7 @@ fn cmd_state_slot_by(
       .height(view::Live::Is(Some(SP_16)))
       .rigid()
       .center()
-      .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=state_by().1)) }))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=cmd_tr_state_label(state_by().1))) }))
       let _ = shell_icon_by(st, fn() { state_by().0 }, size=IC_SM, color_by=fn() { lg::surface_for(eff_dark()).ink_secondary })
     })
   })
@@ -811,7 +826,7 @@ fn cmd_modal_panel(
   layer : view::View,
   root : view::View,
   model : ShellModel,
-  label : String,
+  label_by : () -> String,
   is_open : () -> Bool,
   on_close : () -> Unit,
   field : ui::Field,
@@ -879,7 +894,7 @@ fn cmd_modal_panel(
     }))
     let _ = headless::dialog(
       anchor,
-      fn() { label },
+      label_by,
       is_open,
       on_close,
       fn(dlg : view::View, _d : headless::Dialog) -> Unit {
@@ -924,7 +939,7 @@ pub fn build_tab_search_overlay(
       if !on {
         return
       }
-      cmd_modal_panel(layer, root, model, "Tab Search", is_open, props.on_close, props.field, built.v, column, fn(card : view::View) -> Unit {
+      cmd_modal_panel(layer, root, model, fn() { tr("Tab Search", "标签页搜索") }, is_open, props.on_close, props.field, built.v, column, fn(card : view::View) -> Unit {
       card.reacts(fn() { props.field.text() }, fn(q : String) -> Unit {
         if is_open() {
           (props.on_query_change)(q)
@@ -956,6 +971,8 @@ pub fn build_tab_search_overlay(
             None => ()
           }
         },
+        placeholder_by=fn() { tr("Search open and recently closed tabs", "搜索已打开和最近关闭的标签页") },
+        label_by=fn() { tr("Search open and recently closed tabs", "搜索已打开和最近关闭的标签页") },
         dark_by=model.dark,
       )
       cmd_rule(card, dark_by=model.dark)
@@ -1007,7 +1024,7 @@ pub fn build_tab_search_overlay(
       // Open tabs
       rows.show(fn() { open_len.get() > 0 }, fn(osec : view::View) -> Unit {
         let _ = osec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
-        cmd_caption(osec, fn() { "Open tabs" }, dark_by=model.dark)
+        cmd_caption(osec, fn() { tr("Open tabs", "已打开的标签页") }, dark_by=model.dark)
         let open_syncs : Array[Option[(Option[proto::TabSearchItem]) -> Unit]] = []
         let mut osi = 0
         while osi < proto::TAB_SEARCH_MAX_OPEN {
@@ -1109,7 +1126,7 @@ pub fn build_tab_search_overlay(
               row_slot,
               fn() {
                 let t = sig_title.get()
-                if t != "" { "Switch to " + t } else { "Switch Tab" }
+                if t != "" { tr1("Switch to {0}", "切换到 {0}", t) } else { tr("Switch Tab", "切换标签页") }
               },
               fn(_v : view::View) -> Unit {
                 match cur_item.v {
@@ -1173,7 +1190,7 @@ pub fn build_tab_search_overlay(
                       size={TX_CAPTION}
                       weight={500}
                       color_by=>{lg::surface_for(model.dark()).ink_secondary}
-                      text_by=>{if sig_active.get() { "Current tab" } else { "" }}
+                      text_by=>{if sig_active.get() { tr("Current tab", "当前标签页") } else { "" }}
                     />
                   })
                 })
@@ -1199,7 +1216,7 @@ pub fn build_tab_search_overlay(
                 let _ = x_wrap.rigid()
                 let _ = headless::button(
                   x_wrap,
-                  fn() { "Close Tab" },
+                  fn() { tr("Close Tab", "关闭标签页") },
                   fn(_v : view::View) -> Unit {
                     match cur_item.v {
                       Some(it) => (props.on_close_tab)(it.id)
@@ -1239,7 +1256,7 @@ pub fn build_tab_search_overlay(
       // Recently closed
       rows.show(fn() { closed_len.get() > 0 }, fn(csec : view::View) -> Unit {
         let _ = csec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
-        cmd_caption(csec, fn() { "Recently closed" }, dark_by=model.dark)
+        cmd_caption(csec, fn() { tr("Recently closed", "最近关闭") }, dark_by=model.dark)
         let closed_syncs : Array[Option[(Option[proto::TabSearchItem]) -> Unit]] = []
         let mut csi = 0
         while csi < proto::TAB_SEARCH_MAX_CLOSED {
@@ -1315,7 +1332,7 @@ pub fn build_tab_search_overlay(
               crow_wrap,
               fn() {
                 let t = sig_title.get()
-                if t != "" { "Reopen " + t } else { "Reopen Closed Tab" }
+                if t != "" { tr1("Reopen {0}", "重新打开 {0}", t) } else { tr("Reopen Closed Tab", "重新打开已关闭的标签页") }
               },
               fn(_v : view::View) -> Unit {
                 match cur_item.v {
@@ -1399,7 +1416,7 @@ pub fn build_tab_search_overlay(
           size={TX_BODY}
           color_by=>{lg::surface_for(model.dark()).ink_secondary}
           text_by=>{
-            if props.field.text().trim() == "" { "No open or recently closed tabs" } else { "No tabs match your search" }
+            if props.field.text().trim() == "" { tr("No open or recently closed tabs", "没有已打开或最近关闭的标签页") } else { tr("No tabs match your search", "没有匹配的标签页") }
           }
         />
       })
@@ -1407,8 +1424,8 @@ pub fn build_tab_search_overlay(
       cmd_rule(card, dark_by=model.dark)
       cmd_footer(
         card,
-        [(["up", "down"], "Navigate"), (["Enter"], "Switch or reopen")],
-        (["Esc"], "Close"),
+        [(["up", "down"], fn() { tr("Navigate", "导航") }), (["Enter"], fn() { tr("Switch or reopen", "切换或重新打开") })],
+        (["Esc"], fn() { tr("Close", "关闭") }),
         lead_when=fn() { open_len.get() + closed_len.get() > 0 },
         dark_by=model.dark,
       )

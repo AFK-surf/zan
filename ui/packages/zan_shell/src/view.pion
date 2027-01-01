@@ -2386,7 +2386,7 @@ fn build_sidebar_footer(
     let u = store.update_action_notice.get()
     if u != "" { return u }
     let s = store.status_notice.get()
-    if s != "" { return s }
+    if s != "" { return zan_tr_notice(s) }
     let sy = store.sync_action_notice.get()
     if sy != "" { return sy }
     if store.update_restarting.get() { return "" }
@@ -2499,6 +2499,7 @@ fn zan_foot_btn(
   toggles_by~ : Option[() -> Int] = None,
   popup_root~ : Option[view::View] = None,
   width_by? : () -> Double,
+  label_by? : () -> String,
   rail_row~ : Option[(shell_ui::RailPlace, () -> Bool, () -> Int64)] = None,
 ) -> Unit {
   let press = fn(v : view::View, by_keys : Bool) -> Unit {
@@ -2531,9 +2532,10 @@ fn zan_foot_btn(
         store.begin_popup(kind, target, v, pr, x, ay, by_keys)
       }
   }
+  let lbl_fn : () -> String = match label_by { Some(f) => f; None => fn() { label } }
   shell_ui::shell_menu_button(
     parent,
-    fn() { label },
+    lbl_fn,
     press,
     fn(b : view::View, btn : headless::Button) -> Unit {
       match toggles_by {
@@ -3090,10 +3092,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
             fw,
             se.name,
             placeholder="Space name…",
+            placeholder_by=fn() { shell_ui::tr("Space name…", "空间名称…") },
             font_size=shell_ui::TX_BODY,
             max_lines=1,
             enter_sends=true,
             label="Rename Space",
+            label_by=fn() { shell_ui::tr("Rename Space", "重命名空间") },
             colors_by=fn() {
               let d = lg::is_dark_in(fw)
               (shell_ui::shell_frame_ink(d), shell_ui::shell_frame_ink_secondary(d), lg::surface_in(fw).accent)
@@ -3106,7 +3110,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         })
         let _ = headless::button(
           edit_row,
-          fn() { "Done" },
+          fn() { shell_ui::tr("Done", "完成") },
           fn(_v) { zan_space_edit_submit(store) },
           disabled=fn() { se.busy.get() },
           fn(b : view::View, btn : headless::Button) -> Unit {
@@ -3126,7 +3130,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
               weight={600}
               lines={1}
               color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(b))}
-              text={"Done"}
+              text_by=>{shell_ui::tr("Done", "完成")}
             />
           },
         )
@@ -3136,14 +3140,14 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         slot.show(fn() { se.place.get() == "sidebar" && se.error.get() != "" }, at_once=true, fn(ew : view::View) -> Unit {
           let _ = ew
           .padding(view::Live::Is((34.0, 0.0, 8.0, 4.0)))
-          .says(view::Live::Is(Some(view::said(view::Role::Status, label="Edit Space"))))
+          .says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=shell_ui::tr("Edit Space", "编辑空间"))) }))
           let _ = <ui::Text
             in={ew}
             size={11.0}
             lines={2}
             wrap
             color_by=>{zan_menu_danger_ink(lg::is_dark_in(ew))}
-            text_by=>{se.error.get()}
+            text_by=>{zan_tr_notice(se.error.get())}
           />
         })
       }),
@@ -3382,6 +3386,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         if cw > 0.0 && cw < 104.0 { 24.0 } else { 32.0 }
       }
       zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=spaced.dark, weight=icons::IconWeight::Medium,
+        label_by=fn() { shell_ui::tr("Library", "资料库") },
         run=Some(fn(v, by_keys) { zan_library_toggle(store, library_opener, v, by_keys) }), held=fn() { store.library_open.get() },
         held_icon=Some(shell_ui::ICON_CHEVRON_LEFT),
         width_by=foot_btn_w,
@@ -3406,6 +3411,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           bar.show(fn() { store.library_open.get() && spaces_gone() >= 1.0 && store.library_section.get() == sec && !store.is_off_the_record.get() }, at_once=true, fn(slot : view::View) -> Unit {
             let _ = slot.rigid()
             zan_foot_btn(slot, store, label, shell_ui::ICON_SETTINGS, "library_" + sec, dark_by=spaced.dark, weight=icons::IconWeight::Medium,
+              label_by=fn() { zan_lib_leads_on_label(sec) },
               run=Some(fn(_v, _keys) { zan_lib_lead_on(store, sec) }))
           })
         }

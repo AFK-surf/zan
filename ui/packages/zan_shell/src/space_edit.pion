@@ -118,6 +118,15 @@ pub fn zan_space_edit_drop(store : SidebarStore, place : String) -> Unit {
   if store.space_edit.place.untracked() == place { zan_space_edit_close(store) }
 }
 
+///| Display-layer reactive localization for validation notice keys kept in `status_notice` / `se.error`.
+fn zan_tr_notice(raw : String) -> String {
+  if raw == "Enter a space name" { shell_ui::tr("Enter a space name", "请输入空间名称") }
+  else if raw == "Enter a profile name" { shell_ui::tr("Enter a profile name", "请输入个人资料名称") }
+  else if raw == "Enter a valid profile name" { shell_ui::tr("Enter a valid profile name", "请输入有效的个人资料名称") }
+  else if raw == "Enter a folder name" { shell_ui::tr("Enter a folder name", "请输入文件夹名称") }
+  else { raw }
+}
+
 ///| Sends what changed (a name left empty is said so, nothing sent; nothing changed just closes).
 pub fn zan_space_edit_submit(store : SidebarStore) -> Unit {
   let se = store.space_edit
