@@ -10,9 +10,10 @@ invariants end-to-end against real Zan/Chromium:
        processes, 0 sync files, 0 .dmp crash dumps.
   INV2 (Legacy single-profile Default auto-migration):
        Pre-seeded legacy Default (alice@example.com + Space/pinned tab, no
-       install_state.json) launched with ZanMultiProfileSync -> one-time
-       migration writes sync/install_state.json & Zan/global.json and uploads
-       to the primary bucket on loopback mock Drive.
+       install_state.json) launched with default flags (kZanMultiProfileSync
+       enabled by default since #1921) -> one-time migration writes
+       sync/install_state.json & Zan/global.json and uploads to the primary
+       bucket on loopback mock Drive.
   INV3 (Fresh zero-state Profile 1 auto-inheritance & independent bucket):
        With install_state.json already signed into alice@example.com, launching
        zero-state Profile 1 auto-inherits the install account and uploads to a
@@ -84,7 +85,6 @@ ALICE_PART2C_EMAIL = "alice-part2c@example.com"
 BOB_PART2C_EMAIL = "bob-part2c@example.com"
 SECONDARY_BUCKET_RE = re.compile(r"^p_[0-9a-f]{16}$")
 
-MULTI_PROFILE_FEATURE_FLAG = "--enable-features=ZanMultiProfileSync"
 
 
 @contextmanager
@@ -666,7 +666,6 @@ def run_inv7_inv8_part2c(
     safe_base = p2p.validate_loopback_base_url(mock_base_url)
     mp_extra = {
         "extra_args": [
-            MULTI_PROFILE_FEATURE_FLAG,
             f"--zan-sync-loopback-base={safe_base}",
         ]
     }
@@ -1355,7 +1354,6 @@ def run_inv2_inv3_inv4_inv6(
     safe_base = p2p.validate_loopback_base_url(mock_base_url)
     mp_extra = {
         "extra_args": [
-            MULTI_PROFILE_FEATURE_FLAG,
             f"--zan-sync-loopback-base={safe_base}",
         ]
     }
@@ -1811,7 +1809,6 @@ def run_inv5_scan_eacces_self_heal(
     safe_base = p2p.validate_loopback_base_url(mock_base_url)
     mp_extra = {
         "extra_args": [
-            MULTI_PROFILE_FEATURE_FLAG,
             f"--zan-sync-loopback-base={safe_base}",
         ]
     }
@@ -1978,7 +1975,8 @@ def run_all(
                 "helper_sha256": helper_sha,
             }
             if not only_part2c:
-                # INV1: Default-OFF zero interference.
+                # INV1: Unconfigured (no sync account) zero-interference silence
+                # under default flags (kZanMultiProfileSync is default-ON since #1921).
                 s5.run_stage1_default_off_silence(
                     browser_exe, override, profiles_gate, hold_seconds=silence_seconds
                 )
@@ -2080,7 +2078,7 @@ def main() -> int:
         "--silence-seconds",
         type=float,
         default=12.0,
-        help="INV1 default-OFF hold duration in seconds (clamped to 10-15s)",
+        help="INV1 unconfigured-silence hold duration in seconds (clamped to 10-15s)",
     )
     parser.add_argument(
         "--report-json",
