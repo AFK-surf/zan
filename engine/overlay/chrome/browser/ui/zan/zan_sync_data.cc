@@ -20,6 +20,7 @@
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_boost_policy.h"
+#include "chrome/browser/ui/zan/zan_live_folder_sync_policy.h"
 #include "chrome/browser/ui/zan/zan_sync_boost_policy.h"
 #include "content/public/browser/web_contents.h"
 #include "url/gurl.h"
@@ -463,6 +464,7 @@ base::ListValue ExportLwwCollection(const base::ListValue& items,
     base::DictValue e = d->Clone();
     std::string boost_norm_host;
     if (collection == "folders") {
+      SanitizeSyncedFolder(e);
       if (const base::Value* name_val = d->Find("name")) {
         if (name_val->is_string() && !name_val->GetString().empty()) {
           e.Set("title", SafeUtf8(name_val->GetString()));
@@ -515,12 +517,8 @@ base::ListValue ExportLwwCollection(const base::ListValue& items,
       e.Set("id", BoostSyncIdForHost(norm_host));
       e.Set("host", norm_host);
       e.Set("domain", norm_host);
-      // Mirror local desktop `customCss` -> protocol known key `css` (including
-      // explicit empty string) so newer `css` edits always beat carried-forward
-      // unknown `customCss` on peer devices. When both are absent in a full
-      // desktop snapshot (e.g. Zap-only Boost recreated after delete), emit
-      // explicit empty strings for both so older peer `customCss` cannot
-      // resurrect via Pion unknown-field carry-forward.
+      // Mirror `customCss` and `css`, emitting empty strings when both are
+      // absent so Pion cannot carry forward an older peer's `customCss`.
       if (const std::string* custom_css = d->FindString("customCss")) {
         e.Set("css", *custom_css);
       } else if (const std::string* css = d->FindString("css")) {
@@ -1107,6 +1105,7 @@ std::optional<base::ListValue> NormalizeIncomingListStrict(
     e.Remove("deleted_at_ms");
     e.Set("updated_at_ms", static_cast<double>(upd_ms));
     if (collection == "folders") {
+      SanitizeSyncedFolder(e);
       ApplyCanonicalString(*d, "title", "name", e);
       ApplyCanonicalString(*d, "space_id", "spaceId", e);
       ApplyCanonicalString(*d, "parent_id", "parentId", e);
