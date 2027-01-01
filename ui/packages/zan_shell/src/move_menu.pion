@@ -117,7 +117,10 @@ fn zan_sidebar_menu_subs(store : SidebarStore, close : () -> Unit, field_close :
   let space = zan_space_menu_subs(store, close, field_close, action_store)
   MenuSubs::{
     name: fn(key) {
-      if key.starts_with(MOVE_IN) { MOVE_SUB_FOLDER + " " + signals::untracked(fn() { store.folder_signal(menu_key_folder(key)).get().name }) } else { (space.name)(key) }
+      if key == MOVE_SUB_SPACE { shell_ui::tr("Move to Space", "移至空间") }
+      else if key == MOVE_SUB_FOLDER { shell_ui::tr("Move to Folder", "移至文件夹") }
+      else if key.starts_with(MOVE_IN) { shell_ui::tr1("Move to Folder {0}", "移至文件夹 {0}", store.folder_signal(menu_key_folder(key)).get().name) }
+      else { (space.name)(key) }
     },
     count: fn(key, target) {
       if key == MOVE_SUB_SPACE { batch_other_spaces(store).length() }
@@ -130,7 +133,7 @@ fn zan_sidebar_menu_subs(store : SidebarStore, close : () -> Unit, field_close :
       if key == MOVE_SUB_SPACE {
         build_space_pick_list(sub, fn() { batch_other_spaces(store) }, fn(sid) {
           batch_send(store, target_by, close, "space", Some(sid))
-        }, said=MOVE_SUB_SPACE)
+        }, said=fn() { shell_ui::tr("Move to Space", "移至空间") })
       } else if key == MOVE_SUB_FOLDER || key.starts_with(MOVE_IN) {
         build_move_folder_rows(sub, store, target_by, close, max_h, menu_key_folder(key))
       } else {
@@ -211,7 +214,7 @@ fn build_folder_pick_list(
     out
   }
   let name_of = fn(fid : String) -> String {
-    if fid == "" { "" } else if fid == MOVE_OUT { "Remove from Folder" } else { store.folder_signal(fid).get().name }
+    if fid == "" { "" } else if fid == MOVE_OUT { shell_ui::tr("Remove from Folder", "从文件夹移除") } else { store.folder_signal(fid).get().name }
   }
   sub.show(fn() { ordered_ids().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
     let sub_scroll = view::Scroll::new()
@@ -253,7 +256,7 @@ fn build_folder_pick_list(
             }),
             a11y_by=Some(fn() {
               let fid = fid_by()
-              if fid == MOVE_OUT { name_of(fid) } else { (MOVE_SUB_FOLDER + " " + name_of(fid)).trim() }
+              if fid == MOVE_OUT { name_of(fid) } else { shell_ui::tr1("Move to Folder {0}", "移至文件夹 {0}", name_of(fid)).trim() }
             }),
             opens_by=Some(fn() { opens(fid_by()) }),
           )

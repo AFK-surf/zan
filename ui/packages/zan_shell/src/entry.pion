@@ -64,6 +64,8 @@ extern "C" fn c_zan_bridge_discard_ime(surface_id : Int) -> Unit = "zan_bridge_d
 
 extern "C" fn c_zan_bridge_composed(surface_id : Int, composed : Int) -> Unit = "zan_bridge_composed"
 
+extern "C" fn c_zan_bridge_system_locale() -> Ptr = "zan_bridge_system_locale"
+
 pub fn zan_discard_surface_ime(surface_id : Int) -> Unit {
   unsafe { c_zan_bridge_discard_ime(surface_id) }
 }
@@ -527,6 +529,7 @@ fn ensure_embed_started() -> Unit {
 }
 
 pub extern "C" fn zan_pion_init() -> Int {
+  shell_ui::init_system_locale(unsafe { cstr_to_str(c_zan_bridge_system_locale()) })
   ensure_embed_started()
   1
 }

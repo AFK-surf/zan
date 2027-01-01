@@ -1,0 +1,156 @@
+// Reactive i18n verification for Site Controls on the mock host:
+// verifies En -> ZhHans -> En live switching with 0 tree rebuild, 0 contrast faults, and 0 layout overflow.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn i18n_sc_snapshot(dark~ : Bool = false) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"hostCaps\":{\"siteInfoV2\":true},\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1," +
+    "\"activeUrl\":\"https://a.test:8443/inbox\",\"activeSecurityLevel\":\"secure\"," +
+    "\"activeSiteSecurity\":{\"state\":\"secure\",\"summary\":\"Connection is secure\",\"issuer\":\"Example Trust CA\",\"subject\":\"a.test\",\"validFromMs\":1767225600000,\"validToMs\":1811980800000,\"hasCertificate\":true,\"isMixedContent\":false}," +
+    "\"activeBoostHost\":\"a.test\"," +
+    "\"activeSitePermissions\":[" +
+    "{\"key\":\"microphone\",\"state\":\"allow\",\"inUse\":false,\"isNonDefault\":true}," +
+    "{\"key\":\"camera\",\"state\":\"block\",\"inUse\":false,\"isNonDefault\":true}," +
+    "{\"key\":\"notifications\",\"state\":\"ask\",\"inUse\":false,\"isNonDefault\":false}," +
+    "{\"key\":\"geolocation\",\"state\":\"ask\",\"inUse\":false,\"isNonDefault\":false}]," +
+    "\"extensions\":[{\"id\":\"ext-1\",\"name\":\"1Password\",\"enabled\":true,\"pinned\":true},{\"id\":\"ext-2\",\"name\":\"uBlock\",\"enabled\":true,\"pinned\":false}]," +
+    "\"spaces\":[{\"id\":\"s0\",\"name\":\"Personal\",\"profileId\":\"Default\"}]," +
+    "\"tabs\":[{\"id\":1,\"title\":\"Mail\",\"url\":\"https://a.test:8443/inbox\",\"spaceId\":\"s0\"}]}"
+  )
+}
+
+fn i18n_panel_shows(t : ui::Tester, dialog_label : String, needle : String) -> Bool {
+  match t.query(.Dialog, label=dialog_label) {
+    Some(panel) => {
+      let r = panel.rect
+      for w in t.words() {
+        if w.0.contains(needle) && w.1 >= r.0 - 0.5 && w.2 >= r.1 - 0.5 && w.1 <= r.0 + r.2 && w.2 <= r.1 + r.3 && w.5 > 0.5 {
+          return true
+        }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn i18n_audit_panel(t : ui::Tester, dialog_label : String, tag : String) -> Unit {
+  let panel = t.get(.Dialog, label=dialog_label)
+  let pr = panel.rect
+  for b in t.all(.Button, within=panel) {
+    let r = b.rect
+    debug_assert(r.0 >= pr.0 - 0.01 && r.0 + r.2 <= pr.0 + pr.2 + 0.01, tag + ": " + b.label + " fits across the panel")
+    let (l, top, right, bottom) = t.seen_bounds_of(b)
+    if bottom > top {
+      debug_assert(l <= r.0 + 0.01 && right >= r.0 + r.2 - 0.01, tag + ": " + b.label + " never cut across")
+    }
+  }
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=tag)
+  let cf = t.contrast_faults()
+  debug_assert(cf.length() == 0, tag + ": contrast: " + cf.join(" | "))
+  debug_assert(t.fanout_faults().length() == 0, tag + ": fan-out: " + t.fanout_faults().join(" | "))
+  lg::assert_apple_ui(t, label=tag)
+}
+
+test "i18n Site Controls: live En -> ZhHans -> En switch without tree rebuild, 0 contrast faults (light + dark)" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    for dark in [false, true] {
+      let mode_tag = if dark { "dark" } else { "light" }
+      let calls : Array[String] = []
+      let ids : Array[(String, Int64)] = []
+      let store = si_store(910 + (if dark { 1 } else { 0 }), calls, ids)
+      lg::set_dark(Some(dark))
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=900.0, platform=3, keys=3, dark=dark, theme=lg::ui_theme, fanout_limit=64)
+      store.apply_snapshot(SidebarSnapshot::{ ..i18n_sc_snapshot(dark=dark), dark_mode: dark, has_dark_mode: true })
+      t.run_for(120.0)
+      si_open(t)
+      let req = si_last_id(ids, "getSiteDataSummary")
+      debug_assert(req > 0L, mode_tag + ": site data requested")
+      store.handle_invoke_reply(req, true, si_summary)
+      t.run_for(120.0)
+
+      // 1. Default English state
+      debug_assert(i18n_panel_shows(t, "Site Controls", "Extensions"), mode_tag + " En: Extensions")
+      debug_assert(i18n_panel_shows(t, "Site Controls", "Permissions"), mode_tag + " En: Permissions")
+      debug_assert(i18n_panel_shows(t, "Site Controls", "Microphone"), mode_tag + " En: Microphone")
+      debug_assert(i18n_panel_shows(t, "Site Controls", "Boosts"), mode_tag + " En: Boosts")
+      debug_assert(i18n_panel_shows(t, "Site Controls", "Settings"), mode_tag + " En: Settings")
+      debug_assert(i18n_panel_shows(t, "Site Controls", "Privacy & Security"), mode_tag + " En: Privacy & Security")
+      debug_assert(i18n_panel_shows(t, "Site Controls", "Secure connection"), mode_tag + " En: Secure connection")
+      debug_assert(i18n_panel_shows(t, "Site Controls", "3 cookies"), mode_tag + " En: 3 cookies")
+      i18n_audit_panel(t, "Site Controls", "i18n-en-" + mode_tag)
+
+      // 2. Switch to ZhHans at runtime — no tree rebuild!
+      shell_ui::set_locale(shell_ui::Locale::ZhHans)
+      t.draw()
+      debug_assert(i18n_panel_shows(t, "站点控制", "扩展"), mode_tag + " Zh: 扩展")
+      debug_assert(i18n_panel_shows(t, "站点控制", "权限"), mode_tag + " Zh: 权限")
+      debug_assert(i18n_panel_shows(t, "站点控制", "麦克风"), mode_tag + " Zh: 麦克风")
+      debug_assert(i18n_panel_shows(t, "站点控制", "摄像头"), mode_tag + " Zh: 摄像头")
+      debug_assert(i18n_panel_shows(t, "站点控制", "允许"), mode_tag + " Zh: 允许")
+      debug_assert(i18n_panel_shows(t, "站点控制", "已阻止"), mode_tag + " Zh: 已阻止")
+      debug_assert(i18n_panel_shows(t, "站点控制", "增强"), mode_tag + " Zh: 增强")
+      debug_assert(i18n_panel_shows(t, "站点控制", "管理"), mode_tag + " Zh: 管理")
+      debug_assert(i18n_panel_shows(t, "站点控制", "增强此站点"), mode_tag + " Zh: 增强此站点")
+      debug_assert(i18n_panel_shows(t, "站点控制", "设置"), mode_tag + " Zh: 设置")
+      debug_assert(i18n_panel_shows(t, "站点控制", "站点设置"), mode_tag + " Zh: 站点设置")
+      debug_assert(i18n_panel_shows(t, "站点控制", "隐私与安全"), mode_tag + " Zh: 隐私与安全")
+      debug_assert(i18n_panel_shows(t, "站点控制", "安全连接"), mode_tag + " Zh: 安全连接")
+      debug_assert(i18n_panel_shows(t, "站点控制", "由 Example Trust CA 签发"), mode_tag + " Zh: 签发者")
+      debug_assert(i18n_panel_shows(t, "站点控制", "有效期至"), mode_tag + " Zh: 有效期至")
+      debug_assert(i18n_panel_shows(t, "站点控制", "站点数据"), mode_tag + " Zh: 站点数据")
+      debug_assert(i18n_panel_shows(t, "站点控制", "3 个 Cookie"), mode_tag + " Zh: 3 个 Cookie")
+      debug_assert(i18n_panel_shows(t, "站点控制", "清除…"), mode_tag + " Zh: 清除…")
+      i18n_audit_panel(t, "站点控制", "i18n-zh-" + mode_tag)
+
+      // 3. Switch back to En at runtime — no tree rebuild!
+      shell_ui::set_locale(shell_ui::Locale::En)
+      t.draw()
+      debug_assert(i18n_panel_shows(t, "Site Controls", "Extensions"), mode_tag + " En-back: Extensions")
+      debug_assert(i18n_panel_shows(t, "Site Controls", "Privacy & Security"), mode_tag + " En-back: Privacy & Security")
+      debug_assert(i18n_panel_shows(t, "Site Controls", "Secure connection"), mode_tag + " En-back: Secure connection")
+      debug_assert(i18n_panel_shows(t, "Site Controls", "3 cookies"), mode_tag + " En-back: 3 cookies")
+
+      si_close(t)
+    }
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "i18n Site Info: known host security summaries localize cleanly in ZhHans without EN/ZH mixing" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let calls : Array[String] = []
+    let ids : Array[(String, Int64)] = []
+    let store = si_store(915, calls, ids)
+    lg::set_dark(Some(false))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=900.0, platform=3, keys=3, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    store.apply_snapshot(SidebarSnapshot::{ ..si_snapshot("https://a.test:8443/inbox", security=si_dangerous), dark_mode: false, has_dark_mode: true })
+    t.run_for(120.0)
+    si_open(t)
+    debug_assert(i18n_panel_shows(t, "Site Controls", "Dangerous connection"), "En dangerous summary")
+
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    t.draw()
+    debug_assert(i18n_panel_shows(t, "站点控制", "不安全"), "Zh dangerous headline")
+    debug_assert(i18n_panel_shows(t, "站点控制", "危险连接"), "Zh dangerous summary localized")
+    debug_assert(!i18n_panel_shows(t, "站点控制", "Dangerous connection"), "Zh dangerous summary must not leak English")
+
+    // Unit-level coverage of the other two known host summary strings and unknown fallback
+    let warn_sec = SiteSecurity::{ ..SiteSecurity::none(), state: "warning", summary: "Connection warning" }
+    let unv_sec = SiteSecurity::{ ..SiteSecurity::none(), state: "warning", summary: "Connection not verified" }
+    let custom_sec = SiteSecurity::{ ..SiteSecurity::none(), state: "warning", summary: "Custom host notice" }
+    debug_assert(site_connection_summary(warn_sec, "warning", 0.0) == "连接警告", "Connection warning localized")
+    debug_assert(site_connection_summary(unv_sec, "warning", 0.0) == "连接未验证", "Connection not verified localized")
+    debug_assert(site_connection_summary(custom_sec, "warning", 0.0) == "Custom host notice", "Unknown summary preserved verbatim")
+
+    si_close(t)
+    shell_ui::reset_locale_for_test()
+  })
+}

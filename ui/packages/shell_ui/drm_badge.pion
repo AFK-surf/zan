@@ -74,11 +74,11 @@ pub fn drm_badge_visible(s : DrmBadgeState) -> Bool {
 pub fn drm_badge_label(s : DrmBadgeState) -> String {
   let vis = drm_badge_visual(s)
   if vis == "playing" {
-    "Using System Playback"
+    tr("Using System Playback", "正在使用系统播放")
   } else if vis == "activating" {
-    "Switching to System Playback"
+    tr("Switching to System Playback", "正在切换至系统播放")
   } else {
-    "System Playback"
+    tr("System Playback", "系统播放")
   }
 }
 
@@ -408,7 +408,7 @@ pub fn build_drm_badge(
         .alpha(fn() { say_way.shown(b) })
         let _ = wd.box(fn(inner : view::View) -> Unit {
           let _ = inner.width(DRM_BADGE_PILL_LABEL_W).rigid().row(true).lines_up(Some(view::Along::Middle)).padding((0.0, 0.0, 8.0, 0.0)).points(false)
-          let _ = <ui::Text in={inner} size={12.0} weight={500} lines={1} color_by=>{ink_by()} text="System Playback" />
+          let _ = <ui::Text in={inner} size={12.0} weight={500} lines={1} color_by=>{ink_by()} text_by=>{tr("System Playback", "系统播放")} />
         })
       })
     }

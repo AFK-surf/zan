@@ -1864,14 +1864,15 @@ fn sidebar_ctx_row(
 
 /// A row named `label` that opens the card of that name beside its menu (menu_cascade.pion; the card's rows:
 /// `MenuSubs`), a chevron at its end: it stays lit while the card is open.
-fn sidebar_ctx_opener(parent : view::View, label : String) -> Unit {
+fn sidebar_ctx_opener(parent : view::View, label : String, display~ : Option[() -> String] = None) -> Unit {
   guard sidebar_menu_cascade.untracked(parent) is Some(cas) else { return }
+  let shown = match display { Some(f) => f; None => fn() { label } }
   let row = headless::button(
     parent,
-    fn() { label },
+    shown,
     fn(_e) -> Unit { (cas.show)(label, parent.tree.press_by_now() == Some(view::MenuBy::Keys)) },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() || cas.open.get() == label }, fn() { label }, fn() { "" }, None, opens=true, show_icon=false)
+      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() || cas.open.get() == label }, shown, fn() { "" }, None, opens=true, show_icon=false)
     },
   )
   cas.opens_by(row, fn() { label })
@@ -1986,15 +1987,15 @@ fn zan_menu_zoom_row(
     .rigid()
     .points(view::Live::Is(false))
     let ink = fn(v : view::View) -> Int64 { ink_of(v, off_by) }
-    zan_menu_row_lead(row, fn() { shell_ui::ICON_ZOOM }, fn() { "Zoom" }, ink, ink)
+    zan_menu_row_lead(row, fn() { shell_ui::ICON_ZOOM }, fn() { shell_ui::tr("Zoom", "缩放") }, ink, ink)
     // (two wells: the page's zoom, and the window's full screen, whose end is where the keycaps of the rows below end)
     let _ = row.box(fn(ends : view::View) -> Unit {
       let _ = ends.row(view::Live::Is(true)).gap(view::Live::By(fit(4.0, 2.0))).rigid().points(view::Live::Is(false))
         .margin(view::Live::By(fn() { (if narrow_by() { 0.0 } else { CTX_ROW_TRAILING_GAP }, 0.0, 0.0, 0.0) }))
       // (the percent's cell holds "500%" in digits all one width, so nothing moves as it changes)
       well(ends, off_by, fn(w) {
-        cell(w, fn() { "Zoom Out" }, fit(20.0, 16.0), off_by, fn() { stay("zoomOut") }, glyph(fn() { shell_ui::ICON_MINUS }, off_by))
-        cell(w, fn() { "Reset Zoom to 100%" }, fit(40.0, 34.0), off_by, fn() { stay("zoomReset") }, fn(b) {
+        cell(w, fn() { shell_ui::tr("Zoom Out", "缩小") }, fit(20.0, 16.0), off_by, fn() { stay("zoomOut") }, glyph(fn() { shell_ui::ICON_MINUS }, off_by))
+        cell(w, fn() { shell_ui::tr("Reset Zoom to 100%", "重置缩放为 100%") }, fit(40.0, 34.0), off_by, fn() { stay("zoomReset") }, fn(b) {
           let _ = <ui::Text
             in={b}
             size={shell_ui::TX_FOOTNOTE}
@@ -2005,11 +2006,11 @@ fn zan_menu_zoom_row(
             text_by=>{store.zoom_percent.get().to_string() + "%"}
           />
         })
-        cell(w, fn() { "Zoom In" }, fit(20.0, 16.0), off_by, fn() { stay("zoomIn") }, glyph(fn() { shell_ui::ICON_PLUS }, off_by))
+        cell(w, fn() { shell_ui::tr("Zoom In", "放大") }, fit(20.0, 16.0), off_by, fn() { stay("zoomIn") }, glyph(fn() { shell_ui::ICON_PLUS }, off_by))
       })
       let on = fn() { false }
       well(ends, on, fn(w) {
-        cell(w, fn() { if full() { "Exit Full Screen" } else { "Enter Full Screen" } }, fit(20.0, 16.0), on, close("fullscreen"),
+        cell(w, fn() { if full() { shell_ui::tr("Exit Full Screen", "退出全屏") } else { shell_ui::tr("Enter Full Screen", "进入全屏") } }, fit(20.0, 16.0), on, close("fullscreen"),
           glyph(fn() { if full() { shell_ui::ICON_FULLSCREEN_EXIT } else { shell_ui::ICON_FULLSCREEN } }, on))
       })
     })

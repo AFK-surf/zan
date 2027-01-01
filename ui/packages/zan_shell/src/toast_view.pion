@@ -258,7 +258,7 @@ fn toast_is_word_action(kind : String) -> Bool {
 }
 
 fn toast_word_action_label(kind : String) -> String {
-  if kind == TOAST_DRM_RETRY { "Retry" } else { "Undo" }
+  if kind == TOAST_DRM_RETRY { shell_ui::tr("Retry", "重试") } else { shell_ui::tr("Undo", "撤销") }
 }
 
 ///| How wide the Undo button is: the host makes a toast that has one as much wider than a plain one's 28pt check
@@ -291,7 +291,7 @@ fn build_toast_action_button(
     parent,
     fn() {
       let k = state.get().action_kind
-      if toast_is_word_action(k) { toast_word_action_label(k) } else { "Switch to tab" }
+      if toast_is_word_action(k) { toast_word_action_label(k) } else { shell_ui::tr("Switch to tab", "切换至标签页") }
     },
     fn(_v) {
       let s = state.get()

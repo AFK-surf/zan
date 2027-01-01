@@ -151,22 +151,22 @@ pub fn zan_new_folder_close(store : SidebarStore, commit~ : Bool, at_once~ : Boo
 fn build_folder_inline_field(
   at : view::View,
   field : ui::Field,
-  label : String,
+  label_by : () -> String,
   on_commit : () -> Unit,
   on_cancel : () -> Unit,
-  placeholder~ : String = "Folder name…",
+  placeholder_by~ : () -> String = fn() { shell_ui::tr("Folder name…", "文件夹名称…") },
 ) -> Unit {
   let _ = at.box(fn(fw : view::View) -> Unit {
     let _ = fw.grow(1.0).basis(0.0).min_width(0.0).height(20.0).clips(true)
     let f = ui::field(
       fw,
       field,
-      placeholder=placeholder,
+      placeholder_by=placeholder_by,
       font_size=shell_ui::TX_ROW,
       weight=600,
       max_lines=1,
       enter_sends=true,
-      label=label,
+      label_by=label_by,
       colors_by=fn() {
         let d = lg::is_dark_in(fw)
         (shell_ui::shell_frame_ink(d), shell_ui::shell_frame_ink_secondary(d), lg::surface_in(fw).accent)
@@ -202,7 +202,7 @@ fn zan_folder_row(store : SidebarStore) -> shell_ui::ShellFolderRow {
       build_folder_inline_field(
         at,
         store.folder_rename.name,
-        "Rename Folder",
+        fn() { shell_ui::tr("Rename Folder", "重命名文件夹") },
         fn() { folder_rename_close(store, keep=true) |> ignore },
         fn() { folder_rename_close(store, keep=false) |> ignore },
       )
@@ -221,10 +221,14 @@ fn zan_folder_row(store : SidebarStore) -> shell_ui::ShellFolderRow {
       build_folder_inline_field(
         at,
         store.new_folder_field,
-        if live { "New Live Folder Feed" } else { "New Folder Name" },
+        fn() {
+          if live { shell_ui::tr("New Live Folder Feed", "新建实时文件夹订阅源") } else { shell_ui::tr("New Folder Name", "新建文件夹名称") }
+        },
         fn() { zan_new_folder_close(store, commit=true) |> ignore },
         fn() { zan_new_folder_close(store, commit=false) |> ignore },
-        placeholder=if live { "RSS or Atom feed URL…" } else { "Folder name…" },
+        placeholder_by=fn() {
+          if live { shell_ui::tr("RSS or Atom feed URL…", "RSS 或 Atom 订阅源链接…") } else { shell_ui::tr("Folder name…", "文件夹名称…") }
+        },
       )
       // (opened again while its row was closing: the keys go to this field, not the one it takes the place of)
       if store.new_folder_open.untracked() { store.new_folder_field.focus() }

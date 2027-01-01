@@ -56,7 +56,11 @@ fn zan_download_menu(root : view::View, store : SidebarStore, opener : signals::
 
 ///| What the system calls showing a file where it lies.
 pub fn zan_dl_reveal_label() -> String {
-  if proto::keys_are_macos(ui::platform()) { "Reveal in Finder" } else { "Show in File Explorer" }
+  if proto::keys_are_macos(ui::platform()) {
+    shell_ui::tr("Reveal in Finder", "在访达中显示")
+  } else {
+    shell_ui::tr("Show in File Explorer", "在文件资源管理器中显示")
+  }
 }
 
 ///| The menu's rows (kind "download", `target_by` the download's id): those of its state as the menu opened, which never
@@ -71,8 +75,8 @@ fn build_download_menu_rows(
     let arrows = sidebar_button_menu(dm)
     let _ = dm.gap(CTX_ROW_GAP)
     let it = signals::untracked(fn() { zan_lib_download(store, target_by()) })
-    let row = fn(label : String, icon : String, method : String, leads_away : Bool) {
-      sidebar_ctx_row(dm, fn() { label }, fn() { icon }, fn() {
+    let row = fn(label : () -> String, icon : String, method : String, leads_away : Bool) {
+      sidebar_ctx_row(dm, label, fn() { icon }, fn() {
         close()
         if leads_away { let sb = action_store(); sb.downloads_left.set(sb.downloads_left.untracked() + 1) }
         if method == "openDownloads" {
@@ -86,15 +90,15 @@ fn build_download_menu_rows(
     let held = it.held()
     let stopped = it.state == "interrupted" && it.hold == ""
     let complete = it.state == "complete"
-    if complete && it.can_open { row("Open", shell_ui::ICON_EXTERNAL, "openDownloadItem", true) }
-    if complete { row(zan_dl_reveal_label(), shell_ui::ICON_FOLDER, "showDownloadInFolder", true) }
-    if running && !it.is_paused { row("Pause Download", shell_ui::ICON_PAUSE, "pauseDownload", false) }
-    if it.hold == "keep" { row("Keep Download", shell_ui::ICON_CHECK, "keepDownload", false) }
-    if held { row("Discard Download", shell_ui::ICON_TRASH, "discardDownload", false) }
-    if running && it.is_paused || stopped { row("Resume Download", shell_ui::ICON_PLAY, "resumeDownload", false) }
-    if running { row("Cancel Download", shell_ui::ICON_CLOSE, "cancelDownload", false) }
+    if complete && it.can_open { row(fn() { shell_ui::tr("Open", "打开") }, shell_ui::ICON_EXTERNAL, "openDownloadItem", true) }
+    if complete { row(fn() { zan_dl_reveal_label() }, shell_ui::ICON_FOLDER, "showDownloadInFolder", true) }
+    if running && !it.is_paused { row(fn() { shell_ui::tr("Pause Download", "暂停下载") }, shell_ui::ICON_PAUSE, "pauseDownload", false) }
+    if it.hold == "keep" { row(fn() { shell_ui::tr("Keep Download", "保留下载") }, shell_ui::ICON_CHECK, "keepDownload", false) }
+    if held { row(fn() { shell_ui::tr("Discard Download", "放弃下载") }, shell_ui::ICON_TRASH, "discardDownload", false) }
+    if running && it.is_paused || stopped { row(fn() { shell_ui::tr("Resume Download", "继续下载") }, shell_ui::ICON_PLAY, "resumeDownload", false) }
+    if running { row(fn() { shell_ui::tr("Cancel Download", "取消下载") }, shell_ui::ICON_CLOSE, "cancelDownload", false) }
     if complete || running || held || stopped { sidebar_ctx_divider(dm) }
-    row("Show All Downloads", shell_ui::ICON_DOWNLOAD, "openDownloads", true)
+    row(fn() { shell_ui::tr("Show All Downloads", "显示全部下载") }, shell_ui::ICON_DOWNLOAD, "openDownloads", true)
     sidebar_enter_menu(dm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })
 }

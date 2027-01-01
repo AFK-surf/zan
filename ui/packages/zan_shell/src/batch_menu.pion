@@ -307,13 +307,13 @@ fn build_batch_menu_body(
       weight={500}
       lines={1}
       color_by=>{lg::surface_in(cap).ink_secondary}
-      text_by=>{tabs().length().to_string() + " Tabs Selected"}
+      text_by=>{shell_ui::tr1("{0} Tabs Selected", "已选 {0} 个标签页", tabs().length().to_string())}
     />
   })
 
   // Group 1: where they are kept
   bm.show(fn() { batch_can_file(store, tabs()) }, at_once=true, fn(fw : view::View) -> Unit {
-    sidebar_ctx_opener(fw, MOVE_SUB_FOLDER)
+    sidebar_ctx_opener(fw, MOVE_SUB_FOLDER, display=Some(fn() { shell_ui::tr("Move to Folder", "移至文件夹") }))
   })
   // Pinned: any not pinned are pinned (in the sidebar's order, each after the last); all pinned, all let go (from the
   // last up, as each goes to the top of Today, so they keep their order).
@@ -322,7 +322,7 @@ fn build_batch_menu_body(
   bm.show(fn() { !store.is_off_the_record.get() || !any_unpinned() }, at_once=true, fn(pr : view::View) -> Unit {
     sidebar_ctx_row(
       pr,
-      fn() { if any_unpinned() { "Pin Tabs" } else { "Unpin Tabs" } },
+      fn() { if any_unpinned() { shell_ui::tr("Pin Tabs", "固定标签页") } else { shell_ui::tr("Unpin Tabs", "取消固定") } },
       fn() { shell_ui::ICON_PIN },
       fn() {
         batch(fn(l) { if ids_of(l, fn(t) { !t.pinned }).length() > 0 { "pin" } else { "unpin" } })
@@ -337,10 +337,10 @@ fn build_batch_menu_body(
     l.length() == 2 && !l[0].in_split && !l[1].in_split &&
       l[0].pinned == l[1].pinned && l[0].folder_id == l[1].folder_id
   }, at_once=true, fn(sw : view::View) -> Unit {
-    sidebar_ctx_row(sw, fn() { "Open Side by Side" }, fn() { shell_ui::ICON_SPLIT }, fn() { batch_send(store, target_id_by, close, "split", None) })
+    sidebar_ctx_row(sw, fn() { shell_ui::tr("Open Side by Side", "并排分屏打开") }, fn() { shell_ui::ICON_SPLIT }, fn() { batch_send(store, target_id_by, close, "split", None) })
   })
   bm.show(fn() { batch_can_change_space(store, tabs()) }, at_once=true, fn(mw : view::View) -> Unit {
-    sidebar_ctx_opener(mw, MOVE_SUB_SPACE)
+    sidebar_ctx_opener(mw, MOVE_SUB_SPACE, display=Some(fn() { shell_ui::tr("Move to Space", "移至空间") }))
   })
 
   sidebar_ctx_divider(bm)
@@ -349,14 +349,14 @@ fn build_batch_menu_body(
   let any_unmuted = fn() { ids_of(tabs(), fn(t) { !t.muted }).length() > 0 }
   sidebar_ctx_row(
     bm,
-    fn() { if any_unmuted() { "Mute Tabs" } else { "Unmute Tabs" } },
+    fn() { if any_unmuted() { shell_ui::tr("Mute Tabs", "静音标签页") } else { shell_ui::tr("Unmute Tabs", "取消静音") } },
     fn() { if any_unmuted() { shell_ui::ICON_VOLUME_MUTE } else { shell_ui::ICON_VOLUME } },
     fn() {
       batch(fn(l) { if ids_of(l, fn(t) { !t.muted }).length() > 0 { "mute" } else { "unmute" } })
     },
   )
   bm.show(fn() { ids_of(tabs(), fn(t) { sidebar_url_is_copyable(t.url) }).length() > 0 }, at_once=true, fn(cp : view::View) -> Unit {
-    sidebar_ctx_row(cp, fn() { "Copy Links" }, fn() { shell_ui::ICON_COPY }, fn() {
+    sidebar_ctx_row(cp, fn() { shell_ui::tr("Copy Links", "复制链接") }, fn() { shell_ui::ICON_COPY }, fn() {
       run(fn(list) {
         // (one address a line, in the sidebar's order, as Zen's Copy URL of a selection)
         let urls : Array[String] = []
@@ -366,7 +366,11 @@ fn build_batch_menu_body(
           }
         }
         if urls.length() > 0 {
-          let said = if urls.length() == 1 { "Copied 1 link!" } else { "Copied " + urls.length().to_string() + " links!" }
+          let said = if urls.length() == 1 {
+            shell_ui::tr("Copied 1 link!", "已复制 1 条链接！")
+          } else {
+            shell_ui::tr1("Copied {0} links!", "已复制 {0} 条链接！", urls.length().to_string())
+          }
           (store.invoke)("copyText", json_obj_copy_url(urls.join("\n"), said, lines=true))
         }
       })
@@ -378,7 +382,7 @@ fn build_batch_menu_body(
   // Group 3: closing them (each as its X closes it: a page that asks before it is left still asks)
   sidebar_ctx_row(
     bm,
-    fn() { "Close " + tabs().length().to_string() + " Tabs" },
+    fn() { shell_ui::tr1("Close {0} Tabs", "关闭 {0} 个标签页", tabs().length().to_string()) },
     fn() { shell_ui::ICON_CLOSE },
     fn() {
       batch(fn(_) { "close" })
@@ -407,7 +411,7 @@ fn json_batch_tabs(op : String, bt : BatchTarget, folder : Option[String], to_sp
 
 ///| The other Spaces as rows of a menu: pressing one hands its id to `pick`. `spaces_by` gives (id, name), followed; `said`:
 ///| what the press does, before the name.
-fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, String)], pick : (String) -> Unit, said~ : String) -> Unit {
+fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, String)], pick : (String) -> Unit, said~ : () -> String) -> Unit {
   let ids_by = fn() -> Array[String] {
     let out : Array[String] = []
     for sp in spaces_by() { out.push(sp.0) }
@@ -419,7 +423,7 @@ fn build_space_pick_list(sub : view::View, spaces_by : () -> Array[(String, Stri
     }
     ""
   }
-  build_pick_rows(sub, ids_by, name_of, shell_ui::ICON_LAYERS, fn(_) { false }, fn(sid) { said + " " + name_of(sid) }, pick)
+  build_pick_rows(sub, ids_by, name_of, shell_ui::ICON_LAYERS, fn(_) { false }, fn(sid) { said() + " " + name_of(sid) }, pick)
 }
 
 ///| A row of a list one is picked from: `id_by` by its name and spoken label, checked while it is `on`.

@@ -256,23 +256,26 @@ fn site_info_quiet_refusal(method : String, ok : Bool, payload : String) -> Bool
 
 let site_months : Array[String] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-/// A certificate's date (ms since 1970) as the day it is where the person is: "Jun 3, 2027".
+/// A certificate's date (ms since 1970) as the day it is where the person is: "Jun 3, 2027" / "2027年6月3日".
 fn site_cert_date(ms : Int64) -> String {
   let local = ms.to_double() + ui::utc_offset_min(ms.to_double()).to_double() * 60000.0
   let days = (local / 86400000.0).floor().to_int()
   let d = headless_core::CalDate::from_epoch_days(days)
-  site_months[(d.month - 1).max(0).min(11)] + " " + d.day.to_string() + ", " + d.year.to_string()
+  match shell_ui::current_locale() {
+    shell_ui::Locale::ZhHans => d.year.to_string() + "年" + d.month.to_string() + "月" + d.day.to_string() + "日"
+    shell_ui::Locale::En => site_months[(d.month - 1).max(0).min(11)] + " " + d.day.to_string() + ", " + d.year.to_string()
+  }
 }
 
 /// What is amiss with the connection that its state alone does not say ("" nothing): content loaded without TLS, a
 /// certificate past its last day or before its first, as of `now`.
 fn site_connection_flag(sec : SiteSecurity, now : Double) -> String {
   if sec.has_certificate && sec.valid_to_ms > 0L && sec.valid_to_ms.to_double() < now {
-    "Certificate expired " + site_cert_date(sec.valid_to_ms)
+    shell_ui::tr1("Certificate expired {0}", "证书已于 {0} 过期", site_cert_date(sec.valid_to_ms))
   } else if sec.has_certificate && sec.valid_from_ms > 0L && sec.valid_from_ms.to_double() > now {
-    "Certificate not valid until " + site_cert_date(sec.valid_from_ms)
+    shell_ui::tr1("Certificate not valid until {0}", "证书自 {0} 起生效", site_cert_date(sec.valid_from_ms))
   } else if sec.is_mixed_content {
-    "Parts of this page are not secure"
+    shell_ui::tr("Parts of this page are not secure", "此页面的部分内容不安全")
   } else {
     ""
   }
@@ -287,13 +290,29 @@ fn site_connection_state(state : String, level : String) -> String {
 /// The host's own words on the connection where they add to what the panel says: not where they repeat its headline
 /// ("Connection is secure") or name what the panel already says more of ("Mixed content", "Certificate expired").
 fn site_connection_summary(sec : SiteSecurity, state : String, now : Double) -> String {
-  if site_connection_flag(sec, now) != "" || sec.summary == "Connection is secure" || sec.summary == "Connection is not secure" || sec.summary == site_connection_headline(state) { "" } else { sec.summary }
+  if site_connection_flag(sec, now) != "" ||
+      sec.summary == "Connection is secure" ||
+      sec.summary == "Connection is not secure" ||
+      sec.summary == "Secure connection" ||
+      sec.summary == "Not fully secure" ||
+      sec.summary == "Not secure" ||
+      sec.summary == site_connection_headline(state) {
+    ""
+  } else if sec.summary == "Dangerous connection" {
+    shell_ui::tr("Dangerous connection", "危险连接")
+  } else if sec.summary == "Connection warning" {
+    shell_ui::tr("Connection warning", "连接警告")
+  } else if sec.summary == "Connection not verified" {
+    shell_ui::tr("Connection not verified", "连接未验证")
+  } else {
+    sec.summary
+  }
 }
 
 fn site_connection_headline(state : String) -> String {
-  if state == "secure" { "Secure connection" }
-  else if state == "warning" { "Not fully secure" }
-  else { "Not secure" }
+  if state == "secure" { shell_ui::tr("Secure connection", "安全连接") }
+  else if state == "warning" { shell_ui::tr("Not fully secure", "不完全安全") }
+  else { shell_ui::tr("Not secure", "不安全") }
 }
 
 fn site_connection_icon(state : String) -> String {
@@ -310,18 +329,18 @@ fn site_connection_color(dark : Bool, state : String) -> Int64 {
 
 /// What the site's data row says: a count, its absence, or why there is none to say.
 fn site_data_words(d : SiteData) -> String {
-  if d.phase == SITE_DATA_LOADING || d.phase == SITE_DATA_IDLE { return "Checking site data…" }
-  if d.phase == SITE_DATA_FAILED { return "Couldn’t read site data" }
-  if d.phase == SITE_DATA_CLEARING { return "Clearing…" }
-  if d.cookie_count == 1 { "1 cookie" }
-  else if d.cookie_count > 1 { d.cookie_count.to_string() + " cookies" }
-  else if d.has_site_data { "Stored data, no cookies" }
-  else { "No cookies or site data" }
+  if d.phase == SITE_DATA_LOADING || d.phase == SITE_DATA_IDLE { return shell_ui::tr("Checking site data…", "正在检查站点数据…") }
+  if d.phase == SITE_DATA_FAILED { return shell_ui::tr("Couldn’t read site data", "无法读取站点数据") }
+  if d.phase == SITE_DATA_CLEARING { return shell_ui::tr("Clearing…", "正在清除…") }
+  if d.cookie_count == 1 { shell_ui::tr("1 cookie", "1 个 Cookie") }
+  else if d.cookie_count > 1 { shell_ui::tr1("{0} cookies", "{0} 个 Cookie", d.cookie_count.to_string()) }
+  else if d.has_site_data { shell_ui::tr("Stored data, no cookies", "有本地数据，无 Cookie") }
+  else { shell_ui::tr("No cookies or site data", "无 Cookie 或站点数据") }
 }
 
 fn site_data_note_words(d : SiteData) -> String {
-  if d.note == "clear_failed" { "Couldn’t clear all site data. Try again." }
-  else if d.note == "cleared" && d.phase == SITE_DATA_READY { "Site data cleared" }
+  if d.note == "clear_failed" { shell_ui::tr("Couldn’t clear all site data. Try again.", "未能清除全部站点数据，请重试。") }
+  else if d.note == "cleared" && d.phase == SITE_DATA_READY { shell_ui::tr("Site data cleared", "已清除站点数据") }
   else { "" }
 }
 
@@ -338,7 +357,7 @@ fn site_wide(store : SidebarStore, v : view::View) -> Bool {
 
 /// One of a confirmation's two actions: 28pt high, its words centered, sharing the width with the other where the
 /// panel is wide, full width where it is not; the destructive one red (`danger`).
-fn site_confirm_action(parent : view::View, label : () -> String, words : String, run : () -> Unit, wide : () -> Bool, dark_by~ : () -> Bool, danger~ : Bool = false) -> view::View {
+fn site_confirm_action(parent : view::View, label : () -> String, words : () -> String, run : () -> Unit, wide : () -> Bool, dark_by~ : () -> Bool, danger~ : Bool = false) -> view::View {
   headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
     let _ = b.grow(fn() { if wide() { 1.0 } else { 0.0 } }).basis(fn() { if wide() { Some(0.0) } else { None } })
@@ -351,7 +370,7 @@ fn site_confirm_action(parent : view::View, label : () -> String, words : String
     let _ = b.box(fn(inner : view::View) -> Unit {
       let _ = inner.min_width(0.0).points(false).center()
       shell_ui::shell_press(inner, fn() { btn.pressed() })
-      let _ = <ui::Text in={inner} text={words} size={12.0} weight={if danger { 600 } else { 500 }} color_by=>{
+      let _ = <ui::Text in={inner} text_by=>{words()} size={12.0} weight={if danger { 600 } else { 500 }} color_by=>{
         if danger { 0xFFFFFFFFL } else { shell_ui::shell_frame_ink(dark_by()) }
       } />.allow_ellipsis(true)
     })
@@ -362,10 +381,10 @@ fn site_confirm_action(parent : view::View, label : () -> String, words : String
 /// the action itself, in red, apart from it. Escape is Cancel (site_info_escape).
 fn site_confirm_block(
   parent : view::View,
-  says : String,
+  says : () -> String,
   what : () -> String,
   go_label : () -> String,
-  go_words : String,
+  go_words : () -> String,
   go : () -> Unit,
   store : SidebarStore,
   dark_by~ : () -> Bool,
@@ -374,14 +393,14 @@ fn site_confirm_block(
   let _ = parent.box(fn(cf : view::View) -> Unit {
     let _ = cf.gap(10.0).padding((10.0, 10.0, 10.0, 10.0)).margin((0.0, 2.0, 0.0, 4.0)).radius(site_tile_r).rigid()
     .ground(fn() { shell_ui::shell_wash(dark_by()) })
-    .says(Some(view::said(.Group, label=says)))
+    .says(fn() { Some(view::said(.Group, label=says())) })
     // (all of it, however long the site's name: the panel scrolls where it must)
     let _ = <ui::Text in={cf} size={11.5} wrap={true} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{what()} />
     let _ = cf.box(fn(acts : view::View) -> Unit {
       // (side by side where both keep their words whole, else one over the other, Cancel first)
       let wide = fn() -> Bool { site_wide(store, acts) }
       let _ = acts.row(wide).gap(8.0).rigid()
-      let back = site_confirm_action(acts, fn() { "Cancel" }, "Cancel", fn() { site_confirm_close(store, acts.tree) }, wide, dark_by=dark_by)
+      let back = site_confirm_action(acts, fn() { shell_ui::tr("Cancel", "取消") }, fn() { shell_ui::tr("Cancel", "取消") }, fn() { site_confirm_close(store, acts.tree) }, wide, dark_by=dark_by)
       let _ = site_confirm_action(acts, go_label, go_words, go, wide, dark_by=dark_by, danger=true)
       // (the keys go to Cancel: a confirmation is never one key away from what it asks about)
       back.ask_focus(visible=keys) |> ignore
@@ -416,8 +435,8 @@ fn site_privacy_shown(store : SidebarStore) -> Bool {
 fn site_connection_lines(sec : SiteSecurity, state : String, now : Double) -> (String, String, Bool) {
   let flag = site_connection_flag(sec, now)
   let said = if flag != "" { flag } else { site_connection_summary(sec, state, now) }
-  let issuer = if sec.has_certificate && sec.issuer != "" { "Issued by " + sec.issuer } else { "" }
-  let until = if sec.has_certificate && sec.valid_to_ms > 0L && sec.valid_to_ms.to_double() >= now { "Valid until " + site_cert_date(sec.valid_to_ms) } else { "" }
+  let issuer = if sec.has_certificate && sec.issuer != "" { shell_ui::tr1("Issued by {0}", "由 {0} 签发", sec.issuer) } else { "" }
+  let until = if sec.has_certificate && sec.valid_to_ms > 0L && sec.valid_to_ms.to_double() >= now { shell_ui::tr1("Valid until {0}", "有效期至 {0}", site_cert_date(sec.valid_to_ms)) } else { "" }
   if said != "" { (said, issuer, flag != "") }
   else if issuer != "" { (issuer, until, false) }
   else { (until, "", false) }
@@ -432,7 +451,7 @@ fn site_privacy_section(body : view::View, store : SidebarStore, close : () -> U
   let lines = fn() -> (String, String, Bool) { site_connection_lines(sec(), state(), ui::wall_ms()) }
   let data = fn() -> SiteData { st.data.get() }
   body.show(fn() { site_privacy_shown(store) }, at_once=true, fn(slot : view::View) -> Unit {
-    site_section(slot, "Privacy & Security", fn(section : view::View) -> Unit {
+    site_section(slot, fn() { shell_ui::tr("Privacy & Security", "隐私与安全") }, fn(section : view::View) -> Unit {
       section.show(fn() { site_connection_shown(store) }, at_once=true, fn(conn : view::View) -> Unit {
         let lead = fn(b : view::View, lit_t : () -> Double, pressed : () -> Bool, goes : Bool) -> Unit {
           site_row_disc(b, fn() { site_connection_icon(state()) }, dark_by=dark_by, lit=lit_t, pressed=pressed, ink=fn() { site_connection_color(dark_by(), state()) })
@@ -445,7 +464,7 @@ fn site_privacy_section(body : view::View, store : SidebarStore, close : () -> U
         conn.pick(fn() { sec().has_certificate }, at_once=true, fn(r : view::View, has : Bool) -> Unit {
           site_row(r, store, fn(row : view::View) -> Unit {
             if has {
-              let _ = site_row_button(row, store, fn() { "View Certificate…" }, fn(_) {
+              let _ = site_row_button(row, store, fn() { shell_ui::tr("View Certificate…", "查看证书…") }, fn(_) {
                 close()
                 (store.invoke)("openCertificateViewer", "{}")
               }, fn(b, lit_t, pressed) { lead(b, lit_t, pressed, true) }, dark_by=dark_by)
@@ -467,12 +486,12 @@ fn site_privacy_section(body : view::View, store : SidebarStore, close : () -> U
         }
         let url = fn() -> String { store.active_url.get() }
         site_row(dslot, store, fn(row : view::View) -> Unit {
-          let _ = site_row_button(row, store, fn() { "Site Data and Permissions" }, fn(_) {
+          let _ = site_row_button(row, store, fn() { shell_ui::tr("Site Data and Permissions", "站点数据与权限") }, fn(_) {
             close()
             (store.invoke)("createTab", json_obj_str("url", zan_site_data_url(signals::untracked(url))))
           }, fn(b, lit_t, pressed) {
             site_row_disc(b, fn() { shell_ui::ICON_LAYERS }, dark_by=dark_by, lit=lit_t, pressed=pressed)
-            site_row_words(b, fn() { "Site Data" }, [
+            site_row_words(b, fn() { shell_ui::tr("Site Data", "站点数据") }, [
               (fn() { site_data_words(data()) }, site_line_ink(dark_by)),
               (fn() { site_data_note_words(data()) }, fn() {
                 let d = dark_by()
@@ -481,7 +500,7 @@ fn site_privacy_section(body : view::View, store : SidebarStore, close : () -> U
             ], dark_by=dark_by)
           }, dark_by=dark_by)
           site_row_ctls(row, store, fn(ctls : view::View) -> Unit {
-            let _ = site_ctl_pill(ctls, fn() { "Clear Site Data…" }, fn() { "Clear…" }, fn(v : view::View) {
+            let _ = site_ctl_pill(ctls, fn() { shell_ui::tr("Clear Site Data…", "清除站点数据…") }, fn() { shell_ui::tr("Clear…", "清除…") }, fn(v : view::View) {
               let d = st.data.untracked()
               if asking() { site_confirm_close(store, v.tree) }
               else if d.phase == SITE_DATA_READY && d.origin != "" { site_confirm_open(store, v, "clear:" + d.origin) }
@@ -491,11 +510,15 @@ fn site_privacy_section(body : view::View, store : SidebarStore, close : () -> U
         dslot.show(asking, at_once=true, fn(cslot : view::View) -> Unit {
           let site = fn() -> String {
             let d = data()
-            if d.host != "" { d.host } else { "this site" }
+            if d.host != "" { d.host } else { shell_ui::tr("this site", "此站点") }
           }
-          site_confirm_block(cslot, "Clear Site Data", fn() {
-            "Clear cookies, storage and cache for " + site() + "? Sign-in cookies it shares with related sites go too, so you may be signed out."
-          }, fn() { "Clear Site Data for " + site() }, "Clear", fn() { site_data_clear(store, cslot.tree) }, store, dark_by=dark_by)
+          site_confirm_block(cslot, fn() { shell_ui::tr("Clear Site Data", "清除站点数据") }, fn() {
+            shell_ui::tr1(
+              "Clear cookies, storage and cache for {0}? Sign-in cookies it shares with related sites go too, so you may be signed out.",
+              "要清除 {0} 的 Cookie、本地存储与缓存吗？与关联站点共享的登录 Cookie 也会一并清除，您可能需要重新登录。",
+              site(),
+            )
+          }, fn() { shell_ui::tr1("Clear Site Data for {0}", "清除 {0} 的站点数据", site()) }, fn() { shell_ui::tr("Clear", "清除") }, fn() { site_data_clear(store, cslot.tree) }, store, dark_by=dark_by)
         })
       })
     }, dark_by=dark_by)
@@ -526,7 +549,7 @@ fn site_pwa_uninstall_asking(store : SidebarStore) -> Bool {
 }
 
 fn site_pwa_uninstall_label(name : String) -> String {
-  if name != "" { "Uninstall " + name + "…" } else { "Uninstall App…" }
+  if name != "" { shell_ui::tr1("Uninstall {0}…", "卸载 {0}…", name) } else { shell_ui::tr("Uninstall App…", "卸载应用…") }
 }
 
 fn site_pwa_uninstall_button(slot : view::View, store : SidebarStore, dark_by~ : () -> Bool) -> Unit {
@@ -540,11 +563,15 @@ fn site_pwa_uninstall_confirm(section : view::View, store : SidebarStore, close 
   section.show(fn() { site_pwa_uninstall_asking(store) }, at_once=true, fn(slot : view::View) -> Unit {
     let name = fn() -> String {
       let n = store.active_pwa_name.get()
-      if n != "" { n } else { "this app" }
+      if n != "" { n } else { shell_ui::tr("this app", "此应用") }
     }
-    site_confirm_block(slot, "Uninstall App", fn() {
-      "Remove " + name() + " from this device? Its window and shortcuts go; the site and its data stay."
-    }, fn() { "Uninstall " + name() }, "Uninstall", fn() {
+    site_confirm_block(slot, fn() { shell_ui::tr("Uninstall App", "卸载应用") }, fn() {
+      shell_ui::tr1(
+        "Remove {0} from this device? Its window and shortcuts go; the site and its data stay.",
+        "要从此设备移除 {0} 吗？其窗口和快捷方式将被移除，但站点及其数据会保留。",
+        name(),
+      )
+    }, fn() { shell_ui::tr1("Uninstall {0}", "卸载 {0}", name()) }, fn() { shell_ui::tr("Uninstall", "卸载") }, fn() {
       let app_id = store.site.info.untracked().pwa_app_id
       store.site.confirm.set("")
       store.site.asked_from.v = None

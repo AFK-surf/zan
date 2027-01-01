@@ -89,9 +89,9 @@ fn zan_space_engine(store : SidebarStore, sid : String) -> String {
 fn zan_engine_label(engines : Array[SearchEngineItem], id : String) -> String {
   for e in engines {
     if e.id == id { return e.name }
-    if id == SPACE_ENGINE_DEFAULT && e.fallback { return "Default (" + e.name + ")" }
+    if id == SPACE_ENGINE_DEFAULT && e.fallback { return shell_ui::tr1("Default ({0})", "默认（{0}）", e.name) }
   }
-  "Default"
+  shell_ui::tr("Default", "默认")
 }
 
 ///| Whether the Profile of Space `sid` has another Space left once it is gone from it.
@@ -265,7 +265,13 @@ fn zan_spaces_beside(store : SidebarStore, sid : String) -> Array[(String, Strin
 fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : Option[(() -> Unit) -> Unit], action_store : () -> SidebarStore) -> MenuSubs {
   let close_to_field = match field_close { Some(f) => f; None => fn(run) { close(); run() } }
   MenuSubs::{
-    name: fn(key) { key },
+    name: fn(key) {
+      if key == SPACE_SUB_LIVE { shell_ui::tr("New Live Folder", "新建实时文件夹") }
+      else if key == SPACE_SUB_PROFILE { shell_ui::tr("Set Profile", "切换个人资料") }
+      else if key == SPACE_SUB_EXPORT { shell_ui::tr("Export into Folder", "导出为文件夹") }
+      else if key == SPACE_SUB_ENGINE { shell_ui::tr("Search Engine", "搜索引擎") }
+      else { key }
+    },
     count: fn(key, sid) {
       if key == SPACE_SUB_LIVE { 2 }
       else if key == SPACE_SUB_EXPORT { zan_spaces_beside(store, sid).length() }
@@ -275,8 +281,8 @@ fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : O
     rows: fn(sub : view::View, key : String, target_by : () -> String, _max_h : () -> Double) -> Unit {
       let act = zan_space_menu_act(store, action_store, target_by, close, close_to_field)
       if key == SPACE_SUB_LIVE {
-        sidebar_ctx_row(sub, fn() { "GitHub Pull Requests" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::LivePulls))
-        sidebar_ctx_row(sub, fn() { "RSS or Atom Feed…" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::LiveFolder))
+        sidebar_ctx_row(sub, fn() { shell_ui::tr("GitHub Pull Requests", "GitHub 拉取请求") }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::LivePulls))
+        sidebar_ctx_row(sub, fn() { shell_ui::tr("RSS or Atom Feed…", "RSS 或 Atom 订阅源…") }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::LiveFolder))
         return
       }
       if key == SPACE_SUB_EXPORT {
@@ -285,7 +291,7 @@ fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : O
           close()
           // (as the sidebar's own call: a refusal is said there, the menu gone)
           (sb.invoke)("moveSpaceIntoFolder", json_obj_str2("id", sid, "toSpaceId", to))
-        }, said="Export into Folder in")
+        }, said=fn() { shell_ui::tr("Export into Folder in", "导出为文件夹至") })
         return
       }
       if key == SPACE_SUB_ENGINE {
@@ -302,7 +308,13 @@ fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : O
           named,
           shell_ui::ICON_SEARCH,
           fn(id) { id == own() },
-          fn(id) { "Search Engine " + named(id) + (if id == own() { ", in use" } else { "" }) },
+          fn(id) {
+            if id == own() {
+              shell_ui::tr1("Search Engine {0}, in use", "搜索引擎 {0}，当前使用中", named(id))
+            } else {
+              shell_ui::tr1("Search Engine {0}", "搜索引擎 {0}", named(id))
+            }
+          },
           fn(id) {
             let (sid, was, sb) = (target_by(), signals::untracked(own), action_store())
             close()
@@ -320,7 +332,13 @@ fn zan_space_menu_subs(store : SidebarStore, close : () -> Unit, field_close : O
         fn(pid) { cs_profile_name(store, pid) },
         shell_ui::ICON_PROFILE,
         fn(pid) { pid == own() },
-        fn(pid) { if pid == own() { "Profile " + cs_profile_name(store, pid) + ", in use" } else { "Set Profile " + cs_profile_name(store, pid) } },
+        fn(pid) {
+          if pid == own() {
+            shell_ui::tr1("Profile {0}, in use", "个人资料 {0}，当前使用中", cs_profile_name(store, pid))
+          } else {
+            shell_ui::tr1("Set Profile {0}", "设为个人资料 {0}", cs_profile_name(store, pid))
+          }
+        },
         // (the one it has already: nothing to do but close)
         fn(pid) { if pid == own() { close() } else { act(SpaceMenuAct::Profile(pid))() } },
       )
@@ -358,33 +376,33 @@ fn build_space_menu_rows(
     let can_edit = fn() -> Bool { !shown() || zan_space_can_edit(store, target_by()) }
     let _ = sm.gap(CTX_ROW_GAP)
     sm.show(can_edit, at_once=true, fn(rw : view::View) -> Unit {
-      sidebar_ctx_row(rw, fn() { "Rename…" }, fn() { "pen" }, act(SpaceMenuAct::Rename))
+      sidebar_ctx_row(rw, fn() { shell_ui::tr("Rename…", "重命名…") }, fn() { "pen" }, act(SpaceMenuAct::Rename))
     })
-    sidebar_ctx_row(sm, fn() { "Edit Theme Color…" }, fn() { shell_ui::ICON_THEME }, act(SpaceMenuAct::Theme))
+    sidebar_ctx_row(sm, fn() { shell_ui::tr("Edit Theme Color…", "编辑主题色…") }, fn() { shell_ui::ICON_THEME }, act(SpaceMenuAct::Theme))
     sm.show(can_edit, at_once=true, fn(ci : view::View) -> Unit {
-      sidebar_ctx_row(ci, fn() { "Change Icon…" }, fn() { shell_ui::ICON_STAR }, act(SpaceMenuAct::Icon))
+      sidebar_ctx_row(ci, fn() { shell_ui::tr("Change Icon…", "更换图标…") }, fn() { shell_ui::ICON_STAR }, act(SpaceMenuAct::Icon))
     })
-    sidebar_ctx_row(sm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::Folder))
-    sidebar_ctx_opener(sm, SPACE_SUB_LIVE)
+    sidebar_ctx_row(sm, fn() { shell_ui::tr("New Folder", "新建文件夹") }, fn() { shell_ui::ICON_FOLDER }, act(SpaceMenuAct::Folder))
+    sidebar_ctx_opener(sm, SPACE_SUB_LIVE, display=Some(fn() { shell_ui::tr("New Live Folder", "新建实时文件夹") }))
     // (one Profile alone, or the last Space of its own, which every Profile keeps: nothing to set)
     sm.show(fn() {
       store.profile_ids.get().length() > 1 && zan_space_leaves_others(store, target_by())
-    }, at_once=true, fn(pw : view::View) -> Unit { sidebar_ctx_opener(pw, SPACE_SUB_PROFILE) })
+    }, at_once=true, fn(pw : view::View) -> Unit { sidebar_ctx_opener(pw, SPACE_SUB_PROFILE, display=Some(fn() { shell_ui::tr("Set Profile", "切换个人资料") })) })
     sm.show(fn() {
       zan_space_profile(store, target_by()) == zan_named_profile(store.active_profile_id.get()) && zan_spaces_beside(store, target_by()).length() > 0
-    }, at_once=true, fn(ew : view::View) -> Unit { sidebar_ctx_opener(ew, SPACE_SUB_EXPORT) })
+    }, at_once=true, fn(ew : view::View) -> Unit { sidebar_ctx_opener(ew, SPACE_SUB_EXPORT, display=Some(fn() { shell_ui::tr("Export into Folder", "导出为文件夹") })) })
     // (for a Space of the Profile in use, whose engines the host tells)
     sm.show(fn() {
       store.snapshot.get().search_engines.length() > 1 && zan_space_profile(store, target_by()) == zan_named_profile(store.active_profile_id.get())
-    }, at_once=true, fn(gw : view::View) -> Unit { sidebar_ctx_opener(gw, SPACE_SUB_ENGINE) })
-    sidebar_ctx_row(sm, fn() { "Manage Spaces…" }, fn() { shell_ui::ICON_LAYERS }, fn() {
+    }, at_once=true, fn(gw : view::View) -> Unit { sidebar_ctx_opener(gw, SPACE_SUB_ENGINE, display=Some(fn() { shell_ui::tr("Search Engine", "搜索引擎") })) })
+    sidebar_ctx_row(sm, fn() { shell_ui::tr("Manage Spaces…", "管理空间…") }, fn() { shell_ui::ICON_LAYERS }, fn() {
       close_to_panel(manage_spaces)
     })
     // (the last Space is never deleted: the row and its divider are not there)
     sm.show(fn() { store.space_ids.get().length() > 1 }, at_once=true, fn(dw : view::View) -> Unit {
       let _ = dw.gap(CTX_ROW_GAP)
       sidebar_ctx_divider(dw)
-      sidebar_ctx_row(dw, fn() { "Delete Space" }, fn() { "trash" }, act(SpaceMenuAct::Delete), danger=true)
+      sidebar_ctx_row(dw, fn() { shell_ui::tr("Delete Space", "删除空间") }, fn() { "trash" }, act(SpaceMenuAct::Delete), danger=true)
     })
     sidebar_enter_menu(sm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })
