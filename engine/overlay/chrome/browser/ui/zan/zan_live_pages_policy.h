@@ -32,6 +32,8 @@ inline constexpr std::string_view kErrWindowUnavailable = "window_unavailable";
 
 }  // namespace live_pages_wire
 
+inline constexpr bool kLivePagesHostRuntimeEnabled = false;
+inline constexpr int kLivePagesRailWidthDip = 52;
 inline constexpr int kLivePagesGapDip = 8;
 inline constexpr int kLivePagesSplitDividerWidthDip = 10;
 inline constexpr int kLivePagesCardDefaultWidthDip = 420;
@@ -40,6 +42,7 @@ inline constexpr int kLivePagesCardMaxWidthDip = 720;
 inline constexpr int kLivePagesCardHardFloorDip = 200;
 inline constexpr int kLivePagesCardCornerRadiusDip = 12;
 inline constexpr int kLivePagesBaseMinFloorDip = 320;
+inline constexpr int kLivePagesWinTopClearanceDip = 34;
 inline constexpr int kLivePagesWinCardTopDip = 42;
 inline constexpr size_t kLivePagesWarmPoolLimit = 3;
 
@@ -213,6 +216,86 @@ inline constexpr LivePagesOverlayRect ComputeLivePagesOverlayBounds(
                     : kLivePagesGapDip;
   return {x, top, w, h};
 }
+
+struct LivePageUnreadInfo {
+  int count = 0;
+  bool has_dot = false;
+  constexpr bool operator==(const LivePageUnreadInfo&) const = default;
+};
+
+inline LivePageUnreadInfo ParseLivePageUnreadFromTitle(std::string_view title) {
+  while (!title.empty() && title.front() == ' ') title.remove_prefix(1);
+  if (title.empty()) return {};
+  if (title.front() == '(' || title.front() == '[') {
+    const char close = title.front() == '(' ? ')' : ']';
+    size_t pos = 1;
+    int val = 0;
+    bool digits = false;
+    while (pos < title.size() && title[pos] >= '0' && title[pos] <= '9') {
+      digits = true;
+      val = val < 1000 ? val * 10 + (title[pos] - '0') : 1000;
+      ++pos;
+    }
+    if (digits && pos < title.size() && title[pos] == '+') ++pos;
+    if (digits && pos < title.size() && title[pos] == close && val > 0) {
+      return {val, true};
+    }
+  }
+  if (title.starts_with("* ") || title.starts_with("\xE2\x80\xA2 ") ||
+      title.starts_with("\xE2\x97\x8F ")) {
+    return {0, true};
+  }
+  return {};
+}
+
+inline constexpr bool IsBetterLivePagesWinner(double candidate_ts,
+                                              std::string_view candidate_id,
+                                              double current_ts,
+                                              std::string_view current_id) {
+  if (current_id.empty()) return true;
+  if (candidate_ts != current_ts) return candidate_ts > current_ts;
+  return candidate_id < current_id;
+}
+
+struct LivePagesBindIntentState {
+  bool enabled = false;
+  bool explicitly_disabled = false;
+  uint64_t intent_seq = 0;
+  std::string bound_folder_id;
+
+  uint64_t CaptureBindIntent() const { return intent_seq; }
+
+  bool SetEnabled(bool next_enabled) {
+    ++intent_seq;
+    explicitly_disabled = !next_enabled;
+    if (enabled == next_enabled) return false;
+    enabled = next_enabled;
+    return true;
+  }
+
+  void ApplyBindCommit(const std::string& folder_id, uint64_t captured_seq) {
+    if (captured_seq == intent_seq) {
+      enabled = true;
+      explicitly_disabled = false;
+    }
+    bound_folder_id = folder_id;
+  }
+
+  void ApplyUnbindCommit(bool user_initiated) {
+    bound_folder_id.clear();
+    if (user_initiated) explicitly_disabled = true;
+    enabled = false;
+  }
+
+  void ApplyStoreWinner(const std::string& winner_id) {
+    if (!winner_id.empty()) {
+      bound_folder_id = winner_id;
+      if (!explicitly_disabled) enabled = true;
+    } else if (!bound_folder_id.empty()) {
+      bound_folder_id.clear();
+    }
+  }
+};
 
 }  // namespace zan
 

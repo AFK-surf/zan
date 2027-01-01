@@ -138,6 +138,16 @@ void TestOverlayBoundsAndWidthClamp() {
   const auto win_top =
       zan::ComputeLivePagesOverlayBounds(1000, 800, 420, true, 42);
   assert(win_top == (zan::LivePagesOverlayRect{572, 42, 420, 750}));
+
+  assert(!zan::kLivePagesHostRuntimeEnabled);
+  assert(zan::ParseLivePageUnreadFromTitle("(7) Slack") ==
+         (zan::LivePageUnreadInfo{7, true}));
+  assert(zan::ParseLivePageUnreadFromTitle("[99+] Mail") ==
+         (zan::LivePageUnreadInfo{99, true}));
+  assert(zan::ParseLivePageUnreadFromTitle("\xE2\x80\xA2 Linear") ==
+         (zan::LivePageUnreadInfo{0, true}));
+  assert(zan::ParseLivePageUnreadFromTitle("Docs") ==
+         (zan::LivePageUnreadInfo{0, false}));
 }
 
 void TestStoreSyncGateAndRemovedPinDiff() {
@@ -157,6 +167,40 @@ void TestStoreSyncGateAndRemovedPinDiff() {
   assert(zan::SelectRemovedLivePagePinIds(tracked, tracked).empty());
 }
 
+void TestBindIntentQueueAndWinnerTieBreak() {
+  // Deterministic multi-device winner tie-break: higher updated_at_ms wins;
+  // equal timestamp breaks ties by lexicographically smaller folder id.
+  assert(zan::IsBetterLivePagesWinner(100.0, "b", -1.0, ""));
+  assert(zan::IsBetterLivePagesWinner(200.0, "z", 100.0, "a"));
+  assert(!zan::IsBetterLivePagesWinner(100.0, "a", 200.0, "z"));
+  assert(zan::IsBetterLivePagesWinner(200.0, "a", 200.0, "b"));
+  assert(!zan::IsBetterLivePagesWinner(200.0, "b", 200.0, "a"));
+
+  // A in-flight -> B queued -> SetEnabled(false) -> A finishes -> B finishes:
+  // queued B keeps the intent_seq captured before disable, so final state is
+  // boundFolderId == "B" with enabled == false and explicitly_disabled == true.
+  zan::LivePagesBindIntentState s;
+  const uint64_t seq_a = s.CaptureBindIntent();
+  const uint64_t seq_b = s.CaptureBindIntent();
+  s.SetEnabled(false);
+  assert(!s.enabled && s.explicitly_disabled);
+  s.ApplyBindCommit("A", seq_a);
+  assert(s.bound_folder_id == "A" && !s.enabled && s.explicitly_disabled);
+  s.ApplyBindCommit("B", seq_b);
+  assert(s.bound_folder_id == "B" && !s.enabled && s.explicitly_disabled);
+
+  // Reverse ordering: A in-flight -> SetEnabled(false) -> B queued AFTER
+  // disable -> A finishes (stays disabled) -> B finishes (re-enables).
+  zan::LivePagesBindIntentState s2;
+  const uint64_t seq2_a = s2.CaptureBindIntent();
+  s2.SetEnabled(false);
+  const uint64_t seq2_b = s2.CaptureBindIntent();
+  s2.ApplyBindCommit("A", seq2_a);
+  assert(s2.bound_folder_id == "A" && !s2.enabled && s2.explicitly_disabled);
+  s2.ApplyBindCommit("B", seq2_b);
+  assert(s2.bound_folder_id == "B" && s2.enabled && !s2.explicitly_disabled);
+}
+
 }  // namespace
 
 int main() {
@@ -166,6 +210,7 @@ int main() {
   TestEvictionAndDecoupledProtection();
   TestOverlayBoundsAndWidthClamp();
   TestStoreSyncGateAndRemovedPinDiff();
+  TestBindIntentQueueAndWinnerTieBreak();
   std::cout << "live_pages_policy_test: ALL PASSED\n";
   return 0;
 }

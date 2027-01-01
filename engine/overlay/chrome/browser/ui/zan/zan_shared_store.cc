@@ -503,6 +503,37 @@ std::string ApplyCollectionOps(
         required_removed.empty()) {
       continue;
     }
+    if (field == "folders" && op->contains("expectLivePagesWinnerId")) {
+      const auto* expect_winner = op->FindString("expectLivePagesWinnerId");
+      if (!expect_winner || expect_winner->empty())
+        return "invalid_live_pages_winner";
+      std::string disk_winner;
+      double disk_winner_ts = -1.0;
+      std::set<std::string> live_pages_true_ids;
+      if (const base::ListValue* cur = candidate.FindList("folders")) {
+        for (const auto& item : *cur) {
+          const auto* d = item.GetIfDict();
+          const auto* id = d ? d->FindString("id") : nullptr;
+          if (!id || id->empty() || !d->FindBool("livePages").value_or(false))
+            continue;
+          const auto* live_s = d->FindString("live");
+          if (d->FindDict("live") || (live_s && !live_s->empty())) continue;
+          live_pages_true_ids.insert(*id);
+          const double ts = d->FindDouble("updated_at_ms").value_or(0.0);
+          if (disk_winner.empty() || ts > disk_winner_ts ||
+              (ts == disk_winner_ts && *id < disk_winner)) {
+            disk_winner = *id;
+            disk_winner_ts = ts;
+          }
+        }
+      }
+      if (disk_winner != *expect_winner || patch_by_key.contains(disk_winner))
+        return "stale_live_pages_winner";
+      for (const std::string& cid : patch_order) {
+        if (!live_pages_true_ids.contains(cid))
+          return "stale_live_pages_winner";
+      }
+    }
 
     bool req_pin_live_space = false;
     if (field == "pinnedTabs" && op->contains("requireLiveSpace")) {

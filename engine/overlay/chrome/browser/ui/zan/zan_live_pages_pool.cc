@@ -6,7 +6,9 @@
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/memory/weak_ptr.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
 #include "chrome/browser/profiles/profile.h"
@@ -14,12 +16,17 @@
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "components/performance_manager/public/graph/page_node.h"
 #include "components/performance_manager/public/performance_manager.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "components/sessions/core/session_id.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "content/public/common/page_type.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 
@@ -116,9 +123,41 @@ class ZanLivePagesPool::MountedObserver final
   MountedObserver(ZanLivePagesPool* pool,
                   std::string pin_id,
                   content::WebContents* wc)
-      : content::WebContentsObserver(wc), pool_(pool),
-        pin_id_(std::move(pin_id)) {}
+      : content::WebContentsObserver(wc),
+        pool_(pool),
+        pin_id_(std::move(pin_id)),
+        crashed_(wc && wc->IsCrashed()) {
+    if (wc) {
+      if (auto* entry = wc->GetController().GetLastCommittedEntry()) {
+        has_error_ = entry->GetPageType() == content::PAGE_TYPE_ERROR;
+      }
+    }
+  }
 
+  bool has_error() const { return has_error_; }
+  bool crashed() const { return crashed_; }
+
+  void TitleWasSet(content::NavigationEntry* entry) override {
+    pool_->NotifyItemStateChanged();
+  }
+  void DidStartLoading() override { pool_->NotifyItemStateChanged(); }
+  void DidStopLoading() override { pool_->NotifyItemStateChanged(); }
+  void DidFinishNavigation(content::NavigationHandle* handle) override {
+    if (!handle || !handle->IsInPrimaryMainFrame() || !handle->HasCommitted()) {
+      return;
+    }
+    has_error_ = handle->IsErrorPage();
+    crashed_ = false;
+    pool_->NotifyItemStateChanged();
+  }
+  void OnAudioStateChanged(bool audible) override {
+    pool_->NotifyItemStateChanged();
+  }
+  void PrimaryMainFrameRenderProcessGone(
+      base::TerminationStatus status) override {
+    crashed_ = true;
+    pool_->NotifyItemStateChanged();
+  }
   void WebContentsDestroyed() override {
     const std::string pin_id = pin_id_;
     pool_->ClearMounted(pin_id, web_contents());
@@ -127,6 +166,8 @@ class ZanLivePagesPool::MountedObserver final
  private:
   raw_ptr<ZanLivePagesPool> pool_;
   std::string pin_id_;
+  bool has_error_ = false;
+  bool crashed_ = false;
 };
 
 struct ZanLivePagesPool::Entry {
@@ -210,7 +251,9 @@ void SyncLivePagesFromStoreIfReady(Profile* profile,
                                    bool profile_matches,
                                    const base::ListValue& folders,
                                    const base::ListValue& pinned_tabs) {
-  if (!ShouldSyncLivePagesStoreSnapshot(folders_loaded, profile_matches)) return;
+  if (!ShouldSyncLivePagesStoreSnapshot(folders_loaded, profile_matches)) {
+    return;
+  }
   if (auto* pool = ZanLivePagesPool::GetIfExists(profile)) {
     pool->SyncFromStore(folders, pinned_tabs);
   }
@@ -281,11 +324,24 @@ bool HandleLivePageCompanionInvoke(const std::string& method,
   return false;
 }
 
+ZanLivePagesPool::PendingOp::PendingOp() = default;
+ZanLivePagesPool::PendingOp::PendingOp(PendingOp&&) = default;
+ZanLivePagesPool::PendingOp& ZanLivePagesPool::PendingOp::operator=(
+    PendingOp&&) = default;
+ZanLivePagesPool::PendingOp::~PendingOp() = default;
+
 ZanLivePagesPool::ZanLivePagesPool(Profile* profile)
     : profile_(profile),
-      pressure_reg_(base::MemoryPressureListenerTag::kLruRendererCache, this) {}
+      pressure_reg_(base::MemoryPressureListenerTag::kLruRendererCache, this) {
+  if (auto* disp = MediaCaptureDevicesDispatcher::GetInstance()) {
+    media_indicator_ = disp->GetMediaStreamCaptureIndicator();
+    if (media_indicator_) media_obs_.Observe(media_indicator_.get());
+  }
+}
 
 ZanLivePagesPool::~ZanLivePagesPool() {
+  destroying_ = true;
+  media_obs_.Reset();
   for (auto& [_, reg] : browsers_) {
     if (reg.model) reg.model->RemoveObserver(this);
   }
@@ -333,7 +389,7 @@ void ZanLivePagesPool::HandleCompanionInserted(
       target_browser->GetTabStripModel() != model) {
     return;
   }
-  const bool bound = enabled_ && bound_pin_ids_.contains(pin_id);
+  const bool bound = bind_state_.enabled && bound_pin_ids_.contains(pin_id);
   const bool valid = bound && target_browser->GetProfile() == profile_ &&
                      Profile::FromBrowserContext(wc->GetBrowserContext()) ==
                          profile_ &&
@@ -344,79 +400,142 @@ void ZanLivePagesPool::HandleCompanionInserted(
     ClearMounted(pin_id, wc);
   }
   if (!model->closing_all()) {
-    PostCleanupOrphanedCompanion(target_browser, wc, pin_id, valid, !bound);
+    PostCleanupOrphanedCompanion(target_browser, wc, pin_id, valid, !valid);
   }
 }
 
+ZanLivePagesPool::BoundPinInfo::BoundPinInfo() = default;
+ZanLivePagesPool::BoundPinInfo::BoundPinInfo(std::string id,
+                                             std::string u,
+                                             std::string t)
+    : pin_id(std::move(id)), url(std::move(u)), title(std::move(t)) {}
+ZanLivePagesPool::BoundPinInfo::BoundPinInfo(const BoundPinInfo&) = default;
+ZanLivePagesPool::BoundPinInfo::BoundPinInfo(BoundPinInfo&&) = default;
+ZanLivePagesPool::BoundPinInfo& ZanLivePagesPool::BoundPinInfo::operator=(
+    const BoundPinInfo&) = default;
+ZanLivePagesPool::BoundPinInfo& ZanLivePagesPool::BoundPinInfo::operator=(
+    BoundPinInfo&&) = default;
+ZanLivePagesPool::BoundPinInfo::~BoundPinInfo() = default;
+
 void ZanLivePagesPool::SyncFromStore(const base::ListValue& folders,
                                      const base::ListValue& pinned_tabs) {
-  store_folder_is_live_.clear();
+  SyncFromStoreImpl(folders, pinned_tabs, /*cleanup_losers=*/true,
+                    /*from_reload=*/false);
+}
+
+void ZanLivePagesPool::SyncFromStoreImpl(const base::ListValue& folders,
+                                         const base::ListValue& pinned_tabs,
+                                         bool cleanup_losers,
+                                         bool from_reload) {
+  store_folders_.clear();
   store_pins_by_folder_.clear();
-  store_pin_urls_.clear();
-  std::string flagged_id;
+  std::string winner;
+  double winner_ts = -1.0;
+  std::vector<std::string> live_pages_ids;
   for (const base::Value& item : folders) {
     const auto* dict = item.GetIfDict();
     const auto* id = dict ? dict->FindString("id") : nullptr;
     if (!id || id->empty()) continue;
-    const bool is_live = IsLiveFolderRecord(*dict);
-    store_folder_is_live_[*id] = is_live;
-    if (!is_live && dict->FindBool("livePages").value_or(false) &&
-        flagged_id.empty()) {
-      flagged_id = *id;
+    StoreFolderMeta meta;
+    meta.is_live = IsLiveFolderRecord(*dict);
+    meta.live_pages = dict->FindBool("livePages").value_or(false);
+    meta.updated_at_ms = dict->FindDouble("updated_at_ms").value_or(0.0);
+    if (const auto* name = dict->FindString("name")) meta.name = *name;
+    if (!meta.is_live && meta.live_pages) {
+      live_pages_ids.push_back(*id);
+      if (IsBetterLivePagesWinner(meta.updated_at_ms, *id, winner_ts, winner)) {
+        winner = *id;
+        winner_ts = meta.updated_at_ms;
+      }
     }
+    store_folders_[*id] = std::move(meta);
   }
   for (const base::Value& item : pinned_tabs) {
     const auto* dict = item.GetIfDict();
     const auto* id = dict ? dict->FindString("id") : nullptr;
     const auto* fid = dict ? dict->FindString("folderId") : nullptr;
-    if (id && !id->empty() && fid && !fid->empty()) {
-      store_pins_by_folder_[*fid].insert(*id);
-      const auto* url = dict->FindString("url");
-      store_pin_urls_[*id] = url ? *url : std::string();
-    }
+    if (!id || id->empty() || !fid || fid->empty()) continue;
+    const auto* url = dict->FindString("url");
+    const auto* title = dict->FindString("title");
+    store_pins_by_folder_[*fid].emplace_back(
+        *id, url ? *url : std::string(), title ? *title : std::string());
   }
-  if (!bound_folder_id_.empty()) {
-    auto it = store_folder_is_live_.find(bound_folder_id_);
-    if (it == store_folder_is_live_.end() || it->second) {
-      UnbindFolder(/*user_initiated=*/false);
-      return;
-    }
-  } else if (!explicitly_unbound_ && !flagged_id.empty()) {
-    bound_folder_id_ = flagged_id;
-    enabled_ = true;
+  if (!pending_write_ || from_reload) {
+    bind_state_.ApplyStoreWinner(winner);
   }
   RebuildBoundPinsFromStore();
-}
-
-std::string_view ZanLivePagesPool::BindFolder(const std::string& folder_id) {
-  auto it = store_folder_is_live_.find(folder_id);
-  if (folder_id.empty() || it == store_folder_is_live_.end()) {
-    return live_pages_wire::kErrFolderNotFound;
+  if (cleanup_losers && !pending_write_ && !winner.empty() &&
+      live_pages_ids.size() >= 2) {
+    std::vector<std::string> losers;
+    for (const std::string& id : live_pages_ids) {
+      if (id != winner) losers.push_back(id);
+    }
+    if (!losers.empty()) {
+      pending_write_ = true;
+      WriteFolderFlagsPatch(
+          {}, losers, winner,
+          base::BindOnce(&ZanLivePagesPool::CommitCleanupWrite,
+                         weak_.GetWeakPtr(), losers));
+    }
   }
-  if (it->second) return live_pages_wire::kErrLiveFolderConflict;
-  bound_folder_id_ = folder_id;
-  enabled_ = true;
-  explicitly_unbound_ = false;
-  RebuildBoundPinsFromStore();
-  return {};
 }
 
-void ZanLivePagesPool::UnbindFolder(bool user_initiated) {
-  explicitly_unbound_ = user_initiated;
-  bound_folder_id_.clear();
-  SetEnabled(false);
+void ZanLivePagesPool::BindFolderAsync(const std::string& folder_id,
+                                       OpCallback cb) {
+  auto it = store_folders_.find(folder_id);
+  if (folder_id.empty() || it == store_folders_.end()) {
+    std::move(cb).Run(std::string(live_pages_wire::kErrFolderNotFound));
+    return;
+  }
+  if (it->second.is_live) {
+    std::move(cb).Run(std::string(live_pages_wire::kErrLiveFolderConflict));
+    return;
+  }
+  const uint64_t intent_seq = bind_state_.CaptureBindIntent();
+  if (pending_write_) {
+    PendingOp op;
+    op.kind = PendingOpKind::kBind;
+    op.folder_id = folder_id;
+    op.intent_seq = intent_seq;
+    op.cb = std::move(cb);
+    QueuePendingOp(std::move(op));
+    return;
+  }
+  StartBindWrite(folder_id, intent_seq, std::move(cb));
+}
+
+void ZanLivePagesPool::UnbindFolderAsync(bool user_initiated, OpCallback cb) {
+  if (pending_write_) {
+    PendingOp op;
+    op.kind = PendingOpKind::kUnbind;
+    op.user_initiated = user_initiated;
+    op.cb = std::move(cb);
+    QueuePendingOp(std::move(op));
+    return;
+  }
+  StartUnbindWrite(user_initiated, std::move(cb));
 }
 
 void ZanLivePagesPool::SetEnabled(bool enabled) {
-  const bool next_enabled = enabled && !bound_folder_id_.empty();
-  if (enabled_ == next_enabled) return;
-  enabled_ = next_enabled;
+  if (!bind_state_.SetEnabled(enabled)) return;
   RebuildBoundPinsFromStore();
+}
+
+void ZanLivePagesPool::SetCardWidthDip(int width_dip) {
+  const int clamped = ClampLivePagesCardWidthDip(width_dip, 10000);
+  if (card_width_dip_ == clamped) return;
+  card_width_dip_ = clamped;
+  NotifyChanged();
 }
 
 base::CallbackListSubscription ZanLivePagesPool::RegisterChangedCallback(
     base::RepeatingClosure cb) {
   return changed_callbacks_.Add(std::move(cb));
+}
+
+base::CallbackListSubscription
+ZanLivePagesPool::RegisterItemStateChangedCallback(base::RepeatingClosure cb) {
+  return item_state_callbacks_.Add(std::move(cb));
 }
 
 void ZanLivePagesPool::ParkWarm(const std::string& pin_id,
@@ -438,7 +557,14 @@ void ZanLivePagesPool::ParkWarm(const std::string& pin_id,
   entry.kind = MountKind::kWarm;
   entry.last_used_seq = ++seq_;
   entry.ClearMount();
+  if (entry.warm_contents) {
+    ClearTabLivePageCompanion(entry.warm_contents.get(), false);
+    entry.warm_contents.reset();
+  }
   entry.warm_contents = std::move(wc);
+  entry.mounted_observer =
+      std::make_unique<MountedObserver>(this, pin_id,
+                                        entry.warm_contents.get());
   EnforceWarmLimit(kLivePagesWarmPoolLimit);
   NotifyChanged();
 }
@@ -464,8 +590,12 @@ void ZanLivePagesPool::NoteMounted(const std::string& pin_id,
   entry.mounted_browser =
       (browser && RegisterBrowser(browser)) ? browser : nullptr;
   entry.mounted_contents = wc->GetWeakPtr();
-  entry.mounted_observer = std::make_unique<MountedObserver>(this, pin_id, wc);
+  entry.mounted_observer.reset();
+  if (entry.warm_contents && entry.warm_contents.get() != wc) {
+    ClearTabLivePageCompanion(entry.warm_contents.get(), false);
+  }
   entry.warm_contents.reset();
+  entry.mounted_observer = std::make_unique<MountedObserver>(this, pin_id, wc);
   NotifyChanged();
 }
 
@@ -473,6 +603,7 @@ void ZanLivePagesPool::ClearMounted(const std::string& pin_id,
                                     const content::WebContents* wc) {
   auto it = entries_.find(pin_id);
   if (it == entries_.end()) return;
+  if (!it->second.mounted_contents && it->second.warm_contents) return;
   if (wc && it->second.mounted_contents &&
       it->second.mounted_contents.get() != wc) {
     return;
@@ -485,16 +616,26 @@ void ZanLivePagesPool::ClearMounted(const std::string& pin_id,
 bool ZanLivePagesPool::UnloadWarm(const std::string& pin_id) {
   auto it = entries_.find(pin_id);
   if (it == entries_.end() || !it->second.warm_contents) return false;
+  it->second.mounted_observer.reset();
+  ClearTabLivePageCompanion(it->second.warm_contents.get(), false);
   it->second.warm_contents.reset();
   if (!it->second.mounted_contents) entries_.erase(it);
+  NotifyChanged();
   return true;
 }
 
 void ZanLivePagesPool::UnloadAllWarm() {
+  bool removed = false;
   for (auto it = entries_.begin(); it != entries_.end();) {
-    it->second.warm_contents.reset();
+    if (it->second.warm_contents) {
+      it->second.mounted_observer.reset();
+      ClearTabLivePageCompanion(it->second.warm_contents.get(), false);
+      it->second.warm_contents.reset();
+      removed = true;
+    }
     it = !it->second.mounted_contents ? entries_.erase(it) : std::next(it);
   }
+  if (removed) NotifyChanged();
 }
 
 bool ZanLivePagesPool::HasLiveInstance(const std::string& pin_id) const {
@@ -511,6 +652,14 @@ BrowserWindowInterface* ZanLivePagesPool::FindMountedBrowser(
              : nullptr;
 }
 
+content::WebContents* ZanLivePagesPool::FindMountedContents(
+    const std::string& pin_id) const {
+  auto it = entries_.find(pin_id);
+  if (it == entries_.end()) return nullptr;
+  if (it->second.mounted_contents) return it->second.mounted_contents.get();
+  return it->second.warm_contents.get();
+}
+
 std::optional<ZanLivePagesPool::MountKind> ZanLivePagesPool::GetMountKind(
     const std::string& pin_id) const {
   auto it = entries_.find(pin_id);
@@ -523,10 +672,75 @@ std::optional<ZanLivePagesPool::MountKind> ZanLivePagesPool::GetMountKind(
 
 std::optional<std::string_view> ZanLivePagesPool::FindBoundPinUrl(
     const std::string& pin_id) const {
-  if (!bound_pin_ids_.contains(pin_id)) return std::nullopt;
-  auto it = store_pin_urls_.find(pin_id);
-  return it != store_pin_urls_.end() ? std::string_view(it->second)
-                                     : std::string_view();
+  for (const auto& info : bound_pins_) {
+    if (info.pin_id == pin_id) return std::string_view(info.url);
+  }
+  return std::nullopt;
+}
+
+base::ListValue ZanLivePagesPool::BuildItemsSnapshot(
+    const std::string& overlay_pin_id,
+    const std::string& split_pin_id) const {
+  base::ListValue items;
+  for (const auto& info : bound_pins_) {
+    const bool active_in_overlay =
+        !overlay_pin_id.empty() && info.pin_id == overlay_pin_id;
+    const bool pinned_in_split =
+        !split_pin_id.empty() && info.pin_id == split_pin_id;
+    base::DictValue item;
+    item.Set("pinId", info.pin_id);
+    std::string title = info.title;
+    std::string url = info.url;
+    std::string state = "cold";
+    bool audible = false;
+    bool capturing_media = false;
+    LivePageUnreadInfo unread;
+    if (auto it = entries_.find(info.pin_id); it != entries_.end()) {
+      content::WebContents* wc = it->second.mounted_contents
+                                     ? it->second.mounted_contents.get()
+                                     : it->second.warm_contents.get();
+      if (wc) {
+        const bool crashed =
+            it->second.mounted_observer &&
+            it->second.mounted_observer->crashed();
+        const bool has_error =
+            it->second.mounted_observer &&
+            it->second.mounted_observer->has_error();
+        if (crashed) {
+          state = "crashed";
+        } else if (has_error) {
+          state = "error";
+        } else if (pinned_in_split || it->second.kind == MountKind::kSplit) {
+          state = "pinned";
+        } else if (active_in_overlay ||
+                   it->second.kind == MountKind::kOverlay) {
+          state = "floating";
+        } else if (wc->IsLoading()) {
+          state = "loading";
+        } else {
+          state = "warm";
+        }
+        audible = wc->IsCurrentlyAudible();
+        capturing_media = IsCapturingMedia(wc);
+        const std::string live_title = base::UTF16ToUTF8(wc->GetTitle());
+        if (!live_title.empty()) title = live_title;
+        const GURL& live_url = wc->GetVisibleURL();
+        if (live_url.is_valid()) url = live_url.spec();
+        unread = ParseLivePageUnreadFromTitle(title);
+      }
+    }
+    item.Set("url", url);
+    item.Set("title", title);
+    item.Set("state", state);
+    item.Set("audible", audible);
+    item.Set("capturingMedia", capturing_media);
+    item.Set("unreadCount", unread.count);
+    item.Set("hasUnreadDot", unread.has_dot);
+    item.Set("activeInOverlay", active_in_overlay);
+    item.Set("pinnedInSplit", pinned_in_split);
+    items.Append(std::move(item));
+  }
+  return items;
 }
 
 void ZanLivePagesPool::OnSplitTabChanged(const SplitTabChange& change) {
@@ -580,12 +794,58 @@ void ZanLivePagesPool::OnBrowserDidClose(BrowserWindowInterface* browser) {
   NotifyChanged();
 }
 
+void ZanLivePagesPool::OnIsCapturingVideoChanged(content::WebContents* wc,
+                                                 bool) {
+  OnMediaCaptureChanged(wc);
+}
+
+void ZanLivePagesPool::OnIsCapturingAudioChanged(content::WebContents* wc,
+                                                 bool) {
+  OnMediaCaptureChanged(wc);
+}
+
+void ZanLivePagesPool::OnIsBeingMirroredChanged(content::WebContents* wc,
+                                                bool) {
+  OnMediaCaptureChanged(wc);
+}
+
+void ZanLivePagesPool::OnIsCapturingTabChanged(content::WebContents* wc, bool) {
+  OnMediaCaptureChanged(wc);
+}
+
+void ZanLivePagesPool::OnIsCapturingWindowChanged(content::WebContents* wc,
+                                                  bool) {
+  OnMediaCaptureChanged(wc);
+}
+
+void ZanLivePagesPool::OnIsCapturingDisplayChanged(content::WebContents* wc,
+                                                   bool) {
+  OnMediaCaptureChanged(wc);
+}
+
+void ZanLivePagesPool::OnMediaCaptureChanged(content::WebContents* wc) {
+  if (!wc || destroying_) return;
+  for (const auto& [_, entry] : entries_) {
+    if (entry.mounted_contents.get() == wc ||
+        entry.warm_contents.get() == wc) {
+      NotifyItemStateChanged();
+      return;
+    }
+  }
+}
+
 void ZanLivePagesPool::RebuildBoundPinsFromStore() {
   bound_pin_ids_.clear();
-  if (auto it = store_pins_by_folder_.find(bound_folder_id_);
-      enabled_ && !bound_folder_id_.empty() &&
-      it != store_pins_by_folder_.end()) {
-    bound_pin_ids_ = it->second;
+  bound_pins_.clear();
+  bound_folder_name_.clear();
+  if (auto nit = store_folders_.find(bind_state_.bound_folder_id);
+      !bind_state_.bound_folder_id.empty() && nit != store_folders_.end()) {
+    bound_folder_name_ = nit->second.name;
+  }
+  if (auto it = store_pins_by_folder_.find(bind_state_.bound_folder_id);
+      HasActiveBoundFolder() && it != store_pins_by_folder_.end()) {
+    bound_pins_ = it->second;
+    for (const auto& info : bound_pins_) bound_pin_ids_.insert(info.pin_id);
   }
   std::vector<std::string> tracked;
   for (const auto& [id, _] : entries_) tracked.push_back(id);
@@ -606,7 +866,245 @@ void ZanLivePagesPool::RebuildBoundPinsFromStore() {
       }
     }
   }
-  NotifyChanged();
+  if (last_notified_enabled_ != bind_state_.enabled ||
+      last_notified_bound_id_ != bind_state_.bound_folder_id ||
+      last_notified_folder_name_ != bound_folder_name_ ||
+      last_notified_pins_ != bound_pins_) {
+    last_notified_enabled_ = bind_state_.enabled;
+    last_notified_bound_id_ = bind_state_.bound_folder_id;
+    last_notified_folder_name_ = bound_folder_name_;
+    last_notified_pins_ = bound_pins_;
+    NotifyChanged();
+  }
+}
+
+void ZanLivePagesPool::QueuePendingOp(PendingOp op) {
+  OpCallback superseded;
+  if (queued_op_) superseded = std::move(queued_op_->cb);
+  queued_op_ = std::move(op);
+  if (superseded) {
+    std::move(superseded).Run(
+        std::string(live_pages_wire::kErrWindowUnavailable));
+  }
+}
+
+void ZanLivePagesPool::DrainQueuedOp() {
+  if (destroying_ || pending_write_ || !queued_op_) return;
+  PendingOp op = std::move(*queued_op_);
+  queued_op_.reset();
+  if (op.kind == PendingOpKind::kBind) {
+    StartBindWrite(op.folder_id, op.intent_seq, std::move(op.cb));
+  } else {
+    StartUnbindWrite(op.user_initiated, std::move(op.cb));
+  }
+}
+
+void ZanLivePagesPool::StartBindWrite(const std::string& folder_id,
+                                      uint64_t intent_seq,
+                                      OpCallback cb) {
+  auto it = store_folders_.find(folder_id);
+  if (folder_id.empty() || it == store_folders_.end()) {
+    std::move(cb).Run(std::string(live_pages_wire::kErrFolderNotFound));
+    return;
+  }
+  if (it->second.is_live) {
+    std::move(cb).Run(std::string(live_pages_wire::kErrLiveFolderConflict));
+    return;
+  }
+  std::vector<std::string> clear_ids;
+  for (const auto& [id, meta] : store_folders_) {
+    if (id != folder_id &&
+        (meta.live_pages || id == bind_state_.bound_folder_id)) {
+      clear_ids.push_back(id);
+    }
+  }
+  if (folder_id == bind_state_.bound_folder_id && it->second.live_pages &&
+      clear_ids.empty() &&
+      (bind_state_.enabled || intent_seq != bind_state_.intent_seq)) {
+    std::move(cb).Run({});
+    return;
+  }
+  pending_write_ = true;
+  WriteFolderFlagsPatch(
+      folder_id, clear_ids, {},
+      base::BindOnce(&ZanLivePagesPool::CommitBindWrite, weak_.GetWeakPtr(),
+                     folder_id, clear_ids, intent_seq, std::move(cb)));
+}
+
+void ZanLivePagesPool::StartUnbindWrite(bool user_initiated, OpCallback cb) {
+  std::vector<std::string> clear_ids;
+  for (const auto& [id, meta] : store_folders_) {
+    if (meta.live_pages || id == bind_state_.bound_folder_id) {
+      clear_ids.push_back(id);
+    }
+  }
+  if (clear_ids.empty()) {
+    bind_state_.ApplyUnbindCommit(user_initiated);
+    RebuildBoundPinsFromStore();
+    std::move(cb).Run({});
+    return;
+  }
+  pending_write_ = true;
+  WriteFolderFlagsPatch(
+      {}, clear_ids, {},
+      base::BindOnce(&ZanLivePagesPool::CommitUnbindWrite, weak_.GetWeakPtr(),
+                     clear_ids, user_initiated, std::move(cb)));
+}
+
+void ZanLivePagesPool::WriteFolderFlagsPatch(
+    const std::string& bind_folder_id,
+    const std::vector<std::string>& clear_folder_ids,
+    const std::string& expect_winner_id,
+    base::OnceCallback<void(bool, std::string)> cb) {
+  const std::string pid =
+      profile_ ? profile_->GetBaseName().AsUTF8Unsafe() : std::string();
+  if (!ZanSharedStore::IsSafeProfileId(pid)) {
+    std::move(cb).Run(false, "invalid_profile");
+    return;
+  }
+  const double now_ms = base::Time::Now().InMillisecondsFSinceUnixEpoch();
+  base::ListValue patches;
+  if (!bind_folder_id.empty()) {
+    base::DictValue fields;
+    fields.Set("id", bind_folder_id);
+    fields.Set("livePages", true);
+    fields.Set("updated_at_ms", now_ms);
+    patches.Append(std::move(fields));
+  }
+  for (const std::string& cid : clear_folder_ids) {
+    base::DictValue fields;
+    fields.Set("id", cid);
+    fields.Set("livePages", false);
+    fields.Set("updated_at_ms", now_ms);
+    patches.Append(std::move(fields));
+  }
+  base::DictValue op;
+  op.Set("patch", std::move(patches));
+  if (!expect_winner_id.empty()) {
+    op.Set("expectLivePagesWinnerId", expect_winner_id);
+  }
+  base::DictValue ops;
+  ops.Set("folders", std::move(op));
+  base::DictValue patch;
+  patch.Set("__ops", std::move(ops));
+  ZanSharedStore::GetInstance()->WriteProfile(
+      pid, std::move(patch), reinterpret_cast<uintptr_t>(this),
+      base::BindOnce(
+          [](base::OnceCallback<void(bool, std::string)> done, bool ok,
+             uint64_t, std::string error, base::DictValue) {
+            std::move(done).Run(ok, std::move(error));
+          },
+          std::move(cb)));
+}
+
+void ZanLivePagesPool::CommitBindWrite(std::string folder_id,
+                                       std::vector<std::string> cleared_ids,
+                                       uint64_t intent_seq,
+                                       OpCallback cb,
+                                       bool ok,
+                                       std::string error) {
+  auto self = weak_.GetWeakPtr();
+  if (!ok) {
+    std::move(cb).Run(
+        error == "folder_not_found"
+            ? std::string(live_pages_wire::kErrFolderNotFound)
+            : std::string(live_pages_wire::kErrWindowUnavailable));
+    if (!self) return;
+    ReloadFromStoreAndDrain();
+    return;
+  }
+  for (const std::string& cid : cleared_ids) {
+    if (auto cit = store_folders_.find(cid); cit != store_folders_.end()) {
+      cit->second.live_pages = false;
+    }
+  }
+  if (auto it = store_folders_.find(folder_id); it != store_folders_.end()) {
+    it->second.live_pages = true;
+  }
+  bind_state_.ApplyBindCommit(folder_id, intent_seq);
+  RebuildBoundPinsFromStore();
+  std::move(cb).Run({});
+  if (!self) return;
+  pending_write_ = false;
+  DrainQueuedOp();
+}
+
+void ZanLivePagesPool::CommitUnbindWrite(std::vector<std::string> cleared_ids,
+                                         bool user_initiated,
+                                         OpCallback cb,
+                                         bool ok,
+                                         std::string error) {
+  auto self = weak_.GetWeakPtr();
+  const bool single_deleted =
+      !ok && error == "folder_not_found" && cleared_ids.size() == 1;
+  if (!ok && !single_deleted) {
+    std::move(cb).Run(std::string(live_pages_wire::kErrWindowUnavailable));
+    if (!self) return;
+    ReloadFromStoreAndDrain();
+    return;
+  }
+  for (const std::string& cid : cleared_ids) {
+    if (auto cit = store_folders_.find(cid); cit != store_folders_.end()) {
+      cit->second.live_pages = false;
+    }
+  }
+  bind_state_.ApplyUnbindCommit(user_initiated);
+  RebuildBoundPinsFromStore();
+  std::move(cb).Run({});
+  if (!self) return;
+  if (!ok) {
+    ReloadFromStoreAndDrain();
+    return;
+  }
+  pending_write_ = false;
+  DrainQueuedOp();
+}
+
+void ZanLivePagesPool::CommitCleanupWrite(std::vector<std::string> cleared_ids,
+                                          bool ok,
+                                          std::string) {
+  if (!ok) {
+    ReloadFromStoreAndDrain();
+    return;
+  }
+  for (const std::string& cid : cleared_ids) {
+    if (auto cit = store_folders_.find(cid); cit != store_folders_.end()) {
+      cit->second.live_pages = false;
+    }
+  }
+  pending_write_ = false;
+  DrainQueuedOp();
+}
+
+void ZanLivePagesPool::ReloadFromStoreAndDrain() {
+  const std::string pid =
+      profile_ ? profile_->GetBaseName().AsUTF8Unsafe() : std::string();
+  if (!ZanSharedStore::IsSafeProfileId(pid)) {
+    pending_write_ = false;
+    DrainQueuedOp();
+    return;
+  }
+  ZanSharedStore::GetInstance()->ReadState(
+      pid,
+      base::BindOnce(
+          [](base::WeakPtr<ZanLivePagesPool> self, base::DictValue state) {
+            if (!self) return;
+            if (state.FindBool("hasProfile").value_or(false)) {
+              const auto* prof = state.FindDict("profile");
+              const auto* folders = prof ? prof->FindList("folders") : nullptr;
+              const auto* pinned =
+                  prof ? prof->FindList("pinnedTabs") : nullptr;
+              if (folders && pinned) {
+                self->SyncFromStoreImpl(*folders, *pinned,
+                                        /*cleanup_losers=*/false,
+                                        /*from_reload=*/true);
+              }
+            }
+            if (!self) return;
+            self->pending_write_ = false;
+            self->DrainQueuedOp();
+          },
+          weak_.GetWeakPtr()));
 }
 
 void ZanLivePagesPool::EnforceWarmLimit(size_t limit) {
@@ -629,7 +1127,11 @@ void ZanLivePagesPool::OnMemoryPressure(base::MemoryPressureLevel level) {
 }
 
 void ZanLivePagesPool::NotifyChanged() {
-  changed_callbacks_.Notify();
+  if (!destroying_) changed_callbacks_.Notify();
+}
+
+void ZanLivePagesPool::NotifyItemStateChanged() {
+  if (!destroying_) item_state_callbacks_.Notify();
 }
 
 }  // namespace zan
