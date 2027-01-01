@@ -622,7 +622,17 @@ def stored_spaces(browser):
     raw = read(browser.profile / "Zan" / "global.json")
     if raw is None:
         return {}
-    return {s["id"]: s for s in json.loads(raw)["spaces"]}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        return {}
+    spaces = data.get("spaces")
+    if not isinstance(spaces, list):
+        return {}
+    return {
+        s["id"]: s
+        for s in spaces
+        if isinstance(s, dict) and isinstance(s.get("id"), str) and s["id"]
+    }
 
 
 def case_create_spaces(browser):
