@@ -2,6 +2,8 @@
 from contextlib import ExitStack
 import itertools
 import json
+import os
+from pathlib import Path
 import re
 import sys
 import time
@@ -659,6 +661,79 @@ _PERMISSION_BLOCK_LABELS = ("Block", "Don't allow", "Never allow")
 _PERMISSION_DISMISS_LABEL = "Dismiss"
 _PERMISSION_COOLDOWN_S = 0.65
 _PERMISSION_MAC_HOVER_SETTLE_S = 0.06
+_PERMISSION_ZAN_GPU_MIN_APP_VERSION = (0, 6, 14)
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_ACTIVE_MANIFEST_PATH = None
+_APP_VERSION_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+][0-9A-Za-z.-]+)?", re.ASCII)
+
+
+class SmokeFailure(AssertionError):
+    """Explicit failure raised by real-browser smoke assertions."""
+
+
+def parse_app_version(version_str):
+    """Parse major.minor.patch integers from a strict appVersion string (fail-closed)."""
+    if not isinstance(version_str, str):
+        raise SmokeFailure(f"Invalid appVersion (expected str): {version_str!r}")
+    match = _APP_VERSION_RE.fullmatch(version_str)
+    if not match:
+        raise SmokeFailure(f"Unparseable appVersion: {version_str!r}")
+    return tuple(int(part) for part in match.groups())
+
+
+def read_manifest_app_version(manifest_path=None):
+    """Read and parse appVersion from engine-manifest.json (fail-closed)."""
+    effective = manifest_path if manifest_path is not None else _ACTIVE_MANIFEST_PATH
+    path = Path(effective) if effective is not None else (_REPO_ROOT / "engine-manifest.json")
+    if not path.is_file():
+        raise SmokeFailure(f"Manifest file not found: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SmokeFailure(f"Failed to read manifest {path}: {exc}") from exc
+    if not isinstance(data, dict) or "appVersion" not in data:
+        raise SmokeFailure(f"Manifest {path} missing valid appVersion")
+    return parse_app_version(data["appVersion"])
+
+
+def expected_permission_prompt_mode(*, manifest_path=None, env=None):
+    """Return required permission prompt mode ('zan-gpu' for appVersion >= 0.6.14, else None).
+
+    Always validates the manifest first (fail-closed), then applies any
+    ZAN_REQUIRE_PERMISSION_PROMPT_MODE tightening ('zan-gpu', case-insensitive).
+    Any other non-empty env value fails closed with SmokeFailure.
+    """
+    app_version = read_manifest_app_version(manifest_path=manifest_path)
+    env_map = os.environ if env is None else env
+    raw_override = env_map.get("ZAN_REQUIRE_PERMISSION_PROMPT_MODE")
+    if raw_override is not None:
+        if not isinstance(raw_override, str):
+            raise SmokeFailure(
+                f"Invalid ZAN_REQUIRE_PERMISSION_PROMPT_MODE={raw_override!r}: expected 'zan-gpu' or empty"
+            )
+        override = raw_override.strip().lower()
+        if override:
+            if override == "zan-gpu":
+                return "zan-gpu"
+            raise SmokeFailure(
+                f"Invalid ZAN_REQUIRE_PERMISSION_PROMPT_MODE={raw_override!r}: "
+                "only 'zan-gpu' is allowed (relaxing permission prompt enforcement is forbidden)"
+            )
+    if app_version >= _PERMISSION_ZAN_GPU_MIN_APP_VERSION:
+        return "zan-gpu"
+    return None
+
+
+def assert_permission_prompt_mode(prompt, expected_mode):
+    """Reject silent fallback to native bubble when zan-gpu mode is required."""
+    actual = prompt["mode"]
+    if expected_mode == "zan-gpu" and actual != "zan-gpu":
+        raise SmokeFailure(
+            f"expected mode=zan-gpu for appVersion>=0.6.14, got mode={actual} "
+            "(silent fallback to native bubble is forbidden)"
+        )
+    if expected_mode is not None and actual != expected_mode:
+        raise SmokeFailure(f"expected mode={expected_mode}, got mode={actual}")
 
 
 def classify_permission_prompt(found_buttons, *, from_chrome_fallback=False):
@@ -856,7 +931,7 @@ def _click_permission_button(b, node):
         b.desktop.click(node)
 
 
-def _exercise_permission_prompt(b, wait, url, *, action, expected, origin_label):
+def _exercise_permission_prompt(b, wait, url, *, action, expected, origin_label, manifest_path=None):
     tid = b.cdp("Target.createTarget", url=url)["targetId"]
     session = attach(b, tid)
     wait(
@@ -900,6 +975,8 @@ def _exercise_permission_prompt(b, wait, url, *, action, expected, origin_label)
         b.proc,
         seconds=10,
     )
+    expected_mode = expected_permission_prompt_mode(manifest_path=manifest_path)
+    assert_permission_prompt_mode(prompt, expected_mode)
     if prompt["mode"] == "zan-gpu" and prompt["block"] is None:
         raise AssertionError("Zan GPU permission card must expose both Block and Allow buttons")
     if prompt[action] is None:
@@ -959,17 +1036,24 @@ def _exercise_permission_prompt(b, wait, url, *, action, expected, origin_label)
         lambda: all(t["targetId"] != tid for t in targets(b)),
         b.proc,
     )
+    print(
+        f"permission_prompt: ok origin={origin_label} action={action} "
+        f"mode={prompt['mode']} attempts={attempts} result={expected}",
+        flush=True,
+    )
 
 
-def permission_prompt(b, wait, base):
+def permission_prompt(b, wait, base, *, manifest_path=None):
     # Exercise real Notification.requestPermission() end-to-end on two distinct secure
     # loopback origins: 127.0.0.1 (Allow -> granted) and localhost (Block -> denied).
     _exercise_permission_prompt(
-        b, wait, base + "page2", action="allow", expected="granted", origin_label="127.0.0.1"
+        b, wait, base + "page2", action="allow", expected="granted",
+        origin_label="127.0.0.1", manifest_path=manifest_path,
     )
     localhost_base = base.replace("http://127.0.0.1:", "http://localhost:", 1)
     _exercise_permission_prompt(
-        b, wait, localhost_base + "page2", action="block", expected="denied", origin_label="localhost"
+        b, wait, localhost_base + "page2", action="block", expected="denied",
+        origin_label="localhost", manifest_path=manifest_path,
     )
 
 
@@ -1608,23 +1692,29 @@ def _run_system_playback(exe, lib, launch, wait, base, failed):
         print("::endgroup::", flush=True)
 
 
-def run(exe, lib, launch, wait, seed_compact_spaces):
+def run(exe, lib, launch, wait, seed_compact_spaces, *, manifest_path=None):
+    global _ACTIVE_MANIFEST_PATH
+    previous_manifest = _ACTIVE_MANIFEST_PATH
+    _ACTIVE_MANIFEST_PATH = Path(manifest_path) if manifest_path is not None else None
     failed = []
     start = time.monotonic()
-    with search_provider() as (base, _, _):
-        _run_shared_group(exe, lib, launch, wait, base, failed)
-        _run_restart_group(exe, lib, launch, wait, seed_compact_spaces, base, failed)
-        _run_system_playback(exe, lib, launch, wait, base, failed)
+    try:
+        with search_provider() as (base, _, _):
+            _run_shared_group(exe, lib, launch, wait, base, failed)
+            _run_restart_group(exe, lib, launch, wait, seed_compact_spaces, base, failed)
+            _run_system_playback(exe, lib, launch, wait, base, failed)
 
-        print("::group::Extended atc_routing", flush=True)
-        try:
-            atc_routing.run_atc_routing(exe, lib, wait, base)
-            print("PASS atc_routing", flush=True)
-        except Exception:
-            traceback.print_exc()
-            failed.append("atc_routing")
-        finally:
-            print("::endgroup::", flush=True)
+            print("::group::Extended atc_routing", flush=True)
+            try:
+                atc_routing.run_atc_routing(exe, lib, wait, base)
+                print("PASS atc_routing", flush=True)
+            except Exception:
+                traceback.print_exc()
+                failed.append("atc_routing")
+            finally:
+                print("::endgroup::", flush=True)
+    finally:
+        _ACTIVE_MANIFEST_PATH = previous_manifest
     if failed:
         raise RuntimeError("Extended smoke failures: " + ", ".join(failed))
     print(f"Extended smoke passed in {time.monotonic() - start:.1f}s")
