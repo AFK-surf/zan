@@ -136,6 +136,7 @@ class ZanShellView : public views::View,
   bool IsRailInPlaceHostCapEnabled() const;
   bool IsRightSideHostCapEnabled() const;
   bool IsRailInPlaceActive() const;
+  bool IsMacTopToolbarSpanActive() const;
   bool IsRightSideActive() const;
   void SetLaidOutExpandedSurfaceWidthDip(int width_dip);
   int laid_out_expanded_surface_width_dip() const {
@@ -318,6 +319,8 @@ class ZanShellView : public views::View,
   std::unique_ptr<views::EventMonitor> sidebar_press_monitor_;
   base::ScopedObservation<views::View, views::ViewObserver>
       root_view_observation_{this};
+  void SyncTopToolbarNavEdge();
+  int last_top_toolbar_nav_edge_ = -1;
   gfx::Size last_root_view_size_;
   gfx::Point last_sidebar_origin_;
   bool has_sidebar_origin_ = false;

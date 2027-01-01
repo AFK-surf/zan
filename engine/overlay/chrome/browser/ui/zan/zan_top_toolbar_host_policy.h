@@ -32,7 +32,7 @@ constexpr ToolbarInsets TopToolbarInsets(int leading, int trailing, bool rtl) {
              : ToolbarInsets{leading, trailing};
 }
 
-using ToolbarDragRects = std::array<ZanInvarRect, 2>;
+using ToolbarDragRects = std::array<ZanInvarRect, 3>;
 
 constexpr std::optional<ToolbarHit> TopToolbarHitAt(
     const auto& view, const ToolbarDragRects& rects, ToolbarInsets inset,

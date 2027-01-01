@@ -74,6 +74,13 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser);
 void SetDockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser,
                                           int gap_dip);
 int DockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser);
+
+// Physical window-space X (DIP) for the spanning macOS top toolbar's leading
+// navigation button (PDR-020), derived from VerticalTabStripRegionView's right
+// edge. 0 when collapsed/hidden/RTL; -1 when inactive.
+void SetTopToolbarNavEdgeForBrowser(const BrowserWindowInterface* browser,
+                                    int nav_edge_x_dip);
+int TopToolbarNavEdgeForBrowser(const BrowserWindowInterface* browser);
 // Live query into MultiContentsView::drop_target_view_->GetVisible() (no cached
 // visibility flag). Cleared when MultiContentsView or the browser tears down.
 void SetDropTargetVisibleQueryForBrowser(

@@ -132,6 +132,11 @@ BubbleAnchorResult ResolveAnchor(BrowserWindowInterface* browser,
     tb_in.sidebar_visible = tb->sidebar_visible;
     tb_in.spans_window = tb->spans_window;
     tb_in.is_mac = tb->is_mac;
+    tb_in.nav_gap_dip = tb->nav_gap_dip;
+    tb_in.has_sidebar_edge = tb->has_sidebar_edge;
+    tb_in.drm_badge_w_dip = tb->drm_badge_w_dip;
+    tb_in.drm_may_expand = tb->drm_may_expand;
+    tb_in.extension_count = tb->extension_count;
     input.top_toolbar_address = ComputeTopToolbarAddressRect(tb_in);
     input.back_button_rect = ComputeTopToolbarBackButtonRect(tb_in);
   }
@@ -238,7 +243,8 @@ ZanPromptAnchorSnapshot ResolveZanPromptAnchor(
       TopToolbarGeometryInput in{ToBubbleRect(tb->toolbar_bounds_in_screen),
                                  tb->leading_caption_inset, tb->trailing_caption_inset,
                                  tb->leading_seam_inset, tb->sidebar_visible,
-                                 tb->spans_window, tb->is_mac};
+                                 tb->spans_window, tb->is_mac, tb->nav_gap_dip,
+                                 tb->has_sidebar_edge, tb->drm_badge_w_dip};
       out.back_button_rect = to_pr(ComputeTopToolbarBackButtonRect(in));
     }
   }

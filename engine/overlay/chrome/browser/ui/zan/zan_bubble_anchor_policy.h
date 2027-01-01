@@ -68,6 +68,23 @@ struct TopToolbarGeometryInput {
   bool sidebar_visible = false;
   bool spans_window = false;
   bool is_mac = false;
+  // Rigid spacer (DIP) inserted between the anchored toggle and Back in
+  // PDR-020 spanning macOS mode (0 otherwise).
+  int nav_gap_dip = 0;
+  // True when the host supplies `sidebarEdgeX` (PDR-020 spanning macOS mode),
+  // locking the toggle button width to 32 DIP without affecting legacy Mac
+  // rail-in-place compact 28 DIP buttons.
+  bool has_sidebar_edge = false;
+  // Non-split visible DRM badge width (26 DIP when visible, 0 otherwise;
+  // populated only in PDR-020 spanning macOS mode).
+  int drm_badge_w_dip = 0;
+  // True when the DRM badge is in an expandable state (`activating` or
+  // `playing` with no active prompt; populated only in PDR-020 spanning macOS
+  // mode so address width reserves `DRM_BADGE_PILL_LABEL_W = 98` DIP).
+  bool drm_may_expand = false;
+  // Number of pinned extensions (populated only in PDR-020 spanning macOS
+  // mode so address width mirrors top_toolbar.pion's right-group budget).
+  int extension_count = 0;
 };
 
 struct LittleZanGeometryInput {
@@ -141,20 +158,30 @@ constexpr BubbleRect ComputeTopToolbarBackButtonRect(
   const int before_back =
       (show_app_menu ? 1 : 0) + (show_sidebar_toggle ? 1 : 0);
   const int left_n = before_back + 3;  // Back, Forward, Reload.
-  const int inner = (std::max)(0, in.toolbar_bounds.w - lead - trail);
+  const int nav_gap = in.nav_gap_dip > 0 ? in.nav_gap_dip : 0;
+  const int inner =
+      (std::max)(0, in.toolbar_bounds.w - lead - nav_gap - trail);
   const int need_std =
       (left_n + 1) * kTopToolbarBtnWidthDip + kTopToolbarGapDip +
       kTopToolbarSpacerMinDip + 40;
   const int btn_w =
       inner < need_std ? kTopToolbarCompactBtnWidthDip : kTopToolbarBtnWidthDip;
-  const int offset_from_leading = lead + before_back * btn_w;
+  const int toggle_w =
+      (in.has_sidebar_edge && in.spans_window && in.is_mac &&
+       show_sidebar_toggle)
+          ? kTopToolbarBtnWidthDip
+          : btn_w;
+  const int offset_from_leading =
+      lead + (show_app_menu ? btn_w : 0) +
+      (show_sidebar_toggle ? toggle_w : 0) + nav_gap;
   const int x = in.toolbar_bounds.x + offset_from_leading;
   return BubbleRect{x, in.toolbar_bounds.y, btn_w, in.toolbar_bounds.h};
 }
 
 // Computes the address box rect inside Zan's top address toolbar (including
-// spans-window / 52 DIP icon-rail mode). TopToolbarInsets already resolves
-// physical left/right insets and top_toolbar.pion lays out from physical left.
+// spans-window / 52 DIP icon-rail / PDR-020 modes). TopToolbarInsets already
+// resolves physical left/right insets and top_toolbar.pion lays out from
+// physical left.
 constexpr BubbleRect ComputeTopToolbarAddressRect(
     const TopToolbarGeometryInput& in) {
   if (in.toolbar_bounds.IsEmpty()) {
@@ -169,21 +196,72 @@ constexpr BubbleRect ComputeTopToolbarAddressRect(
   const bool show_app_menu = in.spans_window && !in.is_mac;
   const int left_n =
       (show_app_menu ? 1 : 0) + (show_sidebar_toggle ? 1 : 0) + 3;
-  const int inner = (std::max)(0, in.toolbar_bounds.w - lead - trail);
+  const bool span_mac_edge =
+      in.has_sidebar_edge && in.spans_window && in.is_mac;
+  const int nav_gap = (span_mac_edge && in.nav_gap_dip > 0) ? in.nav_gap_dip : 0;
+  const int inner =
+      (std::max)(0, in.toolbar_bounds.w - lead - nav_gap - trail);
   const int need_std =
       (left_n + 1) * kTopToolbarBtnWidthDip + kTopToolbarGapDip +
       kTopToolbarSpacerMinDip + 40;
   const bool compact = inner < need_std;
   const int btn_w =
       compact ? kTopToolbarCompactBtnWidthDip : kTopToolbarBtnWidthDip;
+  const int toggle_extra =
+      (span_mac_edge && show_sidebar_toggle)
+          ? (kTopToolbarBtnWidthDip - btn_w)
+          : 0;
   const int gap_l = compact ? kTopToolbarCompactGapDip : kTopToolbarGapDip;
   const int spacer_min = compact ? 0 : kTopToolbarSpacerMinDip;
-  const int avail = inner - (left_n + 1) * btn_w - gap_l - spacer_min;
+  const int drm_w =
+      (span_mac_edge && in.drm_badge_w_dip > 0) ? in.drm_badge_w_dip : 0;
+  const int left_btns_w = left_n * btn_w + toggle_extra;
+  const int core_btns_w = left_btns_w + btn_w;
+  const int avail = inner - core_btns_w - gap_l - spacer_min - drm_w;
   if (avail < kTopToolbarMinAddrWidthDip) {
     return {};
   }
-  const int addr_w = (std::min)(avail, kTopToolbarUrlMaxWidthDip);
-  const int offset_from_leading = lead + left_n * btn_w + gap_l;
+  int addr_w = (std::min)(avail, kTopToolbarUrlMaxWidthDip);
+  if (span_mac_edge) {
+    // Mirror `top_toolbar.pion:254-275` right-group budget (Site Controls +
+    // Copy + Split + visible extensions + drag reserve) in PDR-020 mode.
+    constexpr int kUrlMinW = 88;
+    constexpr int kDragReserveW = 64;
+    constexpr int kMaxPinnedExt = 6;
+    const int url_min_w = (std::min)(40, (std::max)(24, avail));
+    int rem = inner - core_btns_w - gap_l - spacer_min - drm_w - kUrlMinW;
+    int right_btns = 1;  // Site Controls.
+    if (rem >= btn_w) {
+      right_btns += 1;  // Copy Link.
+      rem -= btn_w;
+    }
+    if (rem >= btn_w) {
+      right_btns += 1;  // Split View.
+      rem -= btn_w;
+    }
+    if (in.extension_count > 0 && rem >= btn_w) {
+      const int cap = (std::min)(in.extension_count, kMaxPinnedExt);
+      const int fit = rem / btn_w;
+      right_btns += (std::min)(fit, cap);
+    }
+    const int avail_mid = (std::max)(
+        0, inner - left_btns_w - right_btns * btn_w - gap_l - spacer_min -
+               drm_w);
+    const int url_budget =
+        avail_mid >= kUrlMinW + kDragReserveW + 48
+            ? (avail_mid - kDragReserveW)
+            : avail_mid;
+    constexpr int kDrmPillLabelW = 98;
+    const int eff_url_budget =
+        (in.drm_may_expand && drm_w > 0 &&
+         avail_mid >= kUrlMinW + kDrmPillLabelW + 40)
+            ? (std::min)(url_budget, avail_mid - kDrmPillLabelW)
+            : url_budget;
+    addr_w = (std::min)(kTopToolbarUrlMaxWidthDip,
+                        (std::max)(url_min_w, eff_url_budget));
+  }
+  const int offset_from_leading =
+      lead + left_btns_w + nav_gap + gap_l + drm_w;
   const int x = in.toolbar_bounds.x + offset_from_leading;
   return BubbleRect{x, in.toolbar_bounds.y, addr_w, in.toolbar_bounds.h};
 }

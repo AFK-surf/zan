@@ -48,6 +48,7 @@
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_rail_in_place_policy.h"
+#include "chrome/browser/ui/zan/zan_top_toolbar_span_policy.h"
 #include "chrome/browser/ui/zan/zan_sidebar_dismiss_policy.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
@@ -670,6 +671,54 @@ bool ZanShellView::IsRightSideActive() const {
   return zan::IsRightSideActive(IsRailInPlaceActive(), right, fullscreen_flyout);
 }
 
+bool ZanShellView::IsMacTopToolbarSpanActive() const {
+  const auto* loader = ZanInvarLoader::ForSidebar();
+  const uint32_t caps =
+      (loader && loader->is_loaded()) ? loader->capabilities() : 0u;
+  return zan::ShouldSpanMacTopToolbar(TopToolbarSpanInput{
+      .is_mac = !!BUILDFLAG(IS_MAC),
+      .is_right_side = IsRightSideActive(),
+      .is_fullscreen = GetWidget() && GetWidget()->IsFullscreen(),
+      .is_member_browser = browser_ && IsMemberBrowser(browser_),
+      .native_top_toolbar_mounted =
+          browser_ && IsNativeTopToolbarActiveForBrowser(browser_),
+      .top_toolbar_visible =
+          browser_ && !IsTopToolbarHiddenForBrowser(browser_),
+      .rail_in_place = IsRailInPlaceActive(),
+      .ui_capabilities = caps,
+  });
+}
+
+void ZanShellView::SyncTopToolbarNavEdge() {
+  if (!browser_) {
+    return;
+  }
+  if (!IsMacTopToolbarSpanActive()) {
+    if (last_top_toolbar_nav_edge_ != -1) {
+      last_top_toolbar_nav_edge_ = -1;
+      SetTopToolbarNavEdgeForBrowser(browser_, -1);
+      RefreshTopToolbar(browser_);
+    }
+    return;
+  }
+  views::View* region = parent();
+  int region_right = 0;
+  if (region && region->GetVisible() && region->width() > 0 && GetVisible()) {
+    gfx::Point r_origin;
+    gfx::Size win_size;
+    GetViewWindowCoordinates(region, &r_origin, &win_size);
+    region_right = r_origin.x() + region->width();
+  }
+  const int nav_x = zan::ComputeSpanningTopToolbarNavWindowXDip(
+      region_right, DockedSidebarClaimedGapForBrowser(browser_),
+      base::i18n::IsRTL(), flyout_layout_active_);
+  if (nav_x != last_top_toolbar_nav_edge_) {
+    last_top_toolbar_nav_edge_ = nav_x;
+    SetTopToolbarNavEdgeForBrowser(browser_, nav_x);
+    RefreshTopToolbar(browser_);
+  }
+}
+
 void ZanShellView::SetLaidOutExpandedSurfaceWidthDip(int width_dip) {
   const int safe = width_dip > 0 ? width_dip : 0;
   if (laid_out_expanded_surface_width_dip_ == safe) {
@@ -949,6 +998,7 @@ void ZanShellView::ScheduleThemeBoundsNotification() {
 void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
   NoteFullscreenChange();
   SyncInvarHostBounds();
+  SyncTopToolbarNavEdge();
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
     gfx::Point origin;
@@ -1181,6 +1231,7 @@ void ZanShellView::VisibilityChanged(views::View* /*starting_from*/,
     invar_sidebar_->CancelActiveTabDrag(/*immediate=*/true);
   }
   SyncInvarHostBounds();
+  SyncTopToolbarNavEdge();
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
   }

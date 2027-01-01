@@ -1,0 +1,210 @@
+// Tests for Route A-Mac (PDR-020): spanning macOS top toolbar anchored toggle,
+// smooth nav_gap glide, 3-slot drag rects, narrow-window shrink-first budget,
+// reactive sidebar under_toolbar toggling, and bidirectional mixed-version compat.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn mt_mac_spanning_state(edge_x : Double, sb_vis : Bool, exts : Array[shell_ui::TopToolbarExtension], has_drm : Bool) -> shell_ui::TopToolbarState {
+  shell_ui::TopToolbarState::{
+    ..shell_ui::TopToolbarState::empty(),
+    active_tab_id: "t1",
+    url: "https://zan.bz/docs/mac-top-toolbar-span",
+    host: "zan.bz",
+    path: "/docs/mac-top-toolbar-span",
+    title: "Zan",
+    can_go_back: true,
+    can_go_forward: true,
+    sidebar_visible: sb_vis,
+    spans_window: true,
+    sidebar_edge_x: edge_x,
+    is_mac: true,
+    leading_caption_inset: 80.0,
+    trailing_caption_inset: 8.0,
+    window_w: 1200.0,
+    window_h: 800.0,
+    origin_x: 0.0,
+    origin_y: 0.0,
+    extensions: exts,
+    drm: if has_drm { shell_ui::DrmBadgeState::{ ..shell_ui::DrmBadgeState::empty(), prompt_id: 1 } } else { shell_ui::DrmBadgeState::empty() },
+  }
+}
+
+fn mt_make_exts(n : Int) -> Array[shell_ui::TopToolbarExtension] {
+  let out : Array[shell_ui::TopToolbarExtension] = []
+  let mut i = 0
+  while i < n {
+    out.push(shell_ui::TopToolbarExtension::{
+      id: "ext" + i.to_string(),
+      name: "Ext " + i.to_string(),
+      icon_png: "",
+      badge_text: "",
+      active: false,
+      enabled: true,
+    })
+    i += 1
+  }
+  out
+}
+
+fn mt_btn_rect(t : ui::Tester, label : String) -> (Double, Double, Double, Double) {
+  match t.query(view::Role::Button, label=label) {
+    Some(n) => n.rect
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+}
+
+fn mt_overlap_x(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  if a.2 <= 0.5 || b.2 <= 0.5 { return false }
+  a.0 < b.0 + b.2 - 0.5 && b.0 < a.0 + a.2 - 0.5
+}
+
+fn mt_sidebar_snap(spans_window : Bool, top_toolbar_visible : Bool, leading_inset : Int) -> SidebarSnapshot {
+  let sw = if spans_window { "true" } else { "false" }
+  let tv = if top_toolbar_visible { "true" } else { "false" }
+  parse_snapshot_json(
+    "{\"windowWidth\":1200,\"windowHeight\":800,\"sidebarWidth\":240,\"sidebarPresentation\":\"pinned\",\"sidebarOriginX\":0,\"sidebarOriginY\":0,\"leadingInset\":" +
+      leading_inset.to_string() + ",\"topInset\":0,\"topToolbarVisible\":" + tv + ",\"spansWindow\":" + sw +
+      ",\"activeSpaceId\":\"s1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"s1\",\"name\":\"Work\"}],\"tabs\":[{\"id\":1,\"spaceId\":\"s1\",\"title\":\"Zan\",\"url\":\"https://zan.bz\"}]}",
+  )
+}
+
+test "Route A-Mac: spanning top toolbar anchors toggle, glides Back smoothly, and exports 3 drag rects" {
+  with_zan_test_globals(fn() {
+    let sig = signals::signal(mt_mac_spanning_state(248.0, true, [], false))
+    let drag_rects : signals::Ref[Array[(Double, Double, Double, Double)]] = signals::ref_new([])
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      shell_ui::build_top_toolbar(root, sig, fn(_) {}, on_drag_rects=Some(fn(rs) { drag_rects.v = rs }))
+    }, w=1200.0, h=40.0, platform=1, keys=1, theme=lg::ui_theme)
+    t.draw()
+
+    // Expanded: toggle anchored at [80..112], Back pixel-aligned at 248, 3 drag rects with empty band draggable.
+    let tog0 = mt_btn_rect(t, "Toggle Sidebar")
+    let back0 = mt_btn_rect(t, "Back")
+    debug_assert(tog0.0 >= 79.5 && tog0.0 <= 80.5, "toggle x == 80")
+    debug_assert(tog0.2 >= 31.5 && tog0.2 <= 32.5, "toggle w == 32")
+    debug_assert(back0.0 >= 247.5 && back0.0 <= 248.5, "expanded Back x == 248")
+    debug_assert(drag_rects.v.length() == 3, "3 drag rects exported")
+    let band = drag_rects.v[0]
+    debug_assert(band.0 >= 111.5 && band.0 <= 112.5, "nav_gap drag starts at 112")
+    debug_assert(band.2 >= 135.5 && band.2 <= 136.5, "nav_gap drag width == 136")
+    for r in drag_rects.v {
+      debug_assert(!mt_overlap_x(r, tog0), "drag rect never overlaps toggle")
+      debug_assert(!mt_overlap_x(r, back0), "drag rect never overlaps Back")
+    }
+
+    // Slide sequence: 248 -> 180 -> 140 -> 112 -> 0 (collapsed).
+    let edges = [180.0, 140.0, 112.0, 0.0]
+    let want_backs = [180.0, 140.0, 112.0, 112.0]
+    let mut idx = 0
+    while idx < edges.length() {
+      let e = edges[idx]
+      sig.set(mt_mac_spanning_state(e, e > 0.0, [], false))
+      t.draw()
+      let tog = mt_btn_rect(t, "Toggle Sidebar")
+      let back = mt_btn_rect(t, "Back")
+      debug_assert(tog.0 >= 79.5 && tog.0 <= 80.5, "toggle x anchored during slide")
+      debug_assert(tog.2 >= 31.5 && tog.2 <= 32.5, "toggle w locked at 32 during slide")
+      debug_assert(back.0 >= want_backs[idx] - 0.5 && back.0 <= want_backs[idx] + 0.5, "Back glides with edge")
+      for r in drag_rects.v {
+        debug_assert(!mt_overlap_x(r, tog), "slide drag rect never overlaps toggle")
+        debug_assert(!mt_overlap_x(r, back), "slide drag rect never overlaps Back")
+      }
+      idx += 1
+    }
+    // Collapsed drops back to 2 drag rects (gap_l + spacer).
+    debug_assert(drag_rects.v.length() == 2, "collapsed drops back to 2 drag rects")
+  })
+}
+
+test "Route A-Mac: narrow windows shrink nav_gap first and keep toggle locked at 32 DIP" {
+  with_zan_test_globals(fn() {
+    let exts = mt_make_exts(2)
+    let s_plain = mt_mac_spanning_state(248.0, true, [], false)
+    let l1200 = shell_ui::top_toolbar_layout(s_plain, 1200.0)
+    let l900 = shell_ui::top_toolbar_layout(s_plain, 900.0)
+    let l600 = shell_ui::top_toolbar_layout(s_plain, 600.0)
+    debug_assert(l1200.nav_gap == 136.0, "1200 DIP nav_gap == 136")
+    debug_assert(l900.nav_gap == 136.0, "900 DIP nav_gap == 136")
+    debug_assert(l600.nav_gap == 136.0, "600 DIP nav_gap == 136")
+    debug_assert(l600.toggle_w == 32.0, "600 DIP toggle_w == 32")
+
+    // At 480 DIP with 2 extensions + DRM: nav_gap shrinks to 0 first so URL + DRM + right controls stay intact.
+    let s_dense = mt_mac_spanning_state(248.0, true, exts, true)
+    let l480 = shell_ui::top_toolbar_layout(s_dense, 480.0)
+    debug_assert(l480.nav_gap == 0.0, "480 DIP dense shrinks nav_gap to 0 first")
+    debug_assert(l480.toggle_w == 32.0, "480 DIP toggle_w stays locked at 32")
+    debug_assert(l480.show_addr, "480 DIP keeps address bar visible")
+    debug_assert(l480.show_drm_badge, "480 DIP keeps DRM badge visible")
+    debug_assert(l480.url_max_w >= 88.0, "480 DIP preserves URL min width")
+
+    let sig = signals::signal(s_dense)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      shell_ui::build_top_toolbar(root, sig, fn(_) {})
+    }, w=480.0, h=40.0, platform=1, keys=1, theme=lg::ui_theme)
+    t.draw()
+    let tog = mt_btn_rect(t, "Toggle Sidebar")
+    let back = mt_btn_rect(t, "Back")
+    debug_assert(tog.2 >= 31.5 && tog.2 <= 32.5, "480 DIP real tree toggle w == 32")
+    debug_assert(!mt_overlap_x(tog, back), "480 DIP toggle and Back never overlap")
+  })
+}
+
+test "Route A-Mac: old host JSON (no sidebarEdgeX), legacy rail compact, and RTL keep baseline layout" {
+  let old_json = "{\"url\":\"https://zan.bz\",\"spansWindow\":true,\"isMac\":true,\"leadingCaptionInset\":80,\"trailingCaptionInset\":8}"
+  let parsed = match parse_top_toolbar_json(old_json) {
+    Some(st) => st
+    None => { debug_assert(false, "old_json parses"); shell_ui::TopToolbarState::empty() }
+  }
+  debug_assert(parsed.sidebar_edge_x == -1.0, "missing sidebarEdgeX defaults to -1")
+  let lay = shell_ui::top_toolbar_layout(parsed, 1200.0)
+  debug_assert(lay.nav_gap == 0.0, "old host nav_gap == 0")
+  // Legacy Mac rail-in-place compact mode (sidebar_edge_x < 0) keeps 28 DIP toggle width.
+  let compact_legacy = shell_ui::top_toolbar_layout(parsed, 280.0)
+  debug_assert(compact_legacy.toggle_w == 28.0, "legacy Mac rail-in-place compact keeps 28 DIP toggle")
+
+  let rtl_json = "{\"url\":\"https://zan.bz\",\"spansWindow\":true,\"isMac\":true,\"leadingCaptionInset\":80,\"trailingCaptionInset\":8,\"sidebarEdgeX\":0}"
+  let rtl = match parse_top_toolbar_json(rtl_json) {
+    Some(st) => st
+    None => { debug_assert(false, "rtl_json parses"); shell_ui::TopToolbarState::empty() }
+  }
+  let rlay = shell_ui::top_toolbar_layout(rtl, 900.0)
+  debug_assert(rlay.nav_gap == 0.0, "RTL nav_gap == 0")
+  debug_assert(rlay.show_addr && rlay.url_max_w >= 88.0, "RTL never crushes URL")
+}
+
+test "Route A-Mac: reactive spansWindow toggles sidebar top row and clears last reported drag rect" {
+  with_zan_test_globals(fn() {
+    let toggle_calls : Array[String] = []
+    let drags : Array[(Double, Double, Double, Double)] = []
+    let store = SidebarStore::new(5201, fn(m, _p) { if m == "toggleSidebar" { toggle_calls.push(m) } }, fn(x, y, w, h) { drags.push((x, y, w, h)) })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      build_sidebar_view(root, store)
+    }, w=240.0, h=720.0, platform=1, keys=1, theme=lg::ui_theme)
+    // Start under spanning macOS toolbar -> no sidebar Toggle Sidebar button.
+    store.apply_snapshot(mt_sidebar_snap(true, true, 0))
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is None, "spanning hides sidebar top row")
+
+    // Exit spanning mode (e.g. fullscreen or top toolbar hidden) -> Toggle Sidebar mounts reactively and works.
+    store.apply_snapshot(mt_sidebar_snap(false, false, 78))
+    t.draw()
+    let b0 = mt_btn_rect(t, "Toggle Sidebar")
+    debug_assert(b0.2 > 0.0, "non-spanning mounts sidebar top row")
+    t.tap(b0.0 + b0.2 * 0.5, b0.1 + b0.3 * 0.5)
+    t.draw()
+    debug_assert(toggle_calls.length() == 1 && toggle_calls[0] == "toggleSidebar", "non-spanning toggle emits toggleSidebar")
+
+    // Re-enter spanning mode -> Toggle Sidebar unmounts and LAST reported drag rect is 0x0.
+    drags.clear()
+    store.apply_snapshot(mt_sidebar_snap(true, true, 0))
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is None, "re-entering spanning hides top row")
+    debug_assert(drags.length() > 0, "re-entering spanning reports drag rect clear")
+    let last_drag = drags[drags.length() - 1]
+    debug_assert(last_drag.2 == 0.0 && last_drag.3 == 0.0, "last reported drag rect is cleared to 0x0")
+  })
+}

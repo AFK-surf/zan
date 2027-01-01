@@ -55,6 +55,8 @@ pub struct TopToolbarState {
   ///| has the sidebar at the right): the sidebar toggle, and the Zan Menu where the system gives no menu bar, are its
   ///| first buttons and never move.
   pub spans_window : Bool
+  ///| Window-coordinate right edge of the docked/sliding left sidebar region (DIP); <= 0 when absent or collapsed.
+  pub sidebar_edge_x : Double
   pub dark : Bool
   pub is_mac : Bool
   pub leading_caption_inset : Double
@@ -83,7 +85,7 @@ pub fn TopToolbarState::empty() -> TopToolbarState {
   TopToolbarState::{
     active_tab_id: "", url: "", host: "", path: "", title: "",
     can_go_back: false, can_go_forward: false, loading: false, is_secure: true,
-    sidebar_visible: true, spans_window: false, dark: false, is_mac: proto::keys_are_macos(ui::platform()),
+    sidebar_visible: true, spans_window: false, sidebar_edge_x: -1.0, dark: false, is_mac: proto::keys_are_macos(ui::platform()),
     leading_caption_inset: 0.0, trailing_caption_inset: 0.0, leading_seam_inset: 0.0,
     space_theme: proto::space_theme_unset(), frame_resolved: false, frame_bg: 0L,
     paper_noise: true, is_paper: true, is_private: false, window_translucent: false,
@@ -114,6 +116,8 @@ pub struct TopToolbarLayout {
   pub lead : Double
   pub trail : Double
   pub btn_w : Double
+  pub toggle_w : Double
+  pub nav_gap : Double
   pub gap_l : Double
   pub spacer_min : Double
   pub url_min_w : Double
@@ -216,26 +220,38 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   let base_lead = dmath::max(0.0, SP_8 - seam)
   let lead = dmath::max(base_lead, if s.leading_caption_inset > 0.0 { s.leading_caption_inset } else { 0.0 })
   let trail = dmath::max(SP_8, if s.trailing_caption_inset > 0.0 { s.trailing_caption_inset } else { 0.0 })
+  let span_mac_edge = s.spans_window && s.is_mac && s.sidebar_edge_x >= 0.0
   let show_sidebar_toggle = !s.sidebar_visible || s.spans_window
   let show_app_menu = s.spans_window && !s.is_mac
   let left_n = (if show_sidebar_toggle { 1 } else { 0 }) + (if show_app_menu { 1 } else { 0 }) + 3
-  let inner = dmath::max(0.0, w - lead - trail)
-  let need_std = (left_n + 1).to_double() * TOP_TOOLBAR_BTN_W + SP_6 + SP_8 + 40.0
-  let compact = inner < need_std
-  let btn_w = if compact { TOP_TOOLBAR_BTN_FACE } else { TOP_TOOLBAR_BTN_W }
-  let mut gap_l = if compact { 2.0 } else { SP_6 }
-  let spacer_min = if compact { 0.0 } else { SP_8 }
   let in_split = s.split_active || s.split_count > 1
   let has_drm = !in_split && drm_badge_visible(s.drm)
   let drm_w = if has_drm { 26.0 } else { 0.0 }
-  let core_btns_w = (left_n + 1).to_double() * btn_w
+  let ext_total = s.extensions.length()
+  let nav_gap = if span_mac_edge && s.sidebar_edge_x > 0.0 {
+    let desired = dmath::max(0.0, s.sidebar_edge_x - (lead + TOP_TOOLBAR_BTN_W))
+    let ext_cap = if ext_total < TOP_TOOLBAR_MAX_PINNED_EXT { ext_total } else { TOP_TOOLBAR_MAX_PINNED_EXT }
+    let pref_content_w = (3 + 1 + 1 + 1 + ext_cap).to_double() * TOP_TOOLBAR_BTN_W + SP_6 + drm_w + TOP_TOOLBAR_URL_MIN_W + SP_8
+    let max_gap = dmath::max(0.0, w - lead - TOP_TOOLBAR_BTN_W - trail - pref_content_w)
+    dmath::min(desired, max_gap)
+  } else {
+    0.0
+  }
+  let inner = dmath::max(0.0, w - lead - trail - nav_gap)
+  let need_std = (left_n + 1).to_double() * TOP_TOOLBAR_BTN_W + SP_6 + SP_8 + 40.0
+  let compact = inner < need_std
+  let btn_w = if compact { TOP_TOOLBAR_BTN_FACE } else { TOP_TOOLBAR_BTN_W }
+  let toggle_w = if span_mac_edge { TOP_TOOLBAR_BTN_W } else { btn_w }
+  let mut gap_l = if compact { 2.0 } else { SP_6 }
+  let spacer_min = if compact { 0.0 } else { SP_8 }
+  let left_btns_w = (if show_sidebar_toggle { toggle_w } else { 0.0 }) + (if show_app_menu { btn_w } else { 0.0 }) + 3.0 * btn_w
+  let core_btns_w = left_btns_w + btn_w
   let avail_for_addr = inner - core_btns_w - gap_l - spacer_min - drm_w
   let show_addr = avail_for_addr >= 24.0
   let show_drm_badge = has_drm && show_addr
   if !show_addr { gap_l = 0.0 }
   let url_min_w = if !show_addr { 0.0 } else { dmath::clamp(avail_for_addr, 24.0, 40.0) }
   let mut rem = inner - core_btns_w - gap_l - spacer_min - drm_w - TOP_TOOLBAR_URL_MIN_W
-  let ext_total = s.extensions.length()
   let mut show_copy = false
   if rem >= btn_w { show_copy = true; rem -= btn_w }
   let mut show_split = false
@@ -249,7 +265,7 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   }
   let show_copy_word = show_copy && rem >= 80.0
   let right_btns = 1 + (if show_copy { 1 } else { 0 }) + (if show_split { 1 } else { 0 }) + visible_ext_count
-  let avail_mid = dmath::max(0.0, inner - (left_n + right_btns).to_double() * btn_w - gap_l - spacer_min - drm_w)
+  let avail_mid = dmath::max(0.0, inner - left_btns_w - right_btns.to_double() * btn_w - gap_l - spacer_min - drm_w)
   let url_budget = if avail_mid >= TOP_TOOLBAR_URL_MIN_W + TOP_TOOLBAR_DRAG_RESERVE_W + 48.0 { avail_mid - TOP_TOOLBAR_DRAG_RESERVE_W } else { avail_mid }
   let drm_vis = drm_badge_visual(s.drm)
   let drm_may_expand = drm_vis == "activating" || drm_vis == "playing"
@@ -259,7 +275,7 @@ pub fn top_toolbar_layout(s : TopToolbarState, width : Double) -> TopToolbarLayo
   let eff_url_budget = if allow_drm_pill && drm_may_expand { dmath::min(url_budget, avail_mid - DRM_BADGE_PILL_LABEL_W) } else { url_budget }
   let url_max_w = if !show_addr { 0.0 } else { dmath::clamp(eff_url_budget, url_min_w, TOP_TOOLBAR_URL_MAX_W) }
   TopToolbarLayout::{
-    lead, trail, btn_w, gap_l, spacer_min, url_min_w, show_addr,
+    lead, trail, btn_w, toggle_w, nav_gap, gap_l, spacer_min, url_min_w, show_addr,
     show_sidebar_toggle, show_app_menu, show_copy, show_copy_word, show_split,
     visible_ext_count, overflow_ext_count: ext_total - visible_ext_count, url_max_w,
     show_drm_badge, allow_drm_pill,
@@ -749,6 +765,7 @@ pub fn build_top_toolbar(
   let exts_s = signals::signal(s0.extensions)
   let drm_s = signals::signal(s0.drm)
   let spans_s = signals::signal(s0.spans_window)
+  let sidebar_edge_x_s = signals::signal(s0.sidebar_edge_x)
   let update_ready_s = signals::signal(s0.update_ready)
   let layout_inputs_s = signals::signal((
     s0.sidebar_visible, s0.leading_caption_inset, s0.trailing_caption_inset,
@@ -778,6 +795,7 @@ pub fn build_top_toolbar(
     if exts_s.untracked() != s.extensions { exts_s.set(s.extensions) }
     if drm_s.untracked() != s.drm { drm_s.set(s.drm) }
     if spans_s.untracked() != s.spans_window { spans_s.set(s.spans_window) }
+    if sidebar_edge_x_s.untracked() != s.sidebar_edge_x { sidebar_edge_x_s.set(s.sidebar_edge_x) }
     if update_ready_s.untracked() != s.update_ready { update_ready_s.set(s.update_ready) }
     let li = (
       s.sidebar_visible, s.leading_caption_inset, s.trailing_caption_inset,
@@ -802,7 +820,7 @@ pub fn build_top_toolbar(
     }
     let probe = TopToolbarState::{
       ..TopToolbarState::empty(),
-      sidebar_visible: sb_vis, spans_window: spans_s.get(), is_mac: s0.is_mac, leading_caption_inset: lead, trailing_caption_inset: trail,
+      sidebar_visible: sb_vis, spans_window: spans_s.get(), sidebar_edge_x: sidebar_edge_x_s.get(), is_mac: s0.is_mac, leading_caption_inset: lead, trailing_caption_inset: trail,
       leading_seam_inset: seam,
       split_active: in_split,
       drm: probe_drm,
@@ -811,6 +829,7 @@ pub fn build_top_toolbar(
     top_toolbar_layout(probe, root.window_w())
   })
   let btn_w_c = signals::computed(fn(_) { layout_c.get().btn_w })
+  let toggle_w_c = signals::computed(fn(_) { layout_c.get().toggle_w })
   let url_min_w_c = signals::computed(fn(_) { layout_c.get().url_min_w })
   let url_max_w_c = signals::computed(fn(_) { layout_c.get().url_max_w })
   let show_copy_word_c = signals::computed(fn(_) { layout_c.get().show_copy_word })
@@ -833,14 +852,15 @@ pub fn build_top_toolbar(
     .lines_up(Some(view::Along::Middle)).moves_window(true)
     .says(fn() { Some(view::said(view::Role::Toolbar, label=tr("Top Address Toolbar", "顶部地址工具栏"))) })
 
+    let nav_gap_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
     let gap_l_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
     let addr_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
     let spacer_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
     let right_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
 
-    let _ = bar.box(fn(nav : view::View) -> Unit {
-      let _ = nav.row(true).rigid().lines_up(Some(view::Along::Middle)).moves_window(false)
-      nav.show(fn() { layout_c.get().show_app_menu }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = bar.box(fn(lead_group : view::View) -> Unit {
+      let _ = lead_group.row(true).rigid().lines_up(Some(view::Along::Middle)).moves_window(false)
+      lead_group.show(fn() { layout_c.get().show_app_menu }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = slot.rigid().moves_window(false)
         let app_btn = top_toolbar_icon_btn(slot, th, btn_w_c, fn() { tr("Zan Menu", "Zan 菜单") }, fn() { ICON_MORE }, fn(v) {
           let (x, y, w, h) = v.placed_window_now()
@@ -853,10 +873,19 @@ pub fn build_top_toolbar(
           .ground(view::Live::By(fn() { th.primary_ink.get() }))
         })
       })
-      nav.show(fn() { layout_c.get().show_sidebar_toggle }, at_once=true, fn(slot : view::View) -> Unit {
+      lead_group.show(fn() { layout_c.get().show_sidebar_toggle }, at_once=true, fn(slot : view::View) -> Unit {
         let _ = slot.rigid().moves_window(false)
-        let _ = top_toolbar_icon_btn(slot, th, btn_w_c, fn() { tr("Toggle Sidebar", "切换侧边栏") }, fn() { ICON_SIDEBAR }, fn(_v) { emit(TopToolbarIntent::ToggleSidebar) })
+        let _ = top_toolbar_icon_btn(slot, th, toggle_w_c, fn() { tr("Toggle Sidebar", "切换侧边栏") }, fn() { ICON_SIDEBAR }, fn(_v) { emit(TopToolbarIntent::ToggleSidebar) })
       })
+    })
+
+    let _ = bar.box(fn(nav_gap_box : view::View) -> Unit {
+      nav_gap_ref.v = Some(nav_gap_box)
+      let _ = nav_gap_box.width(fn() { Some(layout_c.get().nav_gap) }).height(TOP_TOOLBAR_H).rigid().moves_window(true)
+    })
+
+    let _ = bar.box(fn(nav : view::View) -> Unit {
+      let _ = nav.row(true).rigid().lines_up(Some(view::Along::Middle)).moves_window(false)
       let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { tr("Back", "后退") }, fn() { ICON_BACK }, fn(_v) { emit(TopToolbarIntent::GoBack) }, disabled=fn() { !can_back_s.get() })
       let _ = top_toolbar_icon_btn(nav, th, btn_w_c, fn() { tr("Forward", "前进") }, fn() { ICON_FORWARD }, fn(_v) { emit(TopToolbarIntent::GoForward) }, disabled=fn() { !can_forward_s.get() })
       let _ = top_toolbar_icon_btn(nav, th, btn_w_c,
@@ -943,13 +972,18 @@ pub fn build_top_toolbar(
         let sent_once = signals::ref_new(false)
         bar.reacts(fn() {
           let _ = (root.window_w(), layout_c.get(), url_disp_s.get(), insecure_s.get())
+          let ngs = match nav_gap_ref.v { Some(v) => v.laid_size_told(); None => None }
           let gs = match gap_l_ref.v { Some(v) => v.laid_size_told(); None => None }
           let asz = match addr_ref.v { Some(v) => v.laid_size_told(); None => None }
           let ss = match spacer_ref.v { Some(v) => v.laid_size_told(); None => None }
           let rs = match right_ref.v { Some(v) => v.laid_size_told(); None => None }
-          (root.window_w(), layout_c.get(), gs, asz, ss, rs)
+          (root.window_w(), layout_c.get(), ngs, gs, asz, ss, rs)
         }, fn(_k) -> Unit {
           let rects : Array[(Double, Double, Double, Double)] = []
+          match nav_gap_ref.v {
+            Some(v) => { let r = v.laid_window_now(); if r.2 > 0.5 && r.3 > 0.5 { rects.push(r) } }
+            None => ()
+          }
           match gap_l_ref.v {
             Some(v) => { let r = v.laid_window_now(); if r.2 > 0.5 && r.3 > 0.5 { rects.push(r) } }
             None => ()

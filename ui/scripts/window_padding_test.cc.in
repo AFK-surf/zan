@@ -142,7 +142,7 @@ struct Harness {
   // (the window controls' strip across the top on Windows when a static
   // controls strip is reserved)
   int zan_controls_strip = 0;
-  bool zan_rail_in_place = false;
+  bool zan_rail_in_place = false, zan_mac_top_toolbar_span = false;
   bool zan_sidebar_right = false;
   int zan_toolbar_height = 0;
   Contents contents;
@@ -352,12 +352,12 @@ int main(int argc, char** argv) {
         ++calls;
         assert(vts_stub.set_right_calls == calls);
       }
-      const bool zan_rail_in_place = true;
+      const bool zan_rail_in_place = true, zan_mac_top_toolbar_span = false;
 /* RAIL_SIDEBAR_RIGHT */
       assert(zan_sidebar_right && vts_stub.latched_right &&
              vts_stub.set_right_calls == 4);
     }
-    const bool zan_rail_in_place = true;
+    const bool zan_rail_in_place = true, zan_mac_top_toolbar_span = false;
     const int vertical_tab_strip_width = 52;
     const int zan_claimed_gap = 0;
 /* RAIL_RESTING_GAP */

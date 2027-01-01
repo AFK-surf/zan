@@ -118,6 +118,11 @@ std::map<const BrowserWindowInterface*, FrameThemeSpec>& FrameThemeMap() {
   return *map;
 }
 
+std::map<const BrowserWindowInterface*, int>& TopToolbarNavEdgeMap() {
+  static base::NoDestructor<std::map<const BrowserWindowInterface*, int>> map;
+  return *map;
+}
+
 std::map<const BrowserWindowInterface*, std::set<const void*>>&
 WinChildHwndTopObstructions() {
   static base::NoDestructor<
@@ -405,6 +410,26 @@ int DockedSidebarClaimedGapForBrowser(const BrowserWindowInterface* browser) {
   return it != DockedSidebarClaimedGapMap().end() ? it->second : 0;
 }
 
+void SetTopToolbarNavEdgeForBrowser(const BrowserWindowInterface* browser,
+                                    int nav_edge_x_dip) {
+  if (!browser) {
+    return;
+  }
+  if (nav_edge_x_dip >= 0) {
+    TopToolbarNavEdgeMap()[browser] = nav_edge_x_dip;
+  } else {
+    TopToolbarNavEdgeMap().erase(browser);
+  }
+}
+
+int TopToolbarNavEdgeForBrowser(const BrowserWindowInterface* browser) {
+  if (!browser || !IsShellEnabled()) {
+    return -1;
+  }
+  auto it = TopToolbarNavEdgeMap().find(browser);
+  return it != TopToolbarNavEdgeMap().end() ? it->second : -1;
+}
+
 void SetDropTargetVisibleQueryForBrowser(
     const BrowserWindowInterface* browser,
     base::RepeatingCallback<bool()> query) {
@@ -439,6 +464,7 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   ToolbarHiddenMap().erase(browser);
   ToolbarPreferredVisibleMap().erase(browser);
   DockedSidebarClaimedGapMap().erase(browser);
+  TopToolbarNavEdgeMap().erase(browser);
   DropTargetVisibleQueryMap().erase(browser);
   MemberHostMap().erase(browser);
   for (auto it = MemberHostMap().begin(); it != MemberHostMap().end();) {

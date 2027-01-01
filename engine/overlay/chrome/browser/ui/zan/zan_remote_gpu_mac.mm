@@ -25,6 +25,7 @@
 #include "chrome/browser/ui/zan/zan_remote_pool.h"
 #include "chrome/browser/ui/zan/zan_remote_receipt.h"
 #include "chrome/browser/ui/zan/zan_remote_vsync_policy.h"
+#include "chrome/browser/ui/zan/zan_top_toolbar_span_policy.h"
 #include "components/viz/common/gpu/context_lost_observer.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
 #include "components/viz/common/quads/compositor_frame.h"
@@ -1477,15 +1478,8 @@ ZanInvarLoader* ZanInvarLoader::ForSurface(std::string_view kind) {
         loader->capabilities_ |= ZAN_INVAR_CAP_SPLIT_HEADER;
       if (RemoteHost::Get().space_tip())
         loader->capabilities_ |= ZAN_INVAR_CAP_SPACE_TIP;
-      loader->capabilities_ |= RemoteHost::Get().ui_capabilities() &
-                               (ZAN_INVAR_CAP_COLLAPSED_ICON_RAIL |
-                                ZAN_INVAR_CAP_FOLDER_DELETE_ASK |
-                                ZAN_INVAR_CAP_DOWNLOAD_FLIGHT |
-                                ZAN_INVAR_CAP_DOWNLOAD_HOLD |
-                                ZAN_INVAR_CAP_RAIL_IN_PLACE |
-                                ZAN_INVAR_CAP_PEEK_BAR |
-                                ZAN_INVAR_CAP_PERMISSION_PROMPT |
-                                ZAN_INVAR_CAP_LIVE_PAGES);
+      loader->capabilities_ |=
+          FilterMacRemoteUiCapabilities(RemoteHost::Get().ui_capabilities());
       loader->loaded_ = true;
     }
   }
