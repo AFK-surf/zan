@@ -22,21 +22,22 @@ Accepted architecture (ADR) and product (PDR) decisions. Read this before changi
 | ADR-016 | Arch | Windows fixed `Application\` path + minimal on-demand LocalSystem update service (0 UAC) | Accepted | 2026-12-25 | `updater/pion/src/machine_service.pion` |
 | ADR-017 | Arch | Retire non-Remote GPU UI shells on macOS and Windows | Accepted | 2026-12-27 | #1491, #1500, #1501, #1506 |
 | PDR-001 | Product | Headerless Arc-style Peek card + floating right 3-disc rail | Superseded by PDR-013 | 2026-12-16 | #620 |
-| PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Superseded in part by PDR-008, PDR-011 | 2026-12-16 | #580, #576 |
+| PDR-002 | Product | Sidebar: Expanded/Hidden only; no icon rail, no right Web App sidebar | Superseded in part by PDR-008, PDR-011, PDR-018 | 2026-12-16 | #580, #576 |
 | PDR-003 | Product | Native Arc-style top address toolbar + Little Zan link window | Accepted | 2026-12-17 | #601, #645 |
 | PDR-004 | Product | Reference-first UX parity + permanent exclusions | Superseded in part by PDR-009 | 2026-12-18 | `AGENTS.md` |
 | PDR-005 | Product | Keep `chrome://settings` as an explicit fallback entry | Accepted | 2026-12-18 | `overlay_view.pion` |
 | PDR-006 | Product | First run: an opening over the desktop, then Welcome and import in one window | Proposed | 2026-12-21 | `ui/packages/zan_shell/src/onboarding.pion`, `ZanOverlayWidget::ShowWelcome` |
 | PDR-007 | Product | A pinned tab stands for its page, and belongs to its Profile | Proposed | 2026-12-22 | `pinned_row.pion`, `ZanInvarSidebar::SyncPins` |
-| PDR-008 | Product | Collapsed icon-rail sidebar (52 DIP, Top Address Toolbar subordinate, Model Y + 2B) | Superseded in part by PDR-011 | 2026-12-23 | `docs/decisions.md`, `zan_sidebar_mode_policy.h` |
+| PDR-008 | Product | Collapsed icon-rail sidebar (52 DIP, Top Address Toolbar subordinate, Model Y + 2B) | Superseded in part by PDR-011, PDR-018 | 2026-12-23 | `docs/decisions.md`, `zan_sidebar_mode_policy.h` |
 | PDR-009 | Product | Basic Widevine L3 via Chromium Component Updater (no bundled CDM, no VMP) | Superseded in part by PDR-010 | 2026-12-23 | `engine/gn/common.gn`, `ui/scripts/check-pr-budget.sh` |
 | PDR-010 | Product | Mixed DRM Tab: strong-DRM playback in a system engine container inside the same tab | Accepted | 2026-12-26 | `docs/mixed-drm-tab.md`, `zan_drm_tab_policy.h`, `zan_drm_tab_state.h`, `zan_drm_container_host.h`, `zan_drm_webview_api.h` |
-| PDR-011 | Product | The collapsed rail grows where it stands; sidebar toggle in a full-width toolbar; left or right | Superseded in part by PDR-019 | 2026-12-25 | `ui/packages/shell_ui/rail_plan.pion`, `ui/packages/shell_ui/icon_rail.pion`, `ui/packages/shell_ui/top_toolbar.pion` |
+| PDR-011 | Product | The collapsed rail grows where it stands; sidebar toggle in a full-width toolbar; left or right | Superseded in part by PDR-018, PDR-019 | 2026-12-25 | `ui/packages/shell_ui/rail_plan.pion`, `ui/packages/shell_ui/icon_rail.pion`, `ui/packages/shell_ui/top_toolbar.pion` |
 | PDR-012 | Product | Optional Google Drive sync (`drive.appdata`) with pluggable minimal `zan-sync` core | Superseded in part by PDR-014 | 2026-12-27 | `docs/decisions.md`, `site/public/privacy/index.html`, `engine/scripts/verify-engine-pr-approval.mjs`, `scripts/release/version-metadata.mjs` |
 | PDR-013 | Product | Peek card with a navigation bar on top | Accepted | 2026-12-25 | `zan_peek_widget.cc`, `split_header.pion` |
 | PDR-014 | Product | Browser-wide single sync account, per-profile cloud bucketing, and account-switch confirmation gate | Partially superseded by PDR-016 | 2026-12-30 | #1784 |
 | PDR-015 | Product | Today tabs belong to the Profile and sync both ways (`open_tabs.json`) | Partially superseded by PDR-016 | 2026-12-30 | `sync/pion/core/src/schema.pion`, `zan_auto_archive_policy.h`, `ZanInvarSidebar::AppendHeldBackPins` |
 | PDR-016 | Product | Multi-profile sync hardening, no same-name auto-merge, and staged rollout order | Accepted | 2026-12-30 | #1800 |
+| PDR-018 | Product | Live Pages: single-folder floating & split-pinned companion rail | Accepted | 2027-01-01 | #1916, `zan_live_pages_policy.h` |
 | PDR-019 | Product | One top toolbar entry for Site Controls and extensions | Accepted | 2027-01-01 | #1909 |
 
 Rules:
@@ -476,6 +477,22 @@ Rules:
 - **Why**: Relying on Chromium's hidden `LocationBarView` caused permission bubbles to cover the back button, while moving security-critical permission UI to a remote GPU surface requires keeping all authorization, cooldown, occlusion, and OS input freshness checks inside the trusted C++ browser process.
 - **Consequences**: All permission prompt classification, button rules, S1–S8 decision gating, and card placement live in a single C++20 SSOT header (`zan_permission_prompt_policy.h`) verified offline; remote GPU outages or unplaceable viewports degrade safely to Chromium's native prompt without auto-allowing or silently dropping requests.
 - **Acceptance**: Owner-approved (Peng Xiao approved full-hidden page-corner anchoring without revealing the sidebar; PR 1/2/3 merged on main).
+
+## PDR-018 — Live Pages: single-folder floating & split-pinned companion rail
+
+- **Status**: Accepted · **Date**: 2027-01-01 · **Ref**: #1916, `engine/overlay/chrome/browser/ui/zan/zan_live_pages_policy.h`
+- **Supersedes**: Exclusion clauses of PDR-002, PDR-008, and PDR-011 forbidding an opposite-side persistent web-app rail.
+- **Decision**:
+  - Allow each regular Profile to bind at most one non-Live pinned folder as **Live Pages** on the side opposite the main sidebar (`!zan.sidebar_side`, 52 DIP rail, mutually exclusive with Live Folders). Clicking a rail icon opens a top-level `WebContents` in a floating overlay card or pins it with zero reload into native `MultiContentsView` split alongside the active base tab, enforcing a strict `>= 320 DIP` base-pane floor (width too narrow blocks promotion to split).
+  - **Honest relationship to the removed 2026-12-16 `ZanEdgeSidebarController`** (`bcddf1f1`/`6f826fad` removed in `1c5f8de7`): both keep a Profile-scoped pool of standalone `WebContents`. Three root-cause differences eliminate the old design's failures: (1) zero second app storage—100% reuses `ZanSharedStore` `folders` + `pinnedTabs` as the sole authority; (2) reuses `ZanStandaloneWebContentsHost` and Peek-equivalent frameless widget infrastructure instead of hand-rolled delegates; (3) zero third docked layout—pinned state normalizes 100% into native `MultiContentsView` split as an ephemeral Leased Split Companion.
+  - **Companion lifecycle & no-reverse-flow contract**: closing a pinned Live Page companion split (via split header close button, shortcut, archive/Today cleanup, or close policy) detaches it back into the warm pool without automatically re-opening the floating card; unloading releases the `WebContents` immediately. Companion tabs never create or delete `pinnedTabs` (including when paired with an already-pinned base tab), never write into `CollectSyncOpenTabs`, never add a 7th field to `zan.tabPlacement`, and are excluded from normal session persistence, closed-tab history, and undo stacks. Off-the-record and Guest Profiles never attach to the regular Profile pool.
+  - **Three-stage rollout (PR 1a / PR 1b / PR 1c)**:
+    - **PR 1a**: defines `PDR-018`, ABI/Remote constants (`ZAN_REMOTE_LIVE_PAGES = 1u << 13`, `ZAN_INVAR_CAP_LIVE_PAGES = 1u << 29`, runtime masks OFF), pure C++20 policy header (`zan_live_pages_policy.h`), and offline behavior-only ASan/UBSan tests (`ui/scripts/live_pages_policy_test.cc`).
+    - **PR 1b**: lands the regular-Profile-only warm pool (`zan_live_pages_pool.{h,cc}`) and Chromium M159 lifecycle, session, closed-tab history, and sync guards, verified with full Chromium `gn check` and build.
+    - **PR 1c**: lands the frameless overlay widget (`TYPE_WINDOW_FRAMELESS`), `"live_pages_rail"` remote GPU surface mount, outside-wheel passthrough, focus-in-companion swap, macOS + Windows real-window verification, and runtime activation of `1u << 13`, `1u << 29`, and `hostCaps.livePagesV1`. Cross-device `FolderRecord` LWW convergence remains deferred until `SharedStore` folder-flag sync lands.
+- **Why**: Keeps high-frequency companion apps (chat, issue tracker, mail) one click away without duplicating pin storage, inventing a third pane manager, or polluting synced tabs and session history.
+- **Consequences**: Cold start spawns 0 renderers; warm pool stays bounded at `K = 3` (protecting audible, active media-capture, unsaved-input, and fullscreen pages independently); last-window `RegisterBrowserDidClose` clears warm contents synchronously before `~Profile()`; older hosts and older UI libraries degrade silently via `ZAN_INVAR_CAP_LIVE_PAGES`.
+- **Acceptance**: Approved 2027-01-01 by owner darkskygit.
 
 ## PDR-019 — One top toolbar entry for Site Controls and extensions
 

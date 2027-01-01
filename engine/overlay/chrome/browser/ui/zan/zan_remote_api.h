@@ -21,6 +21,7 @@ enum {
   ZAN_REMOTE_SPACE_TIP = 1u << 10,
   ZAN_REMOTE_DOWNLOAD_FLIGHT = 1u << 11,
   ZAN_REMOTE_PERMISSION_PROMPT = 1u << 12,
+  ZAN_REMOTE_LIVE_PAGES = 1u << 13,
 };
 
 // Not a surface: the host's GPU service drives `zan_gpu_v2` and returns each
@@ -48,6 +49,7 @@ static const struct {
     {"space_tip", ZAN_REMOTE_SPACE_TIP},
     {"download_flight", ZAN_REMOTE_DOWNLOAD_FLIGHT},
     {"permission_prompt", ZAN_REMOTE_PERMISSION_PROMPT},
+    {"live_pages_rail", ZAN_REMOTE_LIVE_PAGES},
 };
 
 typedef struct {
