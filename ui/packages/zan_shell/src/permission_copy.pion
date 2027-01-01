@@ -1,0 +1,241 @@
+///| Permission prompt copy, icon mapping, and grapheme-safe head-ellipsis origin formatting
+///| (`zan_shell/src/permission_copy.pion`).
+///| Uses the repository's single reactive i18n source (`shell_ui::tr` / `shell_ui::current_locale()`).
+
+import "shell_ui"
+import "strs"
+import "text"
+import "ui"
+
+///| Wave 1 Chromium permission request types plus `Multi` and `Custom` pass-through.
+#derive(Eq)
+pub enum PermissionKind {
+  Notifications
+  Microphone
+  Camera
+  CameraAndMic
+  Geolocation
+  Clipboard
+  StorageAccess
+  MultipleDownloads
+  LocalNetwork
+  LocalFonts
+  Midi
+  WindowManagement
+  IdleDetection
+  ProtocolHandler
+  Sensors
+  Ar
+  Vr
+  Multi
+  Custom(String)
+}
+
+///| Maps a Chromium/wire permission key string to `PermissionKind`. Unrecognized keys pass through `fallback_title`.
+pub fn permission_kind_from_key(key : String, fallback_title~ : String = "") -> PermissionKind {
+  if key == "notifications" { PermissionKind::Notifications }
+  else if key == "microphone" || key == "audio_capture" { PermissionKind::Microphone }
+  else if key == "camera" || key == "video_capture" { PermissionKind::Camera }
+  else if key == "camera_and_mic" || key == "camera_and_microphone" { PermissionKind::CameraAndMic }
+  else if key == "geolocation" || key == "location" { PermissionKind::Geolocation }
+  else if key == "clipboard" || key == "clipboard_read_write" { PermissionKind::Clipboard }
+  else if key == "storage_access" { PermissionKind::StorageAccess }
+  else if key == "multiple_downloads" { PermissionKind::MultipleDownloads }
+  else if key == "local_network" || key == "local_network_access" { PermissionKind::LocalNetwork }
+  else if key == "local_fonts" { PermissionKind::LocalFonts }
+  else if key == "midi" || key == "midi_sysex" { PermissionKind::Midi }
+  else if key == "window_management" { PermissionKind::WindowManagement }
+  else if key == "idle_detection" { PermissionKind::IdleDetection }
+  else if key == "protocol_handler" { PermissionKind::ProtocolHandler }
+  else if key == "sensors" { PermissionKind::Sensors }
+  else if key == "ar" { PermissionKind::Ar }
+  else if key == "vr" { PermissionKind::Vr }
+  else if key == "multi" { PermissionKind::Multi }
+  else { PermissionKind::Custom(fallback_title) }
+}
+
+///| Card title for `kind` in `loc` (Spec 2.2 & 2.5). Unlisted types pass through Chromium's localized prompt string.
+pub fn permission_title_for(kind : PermissionKind, loc : shell_ui::Locale) -> String {
+  match kind {
+    PermissionKind::Notifications => shell_ui::tr_for(loc, "Show notifications?", "允许显示通知？")
+    PermissionKind::Microphone => shell_ui::tr_for(loc, "Use your microphone?", "允许使用麦克风？")
+    PermissionKind::Camera => shell_ui::tr_for(loc, "Use your camera?", "允许使用摄像头？")
+    PermissionKind::CameraAndMic => shell_ui::tr_for(loc, "Use your camera and mic?", "允许使用摄像头和麦克风？")
+    PermissionKind::Geolocation => shell_ui::tr_for(loc, "Know your location?", "允许获取位置信息？")
+    PermissionKind::Clipboard => shell_ui::tr_for(loc, "Read your clipboard?", "允许读取剪贴板？")
+    PermissionKind::StorageAccess => shell_ui::tr_for(loc, "Use cookies and site data?", "允许使用 Cookie 和站点数据？")
+    PermissionKind::MultipleDownloads => shell_ui::tr_for(loc, "Download multiple files?", "允许下载多个文件？")
+    PermissionKind::LocalNetwork => shell_ui::tr_for(loc, "Find devices on your local network?", "允许查找本地网络设备？")
+    PermissionKind::LocalFonts => shell_ui::tr_for(loc, "Use your local fonts?", "允许使用本地字体？")
+    PermissionKind::Midi => shell_ui::tr_for(loc, "Control your MIDI devices?", "允许控制 MIDI 设备？")
+    PermissionKind::WindowManagement => shell_ui::tr_for(loc, "Manage windows on your displays?", "允许管理显示器上的窗口？")
+    PermissionKind::IdleDetection => shell_ui::tr_for(loc, "Know when you’re actively using this device?", "允许检测设备空闲状态？")
+    PermissionKind::ProtocolHandler => shell_ui::tr_for(loc, "Open links with this site?", "允许使用此站点打开链接？")
+    PermissionKind::Sensors => shell_ui::tr_for(loc, "Use your motion or light sensors?", "允许使用运动或光线传感器？")
+    PermissionKind::Ar => shell_ui::tr_for(loc, "Use your AR device?", "允许使用 AR 设备？")
+    PermissionKind::Vr => shell_ui::tr_for(loc, "Use your VR device?", "允许使用 VR 设备？")
+    PermissionKind::Multi => shell_ui::tr_for(loc, "Allow these permissions?", "允许以下权限？")
+    PermissionKind::Custom(raw) =>
+    if strs::trim_space(raw) != "" {
+      raw
+    } else {
+      shell_ui::tr_for(loc, "Allow this permission?", "允许此权限？")
+    }
+  }
+}
+
+///| Reactive card title following `shell_ui::current_locale()`.
+pub fn permission_title(kind : PermissionKind) -> String {
+  permission_title_for(kind, shell_ui::current_locale())
+}
+
+///| Single-row phrase for multi-permission lists (non camera+mic) in `loc`.
+pub fn permission_item_phrase_for(kind : PermissionKind, loc : shell_ui::Locale) -> String {
+  match kind {
+    PermissionKind::Notifications => shell_ui::tr_for(loc, "Show notifications", "显示通知")
+    PermissionKind::Microphone => shell_ui::tr_for(loc, "Use your microphone", "使用麦克风")
+    PermissionKind::Camera => shell_ui::tr_for(loc, "Use your camera", "使用摄像头")
+    PermissionKind::CameraAndMic => shell_ui::tr_for(loc, "Use your camera and mic", "使用摄像头和麦克风")
+    PermissionKind::Geolocation => shell_ui::tr_for(loc, "Know your location", "获取位置信息")
+    PermissionKind::Clipboard => shell_ui::tr_for(loc, "Read your clipboard", "读取剪贴板")
+    PermissionKind::StorageAccess => shell_ui::tr_for(loc, "Use cookies and site data", "使用 Cookie 和站点数据")
+    PermissionKind::MultipleDownloads => shell_ui::tr_for(loc, "Download multiple files", "下载多个文件")
+    PermissionKind::LocalNetwork => shell_ui::tr_for(loc, "Find devices on your local network", "查找本地网络设备")
+    PermissionKind::LocalFonts => shell_ui::tr_for(loc, "Use your local fonts", "使用本地字体")
+    PermissionKind::Midi => shell_ui::tr_for(loc, "Control your MIDI devices", "控制 MIDI 设备")
+    PermissionKind::WindowManagement => shell_ui::tr_for(loc, "Manage windows on your displays", "管理显示器上的窗口")
+    PermissionKind::IdleDetection => shell_ui::tr_for(loc, "Detect when you’re away", "检测设备空闲状态")
+    PermissionKind::ProtocolHandler => shell_ui::tr_for(loc, "Open links with this site", "使用此站点打开链接")
+    PermissionKind::Sensors => shell_ui::tr_for(loc, "Use motion or light sensors", "使用运动或光线传感器")
+    PermissionKind::Ar => shell_ui::tr_for(loc, "Use your AR device", "使用 AR 设备")
+    PermissionKind::Vr => shell_ui::tr_for(loc, "Use your VR device", "使用 VR 设备")
+    PermissionKind::Multi => shell_ui::tr_for(loc, "Use requested permissions", "使用请求的权限")
+    PermissionKind::Custom(raw) =>
+    if strs::trim_space(raw) != "" {
+      raw
+    } else {
+      shell_ui::tr_for(loc, "Use this permission", "使用此权限")
+    }
+  }
+}
+
+///| Reactive single-row phrase following `shell_ui::current_locale()`.
+pub fn permission_item_phrase(kind : PermissionKind) -> String {
+  permission_item_phrase_for(kind, shell_ui::current_locale())
+}
+
+///| Zan icon-pack glyph name for `kind` (every name is registered in `shell_ui::shell_icon_names()`).
+pub fn permission_icon_name(kind : PermissionKind) -> String {
+  match kind {
+    PermissionKind::Notifications => "bell"
+    PermissionKind::Microphone => "mic"
+    PermissionKind::Camera | PermissionKind::CameraAndMic => "camera"
+    PermissionKind::Geolocation => shell_ui::ICON_ADDRESS
+    PermissionKind::Clipboard => shell_ui::ICON_COPY
+    PermissionKind::StorageAccess => shell_ui::ICON_SHIELD
+    PermissionKind::MultipleDownloads => shell_ui::ICON_DOWNLOAD
+    PermissionKind::LocalNetwork => shell_ui::ICON_GLOBE
+    PermissionKind::LocalFonts => shell_ui::ICON_FILE_TEXT
+    PermissionKind::Midi => shell_ui::ICON_VOLUME
+    PermissionKind::WindowManagement => shell_ui::ICON_LAYERS
+    PermissionKind::IdleDetection => shell_ui::ICON_CLOCK
+    PermissionKind::ProtocolHandler => shell_ui::ICON_EXTERNAL
+    PermissionKind::Sensors => shell_ui::ICON_ACTIVITY
+    PermissionKind::Ar | PermissionKind::Vr => "eye"
+    PermissionKind::Multi | PermissionKind::Custom(_) => shell_ui::ICON_SHIELD
+  }
+}
+
+pub fn permission_allow_label(override_text : String) -> String {
+  if strs::trim_space(override_text) != "" {
+    return override_text
+  }
+  shell_ui::tr("Allow", "允许")
+}
+
+pub fn permission_allow_once_label(override_text : String) -> String {
+  if strs::trim_space(override_text) != "" {
+    return override_text
+  }
+  shell_ui::tr("Allow Once", "仅本次允许")
+}
+
+pub fn permission_block_label(override_text : String) -> String {
+  if strs::trim_space(override_text) != "" {
+    return override_text
+  }
+  shell_ui::tr("Block", "拒绝")
+}
+
+pub fn permission_dismiss_a11y_label() -> String {
+  shell_ui::tr("Dismiss", "暂不决定")
+}
+
+pub fn permission_preview_label(open : Bool) -> String {
+  if open {
+    shell_ui::tr("Hide", "收起")
+  } else {
+    shell_ui::tr("Preview", "预览")
+  }
+}
+
+pub fn permission_preview_slot_label() -> String {
+  shell_ui::tr("Camera preview", "摄像头预览")
+}
+
+pub fn permission_no_device_label(is_camera : Bool) -> String {
+  if is_camera {
+    shell_ui::tr("No camera found", "未找到摄像头")
+  } else {
+    shell_ui::tr("No microphone found", "未找到麦克风")
+  }
+}
+
+pub fn permission_mic_meter_a11y_label() -> String {
+  shell_ui::tr("Microphone input level", "麦克风输入音量")
+}
+
+pub fn permission_devices_a11y_label() -> String {
+  shell_ui::tr("Devices", "设备列表")
+}
+
+///| Head-truncates a long origin string on extended grapheme cluster boundaries (`text::graphemes`)
+///| so the registrable domain at the tail is always preserved (`…login.example.com`, never tail-truncated,
+///| never splitting NFD combining marks or surrogate pairs).
+pub fn permission_truncate_origin_head_with(
+  origin : String,
+  max_w : Double,
+  measure : (String) -> Double,
+) -> String {
+  if origin == "" || !(max_w > 0.0) || measure(origin) <= max_w {
+    return origin
+  }
+  let bounds = text::graphemes(origin)
+  let total_len = origin.length()
+  if bounds.length() <= 2 {
+    return origin
+  }
+  // Binary search for the smallest grapheme boundary index in [1, bounds.length() - 2]
+  // such that "…" + suffix fits within `max_w`.
+  let mut lo = 1
+  let mut hi = bounds.length() - 2
+  let mut best = bounds.length() - 2
+  while lo <= hi {
+    let mid = (lo + hi) / 2
+    let cand = "…" + origin.slice(bounds[mid], total_len)
+    if measure(cand) <= max_w {
+      best = mid
+      hi = mid - 1
+    } else {
+      lo = mid + 1
+    }
+  }
+  "…" + origin.slice(bounds[best], total_len)
+}
+
+///| Head-truncates `origin` for the card's 12pt / 500 origin line using Invar's font measurer.
+pub fn permission_truncate_origin_head(origin : String, max_w : Double) -> String {
+  permission_truncate_origin_head_with(origin, max_w, fn(s : String) -> Double {
+    ui::measure_text_width(s, shell_ui::TX_FOOTNOTE, weight=500)
+  })
+}
