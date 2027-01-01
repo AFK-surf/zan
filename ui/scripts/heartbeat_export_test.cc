@@ -39,6 +39,8 @@ int main() {
   store.append(event, ts);
   auto frozen = snapshot();
   assert(frozen.summary.find("Latest browser UI hang: 1970-04-11 00:00:00 UTC, at least 5000 ms (up to 5072 ms), open_settings") != std::string::npos);
+  assert(frozen.summary_json.find("\"browser_hangs\":{\"available\":true,\"count\":1}") != std::string::npos);
+  assert(frozen.summary_json.find("\"latest_browser_hang\":{\"utc\":\"1970-04-11 00:00:00\",\"interrupted\":false,\"duration_ms\":5000,\"has_upper\":true,\"upper_ms\":5072,\"action\":\"open_settings\"}") != std::string::npos);
   assert(frozen.body.find("\"duration_lower_us\":5000123") != std::string::npos);
   assert(frozen.body.find("\"previous_ack_utc_ms\":" + std::to_string(ts - 73)) != std::string::npos);
   assert(frozen.body.find("\"duration_upper_us\":5071222") != std::string::npos);
@@ -86,6 +88,8 @@ int main() {
   constexpr char latest_renderer[] = "Latest crash: 1970-04-11 00:00:00 UTC, renderer, version 160.0.8195.19, 640 bytes";
   assert(exported.body.find(renderer_report) != std::string::npos);
   assert(exported.summary.find(latest_renderer) != std::string::npos);
+  assert(exported.summary_json.find("\"crash_reports\":{\"available\":true,\"count\":1,\"status\":\"complete\",\"read_errors\":0,\"truncated\":false}") != std::string::npos);
+  assert(exported.summary_json.find("\"latest_crash\":{\"utc\":\"1970-04-11 00:00:00\",\"process_type\":\"renderer\",\"version\":\"160.0.8195.19\",\"size_bytes\":640}") != std::string::npos);
   assert(exported.body.find("secret.example") == std::string::npos);
   assert(exported.body.find("Sensitive Filename") == std::string::npos);
   // A newer fragment must never displace the last readable report. Cut through

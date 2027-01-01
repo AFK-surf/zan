@@ -23,6 +23,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -77,11 +78,45 @@ inline bool safe_version(const std::string& value) {
          value.find_first_not_of("0123456789.") == std::string::npos;
 }
 
+inline std::string json_string(std::string_view value) {
+  auto hex_digit = [](unsigned v) -> char {
+    return static_cast<char>(v < 10 ? ('0' + v) : ('a' + (v - 10)));
+  };
+  std::string out;
+  out.reserve(value.size() + 2);
+  out.push_back('"');
+  for (const unsigned char c : value) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          out += "\\u00";
+          out.push_back(hex_digit((c >> 4) & 0x0f));
+          out.push_back(hex_digit(c & 0x0f));
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
 struct Snapshot {
-  std::string body, summary;
+  std::string body, summary, summary_json;
   std::vector<size_t> starts;
-  Snapshot(std::string json, std::string description)
-      : body(std::move(json)), summary(std::move(description)), starts{0} {
+  Snapshot(std::string json, std::string description, std::string summary_data = {})
+      : body(std::move(json)),
+        summary(std::move(description)),
+        summary_json(std::move(summary_data)),
+        starts{0} {
     // The encoder emits only numeric fields and bounded, allowlisted ASCII
     // strings. Page breaks are JSON separators, never inside strings or numbers.
     bool quoted = false;
@@ -260,7 +295,59 @@ class Store {
     summary += details;
     if (!unreadable_.empty()) summary += " Unreadable segments: " + std::to_string(unreadable_.size()) + ".";
     summary += " Zan does not upload or send these records. Records stay in your Zan data directory. The export is saved where you choose.";
-    return Snapshot(std::move(body), std::move(summary));
+
+    auto cat_json = [](bool available, size_t n) {
+      return std::string("{\"available\":") + (available ? "true" : "false") +
+             ",\"count\":" + std::to_string(n) + "}";
+    };
+    auto latest_event_json = [&](size_t i, bool with_upper) -> std::string {
+      if (latest.at(i) == events.end()) return "null";
+      const auto& [key, event] = *latest.at(i);
+      const bool interrupted = event.duration < 0;
+      const int64_t duration_ms = interrupted ? -1 : (event.duration / 1000);
+      std::string out = "{\"utc\":" + json_string(utc_date(key.first, true)) +
+          ",\"interrupted\":" + (interrupted ? "true" : "false") +
+          ",\"duration_ms\":" + std::to_string(duration_ms);
+      if (with_upper) {
+        const bool has_upper = event.upper >= 0;
+        const int64_t upper_ms = has_upper ? ((event.upper / 1000) + (event.upper % 1000 != 0)) : -1;
+        out += std::string(",\"has_upper\":") + (has_upper ? "true" : "false") +
+               ",\"upper_ms\":" + std::to_string(upper_ms);
+      }
+      out += ",\"action\":" + json_string(actions[event.action]) + "}";
+      return out;
+    };
+    const std::string latest_crash_json = crashes.latest_ms
+        ? ("{\"utc\":" + json_string(utc_date(crashes.latest_ms, true)) +
+           ",\"process_type\":" + json_string(crashes.latest_process_type) +
+           ",\"version\":" + json_string(crashes.latest_version) +
+           ",\"size_bytes\":" + std::to_string(crashes.latest_size_bytes) + "}")
+        : "null";
+    const bool timed_child_note = ((capabilities & 6) != 0) || counts.at(1) > 0 || counts.at(2) > 0;
+    std::string summary_json = "{\"kind\":\"ready\",\"slow_frames\":" + std::to_string(count) +
+        ",\"first_utc\":" + json_string(count ? utc_date(first, false) : std::string()) +
+        ",\"last_utc\":" + json_string(count ? utc_date(last, false) : std::string()) +
+        ",\"ver\":" + json_string(ver) +
+        ",\"os\":" + json_string(os) +
+        ",\"scale\":" + std::to_string(scale) +
+        ",\"hz\":" + std::to_string(hz) +
+        ",\"bytes\":" + std::to_string(body.size()) +
+        ",\"dropped\":" + std::to_string(dropped) +
+        ",\"unreadable\":" + std::to_string(unreadable_.size()) +
+        ",\"browser_hangs\":" + cat_json((capabilities & 1) != 0, counts.at(0)) +
+        ",\"gpu_hangs\":" + cat_json((capabilities & 2) != 0, counts.at(1)) +
+        ",\"renderer_hangs\":" + cat_json((capabilities & 4) != 0, counts.at(2)) +
+        ",\"timed_child_note\":" + (timed_child_note ? "true" : "false") +
+        ",\"crash_reports\":{\"available\":" + (crashes.available ? "true" : "false") +
+        ",\"count\":" + std::to_string(crashes.count) +
+        ",\"status\":" + json_string(crashes.status()) +
+        ",\"read_errors\":" + std::to_string(crashes.errors) +
+        ",\"truncated\":" + (crashes.truncated ? "true" : "false") + "}" +
+        ",\"latest_browser_hang\":" + latest_event_json(0, true) +
+        ",\"latest_gpu_probe\":" + latest_event_json(1, false) +
+        ",\"latest_renderer_probe\":" + latest_event_json(2, false) +
+        ",\"latest_crash\":" + latest_crash_json + "}";
+    return Snapshot(std::move(body), std::move(summary), std::move(summary_json));
   }
 
  private:

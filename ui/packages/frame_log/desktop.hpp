@@ -18,6 +18,7 @@ struct Preview {
   int state = 0;  // 0 preparing, 1 ready, 2 saving, 3 saved, -1 failed
   std::shared_ptr<const Snapshot> snapshot;
   std::string message;
+  std::string summary_json;
 };
 class Recorder {
  public:
@@ -89,15 +90,20 @@ class Recorder {
       request->snapshot = snapshot;
       request->state = snapshot ? 1 : -1;
       request->message = snapshot ? snapshot->summary : "Local diagnostics could not be read.";
+      request->summary_json = snapshot ? snapshot->summary_json : "{\"kind\":\"read_error\"}";
     });
     notify();
   }
 
-  int status(int sid, std::string* message = nullptr) {
+  int status(int sid, std::string* message = nullptr, std::string* summary_json = nullptr) {
     std::lock_guard<std::mutex> guard(lock_);
     auto request = slots_.at(sid);
-    if (!request) return -1;
+    if (!request) {
+      if (summary_json) *summary_json = "{\"kind\":\"unavailable\"}";
+      return -1;
+    }
     if (message) *message = request->message;
+    if (summary_json) *summary_json = request->summary_json;
     return request->state;
   }
 
@@ -131,6 +137,7 @@ class Recorder {
       try { ok = save_atomically(path, request->snapshot->body); } catch (const std::exception&) {}
       std::lock_guard<std::mutex> guard(lock_);
       request->message = ok ? "Diagnostics saved." : "Could not save the diagnostics file.";
+      request->summary_json = ok ? "{\"kind\":\"saved\"}" : "{\"kind\":\"save_error\"}";
       request->state = ok ? 3 : -1;
       request->snapshot.reset();
     });
@@ -219,6 +226,12 @@ extern "C" const char* zan_diag_message(int sid) {
   message = "Diagnostics unavailable.";
   if (frame_log::slot(sid)) frame_log::recorder().status(sid, &message);
   return message.c_str();
+}
+extern "C" const char* zan_diag_summary_json(int sid) {
+  static thread_local std::string summary_json;
+  summary_json = "{\"kind\":\"unavailable\"}";
+  if (frame_log::slot(sid)) frame_log::recorder().status(sid, nullptr, &summary_json);
+  return summary_json.c_str();
 }
 extern "C" int zan_diag_pages(int sid) {
   return frame_log::slot(sid) ? frame_log::recorder().pages(sid) : 0;

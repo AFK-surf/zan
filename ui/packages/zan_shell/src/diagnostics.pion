@@ -2,6 +2,7 @@
 // callbacks includes intentional rest (Invar sleeps when nothing was invalidated).
 import "frame_log"
 import "hostapi"
+import "json"
 import "lg"
 import "shell_ui"
 import "signals"
@@ -103,67 +104,261 @@ fn diagnostic_wait(row : view::View, sid : Int, label : signals::Signal[String],
   if state == 0 || state == 2 {
     let _ = row.at_moment(row.cause_at() + 50.0, fn() { diagnostic_wait(row, sid, label, phase) })
   } else {
-    label.set(frame_log::message(sid))
+    let structured = frame_log::summary_json(sid)
+    label.set(if structured != "" { structured } else { frame_log::message(sid) })
     phase.set(state)
   }
 }
 
-///| Display-layer localization for standard `frame_log` status/error/summary strings (raw export data stays untouched).
-fn diagnostic_tr_message(raw : String) -> String {
-  if !(shell_ui::current_locale() is shell_ui::Locale::ZhHans) {
+fn diag_json_str(v : json::JsonValue, key : String, fallback : String) -> String {
+  match json::obj_get(v, key) {
+    Some(fv) => json::as_str(fv).unwrap_or(fallback)
+    None => fallback
+  }
+}
+
+fn diag_json_int(v : json::JsonValue, key : String, fallback : Int64) -> Int64 {
+  match json::obj_get(v, key) {
+    Some(fv) => json::as_int(fv).unwrap_or(fallback)
+    None => fallback
+  }
+}
+
+fn diag_json_bool(v : json::JsonValue, key : String, fallback : Bool) -> Bool {
+  match json::obj_get(v, key) {
+    Some(fv) => json::as_bool(fv).unwrap_or(fallback)
+    None => fallback
+  }
+}
+
+fn diag_json_obj(v : json::JsonValue, key : String) -> Option[json::JsonValue] {
+  match json::obj_get(v, key) {
+    Some(fv) => match fv {
+      json::JsonValue::JObj(_) => Some(fv)
+      _ => None
+    }
+    None => None
+  }
+}
+
+fn diag_render_category(zh : Bool, label_en : String, label_zh : String, obj : Option[json::JsonValue]) -> String {
+  let (avail, count) = match obj {
+    Some(c) => (diag_json_bool(c, "available", false), diag_json_int(c, "count", 0L))
+    None => (false, 0L)
+  }
+  if zh {
+    let count_text = if avail || count > 0L { count.to_string() } else { "不可用" }
+    let hist = if count > 0L && !avail { "（历史记录；当前不可用）" } else { "" }
+    " " + label_zh + "：" + count_text + hist + "。"
+  } else {
+    let count_text = if avail || count > 0L { count.to_string() } else { "unavailable" }
+    let hist = if count > 0L && !avail { " (historical; currently unavailable)" } else { "" }
+    " " + label_en + ": " + count_text + hist + "."
+  }
+}
+
+fn diag_render_latest_probe(zh : Bool, label_en : String, label_zh : String, obj : Option[json::JsonValue], is_hang : Bool) -> String {
+  guard obj is Some(ev) else { return "" }
+  let utc = diag_json_str(ev, "utc", "unknown")
+  let interrupted = diag_json_bool(ev, "interrupted", false)
+  let dur = diag_json_int(ev, "duration_ms", 0L)
+  let action = diag_json_str(ev, "action", "unknown")
+  if zh {
+    let timing = if interrupted {
+      "已中断"
+    } else if is_hang {
+      "至少 " + dur.to_string() + " ms"
+    } else {
+      dur.to_string() + " ms"
+    }
+    let upper = if is_hang {
+      if diag_json_bool(ev, "has_upper", false) {
+        "（最高 " + diag_json_int(ev, "upper_ms", 0L).to_string() + " ms）"
+      } else {
+        "（上限不可用）"
+      }
+    } else {
+      ""
+    }
+    " " + label_zh + "：" + utc + " UTC，" + timing + upper + "，" + action + "。"
+  } else {
+    let timing = if interrupted {
+      "interrupted"
+    } else if is_hang {
+      "at least " + dur.to_string() + " ms"
+    } else {
+      dur.to_string() + " ms"
+    }
+    let upper = if is_hang {
+      if diag_json_bool(ev, "has_upper", false) {
+        " (up to " + diag_json_int(ev, "upper_ms", 0L).to_string() + " ms)"
+      } else {
+        " (upper bound unavailable)"
+      }
+    } else {
+      ""
+    }
+    " " + label_en + ": " + utc + " UTC, " + timing + upper + ", " + action + "."
+  }
+}
+
+///| Structured bilingual renderer for `frame_log::summary_json` (with safe raw-text fallback).
+fn diagnostic_render_summary(raw : String) -> String {
+  if raw == "" {
+    return ""
+  }
+  let v = match json::parse(raw) {
+    Ok(parsed) => match parsed {
+      json::JsonValue::JObj(_) => parsed
+      _ => return raw
+    }
+    Err(_) => return raw
+  }
+  let kind = diag_json_str(v, "kind", "")
+  if kind == "" {
     return raw
   }
-  if raw == "Local diagnostics could not be read." { return "无法读取本地诊断信息。" }
-  if raw == "Diagnostics saved." { return "诊断信息已保存。" }
-  if raw == "Could not save the diagnostics file." { return "无法保存诊断文件。" }
-  if raw == "Diagnostics unavailable." { return "诊断信息不可用。" }
-  let mut s = raw
-  if s.contains(" slow frames (") {
-    let p0 = s.split(" slow frames (")[0]
-    s = "慢帧数：" + p0 + "（" + s.slice(p0.length() + 14, s.length())
-  } else if s.contains(" slow frame (") {
-    let p0 = s.split(" slow frame (")[0]
-    s = "慢帧数：" + p0 + "（" + s.slice(p0.length() + 13, s.length())
-  } else if s.contains(" slow frames") {
-    let p0 = s.split(" slow frames")[0]
-    s = "慢帧数：" + p0 + s.slice(p0.length() + 12, s.length())
-  } else if s.contains(" slow frame") {
-    let p0 = s.split(" slow frame")[0]
-    s = "慢帧数：" + p0 + s.slice(p0.length() + 11, s.length())
+  let zh = shell_ui::current_locale() is shell_ui::Locale::ZhHans
+  if kind == "read_error" {
+    return if zh { "无法读取本地诊断信息。" } else { "Local diagnostics could not be read." }
   }
-  s
-  .replace(" (up to ", "（最高 ")
-  .replace(" ms), ", " ms），")
-  .replace(" (upper bound unavailable), ", "（上限不可用），")
-  .replace(" (upper bound unavailable)", "（上限不可用）")
-  .replace(" (historical; currently unavailable)", "（历史记录；当前不可用）")
-  .replace(": unavailable.", "：不可用。")
-  .replace("refresh rate unavailable", "刷新率不可用")
-  .replace(" UTC). Each entry includes time, surface, action, frame duration and budget. ", " UTC）。每条记录包含时间、界面、操作、帧耗时与预算。")
-  .replace(". Each entry includes time, surface, action, frame duration and budget. ", "。每条记录包含时间、界面、操作、帧耗时与预算。")
-  .replace(" to ", " 至 ")
-  .replace(" Dropped since launch: ", " 启动后丢弃：")
-  .replace(" Unreadable segments: ", " 无法读取的分段：")
-  .replace(" Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded): ", " 已恢复的浏览器界面卡顿（含队列延迟上下界、操作与调用栈；持续到浏览器退出的卡顿不会记录）：")
-  .replace(" Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded)：", " 已恢复的浏览器界面卡顿（含队列延迟上下界、操作与调用栈；持续到浏览器退出的卡顿不会记录）：")
-  .replace(" GPU probes (late reply including IPC, or interrupted without duration): ", " GPU 探测（含 IPC 延迟回复，或无耗时的中断）：")
-  .replace(" GPU probes (late reply including IPC, or interrupted without duration)：", " GPU 探测（含 IPC 延迟回复，或无耗时的中断）：")
-  .replace(" Renderer probes (late reply including IPC, or interrupted without duration): ", " 渲染进程探测（含 IPC 延迟回复，或无耗时的中断）：")
-  .replace(" Renderer probes (late reply including IPC, or interrupted without duration)：", " 渲染进程探测（含 IPC 延迟回复，或无耗时的中断）：")
-  .replace(" A timed child reply means no debugger was detected during observation.", " 计时子进程回复表示观察期间未检测到调试器。")
-  .replace(" Crash reports (time, version, process type and bytes): ", " 崩溃报告（时间、版本、进程类型与字节数）：")
-  .replace(" Crash reports (time, version, process type and bytes)：", " 崩溃报告（时间、版本、进程类型与字节数）：")
-  .replace(" Crash inventory read errors: ", " 崩溃清单读取错误：")
-  .replace(" Scan limit reached (512 entries or 256 recent reports).", " 已达到扫描上限（512 条或最近 256 份报告）。")
-  .replace(" Latest browser UI hang: ", " 最近一次浏览器界面卡顿：")
-  .replace(" Latest GPU probe: ", " 最近一次 GPU 探测：")
-  .replace(" Latest renderer probe: ", " 最近一次渲染进程探测：")
-  .replace(" Latest crash: ", " 最近一次崩溃：")
-  .replace(", at least ", "，至少 ")
-  .replace(", interrupted, ", "，已中断，")
-  .replace(", version ", "，版本 ")
-  .replace(" bytes.", " 字节。")
-  .replace(" Zan does not upload or send these records. Records stay in your Zan data directory. The export is saved where you choose.", " Zan 不会上传或发送这些记录。记录仅保留在你的 Zan 数据目录中，导出文件会保存到你选择的位置。")
+  if kind == "saved" {
+    return if zh { "诊断信息已保存。" } else { "Diagnostics saved." }
+  }
+  if kind == "save_error" {
+    return if zh { "无法保存诊断文件。" } else { "Could not save the diagnostics file." }
+  }
+  if kind == "unavailable" {
+    return if zh { "诊断信息不可用。" } else { "Diagnostics unavailable." }
+  }
+  if kind != "ready" {
+    return raw
+  }
+
+  let slow_frames = diag_json_int(v, "slow_frames", 0L)
+  let first_utc = diag_json_str(v, "first_utc", "")
+  let last_utc = diag_json_str(v, "last_utc", "")
+  let ver = diag_json_str(v, "ver", "unknown")
+  let os_name = diag_json_str(v, "os", "unknown")
+  let scale = diag_json_int(v, "scale", 100L)
+  let hz = diag_json_int(v, "hz", 0L)
+  let bytes = diag_json_int(v, "bytes", 0L)
+  let dropped = diag_json_int(v, "dropped", 0L)
+  let unreadable = diag_json_int(v, "unreadable", 0L)
+  let timed_child_note = diag_json_bool(v, "timed_child_note", false)
+  let browser_hangs = diag_json_obj(v, "browser_hangs")
+  let gpu_hangs = diag_json_obj(v, "gpu_hangs")
+  let renderer_hangs = diag_json_obj(v, "renderer_hangs")
+  let crash_reports = diag_json_obj(v, "crash_reports")
+  let (crash_read_errors, crash_truncated) = match crash_reports {
+    Some(c) => (diag_json_int(c, "read_errors", 0L), diag_json_bool(c, "truncated", false))
+    None => (0L, false)
+  }
+
+  let mut out = if zh {
+    let range = if slow_frames > 0L && first_utc != "" && last_utc != "" {
+      "（" + first_utc + " 至 " + last_utc + " UTC）"
+    } else {
+      ""
+    }
+    let hz_str = if hz > 0L { hz.to_string() + " Hz" } else { "刷新率不可用" }
+    "慢帧数：" + slow_frames.to_string() + range + "。每条记录包含时间、界面、操作、帧耗时与预算。Zan " +
+    ver + "，" + os_name + "，" + scale.to_string() + "%，" + hz_str + "。" + bytes.to_string() + " 字节。"
+  } else {
+    let frame_word = if slow_frames == 1L { " slow frame" } else { " slow frames" }
+    let range = if slow_frames > 0L && first_utc != "" && last_utc != "" {
+      " (" + first_utc + " to " + last_utc + " UTC)"
+    } else {
+      ""
+    }
+    let hz_str = if hz > 0L { hz.to_string() + " Hz" } else { "refresh rate unavailable" }
+    slow_frames.to_string() + frame_word + range +
+    ". Each entry includes time, surface, action, frame duration and budget. Zan " +
+    ver + ", " + os_name + ", " + scale.to_string() + "%, " + hz_str + ". " + bytes.to_string() + " bytes."
+  }
+
+  if dropped > 0L {
+    out = out + (if zh { " 启动后丢弃：" + dropped.to_string() + "。" } else { " Dropped since launch: " + dropped.to_string() + "." })
+  }
+
+  out = out + diag_render_category(
+    zh,
+    "Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded)",
+    "已恢复的浏览器界面卡顿（含队列延迟上下界、操作与调用栈；持续到浏览器退出的卡顿不会记录）",
+    browser_hangs,
+  )
+  out = out + diag_render_category(
+    zh,
+    "GPU probes (late reply including IPC, or interrupted without duration)",
+    "GPU 探测（含 IPC 延迟回复，或无耗时的中断）",
+    gpu_hangs,
+  )
+  out = out + diag_render_category(
+    zh,
+    "Renderer probes (late reply including IPC, or interrupted without duration)",
+    "渲染进程探测（含 IPC 延迟回复，或无耗时的中断）",
+    renderer_hangs,
+  )
+  if timed_child_note {
+    out = out + (if zh {
+      " 计时子进程回复表示观察期间未检测到调试器。"
+    } else {
+      " A timed child reply means no debugger was detected during observation."
+    })
+  }
+  out = out + diag_render_category(
+    zh,
+    "Crash reports (time, version, process type and bytes)",
+    "崩溃报告（时间、版本、进程类型与字节数）",
+    crash_reports,
+  )
+  if crash_read_errors > 0L {
+    out = out + (if zh {
+      " 崩溃清单读取错误：" + crash_read_errors.to_string() + "。"
+    } else {
+      " Crash inventory read errors: " + crash_read_errors.to_string() + "."
+    })
+  }
+  if crash_truncated {
+    out = out + (if zh {
+      " 已达到扫描上限（512 条或最近 256 份报告）。"
+    } else {
+      " Scan limit reached (512 entries or 256 recent reports)."
+    })
+  }
+
+  out = out + diag_render_latest_probe(zh, "Latest browser UI hang", "最近一次浏览器界面卡顿", diag_json_obj(v, "latest_browser_hang"), true)
+  out = out + diag_render_latest_probe(zh, "Latest GPU probe", "最近一次 GPU 探测", diag_json_obj(v, "latest_gpu_probe"), false)
+  out = out + diag_render_latest_probe(zh, "Latest renderer probe", "最近一次渲染进程探测", diag_json_obj(v, "latest_renderer_probe"), false)
+
+  match diag_json_obj(v, "latest_crash") {
+    Some(cr) => {
+      let utc = diag_json_str(cr, "utc", "unknown")
+      let ptype = diag_json_str(cr, "process_type", "unknown")
+      let cver = diag_json_str(cr, "version", "unknown")
+      let cbytes = diag_json_int(cr, "size_bytes", 0L)
+      out = out + (if zh {
+        " 最近一次崩溃：" + utc + " UTC，" + ptype + "，版本 " + cver + "，" + cbytes.to_string() + " 字节。"
+      } else {
+        " Latest crash: " + utc + " UTC, " + ptype + ", version " + cver + ", " + cbytes.to_string() + " bytes."
+      })
+    }
+    None => ()
+  }
+
+  if unreadable > 0L {
+    out = out + (if zh {
+      " 无法读取的分段：" + unreadable.to_string() + "。"
+    } else {
+      " Unreadable segments: " + unreadable.to_string() + "."
+    })
+  }
+
+  out + (if zh {
+    " Zan 不会上传或发送这些记录。记录仅保留在你的 Zan 数据目录中，导出文件会保存到你选择的位置。"
+  } else {
+    " Zan does not upload or send these records. Records stay in your Zan data directory. The export is saved where you choose."
+  })
 }
 
 fn build_diagnostics_row(g : view::View, store : SidebarStore) -> Unit {
@@ -202,7 +397,7 @@ fn build_diagnostics_row_with(g : view::View, store : SidebarStore, phase : sign
   }, group=1, whole=true, stack_by=stack_diag, label_by=fn() { shell_ui::tr("Local diagnostics", "本地诊断") })
   g.show(fn() { summary.get() != "" }, at_once=true, fn(box : view::View) -> Unit {
     let _ = box.padding((12.0, 8.0, 12.0, 10.0))
-    diagnostic_summary(box, fn() { diagnostic_tr_message(summary.get()) })
+    diagnostic_summary(box, fn() { diagnostic_render_summary(summary.get()) })
   })
   g.show(fn() { phase.get() == 1 }, at_once=true, fn(box : view::View) -> Unit {
     let _ = box.padding((12.0, 0.0, 12.0, 10.0))

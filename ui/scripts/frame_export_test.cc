@@ -1,6 +1,7 @@
 // Exercise the asynchronous ABI used by the About preview and save button.
 #include "../packages/frame_log/desktop.hpp"
 #include <cassert>
+#include <iostream>
 #include <random>
 
 namespace frame_log {
@@ -24,6 +25,12 @@ bool save_atomically(const fs::path& path, const std::string& body) {
 }
 }
 
+static std::string read_text(const frame_log::fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  assert(in.is_open());
+  return std::string((std::istreambuf_iterator<char>(in)), {});
+}
+
 static void expect_state(int sid, int expected) {
   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(6);
   while (zan_diag_state(sid) != expected && std::chrono::steady_clock::now() < end)
@@ -43,18 +50,29 @@ int main() {
   zan_diag_prepare(1, "0.3.6", 5, 200, 60);
   expect_state(1, 1);
   const std::string preview = zan_diag_message(1);
+  const std::string preview_json = zan_diag_summary_json(1);
   assert(preview.find("1 slow frame") == 0);
+  assert(preview_json.find("\"kind\":\"ready\"") != std::string::npos);
+  assert(preview_json.find("\"slow_frames\":1") != std::string::npos);
+  assert(preview_json.find("\"ver\":\"0.3.6\"") != std::string::npos);
+  assert(preview_json.find("\"os\":\"Test OS\"") != std::string::npos);
+  assert(preview_json.find("\"scale\":200,\"hz\":60") != std::string::npos);
+  assert(std::string(zan_diag_summary_json(0)) == "{\"kind\":\"unavailable\"}");
+  assert(std::string(zan_diag_summary_json(31)) == "{\"kind\":\"unavailable\"}");
   zan_diag_frame(3, 4, 6, 30000, 8333);
   zan_diag_prepare(2, "0.3.6", 5, 150, 120);
   expect_state(2, 1);
   assert(std::string(zan_diag_message(2)).find("2 slow frames") == 0);
+  assert(std::string(zan_diag_summary_json(2)).find("\"slow_frames\":2") != std::string::npos);
   zan_diag_save(1);  // cancel native picker
   expect_state(1, 1);
+  assert(std::string(zan_diag_summary_json(1)) == preview_json);
   selected = test_root / "bundle.json";
   zan_diag_save(1);
   expect_state(1, 3);
-  std::ifstream in(selected, std::ios::binary);
-  std::string content((std::istreambuf_iterator<char>(in)), {});
+  assert(std::string(zan_diag_message(1)) == "Diagnostics saved.");
+  assert(std::string(zan_diag_summary_json(1)) == "{\"kind\":\"saved\"}");
+  const std::string content = read_text(selected);
   assert(content.find("\"frame\":2,") != std::string::npos);
   assert(content.find("\"frame\":3,") == std::string::npos);
   assert(content.find("\"display_scale_percent\":200") != std::string::npos);
@@ -87,8 +105,37 @@ int main() {
   assert(pages.find("\"dropped_since_start\":1") != std::string::npos);
   selected = test_root / "saturated.json";
   zan_diag_save(4); expect_state(4, 3);
-  std::ifstream saved(selected, std::ios::binary);
-  assert(std::string(std::istreambuf_iterator<char>(saved), {}) == pages);
+  assert(read_text(selected) == pages);
   zan_diag_forget(2);
   expect_state(2, -1);
+  assert(std::string(zan_diag_summary_json(2)) == "{\"kind\":\"unavailable\"}");
+  // Exercise save_error and read_error summary_json states.
+  zan_diag_prepare(5, "1", 1, 100, 60);
+  expect_state(5, 1);
+  selected = test_root / "missing-dir" / "cannot-save.json";
+  zan_diag_save(5);
+  expect_state(5, -1);
+  assert(std::string(zan_diag_message(5)) == "Could not save the diagnostics file.");
+  assert(std::string(zan_diag_summary_json(5)) == "{\"kind\":\"save_error\"}");
+  zan_diag_forget(5);
+  const auto backup_root = fs::path(test_root.string() + "-away");
+  std::error_code ec;
+  fs::rename(test_root, backup_root, ec);
+  if (ec) {
+    std::cerr << "fs::rename(test_root -> backup_root) failed: " << ec.value()
+              << " (" << ec.message() << ")\n";
+  }
+  assert(!ec);
+  zan_diag_prepare(6, "1", 1, 100, 60);
+  expect_state(6, -1);
+  assert(std::string(zan_diag_message(6)) == "Local diagnostics could not be read.");
+  assert(std::string(zan_diag_summary_json(6)) == "{\"kind\":\"read_error\"}");
+  zan_diag_forget(6);
+  ec.clear();
+  fs::rename(backup_root, test_root, ec);
+  if (ec) {
+    std::cerr << "fs::rename(backup_root -> test_root) failed: " << ec.value()
+              << " (" << ec.message() << ")\n";
+  }
+  assert(!ec);
 }
