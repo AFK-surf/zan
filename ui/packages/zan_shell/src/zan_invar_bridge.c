@@ -1236,6 +1236,7 @@ void zan_bridge_set_drag_around_rect(int32_t surface_id,
                                    0, 0, 0, 0);
 }
 
+#if !(defined(_WIN32) && defined(MUI_LANGUAGE_NAME))
 static const char* zan_getenv_quiet(const char* name) {
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -1252,6 +1253,7 @@ static const char* zan_getenv_quiet(const char* name) {
 #endif
   return val;
 }
+#endif
 
 static void zan_copy_locale_ascii(char* dst, size_t cap, const char* src) {
   if (!dst || cap == 0u) {
@@ -1271,14 +1273,28 @@ static void zan_copy_locale_ascii(char* dst, size_t cap, const char* src) {
 // touching Chromium C++ (`engine/`). Called once on the UI thread during
 // `zan_pion_init`.
 const char* zan_bridge_system_locale(void) {
-  static char g_locale[64];
+#if defined(_MSC_VER)
+  static __declspec(thread) char g_locale[64];
+#else
+  static _Thread_local char g_locale[64];
+#endif
   g_locale[0] = '\0';
 
+#if defined(_WIN32) && defined(MUI_LANGUAGE_NAME)
+  char env_buf[128];
+  DWORD env_n = GetEnvironmentVariableA("ZAN_UI_LOCALE", env_buf,
+                                        (DWORD)sizeof(env_buf));
+  if (env_n > 0 && env_n < (DWORD)sizeof(env_buf) && env_buf[0] != '\0') {
+    zan_copy_locale_ascii(g_locale, sizeof(g_locale), env_buf);
+    return g_locale;
+  }
+#else
   const char* override_tag = zan_getenv_quiet("ZAN_UI_LOCALE");
   if (override_tag && override_tag[0] != '\0') {
     zan_copy_locale_ascii(g_locale, sizeof(g_locale), override_tag);
     return g_locale;
   }
+#endif
 
 #if defined(__APPLE__)
   typedef const void* (*cf_copy_langs_fn)(void);
@@ -1289,16 +1305,24 @@ const char* zan_bridge_system_locale(void) {
 
   void* self_handle = dlopen(NULL, RTLD_LAZY);
   if (self_handle) {
-    cf_copy_langs_fn copy_langs =
-        (cf_copy_langs_fn)dlsym(self_handle, "CFLocaleCopyPreferredLanguages");
-    cf_array_count_fn arr_count =
-        (cf_array_count_fn)dlsym(self_handle, "CFArrayGetCount");
-    cf_array_value_fn arr_value =
-        (cf_array_value_fn)dlsym(self_handle, "CFArrayGetValueAtIndex");
-    cf_string_cstr_fn str_cstr =
-        (cf_string_cstr_fn)dlsym(self_handle, "CFStringGetCString");
-    cf_release_fn cf_release =
-        (cf_release_fn)dlsym(self_handle, "CFRelease");
+    cf_copy_langs_fn copy_langs = NULL;
+    cf_array_count_fn arr_count = NULL;
+    cf_array_value_fn arr_value = NULL;
+    cf_string_cstr_fn str_cstr = NULL;
+    cf_release_fn cf_release = NULL;
+    void* sym = NULL;
+
+    sym = dlsym(self_handle, "CFLocaleCopyPreferredLanguages");
+    memcpy(&copy_langs, &sym, sizeof(copy_langs));
+    sym = dlsym(self_handle, "CFArrayGetCount");
+    memcpy(&arr_count, &sym, sizeof(arr_count));
+    sym = dlsym(self_handle, "CFArrayGetValueAtIndex");
+    memcpy(&arr_value, &sym, sizeof(arr_value));
+    sym = dlsym(self_handle, "CFStringGetCString");
+    memcpy(&str_cstr, &sym, sizeof(str_cstr));
+    sym = dlsym(self_handle, "CFRelease");
+    memcpy(&cf_release, &sym, sizeof(cf_release));
+
     if (copy_langs && arr_count && arr_value && str_cstr && cf_release) {
       const void* langs = copy_langs();
       if (langs) {
@@ -1317,7 +1341,7 @@ const char* zan_bridge_system_locale(void) {
   }
 #elif defined(_WIN32) && defined(MUI_LANGUAGE_NAME)
   ULONG num_langs = 0;
-  WCHAR wide_buf[128];
+  WCHAR wide_buf[256];
   ULONG wide_len = (ULONG)(sizeof(wide_buf) / sizeof(wide_buf[0]));
   if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num_langs, wide_buf,
                                   &wide_len) &&

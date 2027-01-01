@@ -84,8 +84,29 @@ fn boost_font_valid(key : String) -> String {
 }
 
 fn boost_font_label(key : String) -> String {
-  for f in boost_font_faces { if f.0 == key { return f.1 } }
-  "Original"
+  match key {
+    "" => shell_ui::tr("Original", "默认")
+    "sans" => shell_ui::tr("Sans", "无衬线")
+    "serif" => shell_ui::tr("Serif", "衬线")
+    "mono" => shell_ui::tr("Mono", "等宽")
+    "rounded" => shell_ui::tr("Rounded", "圆体")
+    "sans-bold" => shell_ui::tr("Sans Bold", "无衬线粗体")
+    "sans-light" => shell_ui::tr("Sans Light", "无衬线细体")
+    "serif-bold" => shell_ui::tr("Serif Bold", "衬线粗体")
+    "mono-bold" => shell_ui::tr("Mono Bold", "等宽粗体")
+    "grotesk" => shell_ui::tr("Grotesk", "现代无衬线")
+    "editorial" => shell_ui::tr("Editorial", "杂志衬线")
+    "classic" => shell_ui::tr("Classic", "经典衬线")
+    "typewriter" => shell_ui::tr("Typewriter", "打字机")
+    "humanist" => shell_ui::tr("Humanist", "人文无衬线")
+    "compact" => shell_ui::tr("Compact", "紧凑无衬线")
+    "display" => shell_ui::tr("Display", "展示粗衬线")
+    "book" => shell_ui::tr("Book", "书籍衬线")
+    "code" => shell_ui::tr("Code", "代码等宽")
+    "heavy" => shell_ui::tr("Heavy", "特粗无衬线")
+    "subtle" => shell_ui::tr("Subtle", "轻盈斜体")
+    _ => shell_ui::tr("Original", "默认")
+  }
 }
 
 fn boost_clamp(v : Int, lo : Int, hi : Int) -> Int {
@@ -456,8 +477,8 @@ fn boost_icon_button(parent : view::View, label : () -> String, icon : String, r
 }
 
 /// Arc-style compact 18×18 solid muted circle close button inside a 28×28 transparent hit target.
-fn boost_close_btn(parent : view::View, label : String, run : () -> Unit, dark_by~ : () -> Bool) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+fn boost_close_btn(parent : view::View, label : () -> String, run : () -> Unit, dark_by~ : () -> Bool) -> Unit {
+  let _ = headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
     let _ = b.width(28.0).height(28.0).radius(14.0).rigid().center()
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
@@ -476,8 +497,8 @@ fn boost_close_btn(parent : view::View, label : String, run : () -> Unit, dark_b
 }
 
 /// Arc-style borderless icon button for the header (Reset ↺): zero circular resting box, clean 15pt glyph.
-fn boost_round(parent : view::View, label : String, icon : String, run : () -> Unit, dark_by~ : () -> Bool, disabled~ : () -> Bool = fn() { false }) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+fn boost_round(parent : view::View, label : () -> String, icon : String, run : () -> Unit, dark_by~ : () -> Bool, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let _ = headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
     let _ = b.width(26.0).height(26.0).radius(13.0).rigid().center()
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
@@ -502,7 +523,7 @@ fn boost_row(parent : view::View, h : Double, f : (view::View) -> Unit) -> Unit 
 /// white pill thumb. `off` leaves the slider resting without changing focus order.
 fn boost_popover_slider(
   parent : view::View,
-  name : String,
+  name : () -> String,
   value : () -> Int,
   change : (Int) -> Unit,
   off : () -> Bool,
@@ -510,12 +531,12 @@ fn boost_popover_slider(
 ) -> Unit {
   let _ = parent.box(fn(group : view::View) -> Unit {
     let _ = group.gap(6.0).rigid()
-    let _ = boost_text(group, fn() { name }, size=12.0, weight=500, ink=fn(d) {
+    let _ = boost_text(group, name, size=12.0, weight=500, ink=fn(d) {
       if off() { shell_ui::shell_frame_ink_secondary(d) } else { shell_ui::shell_frame_ink(d) }
     }, dark_by=dark_by)
     let thumb_w = 24.0
     let thumb_h = 16.0
-    let _ = headless::slider(group, fn() { name }, fn() { value().to_double() }, min=0.0, max=100.0, step=5.0, fn(v) { change(v.to_int()) }, fn(s : view::View, sl : headless::Slider) -> Unit {
+    let _ = headless::slider(group, name, fn() { value().to_double() }, min=0.0, max=100.0, step=5.0, fn(v) { change(v.to_int()) }, fn(s : view::View, sl : headless::Slider) -> Unit {
       let _ = s.height(18.0).rigid().focus_ring(fn() { Some((2.0, 1.0, lg::surface_in(s).accent)) })
       let span = fn() -> Double { match s.laid_size_told() { Some(z) => (z.0 - thumb_w).max(0.0); None => 0.0 } }
       let _ = s.box(fn(track : view::View) -> Unit {
@@ -537,7 +558,7 @@ fn boost_popover_slider(
         .edge(fn() { (0.5, if dark_by() { 0x00000066L } else { 0x00000022L }) })
         .shadow(fn() { if off() { (0.0, 0.0, 0L) } else { (3.0, 1.5, 0x00000033L) } }).shadow_outside(true)
       })
-    }, disabled=off, thumb_room=thumb_w / 2.0, value_text=fn(v) { if off() { "Pick a color first" } else { v.to_int().to_string() } })
+    }, disabled=off, thumb_room=thumb_w / 2.0, value_text=fn(v) { if off() { shell_ui::tr("Pick a color first", "请先选择颜色") } else { v.to_int().to_string() } })
   })
 }
 
@@ -570,7 +591,7 @@ fn boost_canvas(page : view::View, store : SidebarStore, cur : () -> BoostItem, 
       if c != "" { (4.5, 2.0, lg::alpha(boost_hex_rgba(c), if dark_by() { 0.30 } else { 0.22 })) }
       else { (0.0, 0.0, 0L) }
     }).shadow_outside(true)
-    .says(fn() { Some(view::said(.Slider, label="Site Color", value=if shown() == "" { "Original" } else { shown() })) })
+    .says(fn() { Some(view::said(.Slider, label=shell_ui::tr("Site Color", "站点配色"), value=if shown() == "" { shell_ui::tr("Original", "默认") } else { shown() })) })
     .focus_ring(fn() { Some((2.0, 1.0, lg::surface_in(pad).accent)) })
     .on_drag(fn(d : view::Drag) {
       if d.kind == view::DragIs::Down {
@@ -685,8 +706,8 @@ fn boost_size_next(now : Int) -> Int {
 }
 
 /// A full-width row of the card (Arc's Code and Settings links): its name on the left, its mark on the right.
-fn boost_bar(parent : view::View, label : String, words : String, icon : String, run : () -> Unit, dark_by~ : () -> Bool, braces~ : Bool = false) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+fn boost_bar(parent : view::View, label : () -> String, words : () -> String, icon : String, run : () -> Unit, dark_by~ : () -> Bool, braces~ : Bool = false) -> Unit {
+  let _ = headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
     let _ = b.row(true).height(36.0).gap(8.0).padding((12.0, 0.0, 12.0, 0.0)).radius(12.0).rigid().lines_up(Some(view::Along::Middle))
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
@@ -694,7 +715,7 @@ fn boost_bar(parent : view::View, label : String, words : String, icon : String,
     shell_ui::shell_press(b, fn() { btn.pressed() })
     let _ = b.box(fn(w : view::View) -> Unit {
       let _ = w.grow(1.0).basis(0.0).min_width(0.0)
-      let _ = boost_text(w, fn() { words }, size=13.0, weight=600, ink=boost_primary_ink, dark_by=dark_by)
+      let _ = boost_text(w, words, size=13.0, weight=600, ink=boost_primary_ink, dark_by=dark_by)
     })
     if braces {
       let _ = <ui::Text in={b} text="{}" size={13.5} weight={600} mono={true} color_by=>{boost_primary_ink(dark_by())} />
@@ -726,7 +747,7 @@ fn boost_pill(parent : view::View, label : () -> String, words : () -> String, c
 /// One of the three equal-width icon keys under the canvas (`lit`: solid dark charcoal with white icon).
 fn boost_key(
   parent : view::View,
-  label : String,
+  label : () -> String,
   lit : () -> Bool,
   run : () -> Unit,
   mark : (view::View, () -> Int64) -> Unit,
@@ -734,7 +755,7 @@ fn boost_key(
   disabled~ : () -> Bool = fn() { false },
   anchor_ref? : signals::Ref[Option[view::NodeId]],
 ) -> Unit {
-  let btn_v = headless::button(parent, fn() { label }, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+  let btn_v = headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
     let lit_t = shell_ui::shell_fade(b, lit)
     let _ = b.grow(1.0).basis(0.0).min_width(0.0).height(38.0).radius(12.0).center()
@@ -808,18 +829,18 @@ fn boost_main_page(
   })
   let _ = page.box(fn(keys : view::View) -> Unit {
     let _ = keys.row(true).gap(8.0).rigid()
-    boost_key(keys, "Smart Dark Mode", fn() { invert_c.get() }, fn() {
+    boost_key(keys, fn() { shell_ui::tr("Smart Dark Mode", "智能深色模式") }, fn() { invert_c.get() }, fn() {
       dismiss_sub()
       put(BoostItem::{ ..cur(), invert: !cur().invert })
     }, fn(b, ink) {
       boost_bulb_icon(b, size=shell_ui::IC_MD, color_by=ink)
     }, dark_by=dark_by)
-    boost_key(keys, "Adjust Colors", fn() { sub_layer.get() == "sliders" }, fn() {
+    boost_key(keys, fn() { shell_ui::tr("Adjust Colors", "调整色彩") }, fn() { sub_layer.get() == "sliders" }, fn() {
       sub_layer.set(if sub_layer.untracked() == "sliders" { "" } else { "sliders" })
     }, fn(b, ink) {
       let _ = shell_ui::shell_icon(b, shell_ui::ICON_DRAWER, size=shell_ui::IC_MD, color_by=ink)
     }, dark_by=dark_by, anchor_ref=tune_anchor)
-    boost_key(keys, "Original Colors", fn() { false }, fn() {
+    boost_key(keys, fn() { shell_ui::tr("Original Colors", "恢复原色") }, fn() { false }, fn() {
       dismiss_sub()
       put(BoostItem::{ ..cur(), color_hex: "", color_contrast: 50, color_lightness: 50, color_saturation: 100, invert: false })
     }, fn(b, ink) {
@@ -831,8 +852,8 @@ fn boost_main_page(
   let face_sel : signals::Keyed[String] = signals::keyed()
   page.reacts(fn() { face_c.get() }, fn(k) { face_sel.set([k]) }, at_start=true)
   let render_face = fn(faces : view::View, f : (String, String, Int, Bool, Bool, Bool, Double), cell_h : Double, cell_r : Double) -> Unit {
-    let (key, name, weight, italic, serif, mono, sz) = f
-    let _ = headless::button(faces, fn() { name }, fn(_) {
+    let (key, _name, weight, italic, serif, mono, sz) = f
+    let _ = headless::button(faces, fn() { boost_font_label(key) }, fn(_) {
       dismiss_sub()
       put(BoostItem::{ ..cur(), font_family: key })
     }, fn(b : view::View, btn : headless::Button) -> Unit {
@@ -880,16 +901,16 @@ fn boost_main_page(
   let _ = page.box(fn(pills : view::View) -> Unit {
     let _ = pills.row(true).gap(8.0).rigid()
     let pct = fn() { pct_c.get() }
-    boost_pill(pills, fn() { "Text Size " + pct().to_string() + "%" }, fn() {
-      if pct() == 100 { "Size" } else { pct().to_string() + "%" }
+    boost_pill(pills, fn() { shell_ui::tr1("Text Size {0}%", "字号 {0}%", pct().to_string()) }, fn() {
+      if pct() == 100 { shell_ui::tr("Size", "字号") } else { pct().to_string() + "%" }
     }, fn() { pct() != 100 }, fn() {
       dismiss_sub()
       let now = cur().font_size_pct
       put(BoostItem::{ ..cur(), font_size_pct: boost_size_next(now) })
     }, dark_by=dark_by)
-    boost_pill(pills, fn() { "Text Case " + boost_case_words(case_c.get()) }, fn() {
+    boost_pill(pills, fn() { shell_ui::tr1("Text Case {0}", "大小写 {0}", boost_case_words(case_c.get())) }, fn() {
       let c = case_c.get()
-      if c == "" { "Case" } else { boost_case_words(c) }
+      if c == "" { shell_ui::tr("Case", "大小写") } else { boost_case_words(c) }
     }, fn() { case_c.get() != "" }, fn() {
       dismiss_sub()
       let i = boost_case_order.index_of(cur().text_case).unwrap_or(0)
@@ -898,7 +919,7 @@ fn boost_main_page(
   })
   // Direct-toggle Zap row: charcoal solid active state, shows lightning icon or live zap count on the right.
   let zapping = fn() { store.boost_zap_active.get() }
-  let _ = headless::button(page, fn() { if zapping() { "Done Zapping" } else { "Zap Elements" } }, fn(_) {
+  let _ = headless::button(page, fn() { if zapping() { shell_ui::tr("Done Zapping", "完成隐藏元素") } else { shell_ui::tr("Zap Elements", "隐藏页面元素") } }, fn(_) {
     dismiss_sub()
     boost_zap(store, !store.boost_zap_active.untracked())
   }, fn(b : view::View, btn : headless::Button) -> Unit {
@@ -914,7 +935,7 @@ fn boost_main_page(
     let ink = fn(d : Bool) -> Int64 { if zapping() { boost_charcoal_ink(d) } else { boost_primary_ink(d) } }
     let _ = b.box(fn(w : view::View) -> Unit {
       let _ = w.grow(1.0).basis(0.0).min_width(0.0)
-      let _ = boost_text(w, fn() { "Zap" }, size=13.0, weight=600, ink=ink, dark_by=dark_by)
+      let _ = boost_text(w, fn() { shell_ui::tr("Zap", "隐藏元素") }, size=13.0, weight=600, ink=ink, dark_by=dark_by)
     })
     b.pick(fn() { zap_count_c.get() > 0 }, fn(tail : view::View, has_zaps : Bool) -> Unit {
       let _ = tail.rigid().center().points(false)
@@ -925,7 +946,7 @@ fn boost_main_page(
       }
     })
   })
-  boost_bar(page, "Custom CSS", "Code", "code", fn() {
+  boost_bar(page, fn() { shell_ui::tr("Custom CSS", "自定义 CSS") }, fn() { shell_ui::tr("Code", "代码") }, "code", fn() {
     dismiss_sub()
     if store.boost_zap_active.untracked() { boost_zap(store, false) }
     store.boost_tab.set("code")
@@ -939,7 +960,8 @@ fn boost_code_page(page : view::View, store : SidebarStore, css : ui::Field, cur
   let _ = page.box(fn(fw : view::View) -> Unit {
     let _ = fw.padding((0.0, 4.0, 0.0, 4.0)).rigid().clips(true)
     .ground(fn() { boost_card_bg(dark_by()) })
-    let _ = ui::field(fw, css, font_size=11.5, min_lines=code_lines, max_lines=code_lines, mono=true, command_sends=true, label="Custom CSS",
+    let _ = ui::field(fw, css, font_size=11.5, min_lines=code_lines, max_lines=code_lines, mono=true, command_sends=true,
+      label_by=fn() { shell_ui::tr("Custom CSS", "自定义 CSS") },
       placeholder_by=fn() { boost_css_placeholder(store, cur()) },
       colors_by=fn() {
         let d = dark_by()
@@ -952,9 +974,9 @@ fn boost_code_page(page : view::View, store : SidebarStore, css : ui::Field, cur
   })
   boost_row(page, 26.0, fn(row) {
     let mac = proto::keys_are_macos(ui::platform())
-    let _ = boost_text(row, fn() { if mac { "⌘↩ to apply" } else { "Ctrl+Enter to apply" } }, size=11.0, ink=boost_muted_ink, dark_by=dark_by)
+    let _ = boost_text(row, fn() { if mac { shell_ui::tr("⌘↩ to apply", "按 ⌘↩ 应用") } else { shell_ui::tr("Ctrl+Enter to apply", "按 Ctrl+Enter 应用") } }, size=11.0, ink=boost_muted_ink, dark_by=dark_by)
     boost_grow(row)
-    let _ = headless::button(row, fn() { "Apply CSS" }, fn(_) { apply() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let _ = headless::button(row, fn() { shell_ui::tr("Apply CSS", "应用 CSS") }, fn(_) { apply() }, fn(b : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
       let _ = b.height(26.0).padding((12.0, 0.0, 12.0, 0.0)).radius(12.0).rigid().center()
       .focus_ring(fn() { Some((2.0, 1.0, lg::surface_in(b).accent)) })
@@ -964,7 +986,7 @@ fn boost_code_page(page : view::View, store : SidebarStore, css : ui::Field, cur
         else { shell_ui::shell_mix_rgba(boost_charcoal_fill(d), boost_key_active_fill(d), hover_t()) }
       })
       shell_ui::shell_press(b, fn() { btn.pressed() && !btn.disabled() })
-      let _ = boost_text(b, fn() { "Apply" }, size=12.0, weight=600, ink=fn(d) {
+      let _ = boost_text(b, fn() { shell_ui::tr("Apply", "应用") }, size=12.0, weight=600, ink=fn(d) {
         if btn.disabled() { boost_muted_ink(d) } else { boost_charcoal_ink(d) }
       }, dark_by=dark_by)
     }, disabled=fn() { !dirty() })
@@ -974,7 +996,7 @@ fn boost_code_page(page : view::View, store : SidebarStore, css : ui::Field, cur
 fn boost_all_page(page : view::View, store : SidebarStore, dark_by~ : () -> Bool) -> Unit {
   page.show(fn() { store.boosts.get().length() == 0 }, at_once=true, fn(empty : view::View) -> Unit {
     let _ = empty.height(48.0).rigid().center()
-    let _ = boost_text(empty, fn() { "No Boosts yet" }, size=11.0, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
+    let _ = boost_text(empty, fn() { shell_ui::tr("No Boosts yet", "暂无增强") }, size=11.0, ink=shell_ui::shell_frame_ink_secondary, dark_by=dark_by)
   })
   page.show(fn() { store.boosts.get().length() > 0 }, at_once=true, fn(list : view::View) -> Unit {
     let _ = list.height(fn() { Some(store.boosts.get().length().min(6).to_double() * 36.0) }).clips(true).rigid()
@@ -982,7 +1004,7 @@ fn boost_all_page(page : view::View, store : SidebarStore, dark_by~ : () -> Bool
   })
   page.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(foot : view::View) -> Unit {
     let _ = foot.rigid()
-    boost_bar(foot, "Manage Boosts in Settings", "Manage in Settings…", shell_ui::ICON_SETTINGS, fn() {
+    boost_bar(foot, fn() { shell_ui::tr("Manage Boosts in Settings", "在设置中管理增强") }, fn() { shell_ui::tr("Manage in Settings…", "在设置中管理…") }, shell_ui::ICON_SETTINGS, fn() {
       if store.boost_zap_active.untracked() { boost_zap(store, false) }
       boosts_manage_open(store)
     }, dark_by=dark_by)
@@ -1002,26 +1024,26 @@ fn boost_all_rows(page : view::View, store : SidebarStore, dark_by~ : () -> Bool
       let _ = words.grow(1.0).basis(0.0).min_width(0.0)
       let _ = boost_text(words, fn() { boost_display_name(it.get()) }, ink=fn(d) { if it.get().enabled { shell_ui::shell_frame_ink(d) } else { shell_ui::shell_frame_ink_secondary(d) } }, dark_by=dark_by)
     })
-    let _ = shell_ui::sk_switch(row, fn() { it.get().enabled }, fn(on) { boost_turn(store, it.untracked().host, on) }, fn() { "Boost " + it.get().host })
-    let _ = boost_icon_button(row, fn() { "Delete Boost " + it.get().host }, "trash", fn() { boost_delete(store, it.untracked().host) }, dark_by=dark_by)
+    let _ = shell_ui::sk_switch(row, fn() { it.get().enabled }, fn(on) { boost_turn(store, it.untracked().host, on) }, fn() { shell_ui::tr1("Boost {0}", "增强 {0}", it.get().host) })
+    let _ = boost_icon_button(row, fn() { shell_ui::tr1("Delete Boost {0}", "删除 {0} 的增强", it.get().host) }, "trash", fn() { boost_delete(store, it.untracked().host) }, dark_by=dark_by)
   }, at_once=true)
 }
 
 /// One row of the Boost title dropdown menu (Arc Boosts 2.0).
 fn boost_menu_row(
   parent : view::View,
-  label : String,
+  label : () -> String,
   run : () -> Unit,
   dark_by~ : () -> Bool,
   disabled~ : () -> Bool = fn() { false },
   destructive~ : Bool = false,
 ) -> Unit {
-  let _ = headless::button(parent, fn() { label }, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+  let _ = headless::button(parent, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
     let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
     let _ = b.row(true).height(30.0).padding((10.0, 0.0, 10.0, 0.0)).radius(12.0).rigid().lines_up(Some(view::Along::Middle))
     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
     .ground(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) })
-    let _ = boost_text(b, fn() { label }, size=12.5, weight=500, ink=fn(d) {
+    let _ = boost_text(b, label, size=12.5, weight=500, ink=fn(d) {
       if btn.disabled() { shell_ui::shell_frame_ink_tertiary(d) }
       else if destructive { if d { 0xFF7A85FFL } else { 0xB40014FFL } }
       else { shell_ui::shell_frame_ink(d) }
@@ -1108,7 +1130,7 @@ fn build_boost_card_shell(
   let _ = layer.box(fn(card) {
     let _ = card.width(fn() { Some((root.window_w() - 14.0).min(214.0).max(180.0)) })
     .radius(20.0).rigid()
-    .says(Some(view::said(.Dialog, label="Boost")))
+    .says(fn() { Some(view::said(.Dialog, label=shell_ui::tr("Boost", "增强"))) })
     .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
     .on_press(fn() { if sub_layer.untracked() != "" { sub_layer.set("") } })
     .on_focused_key(escape_sub)
@@ -1131,7 +1153,7 @@ fn build_boost_card_shell(
               let _ = lead.rigid()
               if is_back {
                 if tab() == "code" {
-                  let _ = headless::button(lead, fn() { "Back to Boost" }, fn(_) {
+                  let _ = headless::button(lead, fn() { shell_ui::tr("Back to Boost", "返回增强") }, fn(_) {
                     if store.boost_zap_active.untracked() { boost_zap(store, false) }
                     store.boost_tab.set("main")
                   }, fn(b : view::View, btn : headless::Button) -> Unit {
@@ -1140,16 +1162,16 @@ fn build_boost_card_shell(
                     .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
                     .ground(fn() { lg::alpha(boost_tile_bg(dark_by(), 0.0), hover_t()) })
                     let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_LEFT, size=shell_ui::IC_SM, color_by=fn() { boost_primary_ink(dark_by()) })
-                    let _ = boost_text(b, fn() { "Back" }, size=12.5, weight=600, ink=boost_primary_ink, dark_by=dark_by)
+                    let _ = boost_text(b, fn() { shell_ui::tr("Back", "返回") }, size=12.5, weight=600, ink=boost_primary_ink, dark_by=dark_by)
                   })
                 } else {
-                  boost_round(lead, "Back to Boost", shell_ui::ICON_CHEVRON_LEFT, fn() {
+                  boost_round(lead, fn() { shell_ui::tr("Back to Boost", "返回增强") }, shell_ui::ICON_CHEVRON_LEFT, fn() {
                     if store.boost_zap_active.untracked() { boost_zap(store, false) }
                     store.boost_tab.set("main")
                   }, dark_by=dark_by)
                 }
               } else {
-                boost_close_btn(lead, "Close Boost", on_close, dark_by=dark_by)
+                boost_close_btn(lead, fn() { shell_ui::tr("Close Boost", "关闭增强") }, on_close, dark_by=dark_by)
               }
             })
             let _ = head.box(fn(mid : view::View) -> Unit {
@@ -1165,9 +1187,9 @@ fn build_boost_card_shell(
                   })
                 } else if mode == 2 {
                   let words = fn() {
-                    if store.is_off_the_record.get() { "Not in private windows" }
-                    else if host() == "" { "Boosts" }
-                    else { "All Boosts" }
+                    if store.is_off_the_record.get() { shell_ui::tr("Not in private windows", "隐私窗口中不可用") }
+                    else if host() == "" { shell_ui::tr("Boosts", "增强") }
+                    else { shell_ui::tr("All Boosts", "全部增强") }
                   }
                   let _ = boost_text(title, words, size=13.0, weight=600, dark_by=dark_by)
                 } else {
@@ -1178,7 +1200,8 @@ fn build_boost_card_shell(
                         let _ = fw.width(120.0).height(26.0).padding((7.0, 4.0, 7.0, 4.0)).radius(6.0).rigid().clips(true)
                         .ground(fn() { sidebar_menu_ground_for(dark_by()) })
                         .edge(fn() { (1.0, lg::surface_for(dark_by()).accent) })
-                        let _ = ui::field(fw, rename_field, font_size=12.0, min_lines=1, max_lines=1, label="Boost Name",
+                        let _ = ui::field(fw, rename_field, font_size=12.0, min_lines=1, max_lines=1,
+                          label_by=fn() { shell_ui::tr("Boost Name", "增强名称") },
                           placeholder_by=fn() { host() },
                           colors_by=fn() {
                             let d = dark_by()
@@ -1192,7 +1215,7 @@ fn build_boost_card_shell(
                         })
                       })
                     } else {
-                      let title_btn = headless::button(slot, fn() { "Boost Menu" }, fn(_) {
+                      let title_btn = headless::button(slot, fn() { shell_ui::tr("Boost Menu", "增强菜单") }, fn(_) {
                         sub_layer.set(if sub_layer.untracked() == "menu" { "" } else { "menu" })
                       }, fn(b : view::View, btn : headless::Button) -> Unit {
                         let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || sub_layer.get() == "menu" })
@@ -1214,7 +1237,7 @@ fn build_boost_card_shell(
             head.pick(fn() { if !sub() { 0 } else if tab() == "code" { 1 } else { 2 } }, fn(tail : view::View, mode : Int) -> Unit {
               let _ = tail.width(if mode == 1 { 56.0 } else { 26.0 }).height(26.0).rigid()
               if mode == 0 {
-                boost_round(tail, "Reset Boost", shell_ui::ICON_UNDO, fn() {
+                boost_round(tail, fn() { shell_ui::tr("Reset Boost", "重置增强") }, shell_ui::ICON_UNDO, fn() {
                   sub_layer.set("")
                   renaming.set(false)
                   boost_reset_all(store, cur.untracked())
@@ -1231,7 +1254,11 @@ fn build_boost_card_shell(
       words.show(fn() { host() == "" }, at_once=true, fn(note : view::View) -> Unit {
         let _ = note.padding((14.0, 6.0, 14.0, 4.0)).rigid()
         let _ = <ui::Text in={note} size={11.0} wrap={true} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} text_by=>{
-          if store.is_off_the_record.get() { "A private window keeps no Boosts." } else { "Open a site to change its colors, type and clutter. Your Boosts are below." }
+          if store.is_off_the_record.get() {
+            shell_ui::tr("A private window keeps no Boosts.", "隐私窗口不会保存增强。")
+          } else {
+            shell_ui::tr("Open a site to change its colors, type and clutter. Your Boosts are below.", "打开网页即可调整配色、字体与隐藏元素。你的增强显示在下方。")
+          }
         } />
       })
       let held : signals::Ref[Option[view::View]] = ui::ref_new(None)
@@ -1267,7 +1294,7 @@ fn build_boost_card_shell(
         None => { let _ = menu.over(true, edges=(None, Some(48.0), Some(menu_pad), None)) }
       }
       let _ = menu.width(fn() { Some(menu_w()) }).padding((8.0, 8.0, 8.0, 8.0)).radius(20.0).rigid()
-      .says(Some(view::said(.Menu, label="Boost Menu")))
+      .says(fn() { Some(view::said(.Menu, label=shell_ui::tr("Boost Menu", "增强菜单"))) })
       .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
       .on_press(fn() { () })
       .on_focused_key(escape_sub)
@@ -1285,12 +1312,12 @@ fn build_boost_card_shell(
         })
         let _ = shell_ui::shell_scroll_box(mbody, dark_by=menu_dark, fn(items : view::View) -> Unit {
           let _ = items.gap(2.0)
-          boost_menu_row(items, "Rename this Boost...", fn() {
+          boost_menu_row(items, fn() { shell_ui::tr("Rename this Boost...", "重命名此增强…") }, fn() {
             sub_layer.set("")
             rename_field.set(cur.untracked().name)
             renaming.set(true)
           }, dark_by=menu_dark)
-          boost_menu_row(items, "Shuffle", fn() {
+          boost_menu_row(items, fn() { shell_ui::tr("Shuffle", "随机搭配") }, fn() {
             sub_layer.set("")
             let idx = shuffle_idx.v % boost_shuffle_presets.length()
             shuffle_idx.v = idx + 1
@@ -1299,20 +1326,20 @@ fn build_boost_card_shell(
           }, dark_by=menu_dark)
           items.show(fn() { cur.get().zapped_selectors.length() > 0 }, at_once=true, fn(zops : view::View) -> Unit {
             let _ = zops.gap(2.0).rigid()
-            boost_menu_row(zops, "Undo Last Zap", fn() {
+            boost_menu_row(zops, fn() { shell_ui::tr("Undo Last Zap", "撤销上次隐藏") }, fn() {
               sub_layer.set("")
               boost_zaps(store, host(), true)
             }, dark_by=menu_dark)
-            boost_menu_row(zops, "Reset Zaps", fn() {
+            boost_menu_row(zops, fn() { shell_ui::tr("Reset Zaps", "恢复全部隐藏元素") }, fn() {
               sub_layer.set("")
               boost_zaps(store, host(), false)
             }, dark_by=menu_dark)
           })
-          boost_menu_row(items, "Reset all Edits", fn() {
+          boost_menu_row(items, fn() { shell_ui::tr("Reset all Edits", "重置全部修改") }, fn() {
             sub_layer.set("")
             boost_reset_all(store, cur.untracked())
           }, dark_by=menu_dark, disabled=fn() { match boost_find(store, host()) { Some(b) => b.is_plain() && !store.boost_zap_active.get(); None => !store.boost_zap_active.get() } })
-          boost_menu_row(items, "Delete this Boost", fn() {
+          boost_menu_row(items, fn() { shell_ui::tr("Delete this Boost", "删除此增强") }, fn() {
             sub_layer.set("")
             let h = host()
             if h != "" { boost_delete(store, h) }
@@ -1320,7 +1347,7 @@ fn build_boost_card_shell(
           let _ = items.box(fn(sep : view::View) -> Unit {
             let _ = sep.height(lg::hairline_w).margin((8.0, 4.0, 8.0, 4.0)).rigid().ground(fn() { boost_header_sep(menu_dark()) })
           })
-          boost_menu_row(items, "All Boosts...", fn() {
+          boost_menu_row(items, fn() { shell_ui::tr("All Boosts...", "全部增强…") }, fn() {
             sub_layer.set("")
             if store.boost_zap_active.untracked() { boost_zap(store, false) }
             store.boost_tab.set("all")
@@ -1351,7 +1378,7 @@ fn build_boost_card_shell(
         None => { let _ = pop.over(true, edges=(None, Some(266.0), Some(pop_pad), None)) }
       }
       let _ = pop.width(fn() { Some(pop_w()) }).padding((16.0, 14.0, 16.0, 16.0)).gap(14.0).radius(20.0).rigid()
-      .says(Some(view::said(.Dialog, label="Adjust Colors")))
+      .says(fn() { Some(view::said(.Dialog, label=shell_ui::tr("Adjust Colors", "调整色彩"))) })
       .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
       .on_press(fn() { () })
       .on_focused_key(escape_sub)
@@ -1360,9 +1387,9 @@ fn build_boost_card_shell(
       .shadow(fn() { shell_ui::shell_popover_shadow(pop_dark(), room=12.0) }).shadow_outside(true)
       pop.focusable(true, keys=0).tab_stop(fn() { pop.focused() }) |> ignore
       pop.ask_focus(visible=false) |> ignore
-      boost_popover_slider(pop, "Contrast", fn() { contrast_c.get() }, fn(v) { put_slider(BoostItem::{ ..cur.untracked(), color_contrast: v }) }, untinted, dark_by=pop_dark)
-      boost_popover_slider(pop, "Brightness", fn() { light_c.get() }, fn(v) { put_slider(BoostItem::{ ..cur.untracked(), color_lightness: v }) }, untinted, dark_by=pop_dark)
-      boost_popover_slider(pop, "Original Saturation", fn() { sat_c.get() }, fn(v) { put_slider(BoostItem::{ ..cur.untracked(), color_saturation: v }) }, fn() { false }, dark_by=pop_dark)
+      boost_popover_slider(pop, fn() { shell_ui::tr("Contrast", "对比度") }, fn() { contrast_c.get() }, fn(v) { put_slider(BoostItem::{ ..cur.untracked(), color_contrast: v }) }, untinted, dark_by=pop_dark)
+      boost_popover_slider(pop, fn() { shell_ui::tr("Brightness", "亮度") }, fn() { light_c.get() }, fn(v) { put_slider(BoostItem::{ ..cur.untracked(), color_lightness: v }) }, untinted, dark_by=pop_dark)
+      boost_popover_slider(pop, fn() { shell_ui::tr("Original Saturation", "原始饱和度") }, fn() { sat_c.get() }, fn(v) { put_slider(BoostItem::{ ..cur.untracked(), color_saturation: v }) }, fn() { false }, dark_by=pop_dark)
       // Upward caret centered above the popover card, painted after pop's ground to seamlessly overlap its top hairline.
       let _ = pop.box(fn(caret_row : view::View) -> Unit {
         let _ = caret_row.over(true, edges=(Some(0.0), Some(-6.0), Some(0.0), None)).height(7.0).rigid().center().points(false)

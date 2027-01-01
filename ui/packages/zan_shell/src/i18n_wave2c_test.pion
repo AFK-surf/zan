@@ -1,0 +1,223 @@
+///| Wave 2c i18n regression tests for floating Boost editor (`boosts.pion` + `boost_css.pion`)
+///| and Space context menu (`space_menu.pion`) across `En <-> ZhHans` live hot-switching,
+///| zero English residue, zero clipping, and `contrast_faults == 0`.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn wave2c_boost_snap(dark : Bool, ov_scope : String, with_zaps : Bool) -> String {
+  let dm = if dark { "true" } else { "false" }
+  let zaps = if with_zaps { "[\".ad-banner\"]" } else { "[]" }
+  "{\"windowId\":\"W2C\",\"darkMode\":" + dm + ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"activeBoostHost\":\"example.com\",\"overlayOpen\":true,\"overlayIntent\":\"boost\",\"overlayScope\":\"" + ov_scope + "\",\"overlaySeq\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Example\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}],\"boosts\":[{\"host\":\"example.com\",\"name\":\"\",\"enabled\":true,\"colorHex\":\"#6c8ef5\",\"colorContrast\":55,\"colorLightness\":52,\"colorSaturation\":100,\"invert\":false,\"fontFamily\":\"\",\"fontSizePct\":100,\"textCase\":\"\",\"zappedSelectors\":" + zaps + ",\"customCss\":\"body{}\"}]}"
+}
+
+test "i18n wave2c: boosts floating editor main/menu/sliders/code/all pages hot-switch En <-> ZhHans with 0 contrast faults" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    for dark in [false, true] {
+      let mode = if dark { "dark" } else { "light" }
+      let store = SidebarStore::new(7101 + (if dark { 1 } else { 0 }), fn(_, _) { () }, fn(_, _, _, _) { () })
+      let esc : signals::Ref[Option[() -> Bool]] = ui::ref_new(None)
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          build_boost_floating_overlay(root, store, fn() { store.dark_mode.get() }, esc)
+        },
+        w=320.0,
+        h=680.0,
+        platform=0,
+        dark=dark,
+        theme=lg::ui_theme,
+      )
+      store.apply_snapshot(parse_snapshot_json(wave2c_boost_snap(dark, "all", true)))
+      store.overlay_open.set(true)
+      store.overlay_intent.set("boost")
+      store.overlay_scope.set("all")
+      store.overlay_seq.set(1)
+      t.run_for(200.0)
+      t.draw()
+
+      // 1. Main page starts in English
+      debug_assert(t.find("Size") is Some(_), "\{mode}: Size En")
+      debug_assert(t.find("Case") is Some(_), "\{mode}: Case En")
+      debug_assert(t.find("Zap") is Some(_), "\{mode}: Zap En")
+      debug_assert(t.find("Code") is Some(_), "\{mode}: Code En")
+      debug_assert(t.query(view::Role::Button, label="Smart Dark Mode") is Some(_), "\{mode}: Smart Dark Mode En")
+      debug_assert(t.query(view::Role::Button, label="Adjust Colors") is Some(_), "\{mode}: Adjust Colors En")
+      debug_assert(t.query(view::Role::Button, label="Original Colors") is Some(_), "\{mode}: Original Colors En")
+      debug_assert(t.query(view::Role::Button, label="Close Boost") is Some(_), "\{mode}: Close Boost En")
+      debug_assert(t.query(view::Role::Button, label="Reset Boost") is Some(_), "\{mode}: Reset Boost En")
+      debug_assert(t.query(view::Role::Button, label="Original") is Some(_), "\{mode}: Original font En")
+
+      // Live hot-switch to ZhHans
+      shell_ui::set_locale(shell_ui::Locale::ZhHans)
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(t.find("字号") is Some(_), "\{mode}: 字号 ZhHans")
+      debug_assert(t.find("大小写") is Some(_), "\{mode}: 大小写 ZhHans")
+      debug_assert(t.find("隐藏元素") is Some(_), "\{mode}: 隐藏元素 ZhHans")
+      debug_assert(t.find("代码") is Some(_), "\{mode}: 代码 ZhHans")
+      debug_assert(t.find("Size") is None && t.find("Case") is None && t.find("Zap") is None && t.find("Code") is None, "\{mode}: zero English residue on main page")
+      debug_assert(t.query(view::Role::Button, label="智能深色模式") is Some(_), "\{mode}: 智能深色模式 ZhHans")
+      debug_assert(t.query(view::Role::Button, label="调整色彩") is Some(_), "\{mode}: 调整色彩 ZhHans")
+      debug_assert(t.query(view::Role::Button, label="恢复原色") is Some(_), "\{mode}: 恢复原色 ZhHans")
+      debug_assert(t.query(view::Role::Button, label="关闭增强") is Some(_), "\{mode}: 关闭增强 ZhHans")
+      debug_assert(t.query(view::Role::Button, label="重置增强") is Some(_), "\{mode}: 重置增强 ZhHans")
+      debug_assert(t.query(view::Role::Button, label="默认") is Some(_), "\{mode}: 默认 font ZhHans")
+      debug_assert(t.contrast_faults().is_empty(), "\{mode} main ZhHans contrast: " + t.contrast_faults().join("; "))
+
+      // 2. Open Boost Menu dropdown in ZhHans
+      t.click(view::Role::Button, label="增强菜单")
+      t.run_for(160.0)
+      t.draw()
+      debug_assert(t.find("重命名此增强…") is Some(_), "\{mode}: Rename ZhHans")
+      debug_assert(t.find("随机搭配") is Some(_), "\{mode}: Shuffle ZhHans")
+      debug_assert(t.find("撤销上次隐藏") is Some(_), "\{mode}: Undo Zap ZhHans")
+      debug_assert(t.find("恢复全部隐藏元素") is Some(_), "\{mode}: Reset Zaps ZhHans")
+      debug_assert(t.find("重置全部修改") is Some(_), "\{mode}: Reset Edits ZhHans")
+      debug_assert(t.find("删除此增强") is Some(_), "\{mode}: Delete Boost ZhHans")
+      debug_assert(t.find("全部增强…") is Some(_), "\{mode}: All Boosts ZhHans")
+      debug_assert(t.find("Rename this Boost...") is None && t.find("Shuffle") is None, "\{mode}: no English in menu")
+      debug_assert(t.contrast_faults().is_empty(), "\{mode} menu ZhHans contrast: " + t.contrast_faults().join("; "))
+
+      // 3. Close menu first, then open Sliders popover in ZhHans
+      t.key(ui::key_escape)
+      t.run_for(120.0)
+      t.draw()
+      t.click(view::Role::Button, label="调整色彩")
+      t.run_for(160.0)
+      t.draw()
+      debug_assert(t.find("对比度") is Some(_), "\{mode}: Contrast ZhHans")
+      debug_assert(t.find("亮度") is Some(_), "\{mode}: Brightness ZhHans")
+      debug_assert(t.find("原始饱和度") is Some(_), "\{mode}: Original Saturation ZhHans")
+      debug_assert(t.find("Contrast") is None && t.find("Brightness") is None, "\{mode}: no English in sliders")
+      debug_assert(t.contrast_faults().is_empty(), "\{mode} sliders ZhHans contrast: " + t.contrast_faults().join("; "))
+
+      // 4. Close sliders popover, then switch to Code page in ZhHans
+      t.key(ui::key_escape)
+      t.run_for(120.0)
+      t.draw()
+      t.click(view::Role::Button, label="自定义 CSS")
+      t.run_for(160.0)
+      t.draw()
+      debug_assert(t.find("返回") is Some(_), "\{mode}: Back ZhHans")
+      debug_assert(t.find("应用") is Some(_), "\{mode}: Apply ZhHans")
+      debug_assert(t.find("按 ⌘↩ 应用") is Some(_), "\{mode}: macOS apply hint ZhHans")
+      debug_assert(t.find("Apply") is None && t.find("Back") is None, "\{mode}: no English in code page")
+      debug_assert(t.contrast_faults().is_empty(), "\{mode} code ZhHans contrast: " + t.contrast_faults().join("; "))
+
+      // Verify boost_css_placeholder in ZhHans and En
+      let b_loaded = BoostItem::blank("example.com")
+      let b_loading = BoostItem::{ ..b_loaded, custom_css_omitted: true }
+      debug_assert(boost_css_placeholder(store, b_loaded) == "/* example.com 的 CSS */", "\{mode}: css placeholder loaded ZhHans")
+      debug_assert(boost_css_placeholder(store, b_loading) == "正在加载 CSS…", "\{mode}: css placeholder loading ZhHans")
+
+      // 5. Switch to All Boosts page in ZhHans
+      store.boost_tab.set("all")
+      t.run_for(160.0)
+      t.draw()
+      debug_assert(t.find("全部增强") is Some(_), "\{mode}: All Boosts title ZhHans")
+      debug_assert(t.find("在设置中管理…") is Some(_), "\{mode}: Manage in Settings ZhHans")
+      debug_assert(t.find("All Boosts") is None && t.find("Manage in Settings…") is None, "\{mode}: no English on all page")
+      debug_assert(t.contrast_faults().is_empty(), "\{mode} all ZhHans contrast: " + t.contrast_faults().join("; "))
+
+      // Empty state check in ZhHans
+      store.boosts.set([])
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(t.find("暂无增强") is Some(_), "\{mode}: empty state ZhHans")
+      debug_assert(t.find("No Boosts yet") is None, "\{mode}: no English empty state")
+
+      // Hot-switch back to En
+      shell_ui::set_locale(shell_ui::Locale::En)
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(t.find("No Boosts yet") is Some(_), "\{mode}: empty state back to En")
+      debug_assert(t.find("Manage in Settings…") is Some(_), "\{mode}: Manage back to En")
+
+      t.dispose()
+    }
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "i18n wave2c: space_menu and submenus hot-switch En <-> ZhHans with zero English residue and 0 contrast faults" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    for dark in [false, true] {
+      let mode = if dark { "dark" } else { "light" }
+      let dm = if dark { "true" } else { "false" }
+      let store = SidebarStore::new(7111 + (if dark { 1 } else { 0 }), fn(_, _) { () }, fn(_, _, _, _) { () })
+      let ts = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+        w=260.0,
+        h=640.0,
+        platform=0,
+        dark=dark,
+        theme=lg::ui_theme,
+      )
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"W2CS\",\"darkMode\":" + dm + ",\"hostCaps\":{\"updateSpaceV1\":true},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\"},{\"id\":\"WorkP\",\"name\":\"Work\"}],\"searchEngines\":[{\"id\":\"google\",\"name\":\"Google\",\"default\":true},{\"id\":\"ddg\",\"name\":\"DuckDuckGo\",\"default\":false}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-2\",\"name\":\"Play\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+      ))
+      ts.run_for(120.0)
+      ts.draw()
+      debug_assert(zan_open_space_menu(store, 40.0, 200.0), "\{mode}: space menu opens")
+      ts.run_for(250.0)
+      ts.draw()
+
+      // Starts in English
+      debug_assert(ts.find("Rename…") is Some(_), "\{mode}: Rename En")
+      debug_assert(ts.find("Edit Theme Color…") is Some(_), "\{mode}: Theme En")
+      debug_assert(ts.find("New Live Folder") is Some(_), "\{mode}: Live Folder En")
+      debug_assert(ts.find("Search Engine") is Some(_), "\{mode}: Search Engine En")
+      debug_assert(ts.find("Delete Space") is Some(_), "\{mode}: Delete Space En")
+
+      // Live hot-switch to ZhHans while menu is open
+      shell_ui::set_locale(shell_ui::Locale::ZhHans)
+      ts.run_for(160.0)
+      ts.draw()
+      debug_assert(ts.find("重命名…") is Some(_), "\{mode}: 重命名… ZhHans")
+      debug_assert(ts.find("编辑主题色…") is Some(_), "\{mode}: 编辑主题色… ZhHans")
+      debug_assert(ts.find("更换图标…") is Some(_), "\{mode}: 更换图标… ZhHans")
+      debug_assert(ts.find("新建文件夹") is Some(_), "\{mode}: 新建文件夹 ZhHans")
+      debug_assert(ts.find("新建实时文件夹") is Some(_), "\{mode}: 新建实时文件夹 ZhHans")
+      debug_assert(ts.find("切换个人资料") is Some(_), "\{mode}: 切换个人资料 ZhHans")
+      debug_assert(ts.find("导出为文件夹") is Some(_), "\{mode}: 导出为文件夹 ZhHans")
+      debug_assert(ts.find("搜索引擎") is Some(_), "\{mode}: 搜索引擎 ZhHans")
+      debug_assert(ts.find("管理空间…") is Some(_), "\{mode}: 管理空间… ZhHans")
+      debug_assert(ts.find("删除空间") is Some(_), "\{mode}: 删除空间 ZhHans")
+      debug_assert(
+        ts.find("Rename…") is None && ts.find("Edit Theme Color…") is None && ts.find("Delete Space") is None && ts.find("Search Engine") is None,
+        "\{mode}: zero English residue in space menu",
+      )
+      debug_assert(ts.contrast_faults().is_empty(), "\{mode} space menu ZhHans contrast: " + ts.contrast_faults().join("; "))
+
+      // Open Live Folder submenu in ZhHans
+      ts.click(view::Role::Button, label="新建实时文件夹")
+      ts.run_for(200.0)
+      ts.draw()
+      debug_assert(ts.find("GitHub 拉取请求") is Some(_), "\{mode}: GitHub PRs ZhHans")
+      debug_assert(ts.find("RSS 或 Atom 订阅源…") is Some(_), "\{mode}: RSS Feed ZhHans")
+      debug_assert(ts.contrast_faults().is_empty(), "\{mode} live folder submenu ZhHans contrast: " + ts.contrast_faults().join("; "))
+
+      // Open Search Engine submenu in ZhHans
+      ts.click(view::Role::Button, label="搜索引擎")
+      ts.run_for(200.0)
+      ts.draw()
+      debug_assert(ts.find("默认（Google）") is Some(_), "\{mode}: Default (Google) ZhHans")
+      debug_assert(ts.contrast_faults().is_empty(), "\{mode} search engine submenu ZhHans contrast: " + ts.contrast_faults().join("; "))
+
+      // Hot-switch back to En
+      shell_ui::set_locale(shell_ui::Locale::En)
+      ts.run_for(160.0)
+      ts.draw()
+      debug_assert(ts.find("Default (Google)") is Some(_), "\{mode}: Default (Google) back to En")
+      debug_assert(ts.find("Delete Space") is Some(_), "\{mode}: Delete Space back to En")
+
+      ts.dispose()
+    }
+    shell_ui::reset_locale_for_test()
+  })
+}
