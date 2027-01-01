@@ -1081,6 +1081,148 @@ void TestPipOcclusionIgnoresShadowRoomAndKeepsCooldown() {
                                             PermissionRect{0, 0, 0, 0}));
 }
 
+void TestPromptFamilyActivationTracker() {
+  using zan::PromptFamilyActivationTracker;
+  using zan::PromptFamilyMember;
+  constexpr int64_t kMs = 1000;
+  const std::array specs{
+      PermissionRequestButtonSpec{PermissionRequestKind::kNotifications, false,
+                                  {}, {}},
+  };
+  const PermissionButtonsSpec buttons = ComputePermissionButtons(specs);
+
+  // 1) parent active -> synchronous same-family handoff
+  //    (OnActivationChanged(kParent, false) requests settle -> synchronous
+  //    OnActivationChanged(kPrompt, true)) => should_reset_cooldown == false,
+  //    so the very first click after initial 500ms succeeds.
+  {
+    PermissionPromptDecisionGate gate;
+    const uint64_t pid = gate.BeginPrompt(1000 * kMs, buttons);
+    PromptFamilyActivationTracker tracker;
+    tracker.Reset(/*parent_active=*/true, /*prompt_active=*/false);
+    assert(tracker.family_active());
+
+    const auto u_deact =
+        tracker.OnActivationChanged(PromptFamilyMember::kParent, false);
+    assert(!u_deact.should_reset_cooldown);
+    assert(u_deact.schedule_deactivation_settle);
+    assert(tracker.family_active());
+    assert(tracker.deactivation_pending());
+
+    const auto u_act =
+        tracker.OnActivationChanged(PromptFamilyMember::kPrompt, true);
+    assert(!u_act.should_reset_cooldown);
+    assert(!u_act.schedule_deactivation_settle);
+    assert(tracker.family_active());
+    assert(!tracker.deactivation_pending());
+    assert(!tracker.parent_active() && tracker.prompt_active());
+
+    // First click arrives at 1600ms (>500ms since show) -> accepted immediately.
+    gate.RecordOsInputEvent(1u, 1600 * kMs, false, false);
+    const auto eval = gate.EvaluateDecision(pid, "allow", 1650 * kMs);
+    assert(eval.accepted);
+    assert(eval.outcome == PermissionDelegateOutcome::kAccept);
+  }
+
+  // 2) parent active -> external app / another browser window -> deferred
+  //    CommitPendingDeactivation(false) -> user returns to prompt or parent =>
+  //    MUST reset 500ms S1 anti-clickjacking cooldown.
+  {
+    PermissionPromptDecisionGate gate;
+    const uint64_t pid = gate.BeginPrompt(1000 * kMs, buttons);
+    PromptFamilyActivationTracker tracker;
+    tracker.Reset(/*parent_active=*/true, /*prompt_active=*/false);
+
+    const auto u_deact =
+        tracker.OnActivationChanged(PromptFamilyMember::kParent, false);
+    assert(!u_deact.should_reset_cooldown);
+    assert(u_deact.schedule_deactivation_settle);
+    tracker.CommitPendingDeactivation(/*any_family_member_active=*/false);
+    assert(!tracker.family_active());
+    assert(!tracker.deactivation_pending());
+
+    // User clicks directly on prompt at 2000ms -> external return resets S1!
+    const auto u_ret =
+        tracker.OnActivationChanged(PromptFamilyMember::kPrompt, true);
+    assert(u_ret.should_reset_cooldown);
+    assert(!u_ret.schedule_deactivation_settle);
+    assert(tracker.family_active());
+    gate.ResetCooldown(2000 * kMs);
+    gate.RecordOsInputEvent(1u, 2100 * kMs, false, false);
+    assert(gate.EvaluateDecision(pid, "allow", 2100 * kMs).reason ==
+           PermissionGateRejectReason::kCooldownActive);
+  }
+
+  // 3) ShowInactive() while parent is inactive -> return to prompt (click or
+  //    FocusPrompt()) => MUST reset 500ms S1 cooldown.
+  {
+    PermissionPromptDecisionGate gate;
+    const uint64_t pid = gate.BeginPrompt(1000 * kMs, buttons);
+    PromptFamilyActivationTracker tracker;
+    tracker.Reset(/*parent_active=*/false, /*prompt_active=*/false);
+    assert(!tracker.family_active());
+
+    const auto u_act =
+        tracker.OnActivationChanged(PromptFamilyMember::kPrompt, true);
+    assert(u_act.should_reset_cooldown);
+    assert(!u_act.schedule_deactivation_settle);
+    gate.ResetCooldown(2000 * kMs);
+    gate.RecordOsInputEvent(1u, 2200 * kMs, false, false);
+    assert(gate.EvaluateDecision(pid, "allow", 2200 * kMs).reason ==
+           PermissionGateRejectReason::kCooldownActive);
+  }
+
+  // 4) Reverse handoff (kPrompt -> kParent) does NOT reset cooldown, while real
+  //    deactivation from kPrompt followed by return to kParent MUST reset S1.
+  {
+    PromptFamilyActivationTracker tracker;
+    tracker.Reset(/*parent_active=*/false, /*prompt_active=*/true);
+
+    // Synchronous kPrompt -> kParent handoff.
+    const auto u_deact =
+        tracker.OnActivationChanged(PromptFamilyMember::kPrompt, false);
+    assert(!u_deact.should_reset_cooldown);
+    assert(u_deact.schedule_deactivation_settle);
+    const auto u_parent =
+        tracker.OnActivationChanged(PromptFamilyMember::kParent, true);
+    assert(!u_parent.should_reset_cooldown);
+    assert(tracker.family_active() && tracker.parent_active() &&
+           !tracker.prompt_active());
+
+    // Switch back to prompt synchronously, then deactivate externally.
+    assert(tracker.OnActivationChanged(PromptFamilyMember::kParent, false)
+               .schedule_deactivation_settle);
+    assert(!tracker.OnActivationChanged(PromptFamilyMember::kPrompt, true)
+                .should_reset_cooldown);
+    assert(tracker.OnActivationChanged(PromptFamilyMember::kPrompt, false)
+               .schedule_deactivation_settle);
+    tracker.CommitPendingDeactivation(/*any_family_member_active=*/false);
+    assert(!tracker.family_active());
+    assert(tracker.OnActivationChanged(PromptFamilyMember::kParent, true)
+               .should_reset_cooldown);
+    assert(tracker.family_active());
+  }
+
+  // 5) Stale settle arriving after a synchronous re-activation must NOT clear
+  //    `family_active_` (mirrors stale `seq` / cleared `deactivation_pending_`).
+  {
+    PromptFamilyActivationTracker tracker;
+    tracker.Reset(/*parent_active=*/true, /*prompt_active=*/false);
+
+    const auto u_deact =
+        tracker.OnActivationChanged(PromptFamilyMember::kParent, false);
+    assert(u_deact.schedule_deactivation_settle);
+    assert(!tracker.OnActivationChanged(PromptFamilyMember::kPrompt, true)
+                .should_reset_cooldown);
+    assert(!tracker.deactivation_pending());
+
+    // Even if a stale CommitPendingDeactivation(false) runs, it is a no-op.
+    tracker.CommitPendingDeactivation(/*any_family_member_active=*/false);
+    assert(tracker.family_active());
+    assert(tracker.prompt_active());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1092,6 +1234,7 @@ int main() {
   TestDynamicCardHeightAndShadowBounds();
   TestDeviceIdAllowlistAndMicLevelTracker();
   TestPipOcclusionIgnoresShadowRoomAndKeepsCooldown();
+  TestPromptFamilyActivationTracker();
   std::cout << "permission_prompt_policy_test: OK\n";
   return 0;
 }

@@ -493,6 +493,87 @@ class PermissionPromptDecisionGate {
   PermissionOsInputStamp last_os_input_{};
 };
 
+enum class PromptFamilyMember : uint8_t {
+  kParent,
+  kPrompt,
+};
+
+struct PromptFamilyActivationUpdate {
+  bool should_reset_cooldown = false;
+  bool schedule_deactivation_settle = false;
+  constexpr bool operator==(const PromptFamilyActivationUpdate&) const =
+      default;
+};
+
+// Tracks activation across the {parent_widget_, widget_} window family so that
+// synchronous same-family focus handoffs (Win32 WA_INACTIVE(parent) ->
+// WA_CLICKACTIVE(prompt), macOS resignKey -> becomeKey, or FocusPrompt())
+// preserve S1 without resetting the 500ms cooldown. When both members become
+// inactive, `family_active_` stays true with `deactivation_pending_ = true`
+// until the host runs a deferred PostTask settle check
+// (`CommitPendingDeactivation`); any real external deactivation settles
+// `family_active_` to false so returning from another app or browser window
+// strictly resets the 500ms S1 cooldown.
+class PromptFamilyActivationTracker {
+ public:
+  constexpr void Reset(bool parent_active, bool prompt_active = false) {
+    parent_active_ = parent_active;
+    prompt_active_ = prompt_active;
+    family_active_ = parent_active || prompt_active;
+    deactivation_pending_ = false;
+  }
+
+  constexpr PromptFamilyActivationUpdate OnActivationChanged(
+      PromptFamilyMember member,
+      bool active) {
+    if (member == PromptFamilyMember::kParent) {
+      parent_active_ = active;
+    } else {
+      prompt_active_ = active;
+    }
+    if (active) {
+      const bool was_family_active = family_active_;
+      family_active_ = true;
+      deactivation_pending_ = false;
+      return {.should_reset_cooldown = !was_family_active,
+              .schedule_deactivation_settle = false};
+    }
+    if (parent_active_ || prompt_active_) {
+      family_active_ = true;
+      deactivation_pending_ = false;
+      return {};
+    }
+    if (family_active_) {
+      deactivation_pending_ = true;
+      return {.should_reset_cooldown = false,
+              .schedule_deactivation_settle = true};
+    }
+    deactivation_pending_ = false;
+    return {};
+  }
+
+  // Invoked by the host's deferred PostTask after a deactivation event.
+  // No-op if a same-family activation already cleared `deactivation_pending_`.
+  constexpr void CommitPendingDeactivation(bool any_family_member_active) {
+    if (!deactivation_pending_) return;
+    deactivation_pending_ = false;
+    if (!any_family_member_active) {
+      family_active_ = false;
+    }
+  }
+
+  constexpr bool parent_active() const { return parent_active_; }
+  constexpr bool prompt_active() const { return prompt_active_; }
+  constexpr bool family_active() const { return family_active_; }
+  constexpr bool deactivation_pending() const { return deactivation_pending_; }
+
+ private:
+  bool parent_active_ = false;
+  bool prompt_active_ = false;
+  bool family_active_ = false;
+  bool deactivation_pending_ = false;
+};
+
 // Card geometry placement policy (unified with PR 2 width 316 / min 240).
 inline constexpr int kPermissionCardDefaultWidthDip = 316;
 inline constexpr int kPermissionCardNarrowThresholdDip = 332;
