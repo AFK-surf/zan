@@ -25,6 +25,7 @@
 #include "chrome/browser/ui/zan/zan_default_browser_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_live_pages_rail.h"
 #include "chrome/browser/ui/zan/zan_mru_switcher.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
@@ -110,12 +111,6 @@ std::optional<gfx::Rect> ReadRect(const base::DictValue& d, const char* key) {
   return gfx::Rect(*x, *y, *w, *h);
 }
 
-gfx::Rect FloatingBoostBoundsFor(const gfx::Rect& client) {
-  const FloatingOverlayRect b = ComputeFloatingBoostBounds(
-      {client.x(), client.y(), client.width(), client.height()});
-  return gfx::Rect(b.x, b.y, b.width, b.height);
-}
-
 std::string RequestSignature(const base::DictValue& request) {
   const std::string* intent = request.FindString("intent");
   const std::string* scope = request.FindString("scope");
@@ -126,6 +121,14 @@ std::string RequestSignature(const base::DictValue& request) {
   if (const auto* anchor = request.FindDict("anchor"))
     sig += "|" + base::WriteJson(*anchor).value_or("");
   return sig;
+}
+
+gfx::Rect FloatingBoostBoundsFor(const gfx::Rect& client,
+                                 const BrowserWindowInterface* browser) {
+  const FloatingOverlayRect b = ComputeFloatingBoostBounds(
+      {client.x(), client.y(), client.width(), client.height()},
+      LivePagesRightRailInsetDip(browser));
+  return gfx::Rect(b.x, b.y, b.width, b.height);
 }
 
 }  // namespace
@@ -282,8 +285,11 @@ void ZanOverlayWidget::OnSidebarSnapshotUpdated(
   }
   if (popup_owner_.generation) {
     const auto* active = base_snapshot.FindString("activeProfileId");
-    if (!active || *active != popup_owner_.origin.profile || !invar_sidebar_ ||
-        invar_sidebar_->CurrentPopupOrigin() != popup_owner_.origin) {
+    const bool origin_current =
+        (invar_sidebar_ &&
+         invar_sidebar_->CurrentPopupOrigin() == popup_owner_.origin) ||
+        IsLivePagesRailPopupOriginCurrent(popup_owner_.origin);
+    if (!active || *active != popup_owner_.origin.profile || !origin_current) {
       if (kind == OverlaySnapshotUpdateKind::kBaseState) {
         overlay_sync_state_.Reset();
       }
@@ -711,9 +717,15 @@ base::Value ZanOverlayWidget::HandlePopup(
     popup_owner_.origin = origin;
     popup_owner_.id = *id;
     popup_owner_.generation = static_cast<int>(overlay_open_seq_ + 1);
-    popup_owner_.focus = invar_sidebar_->PointerStartedInSidebar(*source == "keyboard")
-                             ? PopupFocusReturn::kSidebar
-                             : PopupFocusReturn::kPrevious;
+    const auto rail_started =
+        LivePagesRailPointerStarted(origin, *source == "keyboard");
+    const bool pointer_in_opener =
+        rail_started.has_value()
+            ? *rail_started
+            : (invar_sidebar_ &&
+               invar_sidebar_->PointerStartedInSidebar(*source == "keyboard"));
+    popup_owner_.focus = pointer_in_opener ? PopupFocusReturn::kSidebar
+                                           : PopupFocusReturn::kPrevious;
     popup_owner_.ClearPendingMatching(*id);
     popup.Set("windowId", window_id_);
     popup.Set("originSurface", origin.surface.slot);
@@ -769,10 +781,13 @@ void ZanOverlayWidget::RefreshPopupMouseAccess(bool key_window) {
   popup_mouse_access_.clear();
   const bool is_popup = popup_owner_.generation != 0;
   const bool is_floating_boost = IsFloatingBoost();
+  const bool popup_origin_current =
+      !is_popup ||
+      (invar_sidebar_ &&
+       popup_owner_.origin == invar_sidebar_->CurrentPopupOrigin()) ||
+      IsLivePagesRailPopupOriginCurrent(popup_owner_.origin);
   if (!key_window || !IsShowing() || (!is_popup && !is_floating_boost) ||
-      !invar_sidebar_ ||
-      (is_popup &&
-       popup_owner_.origin != invar_sidebar_->CurrentPopupOrigin()) ||
+      !invar_sidebar_ || !popup_origin_current ||
       !CanFocusPopupWindowPlatform(widget_.get()))
     return;
   // The RWHV Cocoa delegate consults this per-tab count in acceptsFirstMouse:.
@@ -1942,7 +1957,8 @@ void ZanOverlayWidget::SyncBounds() {
           : stage_ ? stage_screen_bounds_
                    : (IsFloatingBoost()
                           ? FloatingBoostBoundsFor(
-                                browser_widget->GetClientAreaBoundsInScreen())
+                                browser_widget->GetClientAreaBoundsInScreen(),
+                                browser_)
                           : (IsMruSwitcher()
                                  ? MruSwitcherBoundsFor(browser_widget)
                                  : browser_widget->GetClientAreaBoundsInScreen())));

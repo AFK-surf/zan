@@ -113,6 +113,7 @@
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_live_folders.h"
 #include "chrome/browser/ui/zan/zan_live_pages_pool.h"
+#include "chrome/browser/ui/zan/zan_live_pages_rail.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_pane_drag_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_entry_points.h"
@@ -3836,7 +3837,7 @@ bool ZanInvarSidebar::PointerStartedInSidebar(bool keyboard) const {
 
 void ZanInvarSidebar::FinishPopupPointer(const PopupOrigin& origin, bool restore_previous) {
   if (origin != CurrentPopupOrigin())
-    return;
+    return FinishLivePagesRailPopupPointer(origin, restore_previous);
   if (!FinishPopupPointerPlatform(NativePopupOpenerView(false), restore_previous) && restore_previous) {
     if (auto* active = GetActiveBrowser()) {
       if (auto* page = active->GetTabStripModel()->GetActiveWebContents())
@@ -3846,10 +3847,10 @@ void ZanInvarSidebar::FinishPopupPointer(const PopupOrigin& origin, bool restore
 }
 
 void ZanInvarSidebar::PreparePopupEscapeFocus(const PopupOrigin& origin) {
-  if (origin == CurrentPopupOrigin()) {
-    if (void* native = NativePopupOpenerView())
-      FocusInvarNativeViewPlatform(host_view_, native);
-  }
+  if (origin != CurrentPopupOrigin())
+    return PrepareLivePagesRailPopupEscapeFocus(origin);
+  if (void* native = NativePopupOpenerView())
+    FocusInvarNativeViewPlatform(host_view_, native);
 }
 
 void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
@@ -3863,7 +3864,9 @@ void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
            shell_view_->overlay()->root_revision() == revision;
   };
   if (!is_current())
-    return;
+    return NotifyLivePagesRailPopupClosed(
+        weak && shell_view_ ? shell_view_->overlay() : nullptr, origin,
+        revision, event, focus);
   auto* loader = SurfaceLoader();
   const auto owns_window = [&] {
     auto* widget = shell_view_->GetWidget();
@@ -3982,6 +3985,8 @@ void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
 void ZanInvarSidebar::SyncTopToolbar(const base::DictValue& snapshot) {
   if (IsAttached()) {
     UpdateTopToolbar(browser_, weak_factory_.GetWeakPtr(), snapshot);
+    UpdateLivePagesRail(browser_, weak_factory_.GetWeakPtr(),
+                        shell_view_->overlay(), snapshot);
     UpdateSplitHeadersForBrowser(
         browser_, weak_factory_.GetWeakPtr(),
         snapshot.FindBool("darkMode").value_or(false),
@@ -5172,9 +5177,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
   }
   const base::DictValue empty_params;
-  if (HandleLivePageCompanionInvoke(method, parsed ? &*parsed : nullptr,
-                                    active_browser, model)) {
-    Reply(reply_surface_id, req_id, true, base::Value(true));
+  if (HandleLivePageSidebarInvoke(
+          method, parsed ? &*parsed : nullptr, active_browser, model,
+          SurfaceLoader()->capabilities(),
+          base::BindOnce(&ZanInvarSidebar::Reply, weak_factory_.GetWeakPtr(),
+                         reply_surface_id, req_id))) {
     return;
   }
   const base::DictValue& params = parsed ? *parsed : empty_params;
@@ -5397,9 +5404,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
               base::Value result;
               if (revision == w->root_revision() &&
                   origin == self->CurrentPopupOrigin()) {
-                result = w->HandlePopup(method, params, caller.surface, origin,
-                                        self->PopupScreenWorkArea(),
-                                        self->SidebarOriginInScreen());
+                result = HandleSidebarOrLivePagesRailPopup(
+                    w, method, params, caller, origin,
+                    self->PopupScreenWorkArea(), self->SidebarOriginInScreen());
                 if (method == "popupGeometry" && !result.is_none())
                   w->ArmPendingSidebarPopupExpiry(origin);
               } else if (method == "popupOpen" &&
@@ -6180,19 +6187,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       }
       return;
     }
-    if (cmd_id == IDC_CLOSE_TAB && model &&
-        model->active_index() != TabStripModel::kNoTab) {
-      const int active_idx = model->active_index();
-      content::WebContents* active_wc = model->GetWebContentsAt(active_idx);
-      const bool is_essential =
-          active_wc && IsTabBoundToEssential(
-                           GetActiveProfileId(),
-                           sessions::SessionTabHelper::IdForTab(active_wc).id());
-      if (model->IsTabPinned(active_idx) || is_essential ||
-          IsLivePageCompanionWebContents(active_wc)) {
-        base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
-        HandleCloseTabWithPolicy(active_browser, model, active_idx,
-                                 PinnedCloseTrigger::kShortcut);
+    if (cmd_id == IDC_CLOSE_TAB) {
+      base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
+      if (HandleClosePinnedTabShortcut()) {
         if (self) {
           self->Reply(reply_surface_id, req_id, true, base::Value(true));
         }
@@ -10627,6 +10624,8 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
                shell_view_ && shell_view_->IsRightSideHostCapEnabled(),
                ui_rail_in_place_cap));
   caps.Set("welcomeOverlayV1", true);
+  AppendLivePagesSidebarSnapshot(browser_, GetActiveBrowser(),
+                                 SurfaceLoader()->capabilities(), caps, snap);
   snap.Set("hostCaps", std::move(caps));
   if (transient_dismiss_.dismiss_seq() > 0)
     snap.Set("sidebarDismissSeq", transient_dismiss_.dismiss_seq());

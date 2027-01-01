@@ -96,6 +96,17 @@ class ZanOverlayWidget : public views::WidgetObserver {
                           const gfx::Rect& work_area,
                           const gfx::Point& sidebar_origin_in_screen);
   void DismissPopup();
+  base::WeakPtr<ZanOverlayWidget> GetWeakPtr() {
+    return weak_factory_.GetWeakPtr();
+  }
+  const PopupOrigin& popup_owner_origin() const { return popup_owner_.origin; }
+  void DismissPopupForOriginSurface(PopupSurface origin_surface) {
+    if ((IsShowing() && popup_owner_.origin.surface == origin_surface) ||
+        (popup_owner_.pending_origin &&
+         popup_owner_.pending_origin->surface == origin_surface)) {
+      DismissPopup();
+    }
+  }
   void OnBrowserWindowDeactivated();
   void ArmPendingSidebarPopupExpiry(const PopupOrigin& origin);
   bool HasOpenSidebarPopup() const;

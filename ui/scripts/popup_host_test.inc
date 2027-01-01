@@ -16,7 +16,6 @@
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_tab_batch_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
-
 namespace gfx {
 struct Point {
   int a, b;
@@ -37,7 +36,6 @@ struct Rect {
   bool operator==(const Rect&) const = default;
 };
 }
-
 namespace base {
 template<class T> using WeakPtr = T*;
 template<class... Args> int BindOnce(Args&&...) { return 0; }
@@ -96,7 +94,6 @@ struct Value {
   explicit Value(std::string v) : str(std::move(v)) {}
 };
 }
-
 namespace zan {
 #define FROM_HERE 0
 constexpr int kDeactivationSettleDelay = 1;
@@ -226,6 +223,9 @@ struct Sidebar {
   const base::DictValue& receipt() const { return *base::last_encoded.FindDict("popupClosed"); }
   bool restored() const { return receipt().FindInt("restoreFocus").value_or(0); }
 };
+void FinishLivePagesRailPopupPointer(const PopupOrigin&, bool) {}
+void PrepareLivePagesRailPopupEscapeFocus(const PopupOrigin&) {}
+void NotifyLivePagesRailPopupClosed(const void*, const PopupOrigin&, uint64_t, base::DictValue&, PopupFocusReturn) {}
 #include "receipt.inc"
 #include "observers.inc"
 struct ZanOverlayWidget {
@@ -292,7 +292,7 @@ struct ZanOverlayWidget {
     const auto* intent = last_overlay_request_.FindString("intent");
     return intent && *intent == "mruSwitcher";
   }
-  static gfx::Rect FloatingBoostBoundsFor(const gfx::Rect& client) {
+  static gfx::Rect FloatingBoostBoundsFor(const gfx::Rect& client, const void* = nullptr) {
     const FloatingOverlayRect b = ComputeFloatingBoostBounds(
         {client.x(), client.y(), client.width(), client.height()});
     return gfx::Rect{b.x, b.y, b.width, b.height};
@@ -350,9 +350,12 @@ struct ZanOverlayWidget {
     if (auto cb = on_push_delta) cb();
   }
 };
+bool IsLivePagesRailPopupOriginCurrent(const PopupOrigin&) { return false; }
+std::optional<bool> LivePagesRailPointerStarted(const PopupOrigin&, bool) {
+  return std::nullopt;
+}
 #include "dispatcher.inc"
 #include "visibility.inc"
-
 void Run() {
   static_assert(!OverlayAddress::IsOverlay(1));
   static_assert(OverlayAddress::ForInstance(0) == -1);
@@ -680,7 +683,6 @@ void Run() {
     assert(w.paint_as_active_lock_ != nullptr);
     assert(w.sidebar.model.panes[0].first_click_leases == 1);
     assert(w.sidebar.model.panes[1].first_click_leases == 1);
-
     // External hide (e.g. AppKit ordering out child with minimized parent):
     // IsShowing() becomes false before OnWidgetVisibilityChanged / deactivation.
     w.visible = false;
@@ -689,13 +691,11 @@ void Run() {
     assert(!w.paint_as_active_lock_);
     assert(w.sidebar.model.panes[0].first_click_leases == 0);
     assert(w.sidebar.model.panes[1].first_click_leases == 0);
-
     // Deactivation while externally hidden keeps 0 leases and 0 observers.
     w.widget_->focused = false;
     w.OnWidgetActivationChanged(w.widget_.get(), false);
     assert(w.popup_mouse_access_.empty() && !w.popup_mouse_dispatch_);
     assert(!w.paint_as_active_lock_);
-
     // Switch profile while externally hidden, then restore visibility:
     // Boost must auto-close rather than appearing over Profile B.
     w.sidebar.origin.profile = "p2";

@@ -11,6 +11,7 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_invar_split_header.h"
 #include "chrome/browser/ui/zan/zan_invar_top_toolbar.h"
+#include "chrome/browser/ui/zan/zan_live_pages_overlay.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_prompt_widget.h"
 #include "chrome/browser/ui/zan/zan_split_header_policy.h"
@@ -44,6 +45,18 @@ BubbleAnchorResult ResolveAnchor(BrowserWindowInterface* browser,
   if (web_contents) {
     if (ZanPeekWidget* peek = ZanPeekWidget::FromContents(web_contents);
         peek && peek->IsOpen()) {
+      const gfx::Rect wc_bounds = web_contents->GetContainerBounds();
+      if (!wc_bounds.IsEmpty()) {
+        input.peek_or_little_zan_address =
+            ComputePeekAddressRect(ToBubbleRect(wc_bounds), kSplitHeaderHeight);
+        input.page_bounds = ToBubbleRect(wc_bounds);
+      }
+      return ResolveBubbleAnchor(input);
+    }
+
+    if (ZanLivePagesOverlay* lp =
+            ZanLivePagesOverlay::FromContents(web_contents);
+        lp && lp->IsOpen()) {
       const gfx::Rect wc_bounds = web_contents->GetContainerBounds();
       if (!wc_bounds.IsEmpty()) {
         input.peek_or_little_zan_address =
@@ -203,6 +216,10 @@ ZanPromptAnchorSnapshot ResolveZanPromptAnchor(
   if (web_contents) {
     if (auto* peek = ZanPeekWidget::FromContents(web_contents); peek && peek->IsOpen()) {
       parent = views::Widget::GetTopLevelWidgetForNativeView(web_contents->GetNativeView());
+    } else if (auto* lp = ZanLivePagesOverlay::FromContents(web_contents);
+               lp && lp->IsOpen()) {
+      parent = views::Widget::GetTopLevelWidgetForNativeView(
+          web_contents->GetNativeView());
     } else if (auto lz = LittleZanBubbleAnchorForContents(web_contents)) {
       out.back_button_rect = to_pr(ComputeLittleZanBackButtonRect(lz->geometry));
       if (page.IsEmpty()) page = {lz->page_bounds.x, lz->page_bounds.y, lz->page_bounds.w, lz->page_bounds.h};
