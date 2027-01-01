@@ -33,7 +33,7 @@ from runtime_inventory import ActionTrace
 from window_actions import exercise as check_windows
 from userdata import read, scratch, settle
 from sidebar_navigation import exercise as check_navigation, only_page
-from tabs import find_many, menu_item as tab_menu_item, open_tab_context_menu
+from tabs import open_tab_context_menu
 from tabs import check_tabs, choose, find_control, find_many
 
 TRACE = ActionTrace()
@@ -1397,37 +1397,38 @@ def check_sidebar_settings_entries(exe, lib):
     Default's trace profile intentionally carries 12 Spaces (seed_compact_spaces), where the
     gear yields at the default 240 DIP width. Using a fresh 1-Space profile keeps that
     compact-space regression untouched while genuinely exercising all gear trace states,
-    including real 64-tab virtual-top and virtual-bottom scroll positions.
+    including real virtual-top and virtual-bottom scroll positions.
     """
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from threading import Thread
-
     with scratch("zan-settings-gear-") as gear_profile:
         with launch(exe, gear_profile, lib, title="Row 1", require_sidebar_drag=False) as browser:
-            def menu_gone(description):
+            def close_gear_settings(state, *, menu=False, fill_tabs=False):
+                controls = (("Filter Settings", "Edit"), ("Close Settings", "Button"))
+                if menu:
+                    controls += (("Dismiss Context Menu", None), ("Sidebar Context Menu", None))
+                browser.click("Close Settings", control_type="Button", invoke=True)
+                if fill_tabs:
+                    # Fill the list while Settings closes without changing the active tab.
+                    # Eighteen 40-DIP rows overflow the 640-DIP window.
+                    for _ in range(16):
+                        browser.cdp("Target.createTarget", url="about:blank", background=True)
                 until(
-                    description,
-                    lambda: not any(
-                        find_many(
-                            browser.desktop,
-                            (("Dismiss Context Menu", None), ("Sidebar Context Menu", None)),
-                        ).values()
-                    ),
+                    f"Settings and any context menu closed after {state} gear",
+                    lambda: not any(find_many(browser.desktop, controls).values()),
                     browser.proc,
                 )
 
             def visible_tab_titles():
                 return {title for title, _ in browser.desktop.tab_buttons() if title not in ("New Tab", "Clear")}
 
+            first_id = only_page(browser)["targetId"]
             browser.click("Settings", control_type="Button", witness=("case_sidebar_settings", "sidebar"))
-            close_settings(browser, "Settings closed after sidebar gear")
+            close_gear_settings("sidebar", fill_tabs=True)
 
             # Tab menu open: Invoke/AXPress directly targets the footer Settings button past the popup/scrim.
             open_tab_context_menu(browser, until, "Row 1", pinned=False)
-            tab_menu_item(browser, until, "Duplicate Tab")
+            browser.control("Duplicate Tab", control_type="Button")
             browser.click("Settings", control_type="Button", invoke=True, witness=("case_tab_menu_settings", "tab-menu"))
-            close_settings(browser, "Settings closed after tab-menu gear")
-            menu_gone("tab menu dismissed after tab-menu gear")
+            close_gear_settings("tab-menu", menu=True)
 
             if sys.platform == "win32":
                 browser.click("Zan Menu", control_type="Button")
@@ -1437,77 +1438,35 @@ def check_sidebar_settings_entries(exe, lib):
                     browser.proc,
                 )
                 browser.click("Settings", control_type="Button", invoke=True, witness=("case_app_menu_settings", "app-menu"))
-                close_settings(browser, "Settings closed after app-menu gear")
-                menu_gone("Zan Menu dismissed after app-menu gear")
+                close_gear_settings("app-menu", menu=True)
 
-            # Serve all 64 lightweight rows from one loopback origin so Chromium shares the renderer process.
-            class RowPage(BaseHTTPRequestHandler):
-                def do_GET(self):
-                    parts = self.path.strip("/").split("/")
-                    if len(parts) != 2 or parts[0] != "row" or not parts[1].isdigit():
-                        self.send_error(404)
-                        return
-                    body = f"<!doctype html><title>Row {parts[1]}</title>".encode("utf8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+            last_url = layout.probe_url("Row 18")
+            last_id = browser.cdp("Target.createTarget", url=last_url)["targetId"]
+            until(
+                "last virtual list tab committed",
+                lambda: any(
+                    t["targetId"] == last_id and t["title"] == "Row 18" and t["url"] == last_url
+                    for t in browser.cdp("Target.getTargets")["targetInfos"]
+                ),
+                browser.proc,
+            )
+            browser.cdp("Target.activateTarget", targetId=first_id)
+            until(
+                "virtual-top mounts Row 1 and recycles Row 18",
+                lambda: (t := visible_tab_titles()) and "Row 1" in t and "Row 18" not in t,
+                browser.proc,
+            )
+            browser.click("Settings", control_type="Button", invoke=True, witness=("case_virtual_top_settings", "virtual-top"))
+            close_gear_settings("virtual-top")
 
-                def log_message(self, _fmt, *_args):
-                    pass
-
-            first_id = only_page(browser)["targetId"]
-            extra_ids = []
-            with ThreadingHTTPServer(("127.0.0.1", 0), RowPage) as server:
-                base = f"http://127.0.0.1:{server.server_address[1]}/row/"
-                server.daemon_threads = True
-                worker = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
-                worker.start()
-                try:
-                    session = browser.cdp("Target.attachToTarget", targetId=first_id, flatten=True)["sessionId"]
-                    try:
-                        browser.cdp("Page.navigate", session=session, url=base + "1")
-                    finally:
-                        browser.cdp("Target.detachFromTarget", sessionId=session)
-                    for i in range(2, 65):
-                        extra_ids.append(
-                            browser.cdp("Target.createTarget", url=base + str(i), background=True)["targetId"]
-                        )
-                    last_id = extra_ids[-1]
-
-                    def all_rows_titled():
-                        titles = {
-                            t["title"] for t in browser.cdp("Target.getTargets")["targetInfos"]
-                            if t["type"] == "page"
-                        }
-                        return "Row 1" in titles and "Row 64" in titles
-
-                    until("all 64 virtual list tabs committed", all_rows_titled, browser.proc)
-                    until(
-                        "virtual-top mounts Row 1 and recycles Row 64",
-                        lambda: (t := visible_tab_titles()) and "Row 1" in t and "Row 64" not in t,
-                        browser.proc,
-                    )
-                    browser.click("Settings", control_type="Button", witness=("case_virtual_top_settings", "virtual-top"))
-                    close_settings(browser, "Settings closed after virtual-top gear")
-
-                    browser.cdp("Target.activateTarget", targetId=last_id)
-                    until(
-                        "virtual-bottom mounts Row 64 and recycles Row 1",
-                        lambda: (t := visible_tab_titles()) and "Row 64" in t and "Row 1" not in t,
-                        browser.proc,
-                    )
-                    browser.click("Settings", control_type="Button", witness=("case_virtual_bottom_settings", "virtual-bottom"))
-                    close_settings(browser, "Settings closed after virtual-bottom gear")
-                finally:
-                    for tid in extra_ids:
-                        try:
-                            browser.cdp("Target.closeTarget", targetId=tid)
-                        except Exception:
-                            pass
-                    server.shutdown()
-                    worker.join()
+            browser.cdp("Target.activateTarget", targetId=last_id)
+            until(
+                "virtual-bottom mounts Row 18 and recycles Row 1",
+                lambda: (t := visible_tab_titles()) and "Row 18" in t and "Row 1" not in t,
+                browser.proc,
+            )
+            browser.click("Settings", control_type="Button", invoke=True, witness=("case_virtual_bottom_settings", "virtual-bottom"))
+            close_gear_settings("virtual-bottom")
 
 
 def restore_control_page(browser, target_id, title="Profile smoke"):
