@@ -156,6 +156,39 @@ class ExtendedSmokeHelpersTest(unittest.TestCase):
             {"mode": "zan-gpu", "window": "popup", "allow": "allow", "block": "block"},
         )
 
+    def test_collect_ax_window_buttons_resolves_owner_via_ax_parent_when_ax_window_is_none(self):
+        # On macOS, Invar MBA11yElement buttons omit AXWindow (None) while their
+        # AXParent chain leads to the hosting popup NSView/NSWindow, and Chromium
+        # also exposes the popup's content subtree under the parent browser window
+        # without an intermediate AXWindow node.
+        tree = {
+            "parent": ("AXWindow", ["host_group"], "Address Bar Page 2 - Zan", None, "parent", None),
+            "host_group": ("AXGroup", ["mb_view"], None, None, "parent", "parent"),
+            "popup": ("AXWindow", ["mb_view"], "", None, "popup", None),
+            "mb_view": ("AXGroup", ["card"], None, None, "popup", "popup"),
+            "card": ("AXGroup", ["allow", "block", "dismiss"], None, None, None, "mb_view"),
+            "allow": ("AXButton", [], None, "Allow", None, "card"),
+            "block": ("AXButton", [], None, "Block", None, "card"),
+            "dismiss": ("AXButton", [], None, "Dismiss", None, "card"),
+        }
+        labels = ("Allow", "Block", "Dismiss")
+        parent_found = extended_smoke.collect_ax_window_buttons(
+            "parent", labels, read_node=tree.__getitem__
+        )
+        popup_found = extended_smoke.collect_ax_window_buttons(
+            "popup", labels, read_node=tree.__getitem__
+        )
+        self.assertEqual(parent_found, {"Allow": [], "Block": [], "Dismiss": []})
+        self.assertEqual(popup_found, {"Allow": ["allow"], "Block": ["block"], "Dismiss": ["dismiss"]})
+        prompt = extended_smoke.classify_permission_prompt_windows([
+            ("popup", popup_found, False),
+            ("parent", parent_found, False),
+        ])
+        self.assertEqual(
+            prompt,
+            {"mode": "zan-gpu", "window": "popup", "allow": "allow", "block": "block"},
+        )
+
     def test_permission_prompt_mode_rejects_chrome_fallback_on_0_6_14_and_newer(self):
         with tempfile.TemporaryDirectory() as tmp:
             manifest = Path(tmp) / "engine-manifest.json"
