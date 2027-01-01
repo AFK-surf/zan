@@ -890,6 +890,15 @@ bool ZanStandaloneWebContentsHost::IsModalDialogActive() const {
   return manager && manager->IsDialogActive();
 }
 
+bool ZanStandaloneWebContentsHost::IsPendingAutoCloseForDownload() const {
+  if (download_close_scheduled_) {
+    return true;
+  }
+  return download_auto_close_armed_ && web_contents_ &&
+         web_contents_->GetController().IsInitialNavigation() &&
+         !IsModalDialogActive();
+}
+
 // static
 bool ZanStandaloneWebContentsHost::MaybeLaunchExternalProtocol(
     content::WebContents* source,

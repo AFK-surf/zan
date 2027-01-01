@@ -12,6 +12,7 @@
 #include "base/files/file_path.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/i18n/rtl.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/location.h"
@@ -38,6 +39,7 @@
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/navigator/browser_navigator.h"
 #include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/startup/startup_tab.h"
@@ -45,23 +47,31 @@
 #include "chrome/browser/ui/zan/zan_bubble_anchor_policy.h"
 #include "chrome/browser/ui/zan/zan_context_menu_widget.h"
 #include "chrome/browser/ui/zan/zan_copy_url_policy.h"
+#include "chrome/browser/ui/zan/zan_download_flight_policy.h"
+#include "chrome/browser/ui/zan/zan_download_flight_widget.h"
+#include "chrome/browser/ui/zan/zan_download_observer.h"
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_theme_view.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_little_zan_download_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_peek_entry_points.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_sidebar_mode_policy.h"
 #include "chrome/browser/ui/zan/zan_standalone_web_contents_host.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_window_backdrop.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "chrome/common/chrome_switches.h"
 #include "chrome/common/pref_names.h"
+#include "chrome/common/webui_url_constants.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "components/javascript_dialogs/app_modal_dialog_manager.h"
 #include "components/keep_alive_registry/keep_alive_registry.h"
@@ -73,6 +83,7 @@
 #include "components/prefs/pref_service.h"
 #include "components/zoom/page_zoom.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/download_item_utils.h"
 #include "content/public/browser/file_select_listener.h"
 #include "content/public/browser/invalidate_type.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
@@ -115,6 +126,7 @@
 #include "ui/display/types/display_constants.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/gfx/animation/animation.h"
 #include "ui/gfx/color_utils.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
@@ -368,6 +380,7 @@ class LittleZan final : public views::WidgetDelegate,
 
   ~LittleZan() override {
     std::erase(LiveLittleZanWindows(), this);
+    ResetDownloadFeedback();
     if (toast_) {
       toast_->Dismiss();
       toast_.reset();
@@ -464,6 +477,17 @@ class LittleZan final : public views::WidgetDelegate,
     contents_->SetDelegate(this);
     page_->SetWebContents(contents_.get());
     standalone_host_.Attach(contents_.get(), profile_, widget_.get(), page_);
+    AttachPeekLinkArming(contents_.get());
+    download_observer_ = std::make_unique<ZanDownloadObserver>(
+        base::DoNothing(),
+        base::BindRepeating(&LittleZan::OnDownloadToast, weak_.GetWeakPtr()),
+        base::BindRepeating(&LittleZan::OnDownloadStarted, weak_.GetWeakPtr()),
+        base::BindRepeating(
+            [](base::WeakPtr<LittleZan> self, download::DownloadItem* item) {
+              return self && self->OwnsDownloadItem(item);
+            },
+            weak_.GetWeakPtr()));
+    download_observer_->SetProfile(profile_);
     if (!AttachInvarNativeViewPlatform(bar_, NativeBar(), false,
                                        SurfaceKey())) {
       return false;
@@ -804,6 +828,7 @@ class LittleZan final : public views::WidgetDelegate,
   void OnWidgetDestroying(views::Widget* widget) override {
     widget->RemoveObserver(this);
     GetContentsView()->RemoveObserver(this);
+    ResetDownloadFeedback();
     weak_.InvalidateWeakPtrs();
     if (toast_) {
       toast_->Dismiss();
@@ -1551,6 +1576,7 @@ class LittleZan final : public views::WidgetDelegate,
       return false;
     }
     auto promoted = contents_->GetWeakPtr();
+    ResetDownloadFeedback();
     standalone_host_.DetachForPromoteOrDestroy(/*for_promote=*/true);
     contents_->SetDelegate(nullptr);
 #if BUILDFLAG(IS_MAC)
@@ -1620,7 +1646,7 @@ class LittleZan final : public views::WidgetDelegate,
     return true;
   }
 
-  void ShowToast(const std::string& message) {
+  void ShowToast(const std::string& message, bool notice = false) {
     if (!widget_ || widget_->IsClosed() || message.empty()) {
       return;
     }
@@ -1628,7 +1654,245 @@ class LittleZan final : public views::WidgetDelegate,
       toast_ = std::make_unique<ZanToastWidget>();
     }
     toast_->Show(widget_.get(), message, frame_.solid_argb,
-                 LittleZanToastTopInsetDip(fullscreen_.IsTabFullscreen()));
+                 LittleZanToastTopInsetDip(fullscreen_.IsTabFullscreen()),
+                 /*action_kind=*/std::string(),
+                 /*action_tab_id=*/std::nullopt,
+                 /*on_action=*/base::OnceClosure(), notice);
+  }
+
+  void ResetDownloadFeedback() {
+    if (download_observer_) {
+      download_observer_->Reset();
+      download_observer_.reset();
+    }
+    if (download_flight_) {
+      download_flight_->End();
+      download_flight_.reset();
+    }
+    if (download_dock_) {
+      download_dock_->End();
+      download_dock_.reset();
+    }
+  }
+
+  bool OwnsDownloadItem(download::DownloadItem* item) const {
+    return ShouldLittleZanObserveDownloadItem(
+        item != nullptr, contents_ != nullptr,
+        item && contents_ &&
+            content::DownloadItemUtils::GetWebContents(item) ==
+                contents_.get());
+  }
+
+  LittleZanDownloadFeedbackInput BuildDownloadFeedbackInput() const {
+    return {
+        .has_contents = contents_ != nullptr,
+        .widget_alive = widget_ != nullptr,
+        .widget_closed = !widget_ || widget_->IsClosed(),
+        .widget_minimized = widget_ && widget_->IsMinimized(),
+        .widget_active = widget_ && widget_->IsActive(),
+        .before_unload = before_unload_,
+        .discard = discard_,
+        .shrinking = shrinking_,
+        .pending_auto_close_for_download =
+            standalone_host_.IsPendingAutoCloseForDownload(),
+    };
+  }
+
+  void HandoffDownloadToastToMainWindow(const std::string& message, bool held) {
+    if (!profile_ || message.empty()) {
+      return;
+    }
+    base::WeakPtr<BrowserWindowInterface> host_weak;
+    GlobalBrowserCollection::GetInstance()->ForEach(
+        [&](BrowserWindowInterface* browser) {
+          ui::BaseWindow* bw = browser ? browser->GetWindow() : nullptr;
+          ZanInvarSidebar* sidebar =
+              browser ? ZanInvarSidebar::ForMenuBar(browser) : nullptr;
+          if (!CanHandoffLittleZanToastToBrowser({
+                  .browser_alive = browser != nullptr,
+                  .is_normal_type =
+                      browser &&
+                      browser->GetType() == BrowserWindowInterface::TYPE_NORMAL,
+                  .is_delete_scheduled =
+                      browser && browser->IsDeleteScheduled(),
+                  .profile_matches =
+                      browser && browser->GetProfile() == profile_,
+                  .window_visible_not_minimized =
+                      bw && bw->IsVisible() && !bw->IsMinimized(),
+                  .has_invar_sidebar = sidebar != nullptr,
+                  .sidebar_active_browser_matches =
+                      sidebar && sidebar->GetActiveBrowser() == browser,
+              })) {
+            return true;
+          }
+          host_weak = browser->GetWeakPtr();
+          return false;
+        },
+        BrowserCollection::Order::kActivation);
+    if (!host_weak) {
+      return;
+    }
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](base::WeakPtr<BrowserWindowInterface> host, std::string msg,
+               bool is_held) {
+              if (!host) {
+                return;
+              }
+              ui::BaseWindow* bw = host->GetWindow();
+              ZanInvarSidebar* sidebar = ZanInvarSidebar::ForMenuBar(host.get());
+              if (!CanHandoffLittleZanToastToBrowser({
+                      .browser_alive = true,
+                      .is_normal_type = host->GetType() ==
+                                        BrowserWindowInterface::TYPE_NORMAL,
+                      .is_delete_scheduled = host->IsDeleteScheduled(),
+                      .profile_matches = true,
+                      .window_visible_not_minimized =
+                          bw && bw->IsVisible() && !bw->IsMinimized(),
+                      .has_invar_sidebar = sidebar != nullptr,
+                      .sidebar_active_browser_matches =
+                          sidebar && sidebar->GetActiveBrowser() == host.get(),
+                  })) {
+                return;
+              }
+              sidebar->ShowHandoffDownloadToast(msg, is_held);
+            },
+            host_weak, message, held));
+  }
+
+  void OnDownloadToast(const std::string& message, bool held) {
+    if (message.empty()) {
+      return;
+    }
+    switch (ResolveLittleZanDownloadFeedback(BuildDownloadFeedbackInput())) {
+      case LittleZanDownloadFeedbackAction::kSuppress:
+        return;
+      case LittleZanDownloadFeedbackAction::kHandoffToMainWindow:
+        HandoffDownloadToastToMainWindow(message, held);
+        return;
+      case LittleZanDownloadFeedbackAction::kShowInLittleZan:
+        ShowToast(message, /*notice=*/held);
+        return;
+    }
+  }
+
+  void OnDownloadStarted() {
+    const LittleZanDownloadStartPlan start_plan = ResolveLittleZanDownloadStart(
+        BuildDownloadFeedbackInput(), ZanDownloadFlightWidget::IsAvailable(),
+        gfx::Animation::PrefersReducedMotion(), base::i18n::IsRTL());
+    if (!start_plan.show_dock) {
+      return;
+    }
+    const ToastColors colors = ComputeToastColors(frame_.solid_argb);
+    const uint32_t fill = ArgbToRgba(colors.fill_argb);
+    const uint32_t ink = ArgbToRgba(colors.ink_argb);
+    const auto rect = [](const gfx::Rect& r) {
+      return FlightRect{static_cast<double>(r.x()), static_cast<double>(r.y()),
+                        static_cast<double>(r.width()),
+                        static_cast<double>(r.height())};
+    };
+    const FlightRect client = rect(widget_->GetClientAreaBoundsInScreen());
+    const FlightRect popup = DownloadDockPopup(client, start_plan.dock_at_right);
+    const FlightRect target = DownloadDockTile(client, start_plan.dock_at_right);
+    if (!download_dock_ || download_dock_->parent() != widget_.get()) {
+      download_dock_ = std::make_unique<ZanDownloadFlightWidget>(
+          widget_.get(),
+          base::BindRepeating(&LittleZan::OpenDownloadsInMainWindow,
+                              weak_.GetWeakPtr()));
+    }
+    download_dock_->Dock(
+        gfx::Rect(static_cast<int>(popup.x), static_cast<int>(popup.y),
+                  static_cast<int>(popup.w), static_cast<int>(popup.h)),
+        start_plan.dock_at_right, fill, ink);
+    if (!start_plan.run_flight) {
+      return;
+    }
+    const FlightRect window = rect(widget_->GetWindowBoundsInScreen());
+    gfx::Rect page_screen = contents_->GetContainerBounds();
+    if (page_screen.IsEmpty() && page_) {
+      page_screen = page_->GetBoundsInScreen();
+    }
+    std::optional<FlightPoint> press;
+    int64_t press_age_ms = 0;
+    if (const auto last = GetLastPagePress(profile_)) {
+      press = FlightPoint{last->screen.x(), last->screen.y()};
+      press_age_ms = (base::TimeTicks::Now() - last->time).InMilliseconds();
+    }
+    const auto plan = PlanDownloadFlight(
+        DownloadFlightOrigin(press, press_age_ms, window, rect(page_screen)),
+        target, window);
+    if (!plan) {
+      return;
+    }
+    if (!download_flight_ || download_flight_->parent() != widget_.get()) {
+      download_flight_ =
+          std::make_unique<ZanDownloadFlightWidget>(widget_.get());
+    }
+    download_flight_->Fly(*plan, ink, fill);
+  }
+
+  void OpenDownloadsInMainWindow() {
+    if (!profile_ || !widget_ || widget_->IsClosed()) {
+      return;
+    }
+    auto self = weak_.GetWeakPtr();
+    base::WeakPtr<BrowserWindowInterface> window;
+    BrowserWindowInterface* target = ZanInvarSidebar::PrepareLittleZanTarget(
+        profile_, std::string(), &window);
+    if (!self || !profile_) {
+      return;
+    }
+    base::WeakPtr<BrowserWindowInterface> target_weak =
+        target ? target->GetWeakPtr() : nullptr;
+    ZanInvarSidebar* sidebar =
+        window ? ZanInvarSidebar::ForMenuBar(window.get()) : nullptr;
+    const LittleZanDockClickAction action = ResolveLittleZanDockClickAction(
+        target_weak != nullptr, window && window->GetWindow() != nullptr,
+        sidebar != nullptr);
+    if (action == LittleZanDockClickAction::kNone) {
+      return;
+    }
+    if (PrefService* prefs = profile_->GetPrefs()) {
+      prefs->SetString(kLibrarySectionPref, "downloads");
+    }
+#if BUILDFLAG(IS_MAC)
+    if (widget_ && !widget_->IsClosed()) {
+      ReleaseLittleZanFront(widget_.get());
+    }
+#endif
+    if (!self || !window || !window->GetWindow()) {
+      return;
+    }
+    if (window->GetWindow()->IsMinimized()) {
+      window->GetWindow()->Restore();
+      if (!self || !window || !window->GetWindow()) {
+        return;
+      }
+    }
+    window->GetWindow()->Show();
+    if (!self || !window || !window->GetWindow()) {
+      return;
+    }
+    window->GetWindow()->Activate();
+    if (!self || !window || !window->GetWindow() || !target_weak ||
+        !target_weak->GetWindow()) {
+      return;
+    }
+    if (action == LittleZanDockClickAction::kOpenSidebarDownloads) {
+      if (auto* live_sidebar = ZanInvarSidebar::ForMenuBar(window.get());
+          live_sidebar &&
+          live_sidebar->GetActiveBrowser() == target_weak.get()) {
+        live_sidebar->PushHostUiAction("library:downloads");
+      }
+      return;
+    }
+    NavigateParams nav_params(target_weak.get(),
+                              GURL(chrome::kChromeUIDownloadsURL),
+                              ui::PAGE_TRANSITION_AUTO_TOPLEVEL);
+    nav_params.disposition = WindowOpenDisposition::kSingletonTab;
+    nav_params.window_action = NavigateParams::WindowAction::kShowWindow;
+    ::Navigate(&nav_params);
   }
 
   void CopyCurrentUrl(base::OnceCallback<void(bool)> done) {
@@ -2035,6 +2299,9 @@ class LittleZan final : public views::WidgetDelegate,
   int menu_close_seq_ = 0;
   int url_edit_open_seq_ = 0;
   std::unique_ptr<ZanToastWidget> toast_;
+  std::unique_ptr<ZanDownloadFlightWidget> download_flight_;
+  std::unique_ptr<ZanDownloadFlightWidget> download_dock_;
+  std::unique_ptr<ZanDownloadObserver> download_observer_;
   std::unique_ptr<ZanOmniboxSession> omnibox_session_;
   uint64_t omnibox_seq_ = 0;
   std::string omnibox_query_;

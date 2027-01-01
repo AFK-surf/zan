@@ -389,6 +389,10 @@ bool ZanShellView::IsOverlayShowing() const {
   return overlay_ && overlay_->IsShowing();
 }
 
+bool ZanShellView::IsPeekActive() const {
+  return peek_ && peek_->IsActive();
+}
+
 bool ZanShellView::IsEmptyNtpShowing() const {
   return empty_ntp_ && empty_ntp_->IsShowing();
 }
