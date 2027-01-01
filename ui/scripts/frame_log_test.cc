@@ -19,6 +19,12 @@ int main() {
   store.append(slow, ts);
   auto frozen = snap();
   assert(frozen.summary.find("1 slow frame") == 0);
+  assert(frozen.summary_json.find("\"kind\":\"ready\",\"slow_frames\":1") != std::string::npos);
+  assert(frozen.summary_json.find("\"bytes\":" + std::to_string(frozen.body.size())) != std::string::npos);
+  auto escaped = store.snapshot(ts, "0.3.6", "OS \"quoted\" \\ \n\t", 200, 0, 2);
+  assert(escaped.summary_json.find("\"os\":\"OS \\\"quoted\\\" \\\\ \\n\\t\"") != std::string::npos);
+  assert(escaped.summary_json.find("\"hz\":0") != std::string::npos);
+  assert(escaped.summary_json.find("\"dropped\":2") != std::string::npos);
   assert(frozen.body.find("\"surface\":\"settings\",\"action\":\"open_settings\"") != std::string::npos);
   assert(frozen.body.find("\"over_us\":43333") != std::string::npos);
   auto dir = root / "Diagnostics" / "v1";

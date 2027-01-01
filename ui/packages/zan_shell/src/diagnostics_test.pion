@@ -1,4 +1,5 @@
 import "lg"
+import "shell_ui"
 import "signals"
 import "ui"
 import "view"
@@ -67,5 +68,69 @@ test "diagnostic preview pages respond to narrow-window clicks in both direction
     click("Previous page")
     check(0)
     t.dispose()
+  })
+}
+
+test "diagnostic structured summary renders all status kinds, ready branches, and fallbacks in EN and ZH" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+
+    // 1. Simple status kinds in EN and ZH
+    let statuses = [
+      ("{\"kind\":\"read_error\"}", "Local diagnostics could not be read.", "无法读取本地诊断信息。"),
+      ("{\"kind\":\"saved\"}", "Diagnostics saved.", "诊断信息已保存。"),
+      ("{\"kind\":\"save_error\"}", "Could not save the diagnostics file.", "无法保存诊断文件。"),
+      ("{\"kind\":\"unavailable\"}", "Diagnostics unavailable.", "诊断信息不可用。"),
+    ]
+    for s in statuses {
+      shell_ui::set_locale(shell_ui::Locale::En)
+      debug_assert(diagnostic_render_summary(s.0) == s.1, "EN status: " + s.0)
+      shell_ui::set_locale(shell_ui::Locale::ZhHans)
+      debug_assert(diagnostic_render_summary(s.0) == s.2, "ZH status: " + s.0)
+    }
+
+    // 2. Fallback safety: empty string, plain text, malformed JSON, non-object JSON, unknown kind
+    for fallback in ["", "Plain fallback text.", "{not valid json", "[1,2,3]", "{\"kind\":\"future_kind\"}"] {
+      shell_ui::set_locale(shell_ui::Locale::En)
+      debug_assert(diagnostic_render_summary(fallback) == fallback, "EN fallback: " + fallback)
+      shell_ui::set_locale(shell_ui::Locale::ZhHans)
+      debug_assert(diagnostic_render_summary(fallback) == fallback, "ZH fallback: " + fallback)
+    }
+
+    // 3. Ready: 0 slow frames, refresh rate available, no timed child note
+    let zero_json = "{\"kind\":\"ready\",\"slow_frames\":0,\"first_utc\":\"\",\"last_utc\":\"\",\"ver\":\"0.3.6\",\"os\":\"macOS 15.2.0\",\"scale\":200,\"hz\":120,\"bytes\":383,\"dropped\":0,\"unreadable\":0,\"browser_hangs\":{\"available\":true,\"count\":0},\"gpu_hangs\":{\"available\":false,\"count\":0},\"renderer_hangs\":{\"available\":false,\"count\":0},\"timed_child_note\":false,\"crash_reports\":{\"available\":false,\"count\":0,\"status\":\"unavailable\",\"read_errors\":0,\"truncated\":false},\"latest_browser_hang\":null,\"latest_gpu_probe\":null,\"latest_renderer_probe\":null,\"latest_crash\":null}"
+    let zero_en_expected = "0 slow frames. Each entry includes time, surface, action, frame duration and budget. Zan 0.3.6, macOS 15.2.0, 200%, 120 Hz. 383 bytes. Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded): 0. GPU probes (late reply including IPC, or interrupted without duration): unavailable. Renderer probes (late reply including IPC, or interrupted without duration): unavailable. Crash reports (time, version, process type and bytes): unavailable. Zan does not upload or send these records. Records stay in your Zan data directory. The export is saved where you choose."
+    shell_ui::set_locale(shell_ui::Locale::En)
+    debug_assert(diagnostic_render_summary(zero_json) == zero_en_expected, "EN zero slow frames mismatch: " + diagnostic_render_summary(zero_json))
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    let zero_zh = diagnostic_render_summary(zero_json)
+    debug_assert(zero_zh.starts_with("慢帧数：0。每条记录包含时间、界面、操作、帧耗时与预算。Zan 0.3.6，macOS 15.2.0，200%，120 Hz。383 字节。"), "ZH zero slow frames prefix: " + zero_zh)
+    debug_assert(!zero_zh.contains("计时子进程回复"), "ZH zero must not include timed child note")
+
+    // 4. Ready: 1 slow frame, missing refresh rate, interrupted hang with upper bound unavailable, probes, crash + read errors + scan limit + unreadable
+    let one_json = "{\"kind\":\"ready\",\"slow_frames\":1,\"first_utc\":\"2027-01-01\",\"last_utc\":\"2027-01-01\",\"ver\":\"1.0\",\"os\":\"Windows 10.0.26100\",\"scale\":150,\"hz\":0,\"bytes\":1234,\"dropped\":3,\"unreadable\":2,\"browser_hangs\":{\"available\":true,\"count\":1},\"gpu_hangs\":{\"available\":true,\"count\":1},\"renderer_hangs\":{\"available\":true,\"count\":1},\"timed_child_note\":true,\"crash_reports\":{\"available\":true,\"count\":4,\"status\":\"partial\",\"read_errors\":2,\"truncated\":true},\"latest_browser_hang\":{\"utc\":\"2027-01-01 06:07:46\",\"interrupted\":true,\"duration_ms\":-1,\"has_upper\":false,\"upper_ms\":-1,\"action\":\"switch_tab\"},\"latest_gpu_probe\":{\"utc\":\"2027-01-01 06:07:47\",\"interrupted\":false,\"duration_ms\":780,\"action\":\"open_menu\"},\"latest_renderer_probe\":{\"utc\":\"2027-01-01 06:07:48\",\"interrupted\":true,\"duration_ms\":-1,\"action\":\"close_menu\"},\"latest_crash\":{\"utc\":\"2027-01-01 06:07:49\",\"process_type\":\"renderer\",\"version\":\"1.0\",\"size_bytes\":2048}}"
+    let one_en_expected = "1 slow frame (2027-01-01 to 2027-01-01 UTC). Each entry includes time, surface, action, frame duration and budget. Zan 1.0, Windows 10.0.26100, 150%, refresh rate unavailable. 1234 bytes. Dropped since launch: 3. Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded): 1. GPU probes (late reply including IPC, or interrupted without duration): 1. Renderer probes (late reply including IPC, or interrupted without duration): 1. A timed child reply means no debugger was detected during observation. Crash reports (time, version, process type and bytes): 4. Crash inventory read errors: 2. Scan limit reached (512 entries or 256 recent reports). Latest browser UI hang: 2027-01-01 06:07:46 UTC, interrupted (upper bound unavailable), switch_tab. Latest GPU probe: 2027-01-01 06:07:47 UTC, 780 ms, open_menu. Latest renderer probe: 2027-01-01 06:07:48 UTC, interrupted, close_menu. Latest crash: 2027-01-01 06:07:49 UTC, renderer, version 1.0, 2048 bytes. Unreadable segments: 2. Zan does not upload or send these records. Records stay in your Zan data directory. The export is saved where you choose."
+    shell_ui::set_locale(shell_ui::Locale::En)
+    debug_assert(diagnostic_render_summary(one_json) == one_en_expected, "EN one slow frame mismatch: " + diagnostic_render_summary(one_json))
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    let one_zh = diagnostic_render_summary(one_json)
+    debug_assert(one_zh.contains("慢帧数：1（2027-01-01 至 2027-01-01 UTC）。") && one_zh.contains("刷新率不可用。") && one_zh.contains("启动后丢弃：3。") && one_zh.contains("崩溃清单读取错误：2。") && one_zh.contains("已达到扫描上限（512 条或最近 256 份报告）。") && one_zh.contains("最近一次浏览器界面卡顿：2027-01-01 06:07:46 UTC，已中断（上限不可用），switch_tab。") && one_zh.contains("最近一次崩溃：2027-01-01 06:07:49 UTC，renderer，版本 1.0，2048 字节。") && one_zh.contains("无法读取的分段：2。"), "ZH one slow frame: " + one_zh)
+
+    // 5. Ready: multiple slow frames, historical unavailable categories, hang with upper bound
+    let multi_json = "{\"kind\":\"ready\",\"slow_frames\":5,\"first_utc\":\"2026-12-28\",\"last_utc\":\"2027-01-01\",\"ver\":\"1.0\",\"os\":\"macOS\",\"scale\":200,\"hz\":60,\"bytes\":4096,\"dropped\":0,\"unreadable\":0,\"browser_hangs\":{\"available\":false,\"count\":2},\"gpu_hangs\":{\"available\":false,\"count\":1},\"renderer_hangs\":{\"available\":false,\"count\":1},\"timed_child_note\":true,\"crash_reports\":{\"available\":false,\"count\":1,\"status\":\"unavailable\",\"read_errors\":0,\"truncated\":false},\"latest_browser_hang\":{\"utc\":\"2027-01-01 06:07:46\",\"interrupted\":false,\"duration_ms\":780,\"has_upper\":true,\"upper_ms\":800,\"action\":\"open_settings\"},\"latest_gpu_probe\":null,\"latest_renderer_probe\":null,\"latest_crash\":null}"
+    let multi_en_expected = "5 slow frames (2026-12-28 to 2027-01-01 UTC). Each entry includes time, surface, action, frame duration and budget. Zan 1.0, macOS, 200%, 60 Hz. 4096 bytes. Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded): 2 (historical; currently unavailable). GPU probes (late reply including IPC, or interrupted without duration): 1 (historical; currently unavailable). Renderer probes (late reply including IPC, or interrupted without duration): 1 (historical; currently unavailable). A timed child reply means no debugger was detected during observation. Crash reports (time, version, process type and bytes): 1 (historical; currently unavailable). Latest browser UI hang: 2027-01-01 06:07:46 UTC, at least 780 ms (up to 800 ms), open_settings. Zan does not upload or send these records. Records stay in your Zan data directory. The export is saved where you choose."
+    shell_ui::set_locale(shell_ui::Locale::En)
+    debug_assert(diagnostic_render_summary(multi_json) == multi_en_expected, "EN multi slow frames mismatch: " + diagnostic_render_summary(multi_json))
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    let multi_zh = diagnostic_render_summary(multi_json)
+    debug_assert(multi_zh.contains("慢帧数：5（2026-12-28 至 2027-01-01 UTC）。") && multi_zh.contains("2（历史记录；当前不可用）。") && multi_zh.contains("至少 780 ms（最高 800 ms），open_settings。"), "ZH multi slow frames: " + multi_zh)
+
+    for out in [zero_zh, one_zh, multi_zh] {
+      for bad in ["unavailable", "Latest ", "upper bound", "interrupted", " to ", "up to", "historical", "slow frame", "does not upload", ", version ", "(", ")"] {
+        debug_assert(!out.contains(bad), "ZH must not leak '" + bad + "': " + out)
+      }
+    }
+
+    shell_ui::reset_locale_for_test()
   })
 }

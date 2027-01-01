@@ -4,6 +4,7 @@ pub extern "C" fn frame(seq : Int64, surface : Int, action : Int, work_us : Int,
 extern "C" fn prepare_native(sid : Int, version : Ptr, len : Int, scale : Int, hz : Int) -> Unit = "zan_diag_prepare"
 pub extern "C" fn state(sid : Int) -> Int = "zan_diag_state"
 extern "C" fn message_native(sid : Int) -> Ptr = "zan_diag_message"
+extern "C" fn summary_json_native(sid : Int) -> Ptr = "zan_diag_summary_json"
 pub extern "C" fn save(sid : Int) -> Unit = "zan_diag_save"
 pub extern "C" fn forget(sid : Int) -> Unit = "zan_diag_forget"
 
@@ -14,6 +15,10 @@ pub fn prepare(sid : Int, version : String, scale : Int, hz : Int) -> Unit {
 
 pub fn message(sid : Int) -> String {
   unsafe { cstr_to_str(message_native(sid)) }
+}
+
+pub fn summary_json(sid : Int) -> String {
+  unsafe { cstr_to_str(summary_json_native(sid)) }
 }
 
 pub extern "C" fn mark(action : Int) -> Unit = "zan_diag_mark_v1"

@@ -108,6 +108,9 @@ struct CrashManifest {
   size_t count = 0, errors = 0;
   int64_t latest_ms = 0;
   std::string latest_detail;
+  std::string latest_process_type;
+  std::string latest_version;
+  uint64_t latest_size_bytes = 0;
   bool available = false, truncated = false;
   const char* status() const {
     if (!available) return "unavailable";
@@ -151,6 +154,9 @@ inline CrashManifest crash_manifest(const std::filesystem::path& root, int64_t t
       int64_t at = int64_t(header.seconds) * 1000;
       if (at >= result.latest_ms) {
         result.latest_ms = at;
+        result.latest_process_type = header.type;
+        result.latest_version = header.version;
+        result.latest_size_bytes = size;
         result.latest_detail = header.type + ", version " + header.version + ", " + std::to_string(size) + " bytes";
       }
       if (result.count++) result.rows += ',';
