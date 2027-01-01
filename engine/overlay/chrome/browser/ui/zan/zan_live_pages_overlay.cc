@@ -1,0 +1,910 @@
+#include "chrome/browser/ui/zan/zan_live_pages_overlay.h"
+
+#include <map>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "base/functional/bind.h"
+#include "base/no_destructor.h"
+#include "build/build_config.h"
+#include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/file_select_helper.h"
+#include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/sessions/session_tab_helper_factory.h"
+#include "chrome/browser/ui/browser_commands.h"
+#include "chrome/browser/ui/browser_tabstrip.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/navigator/browser_navigator.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
+#include "chrome/browser/ui/tabs/split_tab_metrics.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/zan/zan_frame_spacing.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_live_pages_policy.h"
+#include "chrome/browser/ui/zan/zan_live_pages_pool.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "components/input/native_web_keyboard_event.h"
+#include "components/split_tabs/split_tab_visual_data.h"
+#include "components/tab_groups/tab_group_id.h"
+#include "components/tabs/public/split_tab_data.h"
+#include "content/public/browser/file_select_listener.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_widget_host.h"
+#include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/web_contents.h"
+#include "third_party/blink/public/common/input/web_mouse_wheel_event.h"
+#include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
+#include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
+#include "ui/base/accelerators/accelerator.h"
+#include "ui/compositor/layer.h"
+#include "ui/content_accelerators/accelerator_util.h"
+#include "ui/events/blink/web_input_event.h"
+#include "ui/events/event.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
+#include "ui/views/controls/webview/webview.h"
+#include "url/gurl.h"
+
+namespace zan {
+namespace {
+
+std::map<const BrowserWindowInterface*, ZanLivePagesOverlay*>&
+OverlaysByBrowser() {
+  static base::NoDestructor<
+      std::map<const BrowserWindowInterface*, ZanLivePagesOverlay*>>
+      map;
+  return *map;
+}
+
+void ActivateBrowserWindow(BrowserWindowInterface* browser) {
+  if (auto* bv = BrowserView::GetBrowserViewForBrowser(browser);
+      bv && bv->GetWidget()) {
+    bv->GetWidget()->Activate();
+  }
+}
+
+bool FocusSplitIfMounted(ZanLivePagesPool* pool, const std::string& pin_id) {
+  auto kind = pool ? pool->GetMountKind(pin_id) : std::nullopt;
+  if (!kind || *kind != ZanLivePagesPool::MountKind::kSplit) return false;
+  BrowserWindowInterface* target = pool->FindMountedBrowser(pin_id);
+  TabStripModel* model = target ? target->GetTabStripModel() : nullptr;
+  if (!model) return false;
+  for (int i = 0; i < model->count(); ++i) {
+    if (GetTabLivePageCompanionPinId(model->GetWebContentsAt(i)) == pin_id) {
+      model->ActivateTabAt(i);
+      ActivateBrowserWindow(target);
+      return true;
+    }
+  }
+  return false;
+}
+
+struct PinSplitBase {
+  base::WeakPtr<content::WebContents> base_wc;
+  base::WeakPtr<content::WebContents> old_comp;
+  bool active_is_companion = false;
+  std::string_view error;
+};
+
+PinSplitBase ResolvePinSplitBase(TabStripModel* model) {
+  PinSplitBase out;
+  content::WebContents* active =
+      (model && model->active_index() != TabStripModel::kNoTab)
+          ? model->GetActiveWebContents()
+          : nullptr;
+  if (!active || IsEmptyPlaceholderTab(active)) {
+    out.error = live_pages_wire::kErrNoBaseTab;
+    return out;
+  }
+  if (auto split = model->GetSplitForTab(model->active_index())) {
+    if (const auto* data = model->GetSplitData(*split)) {
+      for (tabs::TabInterface* tab : data->ListTabs()) {
+        content::WebContents* wc = tab ? tab->GetContents() : nullptr;
+        if (!wc) continue;
+        if (IsLivePageCompanionWebContents(wc)) out.old_comp = wc->GetWeakPtr();
+        else if (!IsEmptyPlaceholderTab(wc)) out.base_wc = wc->GetWeakPtr();
+      }
+    }
+    if (!out.old_comp) out.error = live_pages_wire::kErrAlreadySplit;
+    else if (!out.base_wc) out.error = live_pages_wire::kErrNoBaseTab;
+    else out.active_is_companion = (out.old_comp.get() == active);
+    return out;
+  }
+  if (IsLivePageCompanionWebContents(active)) {
+    out.error = live_pages_wire::kErrNoBaseTab;
+    return out;
+  }
+  out.base_wc = active->GetWeakPtr();
+  return out;
+}
+
+gfx::Rect ContentsAreaScreenBounds(BrowserWindowInterface* browser) {
+  auto* bv = BrowserView::GetBrowserViewForBrowser(browser);
+  if (!bv) return {};
+  views::View* view = bv->contents_container();
+  return view ? view->GetBoundsInScreen() : bv->GetBoundsInScreen();
+}
+
+int CardTopInsetDip(BrowserWindowInterface* browser, bool rail_on_right) {
+#if BUILDFLAG(IS_WIN)
+  auto* bv = BrowserView::GetBrowserViewForBrowser(browser);
+  if (rail_on_right && IsTopToolbarHiddenForBrowser(browser) &&
+      (!bv || !bv->IsFullscreen())) {
+    return kLivePagesWinCardTopDip;
+  }
+#endif
+  return kLivePagesGapDip;
+}
+
+}  // namespace
+
+class ZanLivePagesOverlay::ModalFileSelectListener final
+    : public content::FileSelectListener {
+ public:
+  ModalFileSelectListener(base::ScopedClosureRunner unlock,
+                          scoped_refptr<content::FileSelectListener> inner)
+      : unlock_(std::move(unlock)), inner_(std::move(inner)) {}
+
+  void FileSelected(std::vector<blink::mojom::FileChooserFileInfoPtr> files,
+                    const base::FilePath& base_dir,
+                    blink::mojom::FileChooserParams::Mode mode) override {
+    unlock_.RunAndReset();
+    if (inner_) inner_->FileSelected(std::move(files), base_dir, mode);
+  }
+
+  void FileSelectionCanceled() override {
+    unlock_.RunAndReset();
+    if (inner_) inner_->FileSelectionCanceled();
+  }
+
+ private:
+  ~ModalFileSelectListener() override = default;
+
+  base::ScopedClosureRunner unlock_;
+  scoped_refptr<content::FileSelectListener> inner_;
+};
+
+class ZanLivePagesOverlay::ScrimView final : public views::View {
+ public:
+  explicit ScrimView(ZanLivePagesOverlay* owner) : owner_(owner) {}
+
+  void DetachOwner() {
+    owner_ = nullptr;
+    card_host_ = nullptr;
+  }
+  void set_card_host(const views::View* card_host) { card_host_ = card_host; }
+
+  bool OnMousePressed(const ui::MouseEvent& event) override {
+    if (!owner_ || IsInsideCard(event.location())) return false;
+    owner_->OnScrimOutsideClick();
+    return true;
+  }
+
+  bool OnMouseWheel(const ui::MouseWheelEvent& event) override {
+    if (!owner_ || IsInsideCard(event.location())) return false;
+    owner_->ForwardWheelToBasePage(
+        views::View::ConvertPointToScreen(this, event.location()),
+        ui::MakeWebMouseWheelEvent(event));
+    return true;
+  }
+
+  void OnScrollEvent(ui::ScrollEvent* event) override {
+    if (!event || !owner_ || IsInsideCard(event->location()) ||
+        event->type() != ui::EventType::kScroll) {
+      return;
+    }
+    owner_->ForwardWheelToBasePage(
+        views::View::ConvertPointToScreen(this, event->location()),
+        ui::MakeWebMouseWheelEvent(*event));
+    event->SetHandled();
+  }
+
+ private:
+  bool IsInsideCard(const gfx::Point& pt) const {
+    return card_host_ && card_host_->bounds().Contains(pt);
+  }
+
+  raw_ptr<ZanLivePagesOverlay> owner_ = nullptr;
+  raw_ptr<const views::View> card_host_ = nullptr;
+};
+
+// static
+ZanLivePagesOverlay* ZanLivePagesOverlay::ForBrowser(
+    BrowserWindowInterface* browser) {
+  auto it = OverlaysByBrowser().find(browser);
+  return it != OverlaysByBrowser().end() ? it->second : nullptr;
+}
+
+// static
+ZanLivePagesOverlay* ZanLivePagesOverlay::FromContents(
+    const content::WebContents* wc) {
+  if (!wc) return nullptr;
+  for (const auto& [_, overlay] : OverlaysByBrowser()) {
+    if (overlay && overlay->contents_.get() == wc) return overlay;
+  }
+  return nullptr;
+}
+
+ZanLivePagesOverlay::ZanLivePagesOverlay(BrowserWindowInterface* browser)
+    : browser_(browser) {
+  OverlaysByBrowser()[browser_] = this;
+  if (auto* pool = ZanLivePagesPool::Get(browser_->GetProfile())) {
+    pool->RegisterBrowser(browser_);
+    pool_sub_ = pool->RegisterChangedCallback(base::BindRepeating(
+        &ZanLivePagesOverlay::OnPoolChanged, weak_.GetWeakPtr()));
+  }
+}
+
+ZanLivePagesOverlay::~ZanLivePagesOverlay() {
+  if (auto it = OverlaysByBrowser().find(browser_);
+      it != OverlaysByBrowser().end() && it->second == this) {
+    OverlaysByBrowser().erase(it);
+  }
+  CloseOverlay(/*unload=*/false, /*restore_focus=*/false);
+  DestroyWidgetSafely();
+}
+
+bool ZanLivePagesOverlay::IsModalLocked() const {
+  return modal_lock_count_ > 0 || standalone_host_.IsModalDialogActive();
+}
+
+bool ZanLivePagesOverlay::CanPinToSplit() const {
+  TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr;
+  return ResolvePinSplitBase(model).error.empty() &&
+         CanPinLivePageToSplitWidth(GetNetSplitWidthDip());
+}
+
+std::string_view ZanLivePagesOverlay::OpenPin(const std::string& pin_id,
+                                              const std::string& url_hint) {
+  if (IsModalLocked()) return live_pages_wire::kErrWindowUnavailable;
+  auto* pool = ZanLivePagesPool::GetIfExists(browser_->GetProfile());
+  if (!pool || !pool->enabled()) return live_pages_wire::kErrInvalidPin;
+  const auto pin_url = pool->FindBoundPinUrl(pin_id);
+  if (!pin_url) return live_pages_wire::kErrInvalidPin;
+  const std::string bound_url =
+      !pin_url->empty() ? std::string(*pin_url) : url_hint;
+
+  if (FocusSplitIfMounted(pool, pin_id)) return {};
+  if (IsOpen() && active_pin_id_ == pin_id) {
+    CloseOverlay(/*unload=*/false, /*restore_focus=*/true);
+    return {};
+  }
+  if (auto kind = pool->GetMountKind(pin_id);
+      kind && *kind == ZanLivePagesPool::MountKind::kOverlay) {
+    if (auto* other = pool->FindMountedBrowser(pin_id);
+        other && other != browser_) {
+      ActivateBrowserWindow(other);
+      if (auto* other_ov = ForBrowser(other); other_ov && other_ov->widget_) {
+        other_ov->widget_->Activate();
+        return {};
+      }
+    }
+  }
+  if (ResolvePinSplitBase(browser_->GetTabStripModel()).active_is_companion) {
+    return PinToSplit(pin_id);
+  }
+
+  // Acquire warm contents BEFORE closing the current overlay so parking the
+  // outgoing overlay into a full K=3 warm pool cannot evict the target pin.
+  std::unique_ptr<content::WebContents> wc = pool->TakeWarm(pin_id);
+  if (IsOpen()) CloseOverlay(/*unload=*/false, /*restore_focus=*/false);
+  if (!EnsureWidget()) {
+    if (wc) pool->ParkWarm(pin_id, std::move(wc));
+    return live_pages_wire::kErrWindowUnavailable;
+  }
+  if (!wc) wc = CreateLiveContents(pin_id, bound_url);
+  if (!wc) return live_pages_wire::kErrWindowUnavailable;
+
+  active_pin_id_ = pin_id;
+  contents_ = std::move(wc);
+  contents_->SetDelegate(this);
+  MarkWebContentsAsLivePageCompanion(browser_, contents_.get(), pin_id);
+  web_view_->SetWebContents(contents_.get());
+  standalone_host_.Attach(contents_.get(), browser_->GetProfile(),
+                          widget_.get(), web_view_);
+  pool->NoteMounted(pin_id, ZanLivePagesPool::MountKind::kOverlay, browser_,
+                    contents_.get());
+  Reposition();
+  widget_->Show();
+  web_view_->RequestFocus();
+  return {};
+}
+
+void ZanLivePagesOverlay::CloseOverlay(bool unload, bool restore_focus) {
+  if (!contents_) {
+    if (widget_ && widget_->IsVisible()) widget_->Hide();
+    return;
+  }
+  const std::string pin = active_pin_id_;
+  std::unique_ptr<content::WebContents> owned =
+      DetachOwnedContents(/*for_promote=*/!unload);
+  auto* pool = ZanLivePagesPool::GetIfExists(browser_->GetProfile());
+  if (!unload && pool && pool->enabled() && pool->IsPinInBoundFolder(pin)) {
+    pool->ParkWarm(pin, std::move(owned));
+  } else {
+    ClearTabLivePageCompanion(owned.get(), /*keep_session_excluded=*/false);
+    if (pool) pool->ClearMounted(pin, owned.get());
+    owned.reset();
+  }
+  if (restore_focus) {
+    if (TabStripModel* model = browser_->GetTabStripModel()) {
+      if (auto* active = model->GetActiveWebContents()) active->Focus();
+    }
+  }
+}
+
+std::string_view ZanLivePagesOverlay::PinToSplit(const std::string& pin_arg) {
+  if (IsModalLocked()) return live_pages_wire::kErrWindowUnavailable;
+  auto* pool = ZanLivePagesPool::GetIfExists(browser_->GetProfile());
+  const std::string pin_id = !pin_arg.empty() ? pin_arg : active_pin_id_;
+  const auto pin_url = (pool && pool->enabled() && !pin_id.empty())
+                           ? pool->FindBoundPinUrl(pin_id)
+                           : std::nullopt;
+  if (!pin_url) return live_pages_wire::kErrInvalidPin;
+  const std::string bound_url(*pin_url);
+  if (FocusSplitIfMounted(pool, pin_id)) return {};
+  TabStripModel* model = browser_->GetTabStripModel();
+  const PinSplitBase base = ResolvePinSplitBase(model);
+  if (!base.error.empty()) return base.error;
+
+  const bool rail_on_right = !IsSidebarSideRightActiveForBrowser(browser_);
+  const auto ratio = ComputeLivePagesPinSplitRatio(
+      GetNetSplitWidthDip(), pool->card_width_dip(), rail_on_right);
+  if (!ratio) return live_pages_wire::kErrWindowUnavailable;
+
+  // Acquire target WebContents BEFORE parking any replaced split companion so
+  // parking L1 into a full warm pool cannot evict L2.
+  std::unique_ptr<content::WebContents> owned =
+      AcquireOwnedContents(pool, pin_id, bound_url);
+  if (!owned) return live_pages_wire::kErrWindowUnavailable;
+  if (IsOpen()) CloseOverlay(/*unload=*/false, /*restore_focus=*/false);
+
+  auto index_of = [&](const base::WeakPtr<content::WebContents>& wc) {
+    return wc ? model->GetIndexOfWebContents(wc.get()) : TabStripModel::kNoTab;
+  };
+  if (const int old_idx = index_of(base.old_comp);
+      old_idx != TabStripModel::kNoTab) {
+    CloseLivePageCompanionTab(browser_, model, old_idx, false);
+  }
+  const int base_idx = index_of(base.base_wc);
+  if (base_idx == TabStripModel::kNoTab) {
+    pool->ParkWarm(pin_id, std::move(owned));
+    return live_pages_wire::kErrNoBaseTab;
+  }
+
+  // Insert and pair into split in the same synchronous task. Inherit A's
+  // pinned/group state and pass A first as pivot so A is never unpinned.
+  int add_types = AddTabTypes::ADD_FORCE_INDEX;
+  if (model->IsTabPinned(base_idx)) add_types |= AddTabTypes::ADD_PINNED;
+  content::WebContents* raw_l = owned.get();
+  MarkWebContentsAsLivePageCompanion(browser_, raw_l, pin_id);
+  model->InsertWebContentsAt(base_idx + 1, std::move(owned), add_types,
+                             model->GetTabGroupForTab(base_idx));
+  const int a_idx = index_of(base.base_wc);
+  const int l_idx = model->GetIndexOfWebContents(raw_l);
+  if (a_idx == TabStripModel::kNoTab || l_idx == TabStripModel::kNoTab) {
+    return live_pages_wire::kErrWindowUnavailable;
+  }
+  model->AddToNewSplit(
+      {a_idx, l_idx},
+      split_tabs::SplitTabVisualData(split_tabs::SplitTabLayout::kSideBySide,
+                                     *ratio),
+      split_tabs::SplitTabCreatedSource::kToolbarButton);
+
+  const int a_after = index_of(base.base_wc);
+  const int l_after = model->GetIndexOfWebContents(raw_l);
+  if (!rail_on_right && a_after != TabStripModel::kNoTab &&
+      l_after != TabStripModel::kNoTab && l_after > a_after) {
+    if (auto split = model->GetSplitForTab(l_after)) {
+      model->ReverseTabsInSplit(*split);
+    }
+  }
+  const int final_l_idx = model->GetIndexOfWebContents(raw_l);
+  if (final_l_idx != TabStripModel::kNoTab) {
+    model->ActivateTabAt(final_l_idx);
+  }
+  pool->NoteMounted(pin_id, ZanLivePagesPool::MountKind::kSplit, browser_,
+                    raw_l);
+  return {};
+}
+
+std::string_view ZanLivePagesOverlay::OpenAsTab(const std::string& pin_arg) {
+  if (IsModalLocked()) return live_pages_wire::kErrWindowUnavailable;
+  auto* pool = ZanLivePagesPool::GetIfExists(browser_->GetProfile());
+  const std::string pin_id = !pin_arg.empty() ? pin_arg : active_pin_id_;
+  const auto pin_url =
+      (pool && !pin_id.empty()) ? pool->FindBoundPinUrl(pin_id) : std::nullopt;
+  if (!pin_url) return live_pages_wire::kErrInvalidPin;
+  const std::string bound_url(*pin_url);
+  TabStripModel* model = browser_->GetTabStripModel();
+  if (!model) return live_pages_wire::kErrWindowUnavailable;
+
+  std::unique_ptr<content::WebContents> owned =
+      AcquireOwnedContents(pool, pin_id, bound_url);
+  if (!owned) return live_pages_wire::kErrWindowUnavailable;
+  ClearTabLivePageCompanion(owned.get(), /*keep_session_excluded=*/false);
+  pool->ClearMounted(pin_id, owned.get());
+  model->AppendWebContents(std::move(owned), /*foreground=*/true);
+  return {};
+}
+
+void ZanLivePagesOverlay::Reposition() {
+  if (!widget_ || !card_host_) return;
+  const gfx::Rect area = ContentsAreaScreenBounds(browser_);
+  if (area.IsEmpty()) return;
+  widget_->SetBounds(area);
+  auto* pool = ZanLivePagesPool::GetIfExists(browser_->GetProfile());
+  const int card_w =
+      pool ? pool->card_width_dip() : kLivePagesCardDefaultWidthDip;
+  const bool rail_on_right = !IsSidebarSideRightActiveForBrowser(browser_);
+  const LivePagesOverlayRect card = ComputeLivePagesOverlayBounds(
+      area.width(), area.height(), card_w, rail_on_right,
+      CardTopInsetDip(browser_, rail_on_right));
+  card_host_->SetBounds(card.x, card.y, card.width, card.height);
+  if (web_view_) web_view_->SetBounds(0, 0, card.width, card.height);
+}
+
+content::WebContents* ZanLivePagesOverlay::OpenURLFromTab(
+    content::WebContents* source,
+    const content::OpenURLParams& params,
+    base::OnceCallback<void(content::NavigationHandle&)> cb) {
+  if (source != contents_.get()) return nullptr;
+  if (ZanStandaloneWebContentsHost::MaybeLaunchExternalProtocol(
+          source, params.url, params.transition, params.user_gesture,
+          params.initiator_origin, content::WeakDocumentPtr())) {
+    return nullptr;
+  }
+  if (!params.url.SchemeIsHTTPOrHTTPS()) return nullptr;
+  const GURL& cur_url = source->GetVisibleURL().is_valid()
+                            ? source->GetVisibleURL()
+                            : source->GetLastCommittedURL();
+  if (params.disposition == WindowOpenDisposition::kCurrentTab &&
+      IsSameOriginLivePageNavigation(cur_url, params.url)) {
+    content::NavigationController::LoadURLParams load(params);
+    if (auto h = source->GetController().LoadURLWithParams(load); h && cb) {
+      std::move(cb).Run(*h);
+    }
+    return source;
+  }
+  NavigateParams nav(browser_, params.url, params.transition);
+  nav.FillNavigateParamsFromOpenURLParams(params);
+  nav.disposition = WindowOpenDisposition::kNewForegroundTab;
+  nav.source_contents = source;
+  if (auto h = ::Navigate(&nav); h && cb) std::move(cb).Run(*h);
+  return nav.navigated_or_inserted_contents;
+}
+
+content::WebContents* ZanLivePagesOverlay::AddNewContents(
+    content::WebContents* source,
+    std::unique_ptr<content::WebContents> new_contents,
+    const GURL& target_url,
+    WindowOpenDisposition disposition,
+    const blink::mojom::WindowFeatures& window_features,
+    bool user_gesture,
+    bool* was_blocked) {
+  if (source == contents_.get() &&
+      ZanStandaloneWebContentsHost::MaybeLaunchExternalProtocol(
+          source, target_url, ui::PAGE_TRANSITION_LINK, user_gesture,
+          std::nullopt, content::WeakDocumentPtr())) {
+    if (was_blocked) *was_blocked = true;
+    return nullptr;
+  }
+  if (!user_gesture || !browser_) {
+    if (was_blocked) *was_blocked = true;
+    return nullptr;
+  }
+  return chrome::AddWebContents(browser_, source, std::move(new_contents),
+                                target_url, disposition, window_features);
+}
+
+content::KeyboardEventProcessingResult
+ZanLivePagesOverlay::PreHandleKeyboardEvent(
+    content::WebContents* source,
+    const input::NativeWebKeyboardEvent& event) {
+  using Result = content::KeyboardEventProcessingResult;
+  const auto type = event.GetType();
+  if (source != contents_.get() ||
+      (type != blink::WebInputEvent::Type::kRawKeyDown &&
+       type != blink::WebInputEvent::Type::kKeyDown)) {
+    return Result::NOT_HANDLED;
+  }
+  const ui::Accelerator acc =
+      ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
+#if BUILDFLAG(IS_MAC)
+  const bool primary = acc.IsCmdDown() && !acc.IsCtrlDown() && !acc.IsAltDown();
+#else
+  const bool primary = acc.IsCtrlDown() && !acc.IsAltDown();
+#endif
+  if (primary && !acc.IsShiftDown()) {
+    switch (acc.key_code()) {
+      case ui::VKEY_R:
+        contents_->GetController().Reload(content::ReloadType::NORMAL, true);
+        return Result::HANDLED;
+      case ui::VKEY_W:
+        if (!IsModalLocked()) CloseOverlay(false, true);
+        return Result::HANDLED;
+      case ui::VKEY_F:
+        if (!IsModalLocked()) AutoPromoteAndRun(IDC_FIND);
+        return Result::HANDLED;
+      case ui::VKEY_P:
+        if (!IsModalLocked()) AutoPromoteAndRun(IDC_PRINT);
+        return Result::HANDLED;
+      default:
+        break;
+    }
+  }
+  return Result::NOT_HANDLED;
+}
+
+bool ZanLivePagesOverlay::HandleKeyboardEvent(
+    content::WebContents* source,
+    const input::NativeWebKeyboardEvent& event) {
+  if (source != contents_.get()) return false;
+  if (!IsModalLocked()) {
+    const ui::Accelerator acc =
+        ui::GetAcceleratorFromNativeWebKeyboardEvent(event);
+    if (acc.key_code() == ui::VKEY_ESCAPE &&
+        ui::Accelerator::MaskOutKeyEventFlags(acc.modifiers()) == ui::EF_NONE) {
+      CloseOverlay(/*unload=*/false, /*restore_focus=*/true);
+      return true;
+    }
+  }
+  return widget_ && unhandled_keyboard_event_handler_.HandleKeyboardEvent(
+                        event, widget_->GetFocusManager());
+}
+
+void ZanLivePagesOverlay::RunFileChooser(
+    content::RenderFrameHost* render_frame_host,
+    scoped_refptr<content::FileSelectListener> listener,
+    const blink::mojom::FileChooserParams& params) {
+  if (!render_frame_host ||
+      content::WebContents::FromRenderFrameHost(render_frame_host) !=
+          contents_.get()) {
+    if (listener) listener->FileSelectionCanceled();
+    return;
+  }
+  FileSelectHelper::RunFileChooser(
+      render_frame_host,
+      base::MakeRefCounted<ModalFileSelectListener>(AcquireModalLock(),
+                                                    std::move(listener)),
+      params);
+}
+
+void ZanLivePagesOverlay::EnumerateDirectory(
+    content::WebContents* web_contents,
+    scoped_refptr<content::FileSelectListener> listener,
+    const base::FilePath& path) {
+  if (!web_contents || web_contents != contents_.get()) {
+    if (listener) listener->FileSelectionCanceled();
+    return;
+  }
+  FileSelectHelper::EnumerateDirectory(
+      web_contents,
+      base::MakeRefCounted<ModalFileSelectListener>(AcquireModalLock(),
+                                                    std::move(listener)),
+      path);
+}
+
+void ZanLivePagesOverlay::RequestMediaAccessPermission(
+    content::WebContents* web_contents,
+    const content::MediaStreamRequest& request,
+    content::MediaResponseCallback callback) {
+  if (web_contents && web_contents == contents_.get()) {
+    callback = base::BindOnce(
+        [](base::ScopedClosureRunner guard,
+           content::MediaResponseCallback inner,
+           const blink::mojom::StreamDevicesSet& devices,
+           blink::mojom::MediaStreamRequestResult result,
+           std::unique_ptr<content::MediaStreamUI> ui) {
+          guard.RunAndReset();
+          if (inner) std::move(inner).Run(devices, result, std::move(ui));
+        },
+        AcquireModalLock(), std::move(callback));
+  }
+  MediaCaptureDevicesDispatcher::GetInstance()->ProcessMediaAccessRequest(
+      web_contents, request, std::move(callback));
+}
+
+bool ZanLivePagesOverlay::CheckMediaAccessPermission(
+    content::RenderFrameHost* render_frame_host,
+    const url::Origin& security_origin,
+    blink::mojom::MediaStreamType type) {
+  return MediaCaptureDevicesDispatcher::GetInstance()
+      ->CheckMediaAccessPermission(render_frame_host, security_origin, type);
+}
+
+bool ZanLivePagesOverlay::CanEnterFullscreenModeForTab(
+    content::RenderFrameHost* requesting_frame) {
+  return contents_ && requesting_frame && requesting_frame->IsActive() &&
+         content::WebContents::FromRenderFrameHost(requesting_frame) ==
+             contents_.get();
+}
+
+void ZanLivePagesOverlay::EnterFullscreenModeForTab(
+    content::RenderFrameHost* requesting_frame,
+    const blink::mojom::FullscreenOptions& options) {
+  if (!CanEnterFullscreenModeForTab(requesting_frame)) return;
+  const content::WeakDocumentPtr weak_doc =
+      requesting_frame->GetWeakDocumentPtr();
+  base::WeakPtr<content::WebContents> wc = contents_->GetWeakPtr();
+  if (!PromoteActiveForBrowserDelegate() || !wc) {
+    if (wc) wc->ExitFullscreen(/*will_cause_resize=*/false);
+    return;
+  }
+  content::RenderFrameHost* rfh = weak_doc.AsRenderFrameHostIfValid();
+  if (auto* delegate = wc->GetDelegate();
+      rfh && rfh->IsActive() && delegate && delegate != this &&
+      delegate->CanEnterFullscreenModeForTab(rfh)) {
+    delegate->EnterFullscreenModeForTab(rfh, options);
+  } else {
+    wc->ExitFullscreen(/*will_cause_resize=*/false);
+  }
+}
+
+content::PictureInPictureResult ZanLivePagesOverlay::EnterPictureInPicture(
+    content::WebContents* web_contents) {
+  if (!web_contents || web_contents != contents_.get()) {
+    return content::PictureInPictureResult::kNotSupported;
+  }
+  base::WeakPtr<content::WebContents> wc = contents_->GetWeakPtr();
+  if (!PromoteActiveForBrowserDelegate() || !wc) {
+    return content::PictureInPictureResult::kNotSupported;
+  }
+  if (auto* delegate = wc->GetDelegate(); delegate && delegate != this) {
+    return delegate->EnterPictureInPicture(wc.get());
+  }
+  return content::PictureInPictureResult::kNotSupported;
+}
+
+void ZanLivePagesOverlay::CloseContents(content::WebContents* source) {
+  if (source == contents_.get()) {
+    CloseOverlay(/*unload=*/true, /*restore_focus=*/true);
+  }
+}
+
+void ZanLivePagesOverlay::OnViewBoundsChanged(views::View* observed_view) {
+  if (IsOpen()) Reposition();
+}
+
+void ZanLivePagesOverlay::OnViewIsDeleting(views::View* observed_view) {
+  contents_container_obs_.Reset();
+}
+
+void ZanLivePagesOverlay::OnWidgetBoundsChanged(views::Widget* widget,
+                                                const gfx::Rect& new_bounds) {
+  if (IsOpen()) Reposition();
+}
+
+void ZanLivePagesOverlay::OnWidgetDestroying(views::Widget* widget) {
+  CloseOverlay(/*unload=*/false, /*restore_focus=*/false);
+  DestroyWidgetSafely();
+}
+
+void ZanLivePagesOverlay::OnScrimOutsideClick() {
+  if (IsModalLocked()) return;
+  CloseOverlay(/*unload=*/false, /*restore_focus=*/true);
+}
+
+void ZanLivePagesOverlay::ForwardWheelToBasePage(
+    const gfx::Point& screen_pt,
+    blink::WebMouseWheelEvent wheel) {
+  using Phase = blink::WebMouseWheelEvent::Phase;
+  if (IsModalLocked() ||
+      wheel.GetType() != blink::WebInputEvent::Type::kMouseWheel ||
+      (wheel.delta_x == 0.0f && wheel.delta_y == 0.0f &&
+       wheel.phase == Phase::kPhaseNone &&
+       wheel.momentum_phase == Phase::kPhaseNone)) {
+    return;
+  }
+  TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr;
+  if (!model || model->active_index() == TabStripModel::kNoTab) return;
+
+  const bool zero_terminal =
+      wheel.delta_x == 0.0f && wheel.delta_y == 0.0f &&
+      (wheel.phase == Phase::kPhaseEnded ||
+       wheel.phase == Phase::kPhaseCancelled ||
+       wheel.momentum_phase == Phase::kPhaseEnded ||
+       wheel.momentum_phase == Phase::kPhaseCancelled);
+  auto send_to = [&](content::WebContents* wc, bool require_hit) -> bool {
+    content::RenderWidgetHostView* rwhv =
+        wc ? wc->GetRenderWidgetHostView() : nullptr;
+    if (!rwhv) return false;
+    const gfx::Rect bounds = rwhv->GetViewBounds();
+    if (require_hit && !bounds.Contains(screen_pt)) return false;
+    content::RenderWidgetHost* rwh = rwhv->GetRenderWidgetHost();
+    if (!rwh) return false;
+    blink::WebMouseWheelEvent ev = wheel;
+    ev.SetPositionInWidget(static_cast<float>(screen_pt.x() - bounds.x()),
+                           static_cast<float>(screen_pt.y() - bounds.y()));
+    ev.SetPositionInScreen(static_cast<float>(screen_pt.x()),
+                           static_cast<float>(screen_pt.y()));
+    if (ev.phase == Phase::kPhaseNone &&
+        ev.momentum_phase == Phase::kPhaseNone) {
+      ev.phase = Phase::kPhaseBegan;
+      ev.has_synthetic_phase = true;
+      rwh->ForwardWheelEvent(ev);
+      blink::WebMouseWheelEvent end = ev;
+      end.delta_x = 0.0f;
+      end.delta_y = 0.0f;
+      end.wheel_ticks_x = 0.0f;
+      end.wheel_ticks_y = 0.0f;
+      end.phase = Phase::kPhaseEnded;
+      end.dispatch_type = blink::WebInputEvent::DispatchType::kEventNonBlocking;
+      rwh->ForwardWheelEvent(end);
+      return true;
+    }
+    rwh->ForwardWheelEvent(ev);
+    return true;
+  };
+  if (auto split = model->GetSplitForTab(model->active_index())) {
+    if (const auto* data = model->GetSplitData(*split)) {
+      for (tabs::TabInterface* tab : data->ListTabs()) {
+        if (tab && send_to(tab->GetContents(), !zero_terminal) &&
+            !zero_terminal) {
+          return;
+        }
+      }
+    }
+  } else {
+    send_to(model->GetActiveWebContents(), !zero_terminal);
+  }
+}
+
+bool ZanLivePagesOverlay::EnsureWidget() {
+  if (widget_ && widget_->IsClosed()) DestroyWidgetSafely();
+  if (widget_) return true;
+  auto* bv = BrowserView::GetBrowserViewForBrowser(browser_);
+  views::Widget* browser_widget = bv ? bv->GetWidget() : nullptr;
+  if (!browser_widget) return false;
+
+  widget_ = std::make_unique<views::Widget>();
+  views::Widget::InitParams params(
+      views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+      views::Widget::InitParams::TYPE_WINDOW_FRAMELESS);
+  params.name = "ZanLivePagesOverlay";
+  params.parent = browser_widget->GetNativeView();
+  params.context = browser_widget->GetNativeWindow();
+  params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
+  params.activatable = views::Widget::InitParams::Activatable::kYes;
+  params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
+#if BUILDFLAG(IS_WIN)
+  params.dont_show_in_taskbar = true;
+#endif
+  widget_->Init(std::move(params));
+  widget_->SetVisibilityChangedAnimationsEnabled(false);
+
+  auto scrim = std::make_unique<ScrimView>(this);
+  auto card = std::make_unique<views::View>();
+  card->SetPaintToLayer();
+  card->layer()->SetFillsBoundsOpaquely(false);
+  card->layer()->SetMasksToBounds(true);
+  card->layer()->SetRoundedCornerRadius(
+      gfx::RoundedCornersF(kLivePagesCardCornerRadiusDip));
+  auto web_view = std::make_unique<views::WebView>(browser_->GetProfile());
+  web_view->SetPaintToLayer();
+  web_view->layer()->SetRoundedCornerRadius(
+      gfx::RoundedCornersF(kLivePagesCardCornerRadiusDip));
+  web_view_ = card->AddChildView(std::move(web_view));
+  card_host_ = scrim->AddChildView(std::move(card));
+  scrim->set_card_host(card_host_);
+  scrim_ = widget_->SetContentsView(std::move(scrim));
+  browser_widget_obs_.Reset();
+  browser_widget_obs_.Observe(browser_widget);
+  contents_container_obs_.Reset();
+  if (auto* container = bv->contents_container()) {
+    contents_container_obs_.Observe(container);
+  }
+  return true;
+}
+
+void ZanLivePagesOverlay::DestroyWidgetSafely() {
+  contents_container_obs_.Reset();
+  browser_widget_obs_.Reset();
+  if (scrim_) scrim_->DetachOwner();
+  scrim_ = nullptr;
+  card_host_ = nullptr;
+  web_view_ = nullptr;
+  widget_.reset();
+}
+
+std::unique_ptr<content::WebContents> ZanLivePagesOverlay::DetachOwnedContents(
+    bool for_promote) {
+  if (!contents_) return nullptr;
+  if (contents_->IsFullscreen()) {
+    contents_->ExitFullscreen(/*will_cause_resize=*/false);
+  }
+  // Reset idle self-created PermissionRequestManager when parking warm or
+  // promoting so TabFeatures::Init adopts it cleanly on split/tab attach.
+  standalone_host_.DetachForPromoteOrDestroy(for_promote);
+  if (web_view_) web_view_->SetWebContents(nullptr);
+  if (widget_ && widget_->IsVisible()) widget_->Hide();
+  std::unique_ptr<content::WebContents> owned = std::move(contents_);
+  active_pin_id_.clear();
+  owned->SetDelegate(nullptr);
+  return owned;
+}
+
+std::unique_ptr<content::WebContents> ZanLivePagesOverlay::AcquireOwnedContents(
+    ZanLivePagesPool* pool,
+    const std::string& pin_id,
+    const std::string& fallback_url) {
+  std::unique_ptr<content::WebContents> owned;
+  if (contents_ && active_pin_id_ == pin_id) {
+    if (IsModalLocked()) return nullptr;
+    owned = DetachOwnedContents(/*for_promote=*/true);
+  } else if (auto* other = pool->FindMountedBrowser(pin_id)) {
+    if (auto* ov = ForBrowser(other); ov && ov->active_pin_id_ == pin_id) {
+      if (ov->IsModalLocked()) return nullptr;
+      owned = ov->DetachOwnedContents(/*for_promote=*/true);
+    }
+  }
+  if (!owned) owned = pool->TakeWarm(pin_id);
+  if (!owned) owned = CreateLiveContents(pin_id, fallback_url);
+  return owned;
+}
+
+std::unique_ptr<content::WebContents> ZanLivePagesOverlay::CreateLiveContents(
+    const std::string& pin_id,
+    const std::string& url_str) {
+  auto wc = content::WebContents::Create(
+      content::WebContents::CreateParams(browser_->GetProfile()));
+  // Attach SessionTabHelper before MarkWebContentsAsLivePageCompanion so
+  // SessionID is valid when entered into the exclusion registry.
+  CreateSessionServiceTabHelper(wc.get());
+  MarkWebContentsAsLivePageCompanion(browser_, wc.get(), pin_id);
+  const GURL url(url_str);
+  if (url.is_valid() && url.SchemeIsHTTPOrHTTPS()) {
+    content::NavigationController::LoadURLParams load(url);
+    load.transition_type = ui::PAGE_TRANSITION_AUTO_BOOKMARK;
+    wc->GetController().LoadURLWithParams(load);
+  }
+  return wc;
+}
+
+bool ZanLivePagesOverlay::PromoteActiveForBrowserDelegate() {
+  if (active_pin_id_.empty()) return false;
+  const std::string pin_id = active_pin_id_;
+  return PinToSplit(pin_id).empty() || OpenAsTab(pin_id).empty();
+}
+
+void ZanLivePagesOverlay::AutoPromoteAndRun(int command_id) {
+  if (PromoteActiveForBrowserDelegate()) {
+    chrome::ExecuteCommand(browser_, command_id);
+  }
+}
+
+void ZanLivePagesOverlay::OnPoolChanged() {
+  auto* pool = ZanLivePagesPool::GetIfExists(browser_->GetProfile());
+  if (contents_ && (!pool || !pool->enabled() ||
+                    !pool->IsPinInBoundFolder(active_pin_id_))) {
+    CloseOverlay(/*unload=*/true, /*restore_focus=*/false);
+  } else if (IsOpen()) {
+    Reposition();
+  }
+}
+
+void ZanLivePagesOverlay::OnModalLockDelta(int delta) {
+  modal_lock_count_ = LivePagesMaxInt(0, modal_lock_count_ + delta);
+}
+
+base::ScopedClosureRunner ZanLivePagesOverlay::AcquireModalLock() {
+  OnModalLockDelta(1);
+  return base::ScopedClosureRunner(base::BindOnce(
+      &ZanLivePagesOverlay::OnModalLockDelta, weak_.GetWeakPtr(), -1));
+}
+
+int ZanLivePagesOverlay::GetNetSplitWidthDip() const {
+  const int container_w = ContentsAreaScreenBounds(browser_).width();
+  const int claimed_gap = DockedSidebarClaimedGapForBrowser(browser_);
+  const bool on_right = IsSidebarSideRightActiveForBrowser(browser_);
+  const int side_insets =
+      ComputeCardSideInsetDip(kPageFrameInsetDip, claimed_gap, !on_right) +
+      ComputeCardSideInsetDip(kPageFrameInsetDip, claimed_gap, on_right);
+  return ComputeLivePagesNetSplitWidthDip(container_w, side_insets);
+}
+
+}  // namespace zan

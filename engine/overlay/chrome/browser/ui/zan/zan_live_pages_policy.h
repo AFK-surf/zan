@@ -14,23 +14,33 @@ namespace zan {
 
 // Pure C++20 policy SSOT for PDR-018 Live Pages (capability gating, strict
 // 320 DIP base-pane floor, warm-pool LRU eviction protection, companion close
-// routing, same-origin vs external-link classification, and binding-set diff).
+// routing, overlay bounds geometry, and binding-set diff).
 // Avoids std::min/std::max so Windows <windows.h> macros never collide.
 namespace live_pages_wire {
 
 inline constexpr int kProtocolVersion = 1;
 inline constexpr std::string_view kSurfaceKind = "live_pages_rail";
+inline constexpr std::string_view kErrInvalidPin = "invalid_pin";
+inline constexpr std::string_view kErrAlreadySplit = "already_split";
+inline constexpr std::string_view kErrNoBaseTab = "no_base_tab";
+inline constexpr std::string_view kErrNotLive = "not_live";
 inline constexpr std::string_view kErrFolderNotFound = "folder_not_found";
 inline constexpr std::string_view kErrLiveFolderConflict =
     "live_folder_conflict";
 inline constexpr std::string_view kErrCapabilityMissing = "capability_missing";
+inline constexpr std::string_view kErrWindowUnavailable = "window_unavailable";
 
 }  // namespace live_pages_wire
 
 inline constexpr int kLivePagesGapDip = 8;
+inline constexpr int kLivePagesSplitDividerWidthDip = 10;
 inline constexpr int kLivePagesCardDefaultWidthDip = 420;
+inline constexpr int kLivePagesCardMinWidthDip = 320;
+inline constexpr int kLivePagesCardMaxWidthDip = 720;
 inline constexpr int kLivePagesCardHardFloorDip = 200;
+inline constexpr int kLivePagesCardCornerRadiusDip = 12;
 inline constexpr int kLivePagesBaseMinFloorDip = 320;
+inline constexpr int kLivePagesWinCardTopDip = 42;
 inline constexpr size_t kLivePagesWarmPoolLimit = 3;
 
 inline constexpr int LivePagesMinInt(int a, int b) { return a < b ? a : b; }
@@ -41,19 +51,27 @@ inline constexpr bool ShouldGateLivePages(bool host_enabled,
   return host_enabled && (ui_caps & ZAN_INVAR_CAP_LIVE_PAGES) != 0u;
 }
 
+// MultiContentsView deducts side frame insets and the 10 DIP resize divider
+// (4 + 6 DIP) before dividing width between the two split panes.
+inline constexpr int ComputeLivePagesNetSplitWidthDip(int container_width_dip,
+                                                      int side_insets_dip) {
+  return LivePagesMaxInt(
+      0, container_width_dip - LivePagesMaxInt(0, side_insets_dip) -
+             kLivePagesSplitDividerWidthDip);
+}
+
 // Strict PDR-018 floor: base pane retains >= 320 DIP and companion >= 200 DIP.
-inline constexpr bool CanPinLivePageToSplitWidth(int content_width_dip) {
-  return content_width_dip >=
-         kLivePagesBaseMinFloorDip + kLivePagesCardHardFloorDip +
-             kLivePagesGapDip;
+inline constexpr bool CanPinLivePageToSplitWidth(int net_split_width_dip) {
+  return net_split_width_dip >=
+         kLivePagesBaseMinFloorDip + kLivePagesCardHardFloorDip;
 }
 
 inline constexpr std::optional<double> ComputeLivePagesPinSplitRatio(
-    int content_width_dip,
+    int net_split_width_dip,
     int card_width_dip,
     bool rail_on_right) {
-  if (!CanPinLivePageToSplitWidth(content_width_dip)) return std::nullopt;
-  const int avail = content_width_dip - kLivePagesGapDip;
+  if (!CanPinLivePageToSplitWidth(net_split_width_dip)) return std::nullopt;
+  const int avail = net_split_width_dip;
   const int max_companion = avail - kLivePagesBaseMinFloorDip;
   const int desired =
       card_width_dip > 0 ? card_width_dip : kLivePagesCardDefaultWidthDip;
@@ -156,95 +174,44 @@ inline std::vector<std::string> SelectRemovedLivePagePinIds(
   return removed;
 }
 
-namespace live_pages_detail {
-
-inline constexpr char AsciiLower(char ch) {
-  return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
-}
-
-inline std::string LowerAscii(std::string_view input) {
-  std::string out;
-  out.reserve(input.size());
-  for (char ch : input) out.push_back(AsciiLower(ch));
-  return out;
-}
-
-struct ParsedHttpOrigin {
-  std::string scheme;
-  std::string host;
-  uint16_t port = 0;
+struct LivePagesOverlayRect {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+  constexpr bool operator==(const LivePagesOverlayRect&) const = default;
 };
 
-inline std::optional<ParsedHttpOrigin> ParseHttpOrigin(std::string_view url) {
-  const size_t sep = url.find("://");
-  if (sep == std::string_view::npos || sep == 0) return std::nullopt;
-  const std::string scheme = LowerAscii(url.substr(0, sep));
-  uint16_t default_port = 0;
-  if (scheme == "http") {
-    default_port = 80;
-  } else if (scheme == "https") {
-    default_port = 443;
-  } else {
-    return std::nullopt;
+inline constexpr int ClampLivePagesCardWidthDip(int requested_dip,
+                                                int available_width_dip) {
+  const int base =
+      requested_dip > 0 ? requested_dip : kLivePagesCardDefaultWidthDip;
+  const int clamped = LivePagesMinInt(
+      LivePagesMaxInt(base, kLivePagesCardMinWidthDip),
+      kLivePagesCardMaxWidthDip);
+  const int max_w = LivePagesMaxInt(0, available_width_dip);
+  if (max_w >= kLivePagesCardMinWidthDip) {
+    return LivePagesMinInt(clamped, max_w);
   }
-  const std::string_view rest = url.substr(sep + 3);
-  const size_t auth_end = rest.find_first_of("/?#");
-  std::string_view authority =
-      auth_end == std::string_view::npos ? rest : rest.substr(0, auth_end);
-  if (authority.empty()) return std::nullopt;
-  if (const size_t at = authority.rfind('@'); at != std::string_view::npos) {
-    authority = authority.substr(at + 1);
-  }
-  if (authority.empty()) return std::nullopt;
-
-  std::string_view host_part;
-  std::string_view port_part;
-  if (authority.front() == '[') {
-    const size_t close = authority.find(']');
-    if (close == std::string_view::npos || close <= 1) return std::nullopt;
-    host_part = authority.substr(0, close + 1);
-    const std::string_view tail = authority.substr(close + 1);
-    if (!tail.empty()) {
-      if (tail.front() != ':') return std::nullopt;
-      port_part = tail.substr(1);
-    }
-  } else {
-    const size_t colon = authority.rfind(':');
-    if (colon != std::string_view::npos) {
-      host_part = authority.substr(0, colon);
-      port_part = authority.substr(colon + 1);
-    } else {
-      host_part = authority;
-    }
-    if (host_part.find(':') != std::string_view::npos) return std::nullopt;
-  }
-  if (host_part.empty()) return std::nullopt;
-
-  uint16_t port = default_port;
-  if (!port_part.empty()) {
-    uint32_t acc = 0;
-    for (char ch : port_part) {
-      if (ch < '0' || ch > '9') return std::nullopt;
-      acc = acc * 10u + static_cast<uint32_t>(ch - '0');
-      if (acc > 65535u) return std::nullopt;
-    }
-    if (acc == 0u) return std::nullopt;
-    port = static_cast<uint16_t>(acc);
-  }
-  return ParsedHttpOrigin{scheme, LowerAscii(host_part), port};
+  return LivePagesMinInt(max_w,
+                         LivePagesMaxInt(kLivePagesCardHardFloorDip, max_w));
 }
 
-}  // namespace live_pages_detail
-
-// Same-origin HTTP(S) navigations stay inside the Live Page; cross-origin
-// links open externally in the active base browser.
-inline bool IsSameOriginForLivePage(std::string_view base_url,
-                                    std::string_view target_url) {
-  auto base = live_pages_detail::ParseHttpOrigin(base_url);
-  auto target = live_pages_detail::ParseHttpOrigin(target_url);
-  if (!base.has_value() || !target.has_value()) return false;
-  return base->scheme == target->scheme && base->host == target->host &&
-         base->port == target->port;
+inline constexpr LivePagesOverlayRect ComputeLivePagesOverlayBounds(
+    int area_w,
+    int area_h,
+    int card_width_dip,
+    bool rail_on_right,
+    int top_inset_dip) {
+  const int avail_w = LivePagesMaxInt(0, area_w - 2 * kLivePagesGapDip);
+  const int w = ClampLivePagesCardWidthDip(card_width_dip, avail_w);
+  const int top = LivePagesMaxInt(kLivePagesGapDip, top_inset_dip);
+  const int h = LivePagesMaxInt(0, area_h - top - kLivePagesGapDip);
+  const int x = rail_on_right
+                    ? LivePagesMaxInt(kLivePagesGapDip,
+                                      area_w - kLivePagesGapDip - w)
+                    : kLivePagesGapDip;
+  return {x, top, w, h};
 }
 
 }  // namespace zan

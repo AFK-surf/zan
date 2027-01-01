@@ -140,8 +140,9 @@ struct ZanLivePagesPool::Entry {
   uint64_t last_used_seq = 0;
   raw_ptr<BrowserWindowInterface> mounted_browser = nullptr;
   base::WeakPtr<content::WebContents> mounted_contents;
-  std::unique_ptr<MountedObserver> mounted_observer;
+  // Destroy mounted_observer before warm_contents during Entry teardown.
   std::unique_ptr<content::WebContents> warm_contents;
+  std::unique_ptr<MountedObserver> mounted_observer;
 };
 
 void MarkWebContentsAsLivePageCompanion(BrowserWindowInterface* browser,
@@ -351,6 +352,7 @@ void ZanLivePagesPool::SyncFromStore(const base::ListValue& folders,
                                      const base::ListValue& pinned_tabs) {
   store_folder_is_live_.clear();
   store_pins_by_folder_.clear();
+  store_pin_urls_.clear();
   std::string flagged_id;
   for (const base::Value& item : folders) {
     const auto* dict = item.GetIfDict();
@@ -369,6 +371,8 @@ void ZanLivePagesPool::SyncFromStore(const base::ListValue& folders,
     const auto* fid = dict ? dict->FindString("folderId") : nullptr;
     if (id && !id->empty() && fid && !fid->empty()) {
       store_pins_by_folder_[*fid].insert(*id);
+      const auto* url = dict->FindString("url");
+      store_pin_urls_[*id] = url ? *url : std::string();
     }
   }
   if (!bound_folder_id_.empty()) {
@@ -410,6 +414,11 @@ void ZanLivePagesPool::SetEnabled(bool enabled) {
   RebuildBoundPinsFromStore();
 }
 
+base::CallbackListSubscription ZanLivePagesPool::RegisterChangedCallback(
+    base::RepeatingClosure cb) {
+  return changed_callbacks_.Add(std::move(cb));
+}
+
 void ZanLivePagesPool::ParkWarm(const std::string& pin_id,
                                 std::unique_ptr<content::WebContents> wc) {
   if (pin_id.empty() || !wc) return;
@@ -431,6 +440,17 @@ void ZanLivePagesPool::ParkWarm(const std::string& pin_id,
   entry.ClearMount();
   entry.warm_contents = std::move(wc);
   EnforceWarmLimit(kLivePagesWarmPoolLimit);
+  NotifyChanged();
+}
+
+std::unique_ptr<content::WebContents> ZanLivePagesPool::TakeWarm(
+    const std::string& pin_id) {
+  auto it = entries_.find(pin_id);
+  if (it == entries_.end() || !it->second.warm_contents) return nullptr;
+  it->second.mounted_observer.reset();
+  auto wc = std::move(it->second.warm_contents);
+  if (!it->second.mounted_contents) entries_.erase(it);
+  return wc;
 }
 
 void ZanLivePagesPool::NoteMounted(const std::string& pin_id,
@@ -446,6 +466,7 @@ void ZanLivePagesPool::NoteMounted(const std::string& pin_id,
   entry.mounted_contents = wc->GetWeakPtr();
   entry.mounted_observer = std::make_unique<MountedObserver>(this, pin_id, wc);
   entry.warm_contents.reset();
+  NotifyChanged();
 }
 
 void ZanLivePagesPool::ClearMounted(const std::string& pin_id,
@@ -458,6 +479,7 @@ void ZanLivePagesPool::ClearMounted(const std::string& pin_id,
   }
   it->second.ClearMount();
   if (!it->second.warm_contents) entries_.erase(it);
+  NotifyChanged();
 }
 
 bool ZanLivePagesPool::UnloadWarm(const std::string& pin_id) {
@@ -479,6 +501,32 @@ bool ZanLivePagesPool::HasLiveInstance(const std::string& pin_id) const {
   auto it = entries_.find(pin_id);
   return it != entries_.end() &&
          (it->second.mounted_contents || it->second.warm_contents);
+}
+
+BrowserWindowInterface* ZanLivePagesPool::FindMountedBrowser(
+    const std::string& pin_id) const {
+  auto it = entries_.find(pin_id);
+  return (it != entries_.end() && it->second.mounted_contents)
+             ? it->second.mounted_browser.get()
+             : nullptr;
+}
+
+std::optional<ZanLivePagesPool::MountKind> ZanLivePagesPool::GetMountKind(
+    const std::string& pin_id) const {
+  auto it = entries_.find(pin_id);
+  if (it == entries_.end() ||
+      (!it->second.mounted_contents && !it->second.warm_contents)) {
+    return std::nullopt;
+  }
+  return it->second.kind;
+}
+
+std::optional<std::string_view> ZanLivePagesPool::FindBoundPinUrl(
+    const std::string& pin_id) const {
+  if (!bound_pin_ids_.contains(pin_id)) return std::nullopt;
+  auto it = store_pin_urls_.find(pin_id);
+  return it != store_pin_urls_.end() ? std::string_view(it->second)
+                                     : std::string_view();
 }
 
 void ZanLivePagesPool::OnSplitTabChanged(const SplitTabChange& change) {
@@ -529,6 +577,7 @@ void ZanLivePagesPool::OnBrowserDidClose(BrowserWindowInterface* browser) {
     ++it;
   }
   if (browsers_.empty()) UnloadAllWarm();
+  NotifyChanged();
 }
 
 void ZanLivePagesPool::RebuildBoundPinsFromStore() {
@@ -557,6 +606,7 @@ void ZanLivePagesPool::RebuildBoundPinsFromStore() {
       }
     }
   }
+  NotifyChanged();
 }
 
 void ZanLivePagesPool::EnforceWarmLimit(size_t limit) {
@@ -576,6 +626,10 @@ void ZanLivePagesPool::EnforceWarmLimit(size_t limit) {
 void ZanLivePagesPool::OnMemoryPressure(base::MemoryPressureLevel level) {
   if (level == base::MEMORY_PRESSURE_LEVEL_CRITICAL) EnforceWarmLimit(0);
   else if (level == base::MEMORY_PRESSURE_LEVEL_MODERATE) EnforceWarmLimit(1);
+}
+
+void ZanLivePagesPool::NotifyChanged() {
+  changed_callbacks_.Notify();
 }
 
 }  // namespace zan

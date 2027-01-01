@@ -21,32 +21,42 @@ void TestAbiAndCapabilityGate() {
 }
 
 void TestStrictBaseFloorAndPinSplitRatio() {
-  // Base >= 320 + companion >= 200 + gap 8 => minimum 528 DIP.
-  assert(!zan::CanPinLivePageToSplitWidth(508));
-  assert(!zan::CanPinLivePageToSplitWidth(527));
-  assert(zan::CanPinLivePageToSplitWidth(528));
+  // Net split width deducts side insets and the 10 DIP MultiContentsResizeArea.
+  // Base >= 320 + companion >= 200 => minimum net width 520 DIP.
+  assert(zan::ComputeLivePagesNetSplitWidthDip(528, 0) == 518);
+  assert(!zan::CanPinLivePageToSplitWidth(
+      zan::ComputeLivePagesNetSplitWidthDip(528, 0)));
+  assert(zan::CanPinLivePageToSplitWidth(
+      zan::ComputeLivePagesNetSplitWidthDip(530, 0)));
+  assert(!zan::CanPinLivePageToSplitWidth(
+      zan::ComputeLivePagesNetSplitWidthDip(545, 16)));
+  assert(zan::CanPinLivePageToSplitWidth(
+      zan::ComputeLivePagesNetSplitWidthDip(546, 16)));
+
+  assert(!zan::CanPinLivePageToSplitWidth(519));
+  assert(zan::CanPinLivePageToSplitWidth(520));
 
   // Narrow viewports must reject split promotion (would violate base >= 320).
-  assert(!zan::ComputeLivePagesPinSplitRatio(508, 420, true).has_value());
-  assert(!zan::ComputeLivePagesPinSplitRatio(527, 200, false).has_value());
+  assert(!zan::ComputeLivePagesPinSplitRatio(518, 420, true).has_value());
+  assert(!zan::ComputeLivePagesPinSplitRatio(519, 200, false).has_value());
 
-  // At exact minimum 528 DIP: avail = 520, companion = 200, base = 320.
-  auto min_r = zan::ComputeLivePagesPinSplitRatio(528, 420, true);
+  // At exact minimum 520 net DIP: companion = 200, base = 320.
+  auto min_r = zan::ComputeLivePagesPinSplitRatio(520, 420, true);
   assert(min_r.has_value());
   assert(std::fabs(*min_r - (320.0 / 520.0)) < 1e-6);
 
-  // At 1208 DIP with 420 DIP card: avail = 1200, base = 780, companion = 420.
-  auto wide_r = zan::ComputeLivePagesPinSplitRatio(1208, 420, true);
+  // At 1200 net DIP with 420 DIP card: base = 780, companion = 420.
+  auto wide_r = zan::ComputeLivePagesPinSplitRatio(1200, 420, true);
   assert(wide_r.has_value());
   assert(std::fabs(*wide_r - (780.0 / 1200.0)) < 1e-6);
 
   // Mirrored rail on left: companion on left (420 / 1200).
-  auto wide_l = zan::ComputeLivePagesPinSplitRatio(1208, 420, false);
+  auto wide_l = zan::ComputeLivePagesPinSplitRatio(1200, 420, false);
   assert(wide_l.has_value());
   assert(std::fabs(*wide_l - (420.0 / 1200.0)) < 1e-6);
 
-  // At 628 DIP: avail = 620, max_companion = 300 so base keeps 320 DIP.
-  auto tight_r = zan::ComputeLivePagesPinSplitRatio(628, 420, true);
+  // At 620 net DIP: max_companion = 300 so base keeps 320 DIP.
+  auto tight_r = zan::ComputeLivePagesPinSplitRatio(620, 420, true);
   assert(tight_r.has_value());
   assert(std::fabs(*tight_r - (320.0 / 620.0)) < 1e-6);
 }
@@ -111,41 +121,23 @@ void TestEvictionAndDecoupledProtection() {
   assert(critical[1] == "p4");
 }
 
-void TestSameOriginNavigationClassification() {
-  assert(zan::IsSameOriginForLivePage("https://app.example.com/chat",
-                                      "HTTPS://APP.EXAMPLE.COM:443/thread/1"));
-  assert(zan::IsSameOriginForLivePage("http://localhost:80/a",
-                                      "http://localhost/b?x=1#top"));
-  assert(zan::IsSameOriginForLivePage("https://[::1]:8443/a",
-                                      "https://[::1]:8443/b"));
-  assert(zan::IsSameOriginForLivePage("https://user@app.example.com/a",
-                                      "https://app.example.com/b"));
+void TestOverlayBoundsAndWidthClamp() {
+  assert(zan::ClampLivePagesCardWidthDip(0, 900) == 420);
+  assert(zan::ClampLivePagesCardWidthDip(260, 900) == 320);
+  assert(zan::ClampLivePagesCardWidthDip(900, 900) == 720);
+  assert(zan::ClampLivePagesCardWidthDip(420, 260) == 260);
 
-  // Scheme, host, subdomain, or port differences are external links.
-  assert(!zan::IsSameOriginForLivePage("https://app.example.com/chat",
-                                       "http://app.example.com/chat"));
-  assert(!zan::IsSameOriginForLivePage("https://app.example.com/chat",
-                                       "https://docs.example.com/guide"));
-  assert(!zan::IsSameOriginForLivePage("https://app.example.com/chat",
-                                       "https://app.example.com:8443/chat"));
-  assert(!zan::IsSameOriginForLivePage("https://[::1]:8443/a",
-                                       "https://[::1]:9443/a"));
+  const auto right =
+      zan::ComputeLivePagesOverlayBounds(1000, 800, 420, true, 8);
+  assert(right == (zan::LivePagesOverlayRect{572, 8, 420, 784}));
 
-  // Non-HTTP(S) and malformed URLs never match same-origin.
-  assert(!zan::IsSameOriginForLivePage("https://app.example.com/chat",
-                                       "mailto:test@example.com"));
-  assert(!zan::IsSameOriginForLivePage("https://app.example.com/chat",
-                                       "javascript:void(0)"));
-  assert(!zan::IsSameOriginForLivePage("about:blank", "about:blank"));
-  assert(!zan::IsSameOriginForLivePage("https://app.example.com",
-                                       "https://app.example.com:99999/"));
-  assert(!zan::IsSameOriginForLivePage("https://app.example.com",
-                                       "https://app.example.com:0/"));
-  assert(!zan::IsSameOriginForLivePage("https://app.example.com/chat",
-                                       "https://app.example.com@evil.com/a"));
-  assert(!zan::IsSameOriginForLivePage("https://app.example.com/chat",
-                                       "https://foo:bar:443/a"));
-  assert(!zan::IsSameOriginForLivePage("", "https://app.example.com"));
+  const auto left =
+      zan::ComputeLivePagesOverlayBounds(1000, 800, 420, false, 8);
+  assert(left == (zan::LivePagesOverlayRect{8, 8, 420, 784}));
+
+  const auto win_top =
+      zan::ComputeLivePagesOverlayBounds(1000, 800, 420, true, 42);
+  assert(win_top == (zan::LivePagesOverlayRect{572, 42, 420, 750}));
 }
 
 void TestStoreSyncGateAndRemovedPinDiff() {
@@ -172,7 +164,7 @@ int main() {
   TestStrictBaseFloorAndPinSplitRatio();
   TestCompanionClosePolicy();
   TestEvictionAndDecoupledProtection();
-  TestSameOriginNavigationClassification();
+  TestOverlayBoundsAndWidthClamp();
   TestStoreSyncGateAndRemovedPinDiff();
   std::cout << "live_pages_policy_test: ALL PASSED\n";
   return 0;
