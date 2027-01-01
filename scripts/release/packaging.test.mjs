@@ -612,7 +612,7 @@ function initSyntheticBudgetRepo(prefix, extraCopies = []) {
   for (const rel of [
     "ui/scripts/check-pr-budget.sh", "ui/scripts/check_drm_boundary.py", "ui/scripts/check_win_sdk_headers.py",
     "ui/scripts/check_retired_name.py", "ui/scripts/check_contrast_workarounds.py", "ui/scripts/check_macos_platform.py",
-    "ui/scripts/check_zan_build_gn.py", "ui/scripts/check_i18n_glossary.py", "engine/scripts/patch-manifest.mjs", "engine/scripts/patch-manifest.test.mjs",
+    "ui/scripts/check_zan_build_gn.py", "ui/scripts/check_i18n_glossary.py", "ui/scripts/check_engine_ratchet.py", "engine/scripts/patch-manifest.mjs", "engine/scripts/patch-manifest.test.mjs",
     "engine/scripts/verify-child-probe-binding.mjs", "engine/patches", "engine/overlay", ...extraCopies,
   ]) {
     fs.cpSync(path.join(rootDir, rel), path.join(repo, rel), { recursive: true });

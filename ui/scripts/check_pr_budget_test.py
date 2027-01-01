@@ -493,11 +493,14 @@ def main() -> int:
     # 12. i18n glossary consistency gate (check_i18n_glossary.py).
     test_i18n_glossary_gate()
 
-    # 13. Rule 4a Widevine boundary gate in check-pr-budget.sh (POSIX).
-    ran = 12
+    # 13. Engine module line ratchet & zan_invar_abi.h uint32_t capability bit gate (check_engine_ratchet.py).
+    test_engine_ratchet_gate()
+
+    # 14. Rule 4a Widevine boundary gate in check-pr-budget.sh (POSIX).
+    ran = 13
     if sys.platform != "win32":
         test_widevine_rule_4a()
-        ran = 13
+        ran = 14
 
     print(f"CHECK_PR_BUDGET_GATE_PASS ({ran}/{ran} cases)")
     return 0
@@ -727,6 +730,168 @@ def test_i18n_glossary_gate() -> None:
     assert res_repo.returncode == 0, f"real repo failed i18n glossary check: {res_repo.stderr!r}"
 
 
+def test_engine_ratchet_gate() -> None:
+    import re
+    import check_engine_ratchet
+
+    ratchet_script = ROOT / "ui" / "scripts" / "check_engine_ratchet.py"
+    zan_rel = pathlib.Path("engine/overlay/chrome/browser/ui/zan")
+
+    def write_zan(root: pathlib.Path, name: str, content: str) -> None:
+        p = root / zan_rel / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    # 1. Real repo passes CLI --root ROOT and prints ENGINE_RATCHET_OK within bounds (never hardcode abi_caps==32).
+    res_repo = subprocess.run(
+        [sys.executable, str(ratchet_script), "--root", str(ROOT)],
+        capture_output=True,
+        text=True,
+    )
+    assert res_repo.returncode == 0, f"real repo failed engine ratchet check: {res_repo.stderr!r}"
+    m = re.search(
+        r"ENGINE_RATCHET_OK:\s+sidebar=(\d+)/(\d+)\s+sync=(\d+)/(\d+)\s+overlay_total=(\d+)\s+abi_caps=(\d+)/32\b",
+        res_repo.stdout,
+    )
+    assert m is not None, res_repo.stdout
+    sb, sb_max, sy, sy_max, ov_total, abi_caps = (int(x) for x in m.groups())
+    assert 0 < sb <= sb_max <= check_engine_ratchet.SIDEBAR_MAX_LINES, res_repo.stdout
+    assert 0 < sy <= sy_max <= check_engine_ratchet.SYNC_MAX_LINES, res_repo.stdout
+    assert ov_total > 0, res_repo.stdout
+    assert 1 <= abi_caps <= 32, res_repo.stdout
+
+    # 1b. Synthetic repo without engine/overlay/chrome/browser/ui/zan skips cleanly (exit 0).
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_empty_") as td:
+        res_empty = subprocess.run(
+            [sys.executable, str(ratchet_script), "--root", td],
+            capture_output=True,
+            text=True,
+        )
+        assert res_empty.returncode == 0, f"expected skip exit 0, got: {res_empty.stderr!r}"
+
+    # 1c. Existing zan_invar_abi.h with 0 ZAN_INVAR_CAP_* definitions must fail closed.
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_zero_caps_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_abi.h", "// empty ABI header\n#define ZAN_INVAR_ABI_VERSION 1u\n")
+        checked, _, violations = check_engine_ratchet.check_repo(root)
+        assert checked and len(violations) == 1 and "found 0 ZAN_INVAR_CAP_* definitions" in violations[0], violations
+
+    # 1d. Synthetic clean baseline (hex literal, C++14 digit separator, UINT32_C, static_cast,
+    #     parenthesized shift, enum, multiline macro with block comment, // ... \ comment, and boundary caps) passes.
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_ok_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_sidebar.cc", "int a;\n" * 10044)
+        write_zan(root, "zan_invar_sidebar.h", "int b;\n" * 8000)
+        write_zan(root, "zan_sync_core.cc", "int c;\n" * 13013)
+        write_zan(root, "zan_sync_core.h", "int d;\n" * 10000)
+        write_zan(
+            root,
+            "zan_invar_abi.h",
+            "#define ZAN_INVAR_CAP_A 0x0000'0001u // bit 0\n"
+            "#define ZAN_INVAR_CAP_B (UINT32_C(1) << (1))\n"
+            "#define ZAN_INVAR_CAP_C (static_cast<uint32_t>(1) << (2))\n"
+            "#define ZAN_INVAR_CAP_D /* block\n"
+            "   comment */ \\\n"
+            "   (1u << 3)\n"
+            "// spliced comment \\\n"
+            "#define ZAN_INVAR_CAP_SPLICED_COMMENTED (1u << 32)\n"
+            "enum { ZAN_INVAR_CAP_E = 1u << 4 };\n"
+            "constexpr uint32_t kRef = ZAN_INVAR_CAP_A | ZAN_INVAR_CAP_E;\n"
+            "#define ZAN_INVAR_CAP_F 0x80000000u\n",
+        )
+        checked, stats, violations = check_engine_ratchet.check_repo(root)
+        assert checked and violations == [], violations
+        assert stats["sidebar"] == 18044 and stats["sync"] == 23013 and stats["abi_caps"] == 6, stats
+
+    # 2. zan_invar_sidebar* across .cc + .h, .hpp, and zan_invar_sidebar/ subdir totaling 18,045 lines must fail red.
+    for label, files in (
+        ("cc_h", {"zan_invar_sidebar.cc": 10045, "zan_invar_sidebar.h": 8000}),
+        ("hpp", {"zan_invar_sidebar.cc": 10045, "zan_invar_sidebar_extra.hpp": 8000}),
+        ("subdir", {"zan_invar_sidebar.cc": 10045, "zan_invar_sidebar/rows.cc": 8000}),
+    ):
+        with tempfile.TemporaryDirectory(prefix=f"zan_ratchet_sb_{label}_") as td:
+            root = pathlib.Path(td)
+            for rel, count in files.items():
+                write_zan(root, rel, "int a;\n" * count)
+            checked, _, violations = check_engine_ratchet.check_repo(root)
+            assert checked and len(violations) == 1 and "SIDEBAR_RATCHET:" in violations[0], (label, violations)
+
+    # 3. zan_sync_* across .cc + .h, .hpp, and zan_sync/ subdir totaling 23,014 lines must fail red.
+    for label, files in (
+        ("cc_h", {"zan_sync_core.cc": 13014, "zan_sync_core.h": 10000}),
+        ("hpp", {"zan_sync_core.cc": 13014, "zan_sync_extra.hpp": 10000}),
+        ("subdir", {"zan_sync_core.cc": 13014, "zan_sync/extra.cc": 10000}),
+    ):
+        with tempfile.TemporaryDirectory(prefix=f"zan_ratchet_sync_{label}_") as td:
+            root = pathlib.Path(td)
+            for rel, count in files.items():
+                write_zan(root, rel, "int c;\n" * count)
+            checked, _, violations = check_engine_ratchet.check_repo(root)
+            assert checked and len(violations) == 1 and "SYNC_RATCHET:" in violations[0], (label, violations)
+
+    # 4. zan_invar_abi.h with shift >= 32, negative shift, 0 mask, > 0xFFFFFFFF, enum/constexpr/brace-init overflows must fail red.
+    for label, macro_line in (
+        ("shift32", "#define ZAN_INVAR_CAP_OVERFLOW (1u << 32)\n"),
+        ("shift_uint32c_32", "#define ZAN_INVAR_CAP_OVERFLOW (UINT32_C(1) << (32))\n"),
+        ("shift_static_cast_32", "#define ZAN_INVAR_CAP_OVERFLOW (static_cast<uint32_t>(1) << (32))\n"),
+        ("shift_neg", "#define ZAN_INVAR_CAP_NEG (1u << -1)\n"),
+        ("zero_mask", "#define ZAN_INVAR_CAP_ZERO 0u\n"),
+        ("hex_overflow", "#define ZAN_INVAR_CAP_HEX_OVER 0x100000000ULL\n"),
+        ("enum_overflow", "enum { ZAN_INVAR_CAP_OVER = (1u << 32) };\n"),
+        ("enum_implicit", "enum { ZAN_INVAR_CAP_IMPLICIT };\n"),
+        ("constexpr_std_multiline", "constexpr std::uint32_t\n  ZAN_INVAR_CAP_STD =\n  (1u << 32);\n"),
+        ("constexpr_auto", "inline constexpr auto ZAN_INVAR_CAP_AUTO = 1u << 32;\n"),
+        ("constexpr_brace_init", "constexpr uint32_t ZAN_INVAR_CAP_BRACE{1u << 32};\n"),
+    ):
+        with tempfile.TemporaryDirectory(prefix=f"zan_ratchet_{label}_") as td:
+            root = pathlib.Path(td)
+            write_zan(root, "zan_invar_abi.h", "#define ZAN_INVAR_CAP_OK (1u << 0)\n" + macro_line)
+            checked, _, violations = check_engine_ratchet.check_repo(root)
+            assert checked and len(violations) == 1, f"{label}: expected 1 violation, got {violations!r}"
+
+    # 5. Duplicate capability bit (same shift or equivalent hex mask) must fail red.
+    for label, abi_src in (
+        (
+            "dup_shift",
+            "#define ZAN_INVAR_CAP_ONE (1u << 5)\n#define ZAN_INVAR_CAP_TWO (1U << 5)\n",
+        ),
+        (
+            "dup_hex",
+            "#define ZAN_INVAR_CAP_ONE (1u << 5)\n#define ZAN_INVAR_CAP_TWO 0x20u\n",
+        ),
+    ):
+        with tempfile.TemporaryDirectory(prefix=f"zan_ratchet_{label}_") as td:
+            root = pathlib.Path(td)
+            write_zan(root, "zan_invar_abi.h", abi_src)
+            checked, _, violations = check_engine_ratchet.check_repo(root)
+            assert checked and len(violations) == 1 and "conflicts with" in violations[0], (
+                f"{label}: expected conflict violation, got {violations!r}"
+            )
+
+    # 6. Commented-out ZAN_INVAR_CAP_FAKE = 1u << 32 and *_test.cc / *_unittest.cc must not false-positive.
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_ignore_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_sidebar.cc", "int a;\n" * 100)
+        write_zan(root, "zan_invar_sidebar_unittest.cc", "int t;\n" * 20000)
+        write_zan(root, "zan_invar_sidebar_test.cc", "int t;\n" * 20000)
+        write_zan(root, "zan_sync_core_unittest.cc", "int t;\n" * 25000)
+        write_zan(root, "zan_sync_core_test.cc", "int t;\n" * 25000)
+        write_zan(
+            root,
+            "zan_invar_abi.h",
+            "// ZAN_INVAR_CAP_FAKE = 1u << 32\n"
+            "/* #define ZAN_INVAR_CAP_BLOCK_FAKE (1u << 32) */\n"
+            "#define ZAN_INVAR_CAP_REAL (1u << 0)\n",
+        )
+        res_ignore = subprocess.run(
+            [sys.executable, str(ratchet_script), str(root)],
+            capture_output=True,
+            text=True,
+        )
+        assert res_ignore.returncode == 0, f"expected comments & tests ignored, got: {res_ignore.stderr!r}"
+        assert "sidebar=100/18044" in res_ignore.stdout and "sync=0/23013" in res_ignore.stdout and "abi_caps=1/32" in res_ignore.stdout, res_ignore.stdout
+
+
 def test_widevine_rule_4a() -> None:
     with tempfile.TemporaryDirectory(prefix="zan_widevine_4a_") as td:
         repo = pathlib.Path(td) / "repo"
@@ -742,6 +907,7 @@ def test_widevine_rule_4a() -> None:
             "ui/scripts/check_macos_platform.py",
             "ui/scripts/check_zan_build_gn.py",
             "ui/scripts/check_i18n_glossary.py",
+            "ui/scripts/check_engine_ratchet.py",
             "engine/scripts/patch-manifest.mjs",
             "engine/scripts/patch-manifest.test.mjs",
             "engine/scripts/verify-child-probe-binding.mjs",

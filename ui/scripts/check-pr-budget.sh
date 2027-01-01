@@ -536,6 +536,8 @@ PID_CXX=$!
   fi
   # 4o. Zero unapproved English-to-Chinese translation conflicts in ui/packages/**/*.pion.
   python3 "$ROOT/ui/scripts/check_i18n_glossary.py" --root "$ROOT"
+  # 4p. Engine module line ratchets (zan_invar_sidebar*, zan_sync_*) and zan_invar_abi.h uint32_t capability bit cap.
+  python3 "$ROOT/ui/scripts/check_engine_ratchet.py" --root "$ROOT"
   LEGACY_HOST_HITS="$(git -C "$ROOT" grep -n 'LEGACY-HOST:' -- . ':!ui/scripts/check-pr-budget.sh' ':!ui/scripts/check_pr_budget_test.py' || true)"
   if [ -n "$LEGACY_HOST_HITS" ]; then
     LEGACY_HOST_COUNT="$(printf '%s\n' "$LEGACY_HOST_HITS" | wc -l | tr -d '[:space:]')"
