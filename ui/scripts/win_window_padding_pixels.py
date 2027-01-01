@@ -8,25 +8,30 @@ import subprocess
 import tempfile
 import time
 
-from PIL import ImageGrab
-import win32api
-import win32con as K
-import win32gui as G
-import win32process
+try:
+    from PIL import ImageGrab
+except ImportError:
+    ImageGrab = None
 
-parser = argparse.ArgumentParser()
-parser.add_argument('engine', type=Path)
-parser.add_argument('output', type=Path)
-parser.add_argument('--project', type=Path, help='0.4.5 baseline + compiled candidate layout')
-args = parser.parse_args()
-args.output.mkdir(exist_ok=True, parents=True)
-user = ctypes.windll.user32
-user.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-page = args.output.resolve() / 'page.html'
-colors = {'W': (255, 255, 255), 'D': (32, 38, 45), 'R': (211, 24, 53)}
-page.write_text('<body style="background:#239b81"><script>onkeydown=e=>{const c=' +
-                json.dumps({k.lower(): 'rgb(%d,%d,%d)' % v for k, v in colors.items()}) +
-                ';if(c[e.key]) document.body.style.background=c[e.key]}</script>')
+try:
+    import win32api
+    import win32con as K
+    import win32gui as G
+    import win32process
+except ImportError:
+    win32api = K = G = win32process = None
+
+INITIAL_WINDOW_POS = (35, 35)
+INITIAL_WINDOW_SIZE = (930, 660)
+INITIAL_WINDOW_RECT = (35, 35, 965, 695)
+INITIAL_PAGE_RGB = (35, 155, 129)
+INITIAL_PROBE = (690, 330)
+MIN_TOP_WINDOW_WIDTH = 200
+MIN_TOP_WINDOW_HEIGHT = 200
+COLORS = {'W': (255, 255, 255), 'D': (32, 38, 45), 'R': (211, 24, 53)}
+
+args = None
+user = None
 
 def wait(find, timeout=8):
     end = time.monotonic() + timeout
@@ -64,6 +69,209 @@ def windows(parent=None):
     else:
         G.EnumWindows(lambda h, _: result.append(h), None)
     return [h for h in result if G.IsWindowVisible(h)]
+
+
+def _safe_call(fn, *fn_args, default=None):
+    try:
+        return fn(*fn_args)
+    except Exception:
+        return default
+
+
+def is_main_chrome_window(hwnd, pid, *, get_class, get_pid, is_visible, is_iconic, get_rect,
+                          min_width=MIN_TOP_WINDOW_WIDTH, min_height=MIN_TOP_WINDOW_HEIGHT):
+    """Return window area if hwnd is a visible, non-minimized main Chrome_WidgetWin_1 for pid."""
+    try:
+        if not is_visible(hwnd):
+            return None
+        if is_iconic(hwnd):
+            return None
+        if get_class(hwnd) != 'Chrome_WidgetWin_1':
+            return None
+        if get_pid(hwnd) != pid:
+            return None
+        left, top, right, bottom = get_rect(hwnd)
+    except Exception:
+        return None
+    width, height = right - left, bottom - top
+    if width < min_width or height < min_height:
+        return None
+    return width * height
+
+
+def find_top_window(pid, *, enum_windows=None, get_class=None, get_pid=None,
+                    is_visible=None, is_iconic=None, get_rect=None,
+                    min_width=MIN_TOP_WINDOW_WIDTH, min_height=MIN_TOP_WINDOW_HEIGHT):
+    enum_windows = enum_windows or windows
+    get_class = get_class or G.GetClassName
+    get_pid = get_pid or (lambda h: win32process.GetWindowThreadProcessId(h)[1])
+    is_visible = is_visible or G.IsWindowVisible
+    is_iconic = is_iconic or G.IsIconic
+    get_rect = get_rect or G.GetWindowRect
+    best_hwnd = None
+    best_area = -1
+    for hwnd in enum_windows():
+        area = is_main_chrome_window(
+            hwnd, pid,
+            get_class=get_class, get_pid=get_pid,
+            is_visible=is_visible, is_iconic=is_iconic, get_rect=get_rect,
+            min_width=min_width, min_height=min_height,
+        )
+        if area is not None and area > best_area:
+            best_area = area
+            best_hwnd = hwnd
+    return best_hwnd
+
+
+def bring_window_front(hwnd, *, target_pos=INITIAL_WINDOW_POS, target_size=INITIAL_WINDOW_SIZE,
+                       show_window=None, set_window_pos=None, bring_to_top=None,
+                       set_foreground=None, sw_restore=None, hwnd_top=None, swp_flags=None):
+    show_window = show_window or G.ShowWindow
+    set_window_pos = set_window_pos or G.SetWindowPos
+    bring_to_top = bring_to_top or G.BringWindowToTop
+    set_foreground = set_foreground or G.SetForegroundWindow
+    if sw_restore is None:
+        sw_restore = K.SW_RESTORE
+    if hwnd_top is None:
+        hwnd_top = K.HWND_TOP
+    if swp_flags is None:
+        swp_flags = K.SWP_FRAMECHANGED | K.SWP_SHOWWINDOW
+    _safe_call(show_window, hwnd, sw_restore)
+    set_window_pos(hwnd, hwnd_top, target_pos[0], target_pos[1],
+                   target_size[0], target_size[1], swp_flags)
+    _safe_call(bring_to_top, hwnd)
+    _safe_call(set_foreground, hwnd)
+
+
+def collect_window_diagnostics(top, pid, browser_poll, actual_rgb, *,
+                               enum_windows=None, get_class=None, get_title=None,
+                               get_pid=None, get_rect=None, get_foreground=None):
+    enum_windows = enum_windows or windows
+    get_class = get_class or G.GetClassName
+    get_title = get_title or G.GetWindowText
+    get_pid = get_pid or (lambda h: win32process.GetWindowThreadProcessId(h)[1])
+    get_rect = get_rect or G.GetWindowRect
+    get_foreground = get_foreground or G.GetForegroundWindow
+    top_rect = _safe_call(get_rect, top) if top is not None else None
+    fg_hwnd = _safe_call(get_foreground)
+    fg_class = _safe_call(get_class, fg_hwnd) if fg_hwnd else None
+    fg_title = _safe_call(get_title, fg_hwnd) if fg_hwnd else None
+    pid_windows = []
+    for hwnd in _safe_call(enum_windows, default=[]) or []:
+        if _safe_call(get_pid, hwnd) == pid:
+            pid_windows.append((
+                hwnd,
+                _safe_call(get_class, hwnd),
+                _safe_call(get_title, hwnd),
+                _safe_call(get_rect, hwnd),
+            ))
+    return dict(
+        top_rect=top_rect,
+        fg_hwnd=fg_hwnd,
+        fg_class=fg_class,
+        fg_title=fg_title,
+        actual_rgb=actual_rgb,
+        browser_rc=_safe_call(browser_poll),
+        pid_windows=pid_windows,
+    )
+
+
+def _save_timeout_screenshot(frame, output_dir, grab_screen):
+    out_path = Path(output_dir) / 'initial-timeout.png'
+    shot = frame if frame is not None else _safe_call(grab_screen)
+    if shot is not None:
+        _safe_call(shot.save, out_path)
+    return out_path
+
+
+def wait_for_top_window(pid, output_dir, *, browser_poll, find_top=None, grab_screen=None,
+                        enum_windows=None, get_class=None, get_title=None,
+                        get_pid=None, get_rect=None, get_foreground=None,
+                        timeout=40, poll_interval=0.06,
+                        monotonic=time.monotonic, sleep=time.sleep):
+    find_top = find_top or (lambda: find_top_window(pid))
+    grab_screen = grab_screen or ImageGrab.grab
+    end = monotonic() + timeout
+    while monotonic() < end:
+        rc = browser_poll()
+        if rc is not None:
+            shot_path = _save_timeout_screenshot(None, output_dir, grab_screen)
+            diag = collect_window_diagnostics(
+                None, pid, lambda: rc, None,
+                enum_windows=enum_windows, get_class=get_class, get_title=get_title,
+                get_pid=get_pid, get_rect=get_rect, get_foreground=get_foreground,
+            )
+            raise AssertionError(
+                f'Browser exited before main window appeared (saved={shot_path}): {diag!r}'
+            )
+        top = find_top()
+        if top:
+            return top
+        sleep(poll_interval)
+    shot_path = _save_timeout_screenshot(None, output_dir, grab_screen)
+    diag = collect_window_diagnostics(
+        None, pid, browser_poll, None,
+        enum_windows=enum_windows, get_class=get_class, get_title=get_title,
+        get_pid=get_pid, get_rect=get_rect, get_foreground=get_foreground,
+    )
+    raise AssertionError(
+        f'Timed out waiting for visible Chrome_WidgetWin_1 window (saved={shot_path}): {diag!r}'
+    )
+
+
+def wait_for_initial_paint(top, pid, probe, expected_rgb, output_dir, *, browser_poll,
+                           grab_screen=None, bring_front=None, get_rect=None,
+                           get_foreground=None, get_class=None, get_title=None,
+                           get_pid=None, enum_windows=None,
+                           target_rect=INITIAL_WINDOW_RECT,
+                           timeout=30, poll_interval=0.06, reassert_interval=0.5,
+                           monotonic=time.monotonic, sleep=time.sleep):
+    grab_screen = grab_screen or ImageGrab.grab
+    bring_front = bring_front or bring_window_front
+    get_rect = get_rect or G.GetWindowRect
+    get_foreground = get_foreground or G.GetForegroundWindow
+
+    def fail_with_diag(reason, frame, actual_rgb, rc_override=None):
+        shot_path = _save_timeout_screenshot(frame, output_dir, grab_screen)
+        poll_fn = (lambda: rc_override) if rc_override is not None else browser_poll
+        diag = collect_window_diagnostics(
+            top, pid, poll_fn, actual_rgb,
+            enum_windows=enum_windows, get_class=get_class, get_title=get_title,
+            get_pid=get_pid, get_rect=get_rect, get_foreground=get_foreground,
+        )
+        raise AssertionError(
+            f'{reason} (expected={expected_rgb!r}, probe={probe!r}, saved={shot_path}): {diag!r}'
+        )
+
+    rc = browser_poll()
+    if rc is not None:
+        fail_with_diag('Browser exited before initial window bring-front', None, None, rc)
+
+    bring_front(top)
+    last_reassert = monotonic()
+    last_frame = None
+    last_rgb = None
+    end = monotonic() + timeout
+    while monotonic() < end:
+        rc = browser_poll()
+        if rc is not None:
+            fail_with_diag('Browser exited while waiting for initial page paint', last_frame, last_rgb, rc)
+        frame = grab_screen()
+        last_frame = frame
+        actual_rgb = frame.getpixel(probe)[:3]
+        last_rgb = actual_rgb
+        if actual_rgb == expected_rgb:
+            return actual_rgb
+        now = monotonic()
+        if now - last_reassert >= reassert_interval:
+            rect = _safe_call(get_rect, top)
+            fg = _safe_call(get_foreground)
+            if rect != target_rect or fg != top:
+                bring_front(top)
+                last_reassert = now
+        sleep(poll_interval)
+
+    fail_with_diag('Timed out waiting for initial page paint', last_frame, last_rgb)
 
 
 def client_bounds(top):
@@ -279,45 +487,219 @@ def check_straight_edge_exterior(results, output):
                 format_diagnostics(results))
 
 
-with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
-    browser = subprocess.Popen([str(args.engine.resolve()), '--user-data-dir=' + profile,
-        '--no-first-run', '--zan-no-onboarding', '--no-default-browser-check', '--disable-background-networking',
-        '--window-position=35,35', '--window-size=930,660', page.as_uri()])
-    try:
-        top = wait(lambda: next((h for h in windows() if G.GetClassName(h) == 'Chrome_WidgetWin_1'
-            and win32process.GetWindowThreadProcessId(h)[1] == browser.pid), None), 40)
-        probe = (690, 330)
-        wait(lambda: ImageGrab.grab().getpixel(probe)[:3] == (35,155,129), 30)
-        if G.GetWindowRect(top) != (35, 35, 965, 695):
-            G.SetWindowPos(top, 0, 35, 35, 930, 660, K.SWP_NOZORDER | K.SWP_FRAMECHANGED)
-        wait_stable(
-            lambda: (client_bounds(top), find_page_rect(top, probe)),
-            predicate=lambda pair: pair[1] is not None
-                                   and pair[1][0] > pair[0][0] and pair[1][1] > pair[0][1]
-                                   and pair[0][2] > pair[1][2] and pair[0][3] > pair[1][3],
-            timeout=15,
-            label='initial window layout',
+def _run_self_test():
+    class FakeImage:
+        def __init__(self, rgb):
+            self.rgb = rgb
+        def getpixel(self, _probe):
+            return self.rgb
+        def save(self, path):
+            Path(path).write_bytes(b'PNG-SELFTEST')
+
+    # 1. find_top_window filters invisible, iconic, tiny, wrong-class, wrong-pid windows and picks largest.
+    win_table = {
+        10: ('Chrome_WidgetWin_1', 42, False, False, (0, 0, 930, 660), 'hidden'),
+        11: ('Chrome_WidgetWin_1', 42, True, True, (-32000, -32000, -31840, -31972), 'iconic'),
+        12: ('Chrome_WidgetWin_1', 42, True, False, (0, 0, 0, 0), 'zero'),
+        13: ('Chrome_WidgetWin_1', 42, True, False, (0, 0, 120, 120), 'tiny'),
+        14: ('ConsoleWindowClass', 42, True, False, (0, 0, 1000, 800), 'console'),
+        15: ('Chrome_WidgetWin_1', 99, True, False, (0, 0, 1200, 900), 'other-pid'),
+        16: ('Chrome_WidgetWin_1', 42, True, False, (10, 10, 310, 260), 'popup'),
+        17: ('Chrome_WidgetWin_1', 42, True, False, (35, 35, 965, 695), 'main'),
+    }
+    picked = find_top_window(
+        42,
+        enum_windows=lambda: list(win_table.keys()),
+        get_class=lambda h: win_table[h][0],
+        get_pid=lambda h: win_table[h][1],
+        is_visible=lambda h: win_table[h][2],
+        is_iconic=lambda h: win_table[h][3],
+        get_rect=lambda h: win_table[h][4],
+    )
+    assert picked == 17, f'expected main window 17, got {picked!r}'
+
+    # 1b. bring_window_front invokes ShowWindow + SetWindowPos(HWND_TOP) + SetForegroundWindow and tolerates fg lock error.
+    bf_calls = []
+    bring_window_front(
+        17,
+        show_window=lambda h, cmd: bf_calls.append(('show', h, cmd)),
+        set_window_pos=lambda h, after, x, y, w, ht, fl: bf_calls.append(('pos', h, after, x, y, w, ht, fl)),
+        bring_to_top=lambda h: bf_calls.append(('top', h)),
+        set_foreground=lambda _h: (_ for _ in ()).throw(PermissionError('fg lock')),
+        sw_restore=9, hwnd_top=0, swp_flags=0x0060,
+    )
+    assert bf_calls == [
+        ('show', 17, 9),
+        ('pos', 17, 0, 35, 35, 930, 660, 0x0060),
+        ('top', 17),
+    ], f'unexpected bring_window_front calls: {bf_calls!r}'
+
+    # 2. bring_window_front runs BEFORE first grab_screen, and re-asserts on drift/occlusion until paint matches.
+    with tempfile.TemporaryDirectory() as tmp:
+        events = []
+        clock = [0.0]
+        state = {'rect': (0, 0, 800, 600), 'fg': 999, 'calls': 0}
+
+        def fake_bring(hwnd):
+            events.append(('bring', hwnd))
+            state['rect'] = INITIAL_WINDOW_RECT
+            state['fg'] = hwnd
+
+        def fake_grab():
+            events.append(('grab', state['calls']))
+            state['calls'] += 1
+            if state['calls'] == 1:
+                state['fg'] = 999  # Simulate runner window stealing foreground once.
+                return FakeImage((0, 0, 0))
+            if state['calls'] == 2:
+                return FakeImage((10, 10, 10))
+            return FakeImage(INITIAL_PAGE_RGB)
+
+        def fake_sleep(dt):
+            clock[0] += dt
+
+        got = wait_for_initial_paint(
+            17, 42, INITIAL_PROBE, INITIAL_PAGE_RGB, Path(tmp),
+            browser_poll=lambda: None,
+            grab_screen=fake_grab,
+            bring_front=fake_bring,
+            get_rect=lambda _h: state['rect'],
+            get_foreground=lambda: state['fg'],
+            get_class=lambda h: win_table.get(h, ('Other', 0, True, False, (0, 0, 1, 1), 'other'))[0],
+            get_title=lambda h: win_table.get(h, ('Other', 0, True, False, (0, 0, 1, 1), 'other'))[5],
+            get_pid=lambda h: win_table.get(h, ('Other', 0, True, False, (0, 0, 1, 1), 'other'))[1],
+            enum_windows=lambda: [16, 17],
+            timeout=5.0, poll_interval=0.3, reassert_interval=0.25,
+            monotonic=lambda: clock[0], sleep=fake_sleep,
         )
-        click(probe)
-        keys(K.VK_CONTROL, K.VK_SHIFT, ord('S'))
-        wait(lambda: find_sidebar(top) is None, timeout=8)
-        wait_stable(
-            lambda: (client_bounds(top), find_page_rect(top, probe)),
-            predicate=lambda pair: pair[1] is not None
-                                   and pair[1][0] > pair[0][0] and pair[1][1] > pair[0][1]
-                                   and pair[0][2] > pair[1][2] and pair[0][3] > pair[1][3]
-                                   and ImageGrab.grab().getpixel((pair[0][0] + 1, pair[0][3] - 45))[:3] != (35, 155, 129),
-            timeout=10,
-            label='collapsed sidebar layout',
-        )
-        results = [capture(top, probe, label, rgb) for label, rgb in colors.items()]
-        assert len({tuple(row['sample']) for row in results}) == 1
-        check_straight_edge_exterior(results, args.output)
-        check_frame_ring(results, args.output)
-        summary = dict(mode='projected 0.4.5' if args.project else 'integrated engine', results=results)
-        (args.output/'pixels.json').write_text(json.dumps(summary, indent=2))
-        print(summary)
-    finally:
-        if browser.poll() is None:
-            subprocess.run(['taskkill', '/PID', str(browser.pid), '/T', '/F'], capture_output=True)
-        browser.wait(timeout=10)
+        assert got == INITIAL_PAGE_RGB, got
+        assert events[0] == ('bring', 17), f'bring_front must precede grab_screen: {events!r}'
+        assert events.count(('bring', 17)) >= 2, f'expected foreground re-assert: {events!r}'
+        assert not (Path(tmp) / 'initial-timeout.png').exists()
+
+    # 3. Timeout saves initial-timeout.png and reports full window/foreground/pixel/pid diagnostics.
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = [0.0]
+        try:
+            wait_for_initial_paint(
+                17, 42, INITIAL_PROBE, INITIAL_PAGE_RGB, Path(tmp),
+                browser_poll=lambda: None,
+                grab_screen=lambda: FakeImage((12, 34, 56)),
+                bring_front=lambda _h: None,
+                get_rect=lambda _h: (50, 60, 980, 720),
+                get_foreground=lambda: 14,
+                get_class=lambda h: win_table[h][0],
+                get_title=lambda h: win_table[h][5],
+                get_pid=lambda h: win_table[h][1],
+                enum_windows=lambda: [14, 16, 17],
+                timeout=0.5, poll_interval=0.2, reassert_interval=10.0,
+                monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt),
+            )
+        except AssertionError as exc:
+            msg = str(exc)
+            for needle in ('top_rect', '(50, 60, 980, 720)', 'fg_hwnd', '14',
+                           'ConsoleWindowClass', 'console', 'actual_rgb', '(12, 34, 56)',
+                           'browser_rc', 'None', 'pid_windows', 'initial-timeout.png'):
+                assert needle in msg, f'missing {needle!r} in {msg!r}'
+            assert (Path(tmp) / 'initial-timeout.png').read_bytes() == b'PNG-SELFTEST'
+        else:
+            raise AssertionError('expected timeout AssertionError')
+
+    # 4. Early browser exit fails fast without waiting for timeout and writes initial-timeout.png.
+    with tempfile.TemporaryDirectory() as tmp:
+        slept = []
+        try:
+            wait_for_initial_paint(
+                17, 42, INITIAL_PROBE, INITIAL_PAGE_RGB, Path(tmp),
+                browser_poll=lambda: -1073741819,
+                grab_screen=lambda: FakeImage((0, 0, 0)),
+                bring_front=lambda _h: None,
+                get_rect=lambda _h: INITIAL_WINDOW_RECT,
+                get_foreground=lambda: 17,
+                get_class=lambda h: win_table[h][0],
+                get_title=lambda h: win_table[h][5],
+                get_pid=lambda h: win_table[h][1],
+                enum_windows=lambda: [17],
+                timeout=30.0, poll_interval=0.1,
+                sleep=lambda dt: slept.append(dt),
+            )
+        except AssertionError as exc:
+            assert '-1073741819' in str(exc), str(exc)
+            assert slept == [], f'expected fail-fast with 0 sleeps, got {slept!r}'
+            assert (Path(tmp) / 'initial-timeout.png').read_bytes() == b'PNG-SELFTEST'
+        else:
+            raise AssertionError('expected fail-fast AssertionError')
+
+    print('win_window_padding_pixels --self-test: PASS', flush=True)
+
+
+def main():
+    global args, user
+    parser = argparse.ArgumentParser()
+    parser.add_argument('engine', type=Path, nargs='?')
+    parser.add_argument('output', type=Path, nargs='?')
+    parser.add_argument('--project', type=Path, help='0.4.5 baseline + compiled candidate layout')
+    parser.add_argument('--self-test', action='store_true', help='Run offline helper self-tests')
+    args = parser.parse_args()
+    if args.self_test:
+        _run_self_test()
+        return
+    if args.engine is None or args.output is None:
+        parser.error('engine and output are required unless --self-test is set')
+
+    args.output.mkdir(exist_ok=True, parents=True)
+    user = ctypes.windll.user32
+    user.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    page = args.output.resolve() / 'page.html'
+    page.write_text('<body style="background:#239b81"><script>onkeydown=e=>{const c=' +
+                    json.dumps({k.lower(): 'rgb(%d,%d,%d)' % v for k, v in COLORS.items()}) +
+                    ';if(c[e.key]) document.body.style.background=c[e.key]}</script>')
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+        browser = subprocess.Popen([str(args.engine.resolve()), '--user-data-dir=' + profile,
+            '--no-first-run', '--zan-no-onboarding', '--no-default-browser-check', '--disable-background-networking',
+            '--window-position=35,35', '--window-size=930,660', page.as_uri()])
+        try:
+            top = wait_for_top_window(browser.pid, args.output, browser_poll=browser.poll, timeout=40)
+            probe = INITIAL_PROBE
+            wait_for_initial_paint(
+                top, browser.pid, probe, INITIAL_PAGE_RGB, args.output,
+                browser_poll=browser.poll, timeout=30,
+            )
+            if G.GetWindowRect(top) != INITIAL_WINDOW_RECT:
+                bring_window_front(top)
+            wait_stable(
+                lambda: (client_bounds(top), find_page_rect(top, probe)),
+                predicate=lambda pair: pair[1] is not None
+                                       and pair[1][0] > pair[0][0] and pair[1][1] > pair[0][1]
+                                       and pair[0][2] > pair[1][2] and pair[0][3] > pair[1][3],
+                timeout=15,
+                label='initial window layout',
+            )
+            click(probe)
+            keys(K.VK_CONTROL, K.VK_SHIFT, ord('S'))
+            wait(lambda: find_sidebar(top) is None, timeout=8)
+            wait_stable(
+                lambda: (client_bounds(top), find_page_rect(top, probe)),
+                predicate=lambda pair: pair[1] is not None
+                                       and pair[1][0] > pair[0][0] and pair[1][1] > pair[0][1]
+                                       and pair[0][2] > pair[1][2] and pair[0][3] > pair[1][3]
+                                       and ImageGrab.grab().getpixel((pair[0][0] + 1, pair[0][3] - 45))[:3] != (35, 155, 129),
+                timeout=10,
+                label='collapsed sidebar layout',
+            )
+            results = [capture(top, probe, label, rgb) for label, rgb in COLORS.items()]
+            assert len({tuple(row['sample']) for row in results}) == 1
+            check_straight_edge_exterior(results, args.output)
+            check_frame_ring(results, args.output)
+            summary = dict(mode='projected 0.4.5' if args.project else 'integrated engine', results=results)
+            (args.output/'pixels.json').write_text(json.dumps(summary, indent=2))
+            print(summary)
+        finally:
+            if browser.poll() is None:
+                subprocess.run(['taskkill', '/PID', str(browser.pid), '/T', '/F'], capture_output=True)
+            browser.wait(timeout=10)
+
+
+if __name__ == '__main__':
+    main()
