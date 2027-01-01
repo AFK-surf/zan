@@ -131,6 +131,7 @@
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
 #include "chrome/browser/ui/zan/zan_auto_archive_policy.h"
+#include "chrome/browser/ui/zan/zan_ui_language_prefs.h"
 #include "chrome/browser/ui/zan/zan_window_close_policy.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "chrome/common/chrome_paths.h"
@@ -3132,18 +3133,17 @@ void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
           g_browser_process ? g_browser_process->local_state() : nullptr;
       local_state && !local_state_pref_.prefs()) {
     local_state_pref_.Init(local_state);
-    local_state_pref_.Add(
-        kCrashReportingEnabledPref,
-        base::BindRepeating(&ZanInvarSidebar::OnCrashReportingPrefChanged,
-                            weak_factory_.GetWeakPtr()));
-    local_state_pref_.Add(
-        kWindowCloseTabPolicyPref,
-        base::BindRepeating(&ZanInvarSidebar::ScheduleCoalescedSnapshot,
-                            weak_factory_.GetWeakPtr()));
-    local_state_pref_.Add(
-        kCustomShortcutsPref,
-        base::BindRepeating(&ZanInvarSidebar::OnCustomShortcutsPrefChanged,
-                            weak_factory_.GetWeakPtr()));
+    auto weak = weak_factory_.GetWeakPtr();
+    local_state_pref_.Add(kCrashReportingEnabledPref,
+                          base::BindRepeating(&ZanInvarSidebar::OnCrashReportingPrefChanged, weak));
+    local_state_pref_.Add(kWindowCloseTabPolicyPref,
+                          base::BindRepeating(&ZanInvarSidebar::ScheduleCoalescedSnapshot, weak));
+    local_state_pref_.Add(kCustomShortcutsPref,
+                          base::BindRepeating(&ZanInvarSidebar::OnCustomShortcutsPrefChanged, weak));
+    if (local_state->FindPreference(kUiLanguagePref)) {
+      local_state_pref_.Add(kUiLanguagePref,
+                            base::BindRepeating(&ZanInvarSidebar::ScheduleCoalescedSnapshot, weak));
+    }
     SyncCrashReportingFromLocalState();
     SyncCustomShortcutsFromPrefs(local_state);
   }
@@ -5515,27 +5515,30 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   }
 
   if (method == "resetShortcuts") {
-    PrefService* local_state =
-        g_browser_process ? g_browser_process->local_state() : nullptr;
-    if (!local_state) {
-      Reply(reply_surface_id, req_id, false, base::Value("invalid_pref"));
-      return;
-    }
+    PrefService* local_state = g_browser_process ? g_browser_process->local_state() : nullptr;
+    if (!local_state) { Reply(reply_surface_id, req_id, false, base::Value("invalid_pref")); return; }
     local_state->ClearPref(kCustomShortcutsPref);
     SetActiveCustomShortcutOverrides({});
     ScheduleCoalescedSnapshot();
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
-
+  if (method == "setUiLanguage") {
+    const auto* lang = params.FindString("language");
+    PrefService* local_state = g_browser_process ? g_browser_process->local_state() : nullptr;
+    if (!lang || !WriteUiLanguageToLocalState(local_state, *lang)) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_pref"));
+      return;
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
   if (method == "setPref") {
     const auto* key = params.FindString("key");
     if (key && *key == kWindowCloseTabPolicyPref) {
       const auto* str_value = params.FindString("value");
-      PrefService* local_state =
-          g_browser_process ? g_browser_process->local_state() : nullptr;
-      if (!local_state || !str_value ||
-          !IsValidWindowCloseTabPolicyString(*str_value)) {
+      PrefService* local_state = g_browser_process ? g_browser_process->local_state() : nullptr;
+      if (!local_state || !str_value || !IsValidWindowCloseTabPolicyString(*str_value)) {
         Reply(reply_surface_id, req_id, false, base::Value("invalid_pref"));
         return;
       }
@@ -10691,17 +10694,13 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   const auto* prefs = TopToolbarPrefsFor(active ? active->GetProfile() : nullptr);
   snap.Set("littleZanExternalLinks",
            prefs && prefs->GetBoolean(kLittleZanExternalLinks));
-  const PrefService* local_state =
-      g_browser_process ? g_browser_process->local_state() : nullptr;
-  snap.Set("crashReportingEnabled",
-           local_state ? local_state->GetBoolean(kCrashReportingEnabledPref)
-                       : true);
+  const PrefService* local_state = g_browser_process ? g_browser_process->local_state() : nullptr;
+  snap.Set("crashReportingEnabled", local_state ? local_state->GetBoolean(kCrashReportingEnabledPref) : true);
+  snap.Set("uiLanguage", std::string(ReadUiLanguageFromLocalState(local_state)));
   snap.Set("windowCloseTabPolicy",
            std::string(WindowCloseTabPolicyToString(
-               (local_state &&
-                local_state->FindPreference(kWindowCloseTabPolicyPref))
-                   ? ParseWindowCloseTabPolicy(
-                         local_state->GetString(kWindowCloseTabPolicyPref))
+               (local_state && local_state->FindPreference(kWindowCloseTabPolicyPref))
+                   ? ParseWindowCloseTabPolicy(local_state->GetString(kWindowCloseTabPolicyPref))
                    : WindowCloseTabPolicy::kKeepAll)));
   {
     SyncCustomShortcutsFromPrefs(local_state);

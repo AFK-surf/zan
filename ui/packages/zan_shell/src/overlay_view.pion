@@ -1594,16 +1594,7 @@ fn build_zan_settings_extra_general(
                 shell_ui::LanguagePref::ZhHans => "zh-Hans"
               }
             },
-            fn(key : String) -> Unit {
-              let next = if key == "en" {
-                shell_ui::LanguagePref::En
-              } else if key == "zh-Hans" {
-                shell_ui::LanguagePref::ZhHans
-              } else {
-                shell_ui::LanguagePref::Auto
-              }
-              shell_ui::set_language_pref(next)
-            },
+            fn(key : String) -> Unit { store.select_ui_language(key) },
             fn() { shell_ui::tr("Language", "语言") },
             option_w=105.0,
           )

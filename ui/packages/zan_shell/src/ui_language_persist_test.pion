@@ -1,0 +1,308 @@
+// Tests for `zan.ui_language` persistence, snapshot hydration, `setUiLanguage` RPC,
+// old-host compatibility, cross-store stale-snapshot & draw_ahead race suppression,
+// sequence-guarded RPC reply boundaries, and permission prompt sync.
+
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn ui_lang_settings_snap(extra_fields : String) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"darkMode\":false,\"sidebarSideCapable\":true,\"defaultBrowserState\":\"not_default\",\"windowCloseTabPolicy\":\"keep_all\",\"autoArchiveTabsAfter\":\"24h\",\"crashReportingEnabled\":true" + extra_fields + ",\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  )
+}
+
+fn ui_lang_sidebar_snap(profile_id : String, extra_fields : String) -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"" + profile_id + "\",\"isOffTheRecord\":false,\"darkMode\":false,\"sidebarSideCapable\":true" + extra_fields + ",\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"" + profile_id + "\"}]}",
+  )
+}
+
+fn ui_lang_shows(t : ui::Tester, needle : String) -> Bool {
+  for w in t.words() {
+    if w.0.contains(needle) && w.5 > 0.5 {
+      return true
+    }
+  }
+  false
+}
+
+test "ui_language: Settings General Language switcher emits setUiLanguage RPC for all 3 options when host advertises uiLanguage" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    reset_pending_ui_language_for_test()
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(991, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    lg::set_dark(Some(false))
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=760.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t.set_frame_period(1000.0 / 60.0)
+    t.draw()
+    store.apply_snapshot(ui_lang_settings_snap(",\"uiLanguage\":\"auto\""))
+    t.run_for(250.0)
+
+    calls.clear()
+    t.click(view::Role::Radio, label="简体中文")
+    t.run_for(120.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "click zh-Hans updates local pref immediately")
+    debug_assert(calls.length() == 1 && calls[0].0 == "setUiLanguage" && calls[0].1 == "{\"language\":\"zh-Hans\"}", "expected setUiLanguage zh-Hans RPC")
+
+    calls.clear()
+    t.click(view::Role::Radio, label="English")
+    t.run_for(120.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::En, "click en updates local pref immediately")
+    debug_assert(calls.length() == 1 && calls[0].0 == "setUiLanguage" && calls[0].1 == "{\"language\":\"en\"}", "expected setUiLanguage en RPC")
+
+    calls.clear()
+    t.click(view::Role::Radio, label="Follow System")
+    t.run_for(120.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::Auto, "click auto updates local pref immediately")
+    debug_assert(calls.length() == 1 && calls[0].0 == "setUiLanguage" && calls[0].1 == "{\"language\":\"auto\"}", "expected setUiLanguage auto RPC")
+
+    t.dispose()
+    reset_pending_ui_language_for_test()
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "ui_language: old host omitting uiLanguage switches locally with 0 setUiLanguage RPCs and 0 error banners" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    reset_pending_ui_language_for_test()
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(993, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    lg::set_dark(Some(false))
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1100.0, h=760.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t.set_frame_period(1000.0 / 60.0)
+    t.draw()
+    // Snapshot from older host without `uiLanguage`
+    store.apply_snapshot(ui_lang_settings_snap(""))
+    t.run_for(250.0)
+
+    calls.clear()
+    t.click(view::Role::Radio, label="简体中文")
+    t.run_for(120.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "old host: local switch to ZhHans still works")
+    debug_assert(ui_lang_shows(t, "外观"), "old host: UI renders Chinese immediately")
+    for c in calls {
+      debug_assert(c.0 != "setUiLanguage", "old host must emit 0 setUiLanguage RPCs")
+    }
+    debug_assert(store.status_notice.get() == "", "old host must show 0 error banners")
+
+    t.dispose()
+    reset_pending_ui_language_for_test()
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "ui_language: dual-store pending state blocks stale snapshots and draw_ahead, then settles after RPC reply" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    reset_pending_ui_language_for_test()
+    let sidebar_store = SidebarStore::new(994, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let settings_calls : Array[(String, String)] = []
+    let settings_store = SidebarStore::new(995, fn(m, p) { settings_calls.push((m, p)) }, fn(_, _, _, _) { () })
+    lg::set_dark(Some(false))
+    let t = ui::Tester::tree(fn(root) { build_overlay_view(root, settings_store) }, w=1100.0, h=760.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t.set_frame_period(1000.0 / 60.0)
+    t.draw()
+
+    // Both stores start in English on a capable host
+    sidebar_store.apply_snapshot(ui_lang_sidebar_snap("Default", ",\"uiLanguage\":\"en\""))
+    settings_store.apply_snapshot(ui_lang_settings_snap(",\"uiLanguage\":\"en\""))
+    t.run_for(200.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::En, "initial En")
+
+    // User clicks 简体中文 in Settings -> global pending state arms, RPC req 101 tracked
+    t.click(view::Role::Radio, label="简体中文")
+    settings_store.track_invoke(101L, "setUiLanguage")
+    t.run_for(120.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "optimistic ZhHans")
+    debug_assert(ui_lang_shows(t, "外观"), "Settings shows Chinese immediately")
+
+    // 1. Sidebar store receives stale in-flight "en" snapshot -> must NOT bounce global language
+    sidebar_store.apply_snapshot(ui_lang_sidebar_snap("Default", ",\"uiLanguage\":\"en\""))
+    t.run_for(40.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "sidebar stale en must not bounce")
+    debug_assert(ui_lang_shows(t, "外观"), "still Chinese after sidebar stale en")
+
+    // 2. Settings store receives stale in-flight "en" snapshot -> must NOT bounce global language
+    settings_store.apply_snapshot(ui_lang_settings_snap(",\"uiLanguage\":\"en\""))
+    t.run_for(40.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "settings stale en must not bounce")
+
+    // 3. Sidebar store replays cached snapshot via draw_ahead -> must NOT overwrite global language
+    sidebar_store.draw_ahead([])
+    t.run_for(40.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "sidebar draw_ahead must not bounce")
+    debug_assert(ui_lang_shows(t, "外观"), "still Chinese after sidebar draw_ahead")
+
+    // 4. RPC succeeds; even if host coalesced "zh-Hans" and pushed a newer "auto" snapshot, pending clears cleanly
+    settings_store.handle_invoke_reply(101L, true, "true")
+    sidebar_store.apply_snapshot(ui_lang_sidebar_snap("Default", ",\"uiLanguage\":\"zh-Hans\""))
+    t.run_for(40.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "confirmed ZhHans")
+
+    // 5. Subsequent cross-window switch to "en" applies normally (not stuck in pending)
+    sidebar_store.apply_snapshot(ui_lang_sidebar_snap("Default", ",\"uiLanguage\":\"en\""))
+    t.run_for(40.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::En, "cross-window switch back to En works")
+
+    // 6. Coalesced-skip path: RPC succeeds (req 102) for "zh-Hans", host skips "zh-Hans" and pushes "auto" -> settles
+    settings_store.select_ui_language("zh-Hans")
+    settings_store.track_invoke(102L, "setUiLanguage")
+    settings_store.handle_invoke_reply(102L, true, "true")
+    sidebar_store.apply_snapshot(ui_lang_sidebar_snap("Default", ",\"uiLanguage\":\"auto\""))
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::Auto, "post-RPC coalesced value settles pending cleanly")
+
+    t.dispose()
+    reset_pending_ui_language_for_test()
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "ui_language: reorderSpaces draw_spaces and rejection put_spaces_back never bounce Chinese back to English" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    reset_pending_ui_language_for_test()
+    let sidebar_store = SidebarStore::new(997, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let two_spaces_en = parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"darkMode\":false,\"sidebarSideCapable\":true,\"uiLanguage\":\"en\",\"spaces\":[{\"id\":\"w1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"w2\",\"name\":\"Play\",\"profileId\":\"Default\"}]}",
+    )
+    sidebar_store.apply_snapshot(two_spaces_en)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::En, "sidebar starts in En")
+
+    // Another store switched global UI language to ZhHans (and settled, so g_pending_ui_language is empty)
+    // while sidebar_store's cached snapshot still carries "en".
+    shell_ui::set_language_pref(shell_ui::LanguagePref::ZhHans)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "global language is ZhHans")
+
+    // Optimistic space reorder (draw_spaces) must NOT replay cached "en" over global ZhHans
+    sidebar_store.draw_spaces_ahead(["w2", "w1"], [], fn() { sidebar_store.track_invoke(301L, "reorderSpaces") })
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "draw_spaces_ahead must not bounce ZhHans to En")
+
+    // Host rejects reorderSpaces -> put_spaces_back -> draw_spaces must NOT bounce ZhHans back to En
+    sidebar_store.handle_invoke_reply(301L, false, "\"reorder_failed\"")
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "reorderSpaces rejection must not bounce ZhHans to En")
+
+    reset_pending_ui_language_for_test()
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "ui_language: late older RPC failure never clears newer pending request, and rejection after Profile switch still clears pending" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    reset_pending_ui_language_for_test()
+    let store = SidebarStore::new(996, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(ui_lang_sidebar_snap("ProfileA", ",\"uiLanguage\":\"en\""))
+
+    // Request 1: select "auto" (req 201), then before it replies user selects "zh-Hans" (req 202)
+    store.select_ui_language("auto")
+    store.track_invoke(201L, "setUiLanguage")
+    store.select_ui_language("zh-Hans")
+    store.track_invoke(202L, "setUiLanguage")
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "latest choice is ZhHans")
+
+    // Older request 201 fails late -> seq mismatch, must NOT clear pending for 202 OR pollute status_notice
+    store.handle_invoke_reply(201L, false, "\"invalid_pref\"")
+    debug_assert(store.status_notice.get() == "", "stale invalid_pref reply must not pollute status_notice")
+    store.apply_snapshot(ui_lang_sidebar_snap("ProfileA", ",\"uiLanguage\":\"en\""))
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "late failure of older req 201 must not clear pending 202")
+
+    // Switch to ProfileB while req 202 is still in flight, then req 202 fails -> must still clear pending before Profile early-return
+    store.apply_snapshot(ui_lang_sidebar_snap("ProfileB", ",\"uiLanguage\":\"en\""))
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "pending 202 still guards before reply")
+    store.handle_invoke_reply(202L, false, "\"invalid_pref\"")
+    // Now pending is cleared, so next host snapshot ("en") applies cleanly
+    store.apply_snapshot(ui_lang_sidebar_snap("ProfileB", ",\"uiLanguage\":\"en\""))
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::En, "rejection after Profile switch cleared pending so host snapshot applies")
+
+    reset_pending_ui_language_for_test()
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "ui_language: snapshot hydration switches language and missing/invalid uiLanguage does not overwrite" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    reset_pending_ui_language_for_test()
+    shell_ui::set_system_locale("en-US")
+    let store = SidebarStore::new(992, fn(_, _) { () }, fn(_, _, _, _) { () })
+
+    // Hydrate zh-Hans
+    store.apply_snapshot(ui_lang_settings_snap(",\"uiLanguage\":\"zh-Hans\""))
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "hydrate zh-Hans")
+    debug_assert(shell_ui::current_locale() == shell_ui::Locale::ZhHans, "locale zh-Hans")
+
+    // Missing uiLanguage must NOT overwrite existing preference
+    store.apply_snapshot(ui_lang_settings_snap(""))
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "missing uiLanguage preserves ZhHans")
+
+    // Invalid uiLanguage must NOT overwrite existing preference
+    store.apply_snapshot(ui_lang_settings_snap(",\"uiLanguage\":\"fr\""))
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "invalid uiLanguage preserves ZhHans")
+
+    // Hydrate en
+    store.apply_snapshot(ui_lang_settings_snap(",\"uiLanguage\":\"en\""))
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::En, "hydrate en")
+    debug_assert(shell_ui::current_locale() == shell_ui::Locale::En, "locale en")
+
+    // Hydrate auto
+    shell_ui::set_system_locale("zh-CN")
+    store.apply_snapshot(ui_lang_settings_snap(",\"uiLanguage\":\"auto\""))
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::Auto, "hydrate auto")
+    debug_assert(shell_ui::current_locale() == shell_ui::Locale::ZhHans, "auto follows zh-CN")
+
+    reset_pending_ui_language_for_test()
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "ui_language: permission_prompt surface syncs uiLanguage via production parse_permission_prompt_json entrypoint" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    reset_pending_ui_language_for_test()
+    shell_ui::set_system_locale("en-US")
+    let state = signals::signal(PermissionSurfaceState::empty())
+    let t = ui::Tester::tree(fn(root) {
+      build_permission_prompt_surface(root, state, fn(_, _) { () })
+    }, w=420.0, h=240.0, dark=false, theme=lg::ui_theme, fanout_limit=64)
+    t.set_frame_period(1000.0 / 60.0)
+    t.draw()
+
+    // Permission snapshot with uiLanguage="zh-Hans" switches card to Simplified Chinese via the same entrypoint as entry.pion.
+    let zh_wire = "{\"promptId\":41,\"origin\":\"meet.example.com\",\"kind\":\"notifications\",\"allowOnceEnabled\":true,\"uiLanguage\":\"zh-Hans\",\"cardWidth\":340,\"dark\":false}"
+    match parse_permission_prompt_json(zh_wire) {
+      Some(ps) => state.set(ps)
+      None => panic("expected valid zh_wire")
+    }
+    t.run_for(200.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "permission surface syncs ZhHans")
+    debug_assert(ui_lang_shows(t, "允许"), "permission card renders Chinese Allow")
+
+    // Snapshot omitting uiLanguage must NOT overwrite ZhHans.
+    let omitted_wire = "{\"promptId\":42,\"origin\":\"meet.example.com\",\"kind\":\"notifications\",\"allowOnceEnabled\":true,\"cardWidth\":340,\"dark\":false}"
+    match parse_permission_prompt_json(omitted_wire) {
+      Some(ps) => state.set(ps)
+      None => panic("expected valid omitted_wire")
+    }
+    t.run_for(200.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::ZhHans, "omitted uiLanguage preserves ZhHans")
+
+    // Snapshot with uiLanguage="en" switches card back to English.
+    let en_wire = "{\"promptId\":43,\"origin\":\"meet.example.com\",\"kind\":\"notifications\",\"allowOnceEnabled\":true,\"uiLanguage\":\"en\",\"cardWidth\":340,\"dark\":false}"
+    match parse_permission_prompt_json(en_wire) {
+      Some(ps) => state.set(ps)
+      None => panic("expected valid en_wire")
+    }
+    t.run_for(200.0)
+    debug_assert(shell_ui::language_pref() == shell_ui::LanguagePref::En, "permission surface syncs En")
+    debug_assert(ui_lang_shows(t, "Allow"), "permission card renders English Allow")
+
+    t.dispose()
+    reset_pending_ui_language_for_test()
+    shell_ui::reset_locale_for_test()
+  })
+}
