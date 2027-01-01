@@ -94,11 +94,78 @@ pub fn LivePagesRailState::empty() -> LivePagesRailState {
 }
 
 ///| User intents emitted by the Live Pages rail surface.
-///| No `UnpinToOverlay` exists (PR #1916 Astra R1 tightening); clicking a pinned item emits `OpenLivePage`.
+///| No `UnpinToOverlay` exists (PR #1916 Astra R1 tightening); clicking a pinned item emits `OpenLivePage`,
+///| and the context menu `Focus Split` / `Pin to Split` both emit `PinToSplit` (`pinLivePageToSplit`).
 pub enum LivePagesIntent {
   OpenLivePage(String, String)
   CloseOverlay
   OpenSettings
+  PinToSplit(String)
+  OpenAsTab(String)
+  Reload(String)
+  Unload(String)
+}
+
+#derive(Eq)
+pub struct LivePageMenuAction {
+  pub id : String
+  pub label : String
+  pub enabled : Bool
+  pub disabled_reason : String
+}
+
+pub fn live_pages_is_pinned(it : LivePageItem) -> Bool {
+  it.pinned_in_split || it.state == LivePageState::Pinned
+}
+
+pub fn live_pages_is_live(it : LivePageItem) -> Bool {
+  it.state != LivePageState::Cold || it.active_in_overlay || it.pinned_in_split
+}
+
+pub fn live_pages_not_loaded_tooltip() -> String {
+  tr("Page is not loaded yet.", "页面尚未加载。")
+}
+
+pub fn live_pages_pin_action_label(it : LivePageItem) -> String {
+  if live_pages_is_pinned(it) { tr("Focus Split", "聚焦分屏") }
+  else { tr("Pin to Split", "固定到分屏") }
+}
+
+pub fn live_pages_pin_action_enabled(it : LivePageItem, can_pin_to_split : Bool) -> Bool {
+  live_pages_is_pinned(it) || can_pin_to_split
+}
+
+///| Single source of truth for a Live Page tile's context-menu actions (aligned with PDR-018 & PR 1c).
+pub fn live_pages_menu_actions(it : LivePageItem, can_pin_to_split : Bool) -> Array[LivePageMenuAction] {
+  let pin_ok = live_pages_pin_action_enabled(it, can_pin_to_split)
+  let live = live_pages_is_live(it)
+  let cold_hint = if live { "" } else { live_pages_not_loaded_tooltip() }
+  [
+    LivePageMenuAction::{
+      id: "pin",
+      label: live_pages_pin_action_label(it),
+      enabled: pin_ok,
+      disabled_reason: if pin_ok { "" } else { live_pages_pin_disabled_tooltip() },
+    },
+    LivePageMenuAction::{
+      id: "tab",
+      label: tr("Open as Tab", "在新标签页中打开"),
+      enabled: true,
+      disabled_reason: "",
+    },
+    LivePageMenuAction::{
+      id: "reload",
+      label: tr("Reload", "重新加载"),
+      enabled: live,
+      disabled_reason: cold_hint,
+    },
+    LivePageMenuAction::{
+      id: "unload",
+      label: tr("Unload", "卸载"),
+      enabled: live,
+      disabled_reason: cold_hint,
+    },
+  ]
 }
 
 ///| Formats unread badge text; returns `""` when cold or no positive count.
@@ -133,6 +200,10 @@ pub fn live_pages_status_text(it : LivePageItem) -> String {
 }
 
 pub fn live_pages_pin_disabled_tooltip() -> String {
+  tr("Can't pin to Split View in this window right now. Open it as a tab instead.", "当前窗口暂时无法固定到分屏，可改为在新标签页中打开。")
+}
+
+pub fn live_pages_already_split_tooltip() -> String {
   tr("Split View already has two panes. Open it as a tab instead.", "已有两栏分屏，无法再固定。可在主标签页中打开。")
 }
 
@@ -212,6 +283,7 @@ fn lp_rail_tile(
   on_right : () -> Bool,
   emit : (LivePagesIntent) -> Unit,
   favicon_scope : () -> String,
+  on_tile_menu : Option[(LivePageItem, view::View, view::Menu, () -> String, () -> Bool) -> Unit],
 ) -> Unit {
   let is_active = fn() {
     let it = item_by()
@@ -233,7 +305,7 @@ fn lp_rail_tile(
     }
   }
   let _ = slot.width(LIVE_PAGES_RAIL_W).center()
-  let _ = headless::button(
+  let tile_view = headless::button(
     slot,
     fn() { lp_tile_a11y(item_by()) },
     fn(_) { activate() },
@@ -291,6 +363,14 @@ fn lp_rail_tile(
       lp_status_badge(tile, item_by, dark)
     },
   )
+  if on_tile_menu is Some(cb) {
+    let _ = tile_view.on_menu(fn(m : view::Menu) -> Unit {
+      let it = item_now()
+      if it.pin_id != "" {
+        cb(it, tile_view, m, fn() { item_now().pin_id }, fn() { false })
+      }
+    })
+  }
 }
 
 fn lp_footer_btn(
@@ -318,6 +398,7 @@ pub fn build_live_pages_rail(
   emit : (LivePagesIntent) -> Unit,
   favicon_scope~ : () -> String = fn() { "" },
   error_sig~ : Option[signals::Signal[String]] = None,
+  on_tile_menu~ : Option[(LivePageItem, view::View, view::Menu, () -> String, () -> Bool) -> Unit] = None,
 ) -> Unit {
   let fallback_item = LivePageItem::{
     pin_id: "",
@@ -405,8 +486,16 @@ pub fn build_live_pages_rail(
 
   root.show(fn() { enabled_s.get() }, at_once=true, fn(rail : view::View) -> Unit {
     let _ = rail.fill().min_height(Some(0.0)).lines_up(Some(view::Along::Middle))
+      .focusable(true, keys=0).tab_stop(fn() { rail.focused() })
       .padding(fn() { (0.0, dmath::max(0.0, top_clr_s.get()) + LIVE_PAGES_PAD_TOP, 0.0, SP_8) })
       .says(view::Live::By(fn() { Some(view::said(view::Role::Navigation, label=tr("Live Pages Bar", "实时页面栏"))) }))
+    let rail_refocus = fn() -> Bool { rail.alive() && rail.ask_focus(visible=true) }
+    let tile_menu_cb = match on_tile_menu {
+      Some(cb) => Some(fn(it : LivePageItem, tile : view::View, m : view::Menu, pin_now : () -> String, _ignored : () -> Bool) -> Unit {
+        cb(it, tile, m, pin_now, rail_refocus)
+      })
+      None => None
+    }
 
     let _ = rail.box(fn(vp : view::View) -> Unit {
       let _ = vp.width(LIVE_PAGES_RAIL_W).grow(1.0).shrink(1.0).min_height(Some(0.0))
@@ -422,7 +511,7 @@ pub fn build_live_pages_rail(
               let pid = signals::untracked(pid_by)
               if pid == "" { fallback_item } else { item_sig_of(pid).untracked() }
             }
-            lp_rail_tile(row_host, item_by, item_now, dark, on_right, emit, favicon_scope)
+            lp_rail_tile(row_host, item_by, item_now, dark, on_right, emit, favicon_scope, tile_menu_cb)
           },
           est=LIVE_PAGES_TILE_SIZE,
           gap=SP_4,

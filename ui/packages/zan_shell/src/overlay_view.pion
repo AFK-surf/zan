@@ -1852,6 +1852,8 @@ fn build_zan_settings_extra_general(
     fn() { ov_live_pages_visible(store) && matches(ov_kw_live_pages) },
     fn(g : view::View) -> Unit {
       let on = fn() { store.live_pages_enabled.get() }
+      let unbound = fn() { store.live_pages_bound_folder_id.get() == "" }
+      let folder_btn_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
       shell_ui::shell_settings_row(
         g,
         shell_ui::ICON_SPLIT,
@@ -1860,57 +1862,81 @@ fn build_zan_settings_extra_general(
           let _ = shell_ui::sk_switch(
             tr_v,
             on,
-            fn(next : Bool) -> Unit { (store.invoke)("setLivePagesEnabled", json_obj_bool("enabled", next)) },
+            fn(next : Bool) -> Unit {
+              if next && store.live_pages_bound_folder_id.untracked() == "" {
+                if folder_btn_ref.v is Some(btn) && btn.alive() {
+                  store.live_pages_menu_anchor.set(btn.placed_window_now())
+                  store.live_pages_menu_open.set(true)
+                  let _ = btn.ask_focus(visible=true)
+                } else {
+                  store.live_pages_menu_open.set(true)
+                }
+                return
+              }
+              (store.invoke)("setLivePagesEnabled", json_obj_bool("enabled", next))
+            },
             fn() { if on() { shell_ui::tr("Live Pages Bar: On", "实时页面栏：开") } else { shell_ui::tr("Live Pages Bar: Off", "实时页面栏：关") } },
           )
         },
         group=0,
         label_by=fn() { shell_ui::tr("Live Pages Bar", "实时页面栏") },
       )
-      g.show(on, at_once=true, fn(slot : view::View) -> Unit {
-        let _ = slot.gap(view::Live::Is(0.0))
-        shell_ui::shell_settings_rule(slot)
-        shell_ui::shell_settings_row(
-          slot,
-          shell_ui::ICON_FOLDER,
-          "Folder",
-          fn(tr_v : view::View) -> Unit {
-            let cur_label = fn() -> String { ov_live_pages_folder_label(store) }
-            let _ = headless::button(
-              tr_v,
-              fn() { shell_ui::tr1("Folder: {0}", "文件夹：{0}", cur_label()) },
-              fn(v : view::View) -> Unit {
-                if store.live_pages_menu_open.untracked() {
-                  store.live_pages_menu_open.set(false)
-                  return
-                }
-                store.live_pages_menu_anchor.set(v.placed_window_now())
-                store.live_pages_menu_open.set(true)
-              },
-              fn(b : view::View, btn : headless::Button) -> Unit {
-                let dark = fn() { lg::is_dark_in(b) }
-                let wash = shell_ui::sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() }, sink=0.02)
-                let _ = b.row(true).lines_up(Some(view::Along::Middle))
-                  .height(shell_ui::SK_CTRL_H).min_width(Some(96.0)).shrink(0.0)
-                  .padding((shell_ui::SP_10, 0.0, shell_ui::SP_10, 0.0)).gap(6.0)
-                  .radius(shell_ui::SP_8 - 1.0)
-                  .ground(fn() {
-                    let s = lg::surface_for(dark())
-                    shell_ui::shell_mix_rgba(shell_ui::sk_fill(dark()), s.row_hover, wash())
-                  })
-                  .edge(fn() { (0.5, if dark() { 0xFFFFFF22L } else { 0x0000001FL }) })
-                shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, shell_ui::SP_8 - 1.0, dark_by=dark)
-                let _ = <ui::Text in={b} size={shell_ui::TX_BODY} weight={500} lines={1}
-                  color_by=>{lg::surface_for(dark()).ink} text_by=>{cur_label()} />
-                let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=shell_ui::IC_SM,
-                  color_by=fn() { shell_ui::sk_ink_soft(dark()) })
-              },
-            )
-          },
-          group=0,
-          whole=true,
-          label_by=fn() { shell_ui::tr("Folder", "文件夹") },
-        )
+      shell_ui::shell_settings_rule(g)
+      shell_ui::shell_settings_row(
+        g,
+        shell_ui::ICON_FOLDER,
+        "Folder",
+        fn(tr_v : view::View) -> Unit {
+          let cur_label = fn() -> String { ov_live_pages_folder_label(store) }
+          let btn_v = headless::button(
+            tr_v,
+            fn() { shell_ui::tr1("Folder: {0}", "文件夹：{0}", cur_label()) },
+            fn(v : view::View) -> Unit {
+              if store.live_pages_menu_open.untracked() {
+                store.live_pages_menu_open.set(false)
+                return
+              }
+              store.live_pages_menu_anchor.set(v.placed_window_now())
+              store.live_pages_menu_open.set(true)
+            },
+            fn(b : view::View, btn : headless::Button) -> Unit {
+              let dark = fn() { lg::is_dark_in(b) }
+              let wash = shell_ui::sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() }, sink=0.02)
+              let _ = b.row(true).lines_up(Some(view::Along::Middle))
+                .height(shell_ui::SK_CTRL_H).min_width(Some(96.0)).shrink(0.0)
+                .padding((shell_ui::SP_10, 0.0, shell_ui::SP_10, 0.0)).gap(6.0)
+                .radius(shell_ui::SP_8 - 1.0)
+                .ground(fn() {
+                  let s = lg::surface_for(dark())
+                  shell_ui::shell_mix_rgba(shell_ui::sk_fill(dark()), s.row_hover, wash())
+                })
+                .edge(fn() { (0.5, if dark() { 0xFFFFFF22L } else { 0x0000001FL }) })
+              shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, shell_ui::SP_8 - 1.0, dark_by=dark)
+              let _ = <ui::Text in={b} size={shell_ui::TX_BODY} weight={500} lines={1}
+                color_by=>{lg::surface_for(dark()).ink} text_by=>{cur_label()} />
+              let _ = shell_ui::shell_icon(b, shell_ui::ICON_CHEVRON_DOWN, size=shell_ui::IC_SM,
+                color_by=fn() { shell_ui::sk_ink_soft(dark()) })
+            },
+          )
+          folder_btn_ref.v = Some(btn_v)
+        },
+        group=0,
+        whole=true,
+        label_by=fn() { shell_ui::tr("Folder", "文件夹") },
+      )
+      g.show(unbound, at_once=true, fn(hint_slot : view::View) -> Unit {
+        let _ = hint_slot.gap(view::Live::Is(0.0))
+          .padding(view::Live::Is((shell_ui::SP_12, 0.0, shell_ui::SP_12, shell_ui::SP_10)))
+          .says(view::Live::By(fn() {
+            Some(view::said(view::Role::Text, label=shell_ui::tr("Choose a folder to show in the Live Pages rail.", "请选择要在实时页面栏中展示的文件夹。")))
+          }))
+        let _ = <ui::Text
+          in={hint_slot}
+          size={12.0}
+          lines={2}
+          color_by=>{shell_ui::sk_ink_soft(lg::is_dark_in(hint_slot))}
+          text_by=>{shell_ui::tr("Choose a folder to show in the Live Pages rail.", "请选择要在实时页面栏中展示的文件夹。")}
+        />
       })
     },
     caption_by=fn() { shell_ui::tr("Live Pages", "实时页面") },
@@ -4936,7 +4962,7 @@ fn build_zan_auto_archive_menu(root : view::View, store : SidebarStore, dark : (
 /// Floating virtualized folder selector menu for Settings -> General -> Live Pages (excludes live folders).
 fn build_zan_live_pages_folder_menu(root : view::View, store : SidebarStore, dark : () -> Bool) -> Unit {
   let is_open = fn() -> Bool {
-    store.live_pages_menu_open.get() && ov_is_settings(store) && ov_live_pages_visible(store) && store.live_pages_enabled.get()
+    store.live_pages_menu_open.get() && ov_is_settings(store) && ov_live_pages_visible(store)
   }
   let close = fn() -> Unit { store.live_pages_menu_open.set(false) }
   let menu_w = 216.0
@@ -5026,12 +5052,14 @@ fn build_zan_live_pages_folder_menu(root : view::View, store : SidebarStore, dar
           _ => (root.window_w(), root.window_h())
         }
       }
+      let has_candidates = fn() { folder_ids_s.get().length() > 1 }
       let list_h = fn() -> Double {
         let n = folder_ids_s.get().length().to_double()
         let natural = (n * (row_h + row_gap) - row_gap).max(row_h)
+        let extra = if has_candidates() { 0.0 } else { 44.0 }
         let (_, wh) = viewport_wh()
         let cap = if wh > 0.0 { (wh - edge_pad * 2.0 - pad * 2.0).max(row_h) } else { 320.0 }
-        natural.min(cap)
+        (natural + extra).min(cap)
       }
       let place = fn() -> (Double, Double, Bool, Double) {
         let (ax, ay, aw, ah) = store.live_pages_menu_anchor.get()
@@ -5067,7 +5095,10 @@ fn build_zan_live_pages_folder_menu(root : view::View, store : SidebarStore, dar
       let inner = card.box(fn(b : view::View) -> Unit {
         let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Menu, label=shell_ui::tr("Choose a Folder", "选择文件夹"))) }))
         let _ = b.box(fn(vp : view::View) -> Unit {
-          let _ = vp.width(Some(menu_w - pad * 2.0)).height(fn() { Some(list_h()) }).min_height(Some(0.0))
+          let _ = vp.width(Some(menu_w - pad * 2.0)).height(fn() {
+            let extra = if has_candidates() { 0.0 } else { 44.0 }
+            Some((list_h() - extra).max(row_h))
+          }).min_height(Some(0.0))
             .scrolls_reused(
               lp_scroll,
               fn() { folder_ids_s.get() },
@@ -5116,6 +5147,19 @@ fn build_zan_live_pages_folder_menu(root : view::View, store : SidebarStore, dar
               slop=ui::touch_slop(),
               bar=bar,
             )
+        })
+        b.show(fn() { !has_candidates() }, at_once=true, fn(empty : view::View) -> Unit {
+          let _ = empty.padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
+            .says(view::Live::By(fn() {
+              Some(view::said(view::Role::Text, label=shell_ui::tr("No folders available yet. Create a folder in the sidebar first.", "暂无可选文件夹，请先在侧边栏新建一个文件夹。")))
+            }))
+          let _ = <ui::Text
+            in={empty}
+            size={12.0}
+            lines={2}
+            color_by=>{shell_ui::sk_ink_soft(lp_dark())}
+            text_by=>{shell_ui::tr("No folders available yet. Create a folder in the sidebar first.", "暂无可选文件夹，请先在侧边栏新建一个文件夹。")}
+          />
         })
       })
       shell_ui::shell_menu_reveal(card, fn() {

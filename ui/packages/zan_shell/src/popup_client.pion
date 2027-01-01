@@ -496,7 +496,7 @@ fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
     }),
     measured=Some(fn(h) {
       guard store.popup.surface.untracked() is Some(m) && m.kind != "app" && !menu_has_cards(m.kind) else { return }
-      let card_w = if m.kind == "siteControls" { site_panel_w.to_int() } else if m.kind == "drmCard" { drm_card_width_for(action_store(), m.target) } else { 196 }
+      let card_w = if m.kind == "siteControls" { site_panel_w.to_int() } else if m.kind == "drmCard" { drm_card_width_for(action_store(), m.target) } else if m.kind == "livePage" { LIVE_PAGE_MENU_W } else { 196 }
       guard popup_placement(m.area, m.anchor, card_w, h, POPUP_MENU_SHADOW, prefer_above=m.kind == "create") is Some(bounds) else { return }
       if m.bounds != bounds && store.popup.sent_bounds.v != Some(bounds) {
         store.popup.sent_bounds.v = Some(bounds)

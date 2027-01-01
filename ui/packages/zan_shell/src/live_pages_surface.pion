@@ -4,13 +4,22 @@
 //   1. No `unpinLivePageToOverlay` RPC (clicking a pinned icon sends `openLivePage`).
 //   2. `bindLivePagesFolder` sends ONLY `{"folderId": string}`.
 
+import "headless"
 import "json"
+import "lg"
 import "shell_ui"
 import "signals"
+import "ui"
 import "view"
+
+let LIVE_PAGE_MENU_W : Int = 216
+let LIVE_PAGE_MENU_W_D : Double = 216.0
 
 #derive(Json)
 struct LpOpenParams { pinId : String; url : String }
+
+#derive(Json)
+struct LpPinParams { pinId : String }
 
 ///| Exact Live Pages RPC whitelist so error formatting never alters legacy RPC error messages.
 pub fn is_live_pages_rpc(method : String) -> Bool {
@@ -95,7 +104,7 @@ pub fn parse_live_pages_rail_json(raw : String) -> Option[shell_ui::LivePagesRai
 pub fn format_live_pages_error(code : String) -> String {
   match code {
     "invalid_pin" => shell_ui::tr("That Live Page is no longer available.", "该实时页面已不可用。")
-    "already_split" => shell_ui::live_pages_pin_disabled_tooltip()
+    "already_split" => shell_ui::live_pages_already_split_tooltip()
     "no_base_tab" => shell_ui::tr("Open a page first before pinning to Split View.", "请先打开一个页面再固定到分屏。")
     "not_live" => shell_ui::tr("That page is not in Live Pages.", "该页面不在实时页面栏中。")
     "folder_not_found" => shell_ui::tr("That folder no longer exists.", "该文件夹已不存在。")
@@ -115,7 +124,437 @@ pub fn live_pages_cmd_payload(intent : shell_ui::LivePagesIntent) -> (String, St
       ("closeLivePageOverlay", "{}")
     shell_ui::LivePagesIntent::OpenSettings =>
       ("openCommandOverlay", json_obj_overlay_query("settings", "general", "Live Pages"))
+    shell_ui::LivePagesIntent::PinToSplit(pin_id) =>
+      ("pinLivePageToSplit", json::to_string(LpPinParams::{ pinId: pin_id }))
+    shell_ui::LivePagesIntent::OpenAsTab(pin_id) =>
+      ("openLivePageAsTab", json::to_string(LpPinParams::{ pinId: pin_id }))
+    shell_ui::LivePagesIntent::Reload(pin_id) =>
+      ("reloadLivePage", json::to_string(LpPinParams::{ pinId: pin_id }))
+    shell_ui::LivePagesIntent::Unload(pin_id) =>
+      ("unloadLivePage", json::to_string(LpPinParams::{ pinId: pin_id }))
   }
+}
+
+///| Pure height estimate for the Live Page native popup card (`popupPlacement` initial sizing; `measured` refines it).
+pub fn live_pages_menu_est_h(item : shell_ui::LivePageItem, can_pin_to_split : Bool) -> Int {
+  let divider_h = 1.0 + 2.0 * CTX_DIVIDER_SPACE
+  let mut h = (4.0 * CTX_ROW_H + 3.0 * CTX_ROW_GAP + divider_h + 2.0 * CTX_CARD_PAD).ceil().to_int()
+  if !shell_ui::live_pages_pin_action_enabled(item, can_pin_to_split) { h += 48 }
+  if !shell_ui::live_pages_is_live(item) { h += 22 }
+  h
+}
+
+///| Finds a Live Page item and `can_pin_to_split` from a rail snapshot.
+pub fn live_pages_find_item(state : shell_ui::LivePagesRailState, pin_id : String) -> Option[(shell_ui::LivePageItem, Bool)] {
+  for it in state.items {
+    if it.pin_id == pin_id {
+      return Some((it, state.can_pin_to_split))
+    }
+  }
+  None
+}
+
+struct LpPopupAttempt {
+  id : String
+  epoch : Int
+  window_id : String
+  pin_id : String
+  anchor : PopupRect
+  keyboard : Bool
+  est_h : Int
+  refocus : () -> Bool
+  mut asked_geometry : Bool
+  mut submitted : Bool
+  mut generation : Int
+}
+
+///| Native OS popup menu client for the 52 DIP `live_pages_rail` surface (reuses `popupGeometry`/`popupOpen`/`popupClose`).
+pub struct LpPopupClient {
+  instance_id : Int
+  alive : signals::Ref[Bool]
+  epoch : signals::Ref[Int]
+  window_id : signals::Ref[String]
+  profile_id : signals::Ref[String]
+  opening : signals::Ref[Option[LpPopupAttempt]]
+  closing : signals::Ref[Option[LpPopupAttempt]]
+  req_epochs : Map[Int64, Int]
+  invoke : (String, String) -> Int64
+}
+
+pub fn LpPopupClient::new(invoke : (String, String) -> Int64, instance_id~ : Int = 1) -> LpPopupClient {
+  LpPopupClient::{
+    instance_id,
+    alive: signals::ref_new(true),
+    epoch: signals::ref_new(0),
+    window_id: signals::ref_new(""),
+    profile_id: signals::ref_new(""),
+    opening: signals::ref_new(None),
+    closing: signals::ref_new(None),
+    req_epochs: Map::new(),
+    invoke,
+  }
+}
+
+fn lp_popup_id(instance_id : Int, epoch : Int) -> String {
+  "livepage-\{instance_id}-\{epoch}"
+}
+
+fn LpPopupClient::invalidate_inflight(self : LpPopupClient) -> Unit {
+  self.epoch.v += 1
+  self.opening.v = None
+  self.closing.v = None
+  self.req_epochs.clear()
+}
+
+pub fn LpPopupClient::invalidate(self : LpPopupClient) -> Unit {
+  self.alive.v = false
+  self.invalidate_inflight()
+  self.window_id.v = ""
+  self.profile_id.v = ""
+}
+
+fn LpPopupClient::send(self : LpPopupClient, method : String, params : String, epoch : Int) -> Unit {
+  if !self.alive.v { return }
+  let req_id = (self.invoke)(method, params)
+  if req_id > 0L {
+    self.req_epochs[req_id] = epoch
+  }
+}
+
+fn LpPopupClient::request_geometry(self : LpPopupClient) -> Unit {
+  guard self.alive.v && self.closing.v is None && self.opening.v is Some(req) && !req.asked_geometry else { return }
+  if req.window_id == "" || req.window_id != self.window_id.v {
+    self.opening.v = None
+    return
+  }
+  req.asked_geometry = true
+  self.send("popupGeometry", json::to_string(PopupGeometryParams::{ popup_id: req.id }), req.epoch)
+}
+
+fn LpPopupClient::cancel_opening(self : LpPopupClient) -> Unit {
+  guard self.opening.v is Some(req) else { return }
+  self.opening.v = None
+  if !req.submitted || req.window_id == "" || req.window_id != self.window_id.v { return }
+  self.closing.v = Some(req)
+  if req.generation > 0 {
+    self.send("popupClose", popup_message(req.window_id, req.id, req.generation, "outside", None), req.epoch)
+  }
+}
+
+pub fn LpPopupClient::open_menu(
+  self : LpPopupClient,
+  item : shell_ui::LivePageItem,
+  button : view::View,
+  m : view::Menu,
+  state : shell_ui::LivePagesRailState,
+  pin_now~ : () -> String = fn() { item.pin_id },
+  rail_refocus~ : () -> Bool = fn() { false },
+) -> Unit {
+  if !self.alive.v || item.pin_id == "" || self.window_id.v == "" { return }
+  self.cancel_opening()
+  let keyboard = m.by == view::MenuBy::Keys
+  let anchor = if keyboard {
+    let (bx, by, bw, bh) = button.placed_window_now()
+    PopupRect::{ x: bx.to_int(), y: by.to_int(), w: bw.ceil().to_int(), h: bh.ceil().to_int() }
+  } else {
+    PopupRect::{ x: m.wx.to_int(), y: m.wy.to_int(), w: 0, h: 0 }
+  }
+  self.epoch.v += 1
+  let epoch = self.epoch.v
+  let pid = item.pin_id
+  let est_h = live_pages_menu_est_h(item, state.can_pin_to_split)
+  self.opening.v = Some(LpPopupAttempt::{
+    id: lp_popup_id(self.instance_id, epoch),
+    epoch,
+    window_id: self.window_id.v,
+    pin_id: pid,
+    anchor,
+    keyboard,
+    est_h,
+    refocus: fn() {
+      if pin_now() == pid && button.alive() && button.ask_focus(visible=true) {
+        true
+      } else {
+        rail_refocus()
+      }
+    },
+    asked_geometry: false,
+    submitted: false,
+    generation: 0,
+  })
+  self.request_geometry()
+}
+
+pub fn LpPopupClient::handle_reply(
+  self : LpPopupClient,
+  method : String,
+  req_id : Int64,
+  ok : Bool,
+  raw : String,
+) -> Unit {
+  if !self.alive.v { return }
+  let epoch = match self.req_epochs.get(req_id) {
+    Some(e) => {
+      self.req_epochs.remove(req_id)
+      e
+    }
+    None => return
+  }
+  if method == "popupClose" {
+    if self.closing.v is Some(old) && old.epoch == epoch {
+      self.closing.v = None
+      if ok {
+        self.request_geometry()
+      } else {
+        // Close failed: do not advance blindly to a queued popup open.
+        self.opening.v = None
+      }
+    }
+    return
+  }
+  if method != "popupGeometry" && method != "popupOpen" { return }
+  let gen = if method == "popupOpen" && ok {
+    match json::parse(raw) {
+      Ok(json::JsonValue::JInt(n)) => jv_clamp_int(n)
+      Ok(json::JsonValue::JFloat(d)) => d.to_int()
+      _ => 0
+    }
+  } else { 0 }
+  guard self.opening.v is Some(req) && req.epoch == epoch && req.window_id != "" && req.window_id == self.window_id.v else {
+    if method == "popupOpen" && self.closing.v is Some(old) && old.epoch == epoch && old.window_id != "" && old.window_id == self.window_id.v {
+      if gen > 0 {
+        old.generation = gen
+        self.send("popupClose", popup_message(old.window_id, old.id, gen, "outside", None), epoch)
+      } else {
+        self.closing.v = None
+        self.opening.v = None
+      }
+    }
+    return
+  }
+  if method == "popupGeometry" && ok {
+    if popup_work_area(raw) is Some(area) {
+      if popup_placement(area, req.anchor, LIVE_PAGE_MENU_W, req.est_h, POPUP_MENU_SHADOW) is Some(bounds) {
+        req.submitted = true
+        self.send("popupOpen", popup_open_json(req.id, req.id, "livePage", req.pin_id, req.keyboard, req.anchor, bounds), epoch)
+        return
+      }
+    }
+  } else if gen > 0 {
+    req.generation = gen
+    return
+  }
+  self.opening.v = None
+}
+
+pub fn LpPopupClient::receive_popup_closed(
+  self : LpPopupClient,
+  receipt : PopupCloseReceipt,
+  window_id~ : String = "",
+) -> Unit {
+  if !self.alive.v || receipt.generation <= 0 || window_id == "" { return }
+  let matches = fn(req : LpPopupAttempt) {
+    req.window_id != "" && req.window_id == window_id &&
+      req.id == receipt.id && receipt.opener == req.id && req.submitted &&
+      req.generation > 0 && req.generation == receipt.generation
+  }
+  if self.closing.v is Some(old) && matches(old) {
+    self.closing.v = None
+    self.request_geometry()
+  }
+  guard self.opening.v is Some(req) && matches(req) else { return }
+  self.opening.v = None
+  if receipt.restore && !receipt.failed {
+    (req.refocus)() |> ignore
+  }
+}
+
+fn sj_lp_popup_close(j : SnapJson) -> Option[(PopupCloseReceipt, String)] {
+  if !sj_begin_object(j) { return None }
+  let mut window_id = ""
+  let mut id = ""
+  let mut generation = 0
+  let mut opener = ""
+  let mut reason = ""
+  let mut restore = false
+  while sj_next_key(j) {
+    if sj_key_eq(j, "windowId") { window_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "popupId") { id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "generation") { generation = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "openerToken") { opener = sj_read_str(j, "") }
+    else if sj_key_eq(j, "reason") { reason = sj_read_str(j, "") }
+    else if sj_key_eq(j, "restoreFocus") { restore = sj_read_bool(j, false) }
+    else { sj_skip(j) }
+  }
+  if j.failed || id == "" || generation <= 0 || opener == "" { return None }
+  Some((PopupCloseReceipt::{ id, generation, opener, failed: reason == "failed", restore: restore && reason == "escape", action: reason == "action" }, window_id))
+}
+
+pub fn LpPopupClient::receive_snapshot_json(self : LpPopupClient, raw : String) -> Unit {
+  if !self.alive.v { return }
+  let j = SnapJson::new(raw)
+  if !sj_begin_object(j) { return }
+  let mut snap_wid = ""
+  let mut snap_prof = ""
+  let mut closed : Option[(PopupCloseReceipt, String)] = None
+  while sj_next_key(j) {
+    if sj_key_eq(j, "windowId") {
+      let wid = sj_read_str(j, "")
+      if wid != "" { snap_wid = wid }
+    } else if sj_key_eq(j, "activeProfileId") || sj_key_eq(j, "profileId") {
+      let prof = sj_read_str(j, "")
+      if prof != "" && snap_prof == "" { snap_prof = prof }
+    } else if sj_key_eq(j, "popupClosed") {
+      closed = sj_lp_popup_close(j)
+    } else {
+      sj_skip(j)
+    }
+  }
+  let mut switched = false
+  if snap_wid != "" {
+    if self.window_id.v != "" && self.window_id.v != snap_wid {
+      self.invalidate_inflight()
+      switched = true
+    }
+    self.window_id.v = snap_wid
+  }
+  if snap_prof != "" {
+    if self.profile_id.v != "" && self.profile_id.v != snap_prof {
+      self.invalidate_inflight()
+      switched = true
+    }
+    self.profile_id.v = snap_prof
+  }
+  if switched { return }
+  if closed is Some((receipt, inner_wid)) {
+    let eff_wid = if inner_wid != "" { inner_wid } else { if snap_wid != "" { snap_wid } else { self.window_id.v } }
+    self.receive_popup_closed(receipt, window_id=eff_wid)
+  }
+}
+
+///| Builds the `"livePage"` native popup menu body (4 PDR-018 actions, En/ZhHans, disabled reasons, frozen on exit).
+pub fn build_live_page_menu_body(
+  parent : view::View,
+  store : SidebarStore,
+  target_id_by : () -> String,
+  close : () -> Unit,
+  keys_by : () -> Bool,
+  state_by : () -> Option[shell_ui::LivePagesRailState],
+  menu_root~ : Option[view::View] = None,
+  is_open_by~ : () -> Bool = fn() { true },
+) -> Unit {
+  let arrows = sidebar_button_menu(parent)
+  let _ = parent.gap(view::Live::Is(CTX_ROW_GAP))
+  let info_by = fn() -> Option[(shell_ui::LivePageItem, Bool)] {
+    match state_by() {
+      Some(st) => live_pages_find_item(st, target_id_by())
+      None => None
+    }
+  }
+  let disabled_empty = shell_ui::LivePageMenuAction::{ id: "", label: "", enabled: false, disabled_reason: "" }
+  let frozen_actions : signals::Ref[Array[shell_ui::LivePageMenuAction]] = signals::ref_new([])
+  let missing_closed = signals::ref_new(false)
+  let current_actions = fn() -> Array[shell_ui::LivePageMenuAction] {
+    if !is_open_by() {
+      return frozen_actions.v
+    }
+    match info_by() {
+      Some((it, can_pin)) => {
+        let acts = shell_ui::live_pages_menu_actions(it, can_pin)
+        frozen_actions.v = acts
+        acts
+      }
+      None => {
+        // Target disappeared or origin mismatched while open: never synthesize a fake clickable card.
+        let disabled : Array[shell_ui::LivePageMenuAction] = []
+        for a in frozen_actions.v {
+          disabled.push(shell_ui::LivePageMenuAction::{ ..a, enabled: false })
+        }
+        disabled
+      }
+    }
+  }
+  parent.reacts(fn() { (is_open_by(), info_by() is Some(_)) }, fn(st : (Bool, Bool)) -> Unit {
+    let (open, present) = st
+    if open && !present && !missing_closed.v {
+      missing_closed.v = true
+      close()
+    } else if open && present {
+      missing_closed.v = false
+    }
+  }, at_start=true)
+  let spec_by = fn(idx : Int) -> shell_ui::LivePageMenuAction {
+    let actions = current_actions()
+    if idx < actions.length() { actions[idx] } else { disabled_empty }
+  }
+  let dispatch = fn(id : String) -> Unit {
+    if !signals::untracked(is_open_by) { return }
+    let pin_id = signals::untracked(target_id_by)
+    if pin_id == "" { close(); return }
+    let (it, can_pin) = match signals::untracked(info_by) {
+      Some(pair) => pair
+      None => { close(); return }
+    }
+    let mut allowed = false
+    for act in shell_ui::live_pages_menu_actions(it, can_pin) {
+      if act.id == id { allowed = act.enabled; break }
+    }
+    if !allowed { return }
+    let intent = match id {
+      "pin" => shell_ui::LivePagesIntent::PinToSplit(pin_id)
+      "tab" => shell_ui::LivePagesIntent::OpenAsTab(pin_id)
+      "reload" => shell_ui::LivePagesIntent::Reload(pin_id)
+      "unload" => shell_ui::LivePagesIntent::Unload(pin_id)
+      _ => { close(); return }
+    }
+    let (method, params) = live_pages_cmd_payload(intent)
+    (store.invoke)(method, params)
+    close()
+  }
+  let add_row = fn(host : view::View, idx : Int) -> Unit {
+    let s_fn = fn() { spec_by(idx) }
+    let enabled = fn() { s_fn().enabled }
+    let off = fn() { !enabled() }
+    let label_by = fn() { s_fn().label }
+    let a11y_by = fn() -> String {
+      let s = s_fn()
+      if !s.enabled && s.disabled_reason != "" {
+        shell_ui::tr2("{0} ({1})", "{0}（{1}）", s.label, s.disabled_reason)
+      } else {
+        s.label
+      }
+    }
+    let row = headless::button(
+      host,
+      a11y_by,
+      fn(_v) { dispatch(signals::untracked(s_fn).id) },
+      fn(b : view::View, btn : headless::Button) -> Unit {
+        sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() },
+          label_by, fn() { "" }, None, off_by=off, show_icon=false)
+      },
+      disabled=off,
+    )
+    arrows.add(row)
+  }
+  add_row(parent, 0)
+  parent.show(fn() { !spec_by(0).enabled && spec_by(0).disabled_reason != "" }, at_once=true, fn(cap : view::View) -> Unit {
+    let _ = cap.padding((11.0, 0.0, 11.0, 4.0)).points(false)
+    let _ = <ui::Text in={cap} size={11.0} lines={3}
+      color_by=>{zan_menu_off_ink(lg::is_dark_in(cap))}
+      text_by=>{spec_by(0).disabled_reason} />
+  })
+  add_row(parent, 1)
+  sidebar_ctx_divider(parent)
+  add_row(parent, 2)
+  add_row(parent, 3)
+  parent.show(fn() { !spec_by(2).enabled && spec_by(2).disabled_reason != "" }, at_once=true, fn(cap : view::View) -> Unit {
+    let _ = cap.padding((11.0, 0.0, 11.0, 4.0)).points(false)
+    let _ = <ui::Text in={cap} size={11.0} lines={2}
+      color_by=>{zan_menu_off_ink(lg::is_dark_in(cap))}
+      text_by=>{spec_by(2).disabled_reason} />
+  })
+  let enter_root = match menu_root { Some(r) => r; None => parent }
+  sidebar_enter_menu(parent, enter_root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
 }
 
 ///| Whether the main sidebar should exclusively hide `folder_id` (always `false` on legacy hosts).
@@ -135,7 +574,20 @@ pub fn build_live_pages_rail_surface(
   invoke : (String, String) -> Unit,
   favicon_scope~ : () -> String = fn() { "" },
   error_sig~ : Option[signals::Signal[String]] = None,
+  popup_client~ : Option[LpPopupClient] = None,
 ) -> Unit {
+  let on_tile_menu = match popup_client {
+    Some(pc) => Some(fn(
+      it : shell_ui::LivePageItem,
+      tile : view::View,
+      m : view::Menu,
+      pin_now : () -> String,
+      rail_refocus : () -> Bool,
+    ) -> Unit {
+      pc.open_menu(it, tile, m, state.untracked(), pin_now=pin_now, rail_refocus=rail_refocus)
+    })
+    None => None
+  }
   shell_ui::build_live_pages_rail(
     root,
     state,
@@ -145,5 +597,6 @@ pub fn build_live_pages_rail_surface(
     },
     favicon_scope=favicon_scope,
     error_sig=error_sig,
+    on_tile_menu=on_tile_menu,
   )
 }

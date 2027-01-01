@@ -72,7 +72,7 @@ pub fn build_context_menu_surface(
         Some(area_by().1)
       }))
       .on_key(fn(k) {
-        if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab" && kind_by() != "tabs" && kind_by() != "space" && kind_by() != "download") { return false }
+        if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab" && kind_by() != "tabs" && kind_by() != "space" && kind_by() != "download" && kind_by() != "livePage") { return false }
         context_menu_escape(store, kind_by(), dismiss)
         true
       })
@@ -114,8 +114,8 @@ pub fn build_context_menu_surface(
 
       let anchored = fn() -> Bool {
         let kind = kind_by()
-        // (the host's popup hangs every menu it shows on its anchor: an Essential's or a saved link's too)
-        anchors_all || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "space" || kind == "download"
+        // (the host's popup hangs every menu it shows on its anchor: an Essential's, a saved link's or a Live Page's too)
+        anchors_all || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "space" || kind == "download" || kind == "livePage"
       }
       // The menus of the sidebar's foot (Create New, More Spaces) hang from their button: the card ends `CTX_FOOT_GAP`
       // above the button's top, which the anchor holds as its distance up from the window's foot, so the card follows
@@ -160,7 +160,10 @@ pub fn build_context_menu_surface(
         build_drm_card_popup(layer, root, store, target_id_by, anchor_by, area_by, dismiss, keys_by, measured, pivot_by, own_window, action_store, popup_state, held_by, unseen)
         return
       }
-      let menu_w_by = fn() -> Double { (area_by().0 - 2.0 * shadow_pad).max(0.0).min(196.0) }
+      let menu_w_by = fn() -> Double {
+        let max_w = if kind_by() == "livePage" { LIVE_PAGE_MENU_W_D } else { 196.0 }
+        (area_by().0 - 2.0 * shadow_pad).max(0.0).min(max_w)
+      }
       let hung_at = fn(menu_h : Double) -> (Double, Double) {
         let (w, h) = area_by()
         (anchor_by().0.min(w - menu_w_by() - shadow_pad).max(shadow_pad), anchor_by().1.min(h - menu_h - shadow_pad).max(shadow_pad))
@@ -246,7 +249,7 @@ pub fn build_context_menu_surface(
           if measured is Some(report) {
             card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {
               let (kind, _, size) = state
-              if (kind == "folder" || kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem" || kind == "space" || kind == "download" || kind == "create") && size is Some((_, h)) && h > 0.0 {
+              if (kind == "folder" || kind == "tab" || kind == "tabs" || kind == "favorite" || kind == "fitem" || kind == "space" || kind == "download" || kind == "create" || kind == "livePage") && size is Some((_, h)) && h > 0.0 {
                 report(h.ceil().to_int())
               }
             }, at_start=true)
@@ -263,6 +266,39 @@ pub fn build_context_menu_surface(
               let _ = body.gap(view::Live::Is(CTX_ROW_GAP))
 
               build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by, action_store~, field_close~)
+              body.show(fn() { kind_by() == "livePage" }, at_once=true, fn(lp : view::View) -> Unit {
+                let state_by = fn() -> Option[shell_ui::LivePagesRailState] {
+                  match popup_state {
+                    Some(cur) => match cur() {
+                      Some(m) => {
+                        if m.window_id != "" {
+                          if live_pages_popups_by_wid.get(m.origin_surface) is Some(pc) {
+                            if pc.window_id.v != "" && pc.window_id.v != m.window_id {
+                              return None
+                            }
+                          }
+                        }
+                        match live_pages_rails_by_wid.get(m.origin_surface) {
+                          Some(sig) => Some(sig.get())
+                          None => None
+                        }
+                      }
+                      None => None
+                    }
+                    None => None
+                  }
+                }
+                build_live_page_menu_body(
+                  lp,
+                  store,
+                  target_id_by,
+                  fn() { dismiss(false) },
+                  keys_by,
+                  state_by,
+                  menu_root=Some(root),
+                  is_open_by=fn() { open_kind() == "livePage" },
+                )
+              })
               match extra_rows { Some(add_rows) => add_rows(body, list_max_h, kind_by, target_id_by), None => () }
             })
           })
