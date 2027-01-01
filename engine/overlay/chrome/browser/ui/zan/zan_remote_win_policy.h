@@ -529,6 +529,17 @@ inline bool SyncWinRemoteSurfacePause(const ApiPtr& api, int id, bool paused) {
   return false;
 }
 
+// Whether `RemoteHostWin::Sync` must update the child
+// `ZanRemoteInputViewWin`'s bounds to match its `NativeViewHost` local bounds.
+// Prevents input views attached before initial widget layout from remaining
+// stuck at 0x0 and dropping all mouse hit-tests after layout completes.
+template <typename RectT>
+inline constexpr bool ShouldSyncWinRemoteInputViewBounds(
+    const RectT& current,
+    const RectT& host_local) {
+  return current != host_local;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_REMOTE_WIN_POLICY_H_

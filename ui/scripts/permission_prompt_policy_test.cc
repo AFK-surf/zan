@@ -1223,6 +1223,28 @@ void TestPromptFamilyActivationTracker() {
   }
 }
 
+void TestPromptCardWindowTargeterHitTestBounds() {
+  // DesktopNativeWidgetAura passes target->bounds() in root-window coords
+  // (origin 0,0, size = outer widget size). PromptCardWindowTargeter insets by
+  // kPermissionCardShadowRoomDip (52 DIP) so card interior clicks pass through
+  // while the outer shadow halo remains click-through.
+  const PermissionRect card{100, 80, 316, 112};
+  const PermissionRect outer = zan::ComputePermissionPromptWidgetBounds(card);
+  assert(outer.w == 316 + 2 * zan::kPermissionCardShadowRoomDip);
+  assert(outer.h == 112 + 2 * zan::kPermissionCardShadowRoomDip);
+  const PermissionRect target_local{0, 0, outer.w, outer.h};
+  const PermissionRect hit =
+      zan::ComputePermissionCardBoundsFromWidgetBounds(target_local);
+  assert((hit == PermissionRect{zan::kPermissionCardShadowRoomDip,
+                                zan::kPermissionCardShadowRoomDip, 316, 112}));
+  // Interior button point (e.g. Allow button near bottom-right of card) is inside.
+  assert(280 >= hit.x && 280 < hit.right() && 140 >= hit.y &&
+         140 < hit.bottom());
+  // Shadow halo corners are outside.
+  assert(!(10 >= hit.x && 10 < hit.right() && 10 >= hit.y && 10 < hit.bottom()));
+  assert(!(outer.w - 10 >= hit.x && outer.w - 10 < hit.right()));
+}
+
 }  // namespace
 
 int main() {
@@ -1235,6 +1257,7 @@ int main() {
   TestDeviceIdAllowlistAndMicLevelTracker();
   TestPipOcclusionIgnoresShadowRoomAndKeepsCooldown();
   TestPromptFamilyActivationTracker();
+  TestPromptCardWindowTargeterHitTestBounds();
   std::cout << "permission_prompt_policy_test: OK\n";
   return 0;
 }

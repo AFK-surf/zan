@@ -1273,6 +1273,39 @@ int TestWinRemoteUnpauseWakePacingPolicy() {
   return 0;
 }
 
+int TestWinRemoteInputViewBoundsSyncPolicy() {
+  // AttachView while host is still 0x0 leaves input view at 0x0 (hit-tests miss).
+  struct Rect {
+    int x = 0, y = 0, w = 0, h = 0;
+    constexpr bool operator==(const Rect&) const = default;
+    bool Contains(int px, int py) const {
+      return w > 0 && h > 0 && px >= x && px < x + w && py >= y && py < y + h;
+    }
+  };
+  Rect input_bounds{0, 0, 0, 0};
+  Rect host_bounds{0, 0, 0, 0};
+  CHECK(!input_bounds.Contains(210, 148));
+  CHECK(!zan::ShouldSyncWinRemoteInputViewBounds(input_bounds, host_bounds));
+
+  // After widget layout expands NativeViewHost, Sync/Prepare must update the
+  // child input view so OS pointer hit-tests inside the card succeed.
+  host_bounds = {0, 0, 420, 216};
+  CHECK(zan::ShouldSyncWinRemoteInputViewBounds(input_bounds, host_bounds));
+  input_bounds = host_bounds;
+  CHECK(input_bounds.Contains(210, 148));
+
+  // Repeated Sync with identical bounds must be a no-op (no spurious repaint).
+  CHECK(!zan::ShouldSyncWinRemoteInputViewBounds(input_bounds, host_bounds));
+
+  // Resizing host (e.g. expanding device dropdown or collapsing to 0x0) triggers sync.
+  host_bounds = {0, 0, 420, 312};
+  CHECK(zan::ShouldSyncWinRemoteInputViewBounds(input_bounds, host_bounds));
+  input_bounds = host_bounds;
+  host_bounds = {0, 0, 0, 0};
+  CHECK(zan::ShouldSyncWinRemoteInputViewBounds(input_bounds, host_bounds));
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1305,6 +1338,8 @@ int main() {
   if (TestWinRemoteSurfaceReadyToTickAndPauseAbiPolicy() != 0)
     return 1;
   if (TestWinRemoteUnpauseWakePacingPolicy() != 0)
+    return 1;
+  if (TestWinRemoteInputViewBoundsSyncPolicy() != 0)
     return 1;
   std::printf("win_remote_policy_test: OK (%d checks passed)\n", g_checks);
   return 0;

@@ -297,6 +297,14 @@ void ZanPromptWidget::OnWidgetBoundsChanged(views::Widget* widget, const gfx::Re
     if (outer_widget_pip_occluded_) RecomputePipOcclusion();
 #if BUILDFLAG(IS_MAC)
     if (widget == widget_.get()) SyncMacPointerGate();
+#elif BUILDFLAG(IS_WIN)
+    if (widget == widget_.get() && invar_attached_ && invar_host_ &&
+        invar_surface_id_ > 0 && owner_ && owner_->is_loaded()) {
+      if (void* nv = owner_->native_view()(invar_surface_id_)) {
+        widget_->LayoutRootViewIfNecessary();
+        SyncInvarNativeViewBoundsPlatform(invar_host_, nv);
+      }
+    }
 #endif
   }
 }
@@ -554,10 +562,10 @@ bool ZanPromptWidget::SyncSurfaceBounds() {
                  ? owner_->native_view()(invar_surface_id_)
                  : nullptr;
   if (!nv) return false;
+  if (widget_) widget_->LayoutRootViewIfNecessary();
   SyncInvarNativeViewBoundsPlatform(invar_host_, nv);
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (widget_ && widget_->IsVisible() && owner_ == ZanInvarLoader::RemoteIfLoaded()) {
-    widget_->LayoutRootViewIfNecessary();
     SyncRemoteLayer(owner_, invar_surface_id_, invar_host_, 0);
   }
 #endif
