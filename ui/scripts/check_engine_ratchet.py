@@ -516,13 +516,31 @@ def _extract_non_pp_cap_defs(
     return defs
 
 
-def check_abi_caps(abi_header: pathlib.Path) -> Tuple[int, List[str]]:
-    """Validate ZAN_INVAR_CAP_* definitions in zan_invar_abi.h.
+def _collect_define_caps(path: pathlib.Path) -> List[Tuple[int, str, str]]:
+    """Collect `#define ZAN_INVAR_CAP_* <expr>` definitions from a C/C++ source file."""
+    src = path.read_text(encoding="utf-8", errors="replace")
+    spliced, spliced_lines = _phase2_splice(src)
+    cleaned, cleaned_lines = _phase3_strip_comments_and_literals(spliced, spliced_lines)
+    defs: List[Tuple[int, str, str]] = []
+    for line_no, line_text, _ in _split_logical_lines(cleaned, cleaned_lines):
+        if line_text.lstrip().startswith("#"):
+            m = _DEFINE_CAP_RE.match(line_text)
+            if m:
+                defs.append((line_no, m.group(1), (m.group(2) or "").strip()))
+    return defs
+
+
+def check_abi_caps(
+    abi_header: pathlib.Path,
+    *,
+    bridge_source: Optional[pathlib.Path] = None,
+) -> Tuple[int, List[str]]:
+    """Validate ZAN_INVAR_CAP_* definitions in zan_invar_abi.h (and optional zan_invar_bridge.c parity).
 
     Returns (cap_count, violations).
     """
     if not abi_header.is_file():
-        return 0, []
+        return 0, [f"zan_invar_abi.h: missing required ABI capability header ({abi_header.name})"]
 
     src = abi_header.read_text(encoding="utf-8", errors="replace")
     spliced, spliced_lines = _phase2_splice(src)
@@ -553,6 +571,7 @@ def check_abi_caps(abi_header: pathlib.Path) -> Tuple[int, List[str]]:
 
     violations: List[str] = []
     seen_bits: Dict[int, str] = {}
+    header_caps: Dict[str, int] = {}
     cap_count = len(all_defs)
 
     if cap_count == 0:
@@ -577,6 +596,29 @@ def check_abi_caps(abi_header: pathlib.Path) -> Tuple[int, List[str]]:
             )
         else:
             seen_bits[bit] = f"{name} (line {line_no})"
+        if name not in header_caps:
+            header_caps[name] = val
+
+    if bridge_source is not None and bridge_source.is_file():
+        for line_no, name, raw_expr in _collect_define_caps(bridge_source):
+            val, err = _evaluate_cap_expr(raw_expr)
+            if err is not None:
+                violations.append(f"zan_invar_bridge.c:{line_no}: {name}: {err}")
+                continue
+            assert val is not None
+            if name not in header_caps:
+                violations.append(
+                    f"zan_invar_bridge.c:{line_no}: {name} is not defined in zan_invar_abi.h"
+                )
+                continue
+            header_val = header_caps[name]
+            if val != header_val:
+                bridge_bit = val.bit_length() - 1
+                header_bit = header_val.bit_length() - 1
+                violations.append(
+                    f"zan_invar_bridge.c:{line_no}: {name} (bit {bridge_bit}, 0x{val:08x}) "
+                    f"mismatches zan_invar_abi.h (bit {header_bit}, 0x{header_val:08x})"
+                )
 
     return cap_count, violations
 
@@ -637,7 +679,11 @@ def check_repo(
             f"(cap <= {sync_max}, +{sync_lines - sync_max} over): {detail}"
         )
 
-    abi_caps, abi_violations = check_abi_caps(zan_dir / "zan_invar_abi.h")
+    bridge_source = root / "ui" / "packages" / "zan_shell" / "src" / "zan_invar_bridge.c"
+    abi_caps, abi_violations = check_abi_caps(
+        zan_dir / "zan_invar_abi.h",
+        bridge_source=bridge_source,
+    )
     violations.extend(abi_violations)
 
     stats = {

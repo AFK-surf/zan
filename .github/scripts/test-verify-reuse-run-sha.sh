@@ -607,6 +607,7 @@ test_surface_case fail "engine-gen-args-mjs" "engine/scripts/gen-args.mjs" $'exp
 test_surface_case fail "engine-drift-mjs" "engine/scripts/engine-drift.mjs" $'export const drift = 1;\n'
 test_surface_case fail "check-changelog-drift" "scripts/release/check-changelog-drift.mjs" $'export const d = 1;\n'
 test_surface_case fail "check-chromium-channel" "scripts/release/check-chromium-channel.mjs" $'export const c = 1;\n'
+test_surface_case fail "verify-extended-smoke-gate" "scripts/release/verify-extended-smoke-gate.mjs" $'export const g = 1;\n'
 test_surface_case fail "updater" "updater/src/main.pion" $'fn main() { 1 }\n'
 test_surface_case fail "ui-packages" "ui/packages/zan_shell/src/main.pion" $'fn main() { 1 }\n'
 test_surface_case fail "ui-native-c" "ui/native/foo.c" $'int foo(void) { return 1; }\n'
@@ -724,7 +725,7 @@ for gate, actual, expected in (
     ("fresh build", condition.endswith(f"({success})) " + "}}"), True),
     ("publish opt-in", re.findall(r"(?m)^        default: (.+)$", publish_input), ["false"]),
     ("dispatch ref", re.findall(r'(?m)^ +WORKFLOW_REF="([^"]+)"', steps), ["${GITHUB_REF}"]),
-    ("release provenance", re.findall(r"(?m)^ +ARTIFACT_SHA: (.+)$", steps), ["${{ steps.reuse.outputs.artifact_sha || github.sha }}"] * 3),
+    ("release provenance", re.findall(r"(?m)^ +ARTIFACT_SHA: (.+)$", steps), ["${{ steps.reuse.outputs.artifact_sha || github.sha }}"] * 4),
 ):
     if actual != expected:
         sys.exit(f"release.yml {gate}: expected {expected}, got {actual}")
