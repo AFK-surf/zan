@@ -398,6 +398,11 @@ fn build_space_menu_rows(
     sidebar_ctx_row(sm, fn() { shell_ui::tr("Manage Spaces…", "管理空间…") }, fn() { shell_ui::ICON_LAYERS }, fn() {
       close_to_panel(manage_spaces)
     })
+    sidebar_ctx_row(sm, fn() { shell_ui::tr("Settings…", "设置…") }, fn() { shell_ui::ICON_SETTINGS }, fn() {
+      let sb = action_store()
+      close()
+      (sb.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+    }, keys_by=Some(fn() { proto::shortcut_mod_label(proto::keys_are_macos(ui::platform()), ",") }))
     // (the last Space is never deleted: the row and its divider are not there)
     sm.show(fn() { store.space_ids.get().length() > 1 }, at_once=true, fn(dw : view::View) -> Unit {
       let _ = dw.gap(CTX_ROW_GAP)

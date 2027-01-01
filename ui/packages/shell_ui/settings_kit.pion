@@ -273,32 +273,72 @@ pub fn sk_switch(
 }
 
 ///| One shortcut's keys, a cap each: `Ctrl+Shift+N` gives Ctrl, Shift, N; `⇧⌘N` gives ⇧, ⌘, N.
+///| On macOS, textual modifier names (`Ctrl+`, `Alt+`/`Option+`, `Shift+`, `Cmd+`/`Command+`)
+///| are normalized to symbol order `⌃⌥⇧⌘` with uppercased single-letter keys.
 pub fn shell_shortcut_caps(c : String) -> Array[String] {
   let caps : Array[String] = []
+  let mac = proto::keys_are_macos(ui::platform())
   if c.contains("+") && c.length() > 1 {
-    for part in c.split("+") {
-      if part != "" {
+    let mut has_ctrl = false
+    let mut has_alt = false
+    let mut has_shift = false
+    let mut has_cmd = false
+    let rest_parts : Array[String] = []
+    for raw in c.split("+") {
+      let part = raw.trim()
+      if part == "" { continue }
+      if mac {
+        let low = proto::omni_suggest_utf8_lower(part)
+        if low == "ctrl" || low == "control" { has_ctrl = true }
+        else if low == "alt" || low == "opt" || low == "option" { has_alt = true }
+        else if low == "shift" { has_shift = true }
+        else if low == "cmd" || low == "command" || low == "meta" || low == "super" { has_cmd = true }
+        else { rest_parts.push(part) }
+      } else {
         caps.push(part)
+      }
+    }
+    if mac {
+      if has_ctrl { caps.push("⌃") }
+      if has_alt { caps.push("⌥") }
+      if has_shift { caps.push("⇧") }
+      if has_cmd { caps.push("⌘") }
+      for r in rest_parts {
+        let up = if r.length() == 1 && r.code_unit_at(0).to_int() >= 0x61 && r.code_unit_at(0).to_int() <= 0x7A {
+          "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(r.code_unit_at(0).to_int() - 0x61, r.code_unit_at(0).to_int() - 0x60)
+        } else { r }
+        caps.push(up)
       }
     }
     if c.ends_with("+") {
       caps.push("+")
     }
   } else {
-    let mods = ["⌘", "⇧", "⌥", "⌃"]
+    let mods = ["⌃", "⌥", "⇧", "⌘"]
     let mut rest = c
     let mut more = true
+    let mut has_ctrl = false
+    let mut has_alt = false
+    let mut has_shift = false
+    let mut has_cmd = false
     while more && rest != "" {
       more = false
       for m in mods {
         if rest.starts_with(m) {
-          caps.push(m)
+          if m == "⌃" { has_ctrl = true }
+          else if m == "⌥" { has_alt = true }
+          else if m == "⇧" { has_shift = true }
+          else if m == "⌘" { has_cmd = true }
           rest = rest.slice(m.length(), rest.length())
           more = true
           break
         }
       }
     }
+    if has_ctrl { caps.push("⌃") }
+    if has_alt { caps.push("⌥") }
+    if has_shift { caps.push("⇧") }
+    if has_cmd { caps.push("⌘") }
     if rest != "" {
       caps.push(rest)
     }

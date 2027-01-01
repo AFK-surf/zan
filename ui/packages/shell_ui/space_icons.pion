@@ -87,6 +87,46 @@ pub let SPACE_ICON_LENS_PAD_Y : Double = 4.0
 ///| Clearance kept past the soft-fade edge when scrolling an interior active Space into view.
 pub let SPACE_ICON_SCROLL_MARGIN : Double = 12.0
 
+///| Overhead (pt) consumed by the sidebar's foot row when the persistent Settings gear sits flush
+///| beside Library (gap 0): outer left padding (8) + Library (32) + gear (32) + bar gap (4) +
+///| bar gap (4) + trailing `+` (32) - bar left margin (2) = 110pt. Adding `trailing_inset`
+///| (2pt docked) and focus-ring clearance (`2 * SHELL_FOCUS_RING_REACH = 6pt`) yields `118pt`
+///| (`112 + 6`), so default 235pt docked sidebars fit up to 5 full Space icons before yielding.
+pub let SPACE_GEAR_BASE_OVERHEAD : Double = 110.0
+
+///| Extra width (pt) required before a yielded Settings gear reappears while dragging wider.
+pub let SPACE_GEAR_HYSTERESIS : Double = 2.0
+
+///| Whether the persistent Settings gear fits beside Library without pushing any Space into
+///| compact dot-icon mode (`room >= n * SPACE_ICON_PITCH_MIN`). When `currently_shown` is `false`,
+///| requires an extra `SPACE_GEAR_HYSTERESIS` (2pt) to avoid flicker while resizing.
+pub fn space_foot_gear_fits(
+  n : Int,
+  content_w : Double,
+  currently_shown : Bool,
+  trailing_inset~ : Double = SHELL_DOCKED_TRAILING_INSET,
+) -> Bool {
+  if content_w <= 0.0 {
+    return false
+  }
+  let need_spaces = if n > 0 { n.to_double() * SPACE_ICON_PITCH_MIN } else { 0.0 }
+  let hyst = if currently_shown { 0.0 } else { SPACE_GEAR_HYSTERESIS }
+  let room = content_w - SPACE_GEAR_BASE_OVERHEAD - trailing_inset - 2.0 * SHELL_FOCUS_RING_REACH
+  room >= need_spaces + hyst
+}
+
+///| Leftward shift (pt) that recenters full-icon Spaces on the full bottom bar when a leading
+///| `lead_extra`-wide button (the `32pt` Settings gear) shifts the strip's center rightward by
+///| `lead_extra / 2`. Clamped to half the slack inside `room` so icons never clip or overlap.
+pub fn space_icons_center_shift(n : Int, room : Double, lead_extra : Double) -> Double {
+  if n <= 0 || lead_extra <= 0.0 || space_icons_compact(n, room) {
+    return 0.0
+  }
+  let icons_w = n.to_double() * space_icons_pitch(n, room)
+  let slack = dmath::max(0.0, (room - icons_w) / 2.0)
+  dmath::min(lead_extra / 2.0, slack)
+}
+
 ///| Whether `n` Spaces in `room` enter Arc's compact dot-icon mode (room/n < SPACE_ICON_PITCH_MIN).
 pub fn space_icons_compact(n : Int, room : Double) -> Bool {
   n > 0 && (room / n.to_double()).floor() < SPACE_ICON_PITCH_MIN
@@ -1363,6 +1403,7 @@ fn space_bar(
   swipe~ : Option[ShellSpaceSwipe] = None,
   on_icon_menu~ : Option[(String, view::View, view::Menu, Bool) -> Unit] = None,
   reorder~ : Option[ShellSpaceReorder] = None,
+  lead_extra~ : () -> Double = fn() { SP_0 },
 ) -> Unit {
   let count = fn() -> Int { if shell_private_on() { 0 } else { model.spaces().length() } }
   let room = fn() -> Double {
@@ -1399,7 +1440,8 @@ fn space_bar(
         // its cells' half gaps at its own two ends)
         .padding(view::Live::By(fn() {
           let end = if scrolls() { SP_0 } else { SHELL_FOCUS_RING_REACH }
-          (end, SP_0, end, SP_4)
+          let shift = if scrolls() || compact() { SP_0 } else { space_icons_center_shift(count(), room(), lead_extra()) }
+          (end, SP_0, end + 2.0 * shift, SP_4)
         }))
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))

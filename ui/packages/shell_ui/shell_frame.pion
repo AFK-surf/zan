@@ -6705,6 +6705,7 @@ fn build_sidebar_contents(
   footer_slot~ : Option[(view::View, SidebarTips) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
+  bar_lead_extra~ : () -> Double = fn() { SP_0 },
   trailing_seam~ : () -> Double = fn() { SP_0 },
   trailing_inset~ : () -> Double = fn() { SHELL_DOCKED_TRAILING_INSET },
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
@@ -8973,7 +8974,7 @@ fn build_sidebar_contents(
   let on_space_menu = match hooks { Some(h) => h.on_space_menu; None => None }
   build_space_carousel_bar(
     outer, model, emit,
-    leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam,
+    leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, trailing_seam=trailing_seam, lead_extra=bar_lead_extra,
     trailing_inset=trailing_inset,
     swipe~, covered~, body_veil~, space_tips=Some(space_tips), space_tip_external=space_tip_external,
     on_icon_menu~, reorder=match hooks { Some(h) => h.space_reorder; None => None },
@@ -9184,6 +9185,7 @@ fn build_space_carousel_bar(
   rail_at~ : Option[(RailPlace, motion::Moves)] = None,
   on_space_menu~ : Option[(view::View, Bool) -> Unit] = None,
   sidebar_paper~ : () -> Bool = fn() { false },
+  lead_extra~ : () -> Double = fn() { SP_0 },
 ) -> Unit {
   let tips = match space_tips { Some(t) => t; None => space_tips_new() }
   // (under a cover only the leading button stays: the Spaces and the trailing buttons go with the sidebar)
@@ -9262,7 +9264,7 @@ fn build_space_carousel_bar(
     if leading_slot is Some(cb) { cb(bar) }
     let strip = bar.by_room(fn(spaces : view::View, given : view::Room) -> Unit {
       let _ = spaces.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-      space_bar(spaces, model, emit, tips~, strip_w=fn() { given.width() }, swipe~, on_icon_menu~, reorder~)
+      space_bar(spaces, model, emit, tips~, strip_w=fn() { given.width() }, swipe~, on_icon_menu~, reorder~, lead_extra~)
     })
     let strip_pin_edges : signals::Ref[(Double, Double)] = ui::ref_new((SP_0, SP_0))
     let _ = strip.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0)))
@@ -9735,6 +9737,7 @@ pub fn build_embedded_sidebar(
   footer_slot~ : Option[(view::View, SidebarTips) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
+  bar_lead_extra~ : () -> Double = fn() { SP_0 },
   top_leading_slot~ : Option[(view::View) -> Unit] = None,
   top_leading_reserved~ : Option[() -> Double] = None,
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
@@ -10422,6 +10425,7 @@ pub fn build_embedded_sidebar(
           footer_slot=footer_slot,
           bar_leading_slot=bar_leading_slot,
           bar_trailing_slot=bar_trailing_slot,
+          bar_lead_extra=bar_lead_extra,
           trailing_seam=eff_trailing_seam,
           trailing_inset=eff_trailing_inset,
           hovered=fn() { sb_hovered.get() && !covered() && !sidebar_taken_over(hooks) },

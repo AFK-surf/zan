@@ -146,7 +146,7 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
                 mock.patch.object(profiles, "case_drag_before", lambda _b: events.append("drag")), \
                 mock.patch.object(profiles, "check_navigation", lambda _b, _u, **k: events.append("nav")), \
                 mock.patch.object(profiles.app_menu, "check_pages", lambda _b, _u, **k: events.append("app_menu")), \
-                mock.patch.object(profiles, "case_compact_spaces", lambda _b: events.append("compact_spaces")), \
+                mock.patch.object(profiles, "case_compact_spaces", lambda _b: events.append("compact_spaces")), mock.patch.object(profiles, "check_sidebar_settings_entries", lambda _e, _l: events.append("settings_gear")), \
                 mock.patch.object(profiles, "case_switch", lambda _b, _o, _m: events.append("switch")), \
                 mock.patch.object(profiles, "case_delete", lambda _b, _c=None, wait_disk=True: events.append(f"delete:{wait_disk}")):
             browser.desktop.rename_profile_names.return_value = ["Your Zan"]
@@ -155,7 +155,7 @@ class LocalStateOverlapOrderTest(unittest.TestCase):
         self.assertEqual(events, [
             "settings", "create:False", "rename", "click:Close Settings",
             "drag", "nav", "app_menu", "compact_spaces",
-            "settings", "switch", "delete:False", "names_on_disk", "trace_complete",
+            "settings", "switch", "delete:False", "names_on_disk", "settings_gear", "trace_complete",
         ])
 
     def test_profiles_schedules_create_before_check_tabs_and_reads_id_after(self):
