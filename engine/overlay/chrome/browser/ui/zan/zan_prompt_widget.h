@@ -26,6 +26,7 @@ namespace views { class NativeViewHost; class Widget; }
 namespace zan {
 
 class ZanInvarLoader;
+class ZanPromptMedia;
 
 struct ZanPromptAnchorSnapshot {
   bool valid = false;
@@ -40,11 +41,19 @@ ZanPromptAnchorSnapshot ResolveZanPromptAnchor(
     content::WebContents* web_contents);
 
 struct ZanPromptPayload {
+  ZanPromptPayload();
+  ZanPromptPayload(ZanPromptPayload&&) noexcept;
+  ZanPromptPayload& operator=(ZanPromptPayload&&) noexcept;
+  ~ZanPromptPayload();
+
   std::string origin, kind_wire, title;
   std::vector<std::string> item_keys;
   PermissionButtonsSpec buttons;
   std::string allow_label_utf8, allow_once_label_utf8, block_label_utf8;
-  int initial_card_height = 160;
+  bool has_camera = false;
+  bool has_mic = false;
+  bool has_note = false;
+  std::unique_ptr<ZanPromptMedia> media;
 };
 
 class PromptOsInputObserver {
@@ -85,6 +94,7 @@ class ZanPromptWidget : public views::WidgetObserver,
   void OnWidgetBoundsChanged(views::Widget* widget,
                              const gfx::Rect& new_bounds) override;
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
+  void OnWidgetVisibilityChanged(views::Widget* widget, bool visible) override;
   void OnOcclusionStateChanged(bool occluded) override;
 
  private:
@@ -96,6 +106,8 @@ class ZanPromptWidget : public views::WidgetObserver,
                                 const char* params_json, uint32_t params_len);
   void HandleInvokeJson(std::string method, std::string params_json);
   void RecordOsInput(int64_t event_us, bool is_keyboard, bool is_repeat);
+  void OnMediaStateChanged();
+  int ComputeCurrentCardHeight(int card_width) const;
   bool Reposition(const ZanPromptAnchorSnapshot& anchor, bool reset_cooldown);
   bool SyncSurfaceBounds();
   bool PushSnapshot();
@@ -106,6 +118,8 @@ class ZanPromptWidget : public views::WidgetObserver,
   ZanPromptPayload payload_;
   ZanPromptAnchorSnapshot last_anchor_;
   PermissionPromptDecisionGate gate_;
+  PermissionDeviceListState device_list_state_;
+  std::unique_ptr<ZanPromptMedia> media_;
   views::InputEventActivationProtector activation_protector_;
   std::optional<ScopedPictureInPictureOcclusionObservation> pip_occlusion_;
   uint64_t prompt_id_ = 0u;

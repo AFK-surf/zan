@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_PERMISSION_PROMPT_POLICY_H_
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -40,6 +41,17 @@ inline constexpr std::string_view kBackdrop = "backdrop";
 inline constexpr std::string_view kReducedMotion = "reducedMotion";
 inline constexpr std::string_view kCooldownActive = "cooldownActive";
 inline constexpr std::string_view kDevices = "devices";
+inline constexpr std::string_view kCameras = "cameras";
+inline constexpr std::string_view kMics = "mics";
+inline constexpr std::string_view kSelectedCameraId = "selectedCameraId";
+inline constexpr std::string_view kSelectedMicId = "selectedMicId";
+inline constexpr std::string_view kId = "id";
+inline constexpr std::string_view kLabel = "label";
+inline constexpr std::string_view kSelected = "selected";
+inline constexpr std::string_view kDeviceId = "deviceId";
+inline constexpr std::string_view kOpen = "open";
+inline constexpr std::string_view kDeviceKindCamera = "camera";
+inline constexpr std::string_view kDeviceKindMic = "mic";
 inline constexpr std::string_view kMicLevel = "micLevel";
 inline constexpr std::string_view kCameraPreviewEnabled =
     "cameraPreviewEnabled";
@@ -254,9 +266,9 @@ struct PermissionButtonsSpec {
   bool show_allow_once = false;
   bool show_block = true;
   bool block_maps_to_dismiss = false;
-  std::string_view allow_label = "Allow";
-  std::string_view allow_once_label = "Allow Once";
-  std::string_view block_label = "Block";
+  std::string_view allow_label;
+  std::string_view allow_once_label;
+  std::string_view block_label;
   uint32_t allowed_action_mask = kPermissionActionAllowBit |
                                  kPermissionActionDenyBit |
                                  kPermissionActionDismissBit;
@@ -276,9 +288,9 @@ constexpr PermissionButtonsSpec ComputePermissionButtons(
     if (!s.supports_one_time) all_one_time = false;
     if (s.kind == PermissionRequestKind::kSmartCard)
       out.block_maps_to_dismiss = true;
-    if (!s.allow_always_label.empty() && out.allow_label == "Allow")
+    if (!s.allow_always_label.empty() && out.allow_label.empty())
       out.allow_label = s.allow_always_label;
-    if (!s.block_label.empty() && out.block_label == "Block")
+    if (!s.block_label.empty() && out.block_label.empty())
       out.block_label = s.block_label;
   }
   out.show_allow_once = all_one_time;
@@ -483,10 +495,15 @@ class PermissionPromptDecisionGate {
 // Card geometry placement policy (unified with PR 2 width 316 / min 240).
 inline constexpr int kPermissionCardDefaultWidthDip = 316;
 inline constexpr int kPermissionCardNarrowThresholdDip = 332;
+inline constexpr int kPermissionCardNarrowButtonsWidthDip = 256;
 inline constexpr int kPermissionCardMinWidthDip = 240;
 inline constexpr int kPermissionCardAnchorGapDip = 4;
 inline constexpr int kPermissionCardViewportMarginDip = 8;
 inline constexpr int kPermissionCardPageCornerInsetDip = 8;
+inline constexpr int kPermissionCardShadowRoomDip = 8;
+inline constexpr int kPermissionDeviceDropdownMaxVisibleRows = 5;
+inline constexpr int kPermissionDeviceDropdownRowHeightDip = 28;
+inline constexpr int kPermissionDeviceDropdownChromeDip = 8;
 
 struct PermissionRect {
   int x = 0, y = 0, w = 0, h = 0;
@@ -494,6 +511,226 @@ struct PermissionRect {
   constexpr int bottom() const { return y + h; }
   constexpr bool IsEmpty() const { return w <= 0 || h <= 0; }
   constexpr bool operator==(const PermissionRect&) const = default;
+};
+
+// Expands card_rect by 8 DIP shadow room on all 4 sides for the outer Widget.
+constexpr PermissionRect ComputePermissionPromptWidgetBounds(
+    const PermissionRect& card_rect) {
+  return {card_rect.x - kPermissionCardShadowRoomDip,
+          card_rect.y - kPermissionCardShadowRoomDip,
+          card_rect.w + 2 * kPermissionCardShadowRoomDip,
+          card_rect.h + 2 * kPermissionCardShadowRoomDip};
+}
+
+// Single-slot mutual exclusion for camera/mic device dropdowns (#1898 P2-1).
+struct PermissionDeviceListState {
+  bool camera_open = false;
+  bool mic_open = false;
+
+  constexpr void ApplyToggle(bool is_camera, bool open) {
+    if (is_camera) {
+      camera_open = open;
+      if (open) mic_open = false;
+    } else {
+      mic_open = open;
+      if (open) camera_open = false;
+    }
+  }
+
+  constexpr void CloseAll() {
+    camera_open = false;
+    mic_open = false;
+  }
+
+  constexpr int OpenRowCount(size_t camera_count, size_t mic_count) const {
+    size_t count = 0;
+    if (camera_open && camera_count > 1) {
+      count = camera_count;
+    } else if (mic_open && mic_count > 1) {
+      count = mic_count;
+    }
+    if (count == 0) return 0;
+    return static_cast<int>((std::min)(
+        count, static_cast<size_t>(kPermissionDeviceDropdownMaxVisibleRows)));
+  }
+
+  constexpr bool operator==(const PermissionDeviceListState&) const = default;
+};
+
+// Allowlist check rejecting empty or forged device IDs from UI RPCs.
+constexpr bool IsDeviceIdAllowed(std::string_view device_id,
+                                 std::span<const std::string_view> allowed) {
+  if (device_id.empty()) return false;
+  for (std::string_view id : allowed) {
+    if (id == device_id) return true;
+  }
+  return false;
+}
+
+// Strictly validates a JSON number as an exact integer promptId in [1, 2^53-1].
+constexpr std::optional<uint64_t> ParseStrictPromptIdDouble(double d) {
+  if (!(d >= 1.0 && d <= 9007199254740991.0)) return std::nullopt;
+  const uint64_t id = static_cast<uint64_t>(d);
+  if (static_cast<double>(id) != d) return std::nullopt;
+  return id;
+}
+
+// Conservative UTF-8 button label width estimate (DIPs) matching 13px/500 text.
+constexpr int EstimateButtonLabelWidthDip(std::string_view label) {
+  int width = 0;
+  for (unsigned char c : label) {
+    if (c < 0x80u) {
+      width += 8;
+    } else if (c >= 0xC0u) {
+      width += 13;  // Multi-byte UTF-8 lead byte (e.g. CJK).
+    }
+  }
+  return width;
+}
+
+// Mirrors permission_card.pion vertical button stacking rule (<=256 DIP or
+// label overflow past slot width minus 20 DIP horizontal padding).
+constexpr bool ShouldStackPermissionButtonsVertically(
+    int card_width,
+    bool allow_once_enabled,
+    std::string_view allow_label,
+    std::string_view allow_once_label,
+    std::string_view block_label) {
+  if (card_width <= kPermissionCardNarrowButtonsWidthDip) return true;
+  const int inner_w = card_width - 28;
+  const int count = allow_once_enabled ? 3 : 2;
+  const int total_w = inner_w - 8 * (count - 1);
+  if (total_w <= 0) return true;
+  if (allow_once_enabled) {
+    const int side_slot = (total_w * 100) / 325;
+    const int mid_slot = (total_w * 125) / 325;
+    return (EstimateButtonLabelWidthDip(block_label) + 20 > side_slot) ||
+           (EstimateButtonLabelWidthDip(allow_once_label) + 20 > mid_slot) ||
+           (EstimateButtonLabelWidthDip(allow_label) + 20 > side_slot);
+  }
+  const int slot = total_w / 2;
+  return (EstimateButtonLabelWidthDip(block_label) + 20 > slot) ||
+         (EstimateButtonLabelWidthDip(allow_label) + 20 > slot);
+}
+
+struct PermissionCardHeightInput {
+  bool has_camera = false;
+  bool has_mic = false;
+  int multi_item_count = 0;
+  bool has_note = false;
+  int open_device_rows = 0;
+  int card_width = kPermissionCardDefaultWidthDip;
+  bool allow_once_enabled = false;
+  bool vertical_buttons = false;
+  bool long_title = false;
+};
+
+// Computes card height in DIPs matching permission_card.pion layout so media
+// rows, 5-row device dropdowns, and narrow/long-label vertical buttons are
+// never clipped.
+constexpr int ComputePermissionCardHeight(const PermissionCardHeightInput& in) {
+  int h = 112;  // Base: 28 pad + 20 title + 2 gap + 16 origin + 12 gap + 32 btn
+  if (in.long_title || in.card_width <= kPermissionCardNarrowButtonsWidthDip) {
+    h += 18;  // Reserve second line for wrapped title.
+  }
+
+  const bool has_body =
+      in.has_camera || in.has_mic || in.multi_item_count > 0 || in.has_note;
+  if (has_body) {
+    h += 12;  // Body top margin.
+    int sections = 0;
+    if (in.has_camera) {
+      h += 32;
+      ++sections;
+    }
+    if (in.has_mic) {
+      h += 32;
+      ++sections;
+    }
+    if (in.multi_item_count > 0) {
+      const int items = (std::min)(in.multi_item_count, 8);
+      h += items * 28 + (items - 1) * 6;
+      ++sections;
+    }
+    if (in.has_note) {
+      h += 56;
+      ++sections;
+    }
+    if (sections > 1) h += (sections - 1) * 4;  // Body inter-section gap.
+  }
+
+  if (in.open_device_rows > 0) {
+    const int rows =
+        (std::min)(in.open_device_rows, kPermissionDeviceDropdownMaxVisibleRows);
+    h += rows * kPermissionDeviceDropdownRowHeightDip +
+         kPermissionDeviceDropdownChromeDip;
+  }
+
+  if (in.vertical_buttons ||
+      in.card_width <= kPermissionCardNarrowButtonsWidthDip) {
+    h += in.allow_once_enabled ? 80 : 40;  // Vertical stacked buttons.
+  }
+  return h;
+}
+
+// Chromium M159 AudioStreamCoordinator smoothing + <= 20 Hz / >= 0.01 throttle.
+inline constexpr float kPermissionMicLevelScaler = 7.5f;
+inline constexpr int kPermissionMicLevelRolledAverageSize = 4;
+inline constexpr int64_t kPermissionMicLevelMinIntervalUs = 50'000;
+inline constexpr float kPermissionMicLevelChangeThreshold = 0.01f;
+inline constexpr float kPermissionMicLevelSilenceFloor = 0.001f;
+
+class PermissionMicLevelTracker {
+ public:
+  void Reset() {
+    smoothed_ = 0.0f;
+    last_emitted_level_ = 0.0f;
+    last_emit_us_ = 0;
+    has_emitted_ = false;
+  }
+
+  float SmoothAndClamp(float raw_peak) {
+    const float safe_peak =
+        (std::isfinite(raw_peak) && raw_peak > 0.0f) ? raw_peak : 0.0f;
+    const float scaled =
+        (std::min)(1.0f, safe_peak * kPermissionMicLevelScaler);
+    float next =
+        (smoothed_ * static_cast<float>(kPermissionMicLevelRolledAverageSize) +
+         scaled) /
+        static_cast<float>(kPermissionMicLevelRolledAverageSize + 1);
+    next = std::clamp(next, 0.0f, 1.0f);
+    if (next < kPermissionMicLevelSilenceFloor) next = 0.0f;
+    smoothed_ = next;
+    return smoothed_;
+  }
+
+  bool ShouldEmit(int64_t now_us, float* out_level) {
+    if (has_emitted_ &&
+        !IsElapsedAtLeastUs(now_us, last_emit_us_,
+                            kPermissionMicLevelMinIntervalUs)) {
+      return false;
+    }
+    const float delta = std::fabs(smoothed_ - last_emitted_level_);
+    const bool settled_to_zero =
+        (smoothed_ == 0.0f && last_emitted_level_ > 0.0f);
+    if (delta < kPermissionMicLevelChangeThreshold && !settled_to_zero) {
+      return false;
+    }
+    last_emitted_level_ = smoothed_;
+    last_emit_us_ = now_us;
+    has_emitted_ = true;
+    if (out_level) *out_level = smoothed_;
+    return true;
+  }
+
+  float smoothed() const { return smoothed_; }
+  float last_emitted_level() const { return last_emitted_level_; }
+
+ private:
+  float smoothed_ = 0.0f;
+  float last_emitted_level_ = 0.0f;
+  int64_t last_emit_us_ = 0;
+  bool has_emitted_ = false;
 };
 
 constexpr bool PermissionRectsIntersect(const PermissionRect& a,

@@ -238,6 +238,10 @@ void TestButtonsAndSemantics() {
     const PermissionButtonsSpec b = ComputePermissionButtons(specs);
     assert(b.show_allow && b.show_allow_once && b.show_block);
     assert(!b.block_maps_to_dismiss);
+    // Standard requests leave labels empty so Pion UI localization applies.
+    assert(b.allow_label.empty());
+    assert(b.allow_once_label.empty());
+    assert(b.block_label.empty());
     assert(ResolvePermissionDelegateOutcome(PermissionAction::kAllow, b) ==
            PermissionDelegateOutcome::kAccept);
     assert(ResolvePermissionDelegateOutcome(PermissionAction::kAllowOnce, b) ==
@@ -246,6 +250,17 @@ void TestButtonsAndSemantics() {
            PermissionDelegateOutcome::kDeny);
     assert(ResolvePermissionDelegateOutcome(PermissionAction::kDismiss, b) ==
            PermissionDelegateOutcome::kDismiss);
+  }
+  {
+    const std::array specs{
+        PermissionRequestButtonSpec{PermissionRequestKind::kNotifications,
+                                    false, {}, {}},
+    };
+    const PermissionButtonsSpec b = ComputePermissionButtons(specs);
+    assert(b.show_allow && !b.show_allow_once && b.show_block);
+    assert(b.allow_label.empty());
+    assert(b.allow_once_label.empty());
+    assert(b.block_label.empty());
   }
   {
     const std::array specs{
@@ -269,6 +284,7 @@ void TestButtonsAndSemantics() {
     const PermissionButtonsSpec b = ComputePermissionButtons(specs);
     assert(b.block_maps_to_dismiss);
     assert(b.allow_label == "Allow reader");
+    assert(b.allow_once_label.empty());
     assert(b.block_label == "Cancel");
     assert(ResolvePermissionDelegateOutcome(PermissionAction::kDeny, b) ==
            PermissionDelegateOutcome::kDismiss);
@@ -678,6 +694,237 @@ void TestCardPlacementAllSurfacesAndInvariants() {
   }
 }
 
+void TestDynamicCardHeightAndShadowBounds() {
+  using zan::ComputePermissionCardHeight;
+  using zan::ComputePermissionPromptWidgetBounds;
+  using zan::PermissionCardHeightInput;
+  using zan::PermissionDeviceListState;
+
+  // Single permission (horizontal buttons, standard width).
+  {
+    PermissionCardHeightInput in;
+    assert(ComputePermissionCardHeight(in) == 112);
+  }
+  // Mic only (~152-156 DIP).
+  {
+    PermissionCardHeightInput in;
+    in.has_mic = true;
+    const int h = ComputePermissionCardHeight(in);
+    assert(h >= 152 && h <= 164);
+  }
+  // Camera + Mic (~188-196 DIP, strictly taller than old 160 DIP hardcode).
+  {
+    PermissionCardHeightInput in;
+    in.has_camera = true;
+    in.has_mic = true;
+    const int h = ComputePermissionCardHeight(in);
+    assert(h >= 188 && h <= 200);
+  }
+  // Expanded 5-row device dropdown (~292-308 DIP for mic, ~330-344 for cam+mic).
+  {
+    PermissionCardHeightInput mic_dd;
+    mic_dd.has_mic = true;
+    mic_dd.open_device_rows = 5;
+    const int h5 = ComputePermissionCardHeight(mic_dd);
+    assert(h5 >= 292 && h5 <= 316);
+
+    // >5 devices cap at 5 visible rows (scrollable).
+    mic_dd.open_device_rows = 12;
+    assert(ComputePermissionCardHeight(mic_dd) == h5);
+  }
+  // Narrow screen vertical buttons (2 buttons vs 3 buttons + wrapped title).
+  {
+    PermissionCardHeightInput narrow2;
+    narrow2.card_width = 240;
+    narrow2.allow_once_enabled = false;
+    PermissionCardHeightInput narrow3 = narrow2;
+    narrow3.allow_once_enabled = true;
+    const int h2 = ComputePermissionCardHeight(narrow2);
+    const int h3 = ComputePermissionCardHeight(narrow3);
+    assert(h2 > 112);
+    assert(h3 == h2 + 40);
+  }
+  // Custom / long button labels at 316 DIP trigger vertical stacking (+40 / +80).
+  {
+    using zan::ShouldStackPermissionButtonsVertically;
+    assert(!ShouldStackPermissionButtonsVertically(
+        316, true, "Allow", "Allow Once", "Block"));
+    assert(!ShouldStackPermissionButtonsVertically(
+        316, true, "允许", "仅允许本次", "阻止"));
+    assert(ShouldStackPermissionButtonsVertically(
+        316, true, "Always Allow This Site", "Allow Once", "Block"));
+    assert(ShouldStackPermissionButtonsVertically(
+        316, false, "Always Allow Access Permanently", "", "Block"));
+
+    PermissionCardHeightInput std2;
+    std2.allow_once_enabled = false;
+    PermissionCardHeightInput vert2 = std2;
+    vert2.vertical_buttons = true;
+    assert(ComputePermissionCardHeight(vert2) ==
+           ComputePermissionCardHeight(std2) + 40);
+
+    PermissionCardHeightInput std3;
+    std3.allow_once_enabled = true;
+    PermissionCardHeightInput vert3 = std3;
+    vert3.vertical_buttons = true;
+    assert(ComputePermissionCardHeight(vert3) ==
+           ComputePermissionCardHeight(std3) + 80);
+  }
+  // Small viewport (360x240) with expanded 5-row camera+mic dropdown (340 DIP)
+  // must fail placement (placed == false) instead of clipping action buttons.
+  {
+    PermissionCardHeightInput cam_mic_dd;
+    cam_mic_dd.has_camera = true;
+    cam_mic_dd.has_mic = true;
+    cam_mic_dd.open_device_rows = 5;
+    const int expanded_h = ComputePermissionCardHeight(cam_mic_dd);
+    assert(expanded_h >= 336);
+
+    PermissionCardPlacementInput small_vp;
+    small_vp.viewport_bounds = {0, 0, 360, 240};
+    small_vp.anchor_rect = {48, 8, 180, 32};
+    small_vp.card_height = expanded_h;
+    assert(!ComputePermissionCardPlacement(small_vp).placed);
+
+    small_vp.back_button_rect = {8, 8, 30, 30};
+    assert(!ComputePermissionCardPlacement(small_vp).placed);
+  }
+  // 360x290 camera+mic card: expanded 2-row camera list fits (placed=true),
+  // hotplugging a 3rd camera overflows safe height (placed=false -> S10).
+  {
+    PermissionCardHeightInput two_rows;
+    two_rows.has_camera = true;
+    two_rows.has_mic = true;
+    two_rows.open_device_rows = 2;
+    PermissionCardHeightInput three_rows = two_rows;
+    three_rows.open_device_rows = 3;
+
+    PermissionCardPlacementInput vp;
+    vp.viewport_bounds = {0, 0, 360, 290};
+    vp.anchor_rect = {16, 8, 180, 32};
+    vp.card_height = ComputePermissionCardHeight(two_rows);
+    assert(ComputePermissionCardPlacement(vp).placed);
+
+    vp.card_height = ComputePermissionCardHeight(three_rows);
+    assert(!ComputePermissionCardPlacement(vp).placed);
+  }
+  // Strict JSON promptId integer validation rejects floats, <=0, NaN, >=2^53.
+  {
+    using zan::ParseStrictPromptIdDouble;
+    assert(ParseStrictPromptIdDouble(1.0) == 1u);
+    assert(ParseStrictPromptIdDouble(42.0) == 42u);
+    assert(ParseStrictPromptIdDouble(9007199254740991.0) == 9007199254740991u);
+    assert(!ParseStrictPromptIdDouble(0.0).has_value());
+    assert(!ParseStrictPromptIdDouble(-1.0).has_value());
+    assert(!ParseStrictPromptIdDouble(1.5).has_value());
+    assert(!ParseStrictPromptIdDouble(42.0001).has_value());
+    assert(!ParseStrictPromptIdDouble(9007199254740992.0).has_value());
+    assert(!ParseStrictPromptIdDouble(std::numeric_limits<double>::quiet_NaN())
+                .has_value());
+    assert(!ParseStrictPromptIdDouble(std::numeric_limits<double>::infinity())
+                .has_value());
+  }
+  // 8 DIP shadow room outer widget bounds on all 4 sides.
+  {
+    const PermissionRect card{100, 200, 316, 304};
+    const PermissionRect widget = ComputePermissionPromptWidgetBounds(card);
+    assert(widget == (PermissionRect{92, 192, 332, 320}));
+  }
+  // Single-slot mutual exclusion for device dropdowns (#1898 P2-1).
+  {
+    PermissionDeviceListState st;
+    assert(st.OpenRowCount(3, 4) == 0);
+    st.ApplyToggle(/*is_camera=*/true, true);
+    assert(st.camera_open && !st.mic_open);
+    assert(st.OpenRowCount(3, 4) == 3);
+    // Opening mic clears camera.
+    st.ApplyToggle(/*is_camera=*/false, true);
+    assert(!st.camera_open && st.mic_open);
+    assert(st.OpenRowCount(3, 7) == 5);  // Capped at 5 rows.
+    // Single-device list does not open a dropdown.
+    assert(st.OpenRowCount(3, 1) == 0);
+    st.ApplyToggle(/*is_camera=*/false, false);
+    assert(!st.camera_open && !st.mic_open);
+    assert(st.OpenRowCount(3, 4) == 0);
+  }
+}
+
+void TestDeviceIdAllowlistAndMicLevelTracker() {
+  using zan::IsDeviceIdAllowed;
+  using zan::PermissionMicLevelTracker;
+
+  // Device ID allowlist rejects empty and forged IDs.
+  {
+    const std::array<std::string_view, 2> allowed{"mic-1", "mic-2"};
+    assert(IsDeviceIdAllowed("mic-1", allowed));
+    assert(IsDeviceIdAllowed("mic-2", allowed));
+    assert(!IsDeviceIdAllowed("", allowed));
+    assert(!IsDeviceIdAllowed("mic-forged", allowed));
+    const std::array<std::string_view, 0> empty{};
+    assert(!IsDeviceIdAllowed("mic-1", empty));
+  }
+
+  // Mic level smoothing, [0, 1] clamp, NaN/negative safety, 20 Hz throttle,
+  // and 0-frame silence suppression.
+  {
+    PermissionMicLevelTracker tracker;
+    float out = -1.0f;
+
+    // Silence from start: 0 frames emitted.
+    assert(tracker.SmoothAndClamp(0.0f) == 0.0f);
+    assert(!tracker.ShouldEmit(1'000'000, &out));
+
+    // Negative and NaN peaks clamp cleanly to 0.
+    assert(tracker.SmoothAndClamp(-0.5f) == 0.0f);
+    assert(tracker.SmoothAndClamp(std::numeric_limits<float>::quiet_NaN()) ==
+           0.0f);
+    assert(!tracker.ShouldEmit(1'100'000, &out));
+
+    // Loud peak (> 1.0 after scaling) clamps to 1.0, rolled average = 0.2.
+    const float lv1 = tracker.SmoothAndClamp(1.5f);
+    assert(lv1 > 0.19f && lv1 < 0.21f);
+    assert(tracker.ShouldEmit(1'200'000, &out));
+    assert(out == lv1);
+
+    // Within 50 ms (< 20 Hz): throttled even on large change.
+    tracker.SmoothAndClamp(1.5f);
+    assert(!tracker.ShouldEmit(1'249'999, &out));
+
+    // At exactly 50 ms: emits updated level.
+    assert(tracker.ShouldEmit(1'250'000, &out));
+    assert(out > lv1 && out <= 1.0f);
+
+    // Tiny change (< 0.01) after >= 50 ms: suppressed.
+    const float steady = tracker.smoothed();
+    const float raw_to_hold = steady / zan::kPermissionMicLevelScaler;
+    tracker.SmoothAndClamp(raw_to_hold);
+    assert(!tracker.ShouldEmit(1'400'000, &out));
+
+    // Decay to silence eventually settles cleanly to 0.0 and then stops.
+    int64_t t = 1'500'000;
+    bool hit_zero = false;
+    for (int i = 0; i < 60; ++i) {
+      t += 60'000;
+      tracker.SmoothAndClamp(0.0f);
+      if (tracker.ShouldEmit(t, &out) && out == 0.0f) {
+        hit_zero = true;
+        break;
+      }
+    }
+    assert(hit_zero);
+    assert(tracker.smoothed() == 0.0f);
+    // Further silence emits 0 frames.
+    tracker.SmoothAndClamp(0.0f);
+    assert(!tracker.ShouldEmit(t + 100'000, &out));
+
+    // Reset clears all state (used on device switch / StopCapture).
+    tracker.SmoothAndClamp(1.0f);
+    tracker.Reset();
+    assert(tracker.smoothed() == 0.0f);
+    assert(tracker.last_emitted_level() == 0.0f);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -686,6 +933,8 @@ int main() {
   TestButtonsAndSemantics();
   TestSecurityGateS1ThroughS8();
   TestCardPlacementAllSurfacesAndInvariants();
+  TestDynamicCardHeightAndShadowBounds();
+  TestDeviceIdAllowlistAndMicLevelTracker();
   std::cout << "permission_prompt_policy_test: OK\n";
   return 0;
 }
