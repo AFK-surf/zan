@@ -54,6 +54,8 @@ std::optional<std::string> TakeRestoredWindowSpace(BrowserWindowInterface* brows
 void SaveTabPlacement(BrowserWindowInterface* browser, content::WebContents* tab,
                       const SessionPlacement& placement);
 void SaveWindowSpace(BrowserWindowInterface* browser, const std::string& space);
+std::string GetTabPlacementPinId(const content::WebContents* tab);
+void ClearTabPinPlacementForLivePageTakeover(content::WebContents* tab);
 
 // Ephemeral in-memory companion marker helpers stored in TabState (separate
 // from `kTabPlacement`, never written to sessions or closed-tab history).

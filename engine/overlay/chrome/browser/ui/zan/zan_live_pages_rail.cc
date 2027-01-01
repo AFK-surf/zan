@@ -151,13 +151,20 @@ std::string_view OpenLivePageAsTab(ZanLivePagesPool* pool,
         ClearTabLivePageCompanion(wc, /*keep_session_excluded=*/false);
         pool->ClearMounted(pin_id, wc);
         tm->ActivateTabAt(idx);
+        RestoreLivePageTabToSession(browser, tm, wc,
+                                    /*already_inserted=*/false);
         return {};
       }
       auto owned = tm->DetachWebContentsAtForInsertion(idx);
       if (!owned) return live_pages_wire::kErrWindowUnavailable;
+      base::WeakPtr<content::WebContents> raw_weak = owned->GetWeakPtr();
       ClearTabLivePageCompanion(owned.get(), /*keep_session_excluded=*/false);
       pool->ClearMounted(pin_id, owned.get());
       dst->AppendWebContents(std::move(owned), /*foreground=*/true);
+      if (raw_weak) {
+        RestoreLivePageTabToSession(browser, dst, raw_weak.get(),
+                                    /*already_inserted=*/true);
+      }
       return {};
     }
   }

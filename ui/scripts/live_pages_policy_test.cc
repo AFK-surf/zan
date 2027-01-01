@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "chrome/browser/ui/zan/zan_live_pages_policy.h"
+#include "chrome/browser/ui/zan/zan_pinned_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_remote_api.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
@@ -141,9 +142,11 @@ void TestEvictionAndDecoupledProtection() {
 
 void TestOverlayBoundsAndWidthClamp() {
   assert(zan::ClampLivePagesCardWidthDip(0, 900) == 420);
-  assert(zan::ClampLivePagesCardWidthDip(260, 900) == 320);
+  assert(zan::ClampLivePagesCardWidthDip(150, 900) == 200);
+  assert(zan::ClampLivePagesCardWidthDip(260, 900) == 260);
   assert(zan::ClampLivePagesCardWidthDip(900, 900) == 720);
   assert(zan::ClampLivePagesCardWidthDip(420, 260) == 260);
+  assert(zan::ClampLivePagesCardWidthDip(420, 180) == 180);
 
   const auto right =
       zan::ComputeLivePagesOverlayBounds(1000, 800, 420, true, 8);
@@ -156,6 +159,47 @@ void TestOverlayBoundsAndWidthClamp() {
   const auto win_top =
       zan::ComputeLivePagesOverlayBounds(1000, 800, 420, true, 42);
   assert(win_top == (zan::LivePagesOverlayRect{572, 42, 420, 750}));
+
+  // Overlay card preserves base >= 320 DIP while allowing 200..720 DIP.
+  const auto base_floor =
+      zan::ComputeLivePagesOverlayBounds(1000, 800, 720, true, 8);
+  assert(base_floor == (zan::LivePagesOverlayRect{320, 8, 672, 784}));
+  const auto narrow_card =
+      zan::ComputeLivePagesOverlayBounds(1000, 800, 240, true, 8);
+  assert(narrow_card == (zan::LivePagesOverlayRect{752, 8, 240, 784}));
+  const auto tight_area =
+      zan::ComputeLivePagesOverlayBounds(560, 800, 420, true, 8);
+  assert(tight_area == (zan::LivePagesOverlayRect{320, 8, 232, 784}));
+  const auto hard_floor =
+      zan::ComputeLivePagesOverlayBounds(500, 800, 420, true, 8);
+  assert(hard_floor == (zan::LivePagesOverlayRect{292, 8, 200, 784}));
+
+  // Drag resize handle sits flush outside the inner card edge (zero scrollbar
+  // overlap for both right and left rail orientations).
+  assert(zan::ComputeLivePagesResizeHandleBounds(right, 1000, true) ==
+         (zan::LivePagesOverlayRect{566, 8, 6, 784}));
+  assert(zan::ComputeLivePagesResizeHandleBounds(left, 1000, false) ==
+         (zan::LivePagesOverlayRect{428, 8, 6, 784}));
+  assert(zan::ComputeLivePagesResizeHandleBounds({2, 8, 200, 400}, 500, true) ==
+         (zan::LivePagesOverlayRect{0, 8, 6, 400}));
+
+  // Drag resize width math: 200..720 DIP and base >= 320 DIP floor.
+  assert(zan::ComputeLivePagesResizedCardWidthDip(420, -100, true, 1200) ==
+         520);
+  assert(zan::ComputeLivePagesResizedCardWidthDip(420, 180, true, 1200) == 240);
+  assert(zan::ComputeLivePagesResizedCardWidthDip(420, 300, true, 1200) == 200);
+  assert(zan::ComputeLivePagesResizedCardWidthDip(420, -500, true, 1200) ==
+         720);
+  assert(zan::ComputeLivePagesResizedCardWidthDip(420, -500, true, 1000) ==
+         672);
+  assert(zan::ComputeLivePagesResizedCardWidthDip(420, 100, false, 1200) ==
+         520);
+  assert(zan::ComputeLivePagesResizedCardWidthDip(420, -250, false, 1200) ==
+         200);
+  assert(zan::ComputeLivePagesResizedCardWidthDip(420, 500, false, 1000) ==
+         672);
+  assert(zan::ComputeLivePagesResizedCardWidthDip(420, -100, true, 560) == 232);
+  assert(zan::ComputeLivePagesResizedCardWidthDip(420, -100, true, 500) == 200);
 
   assert(zan::kLivePagesHostRuntimeEnabled);
   assert(zan::ComputeLivePagesRailTopClearanceDip(true, true, true, false,
@@ -303,6 +347,219 @@ void TestBindIntentQueueAndWinnerTieBreak() {
   assert(!zan::IsLiveFolderDictRecord(StubDict{false, ""}));
 }
 
+void TestCardHeaderPinButtonAndLocalePolicy() {
+  using Reason = zan::LivePagesPinDisabledReason;
+  assert(zan::ComputeLivePagesPinButtonState(true, false, true, false, 520) ==
+         (zan::LivePagesPinButtonState{true, Reason::kNone}));
+  assert(zan::ComputeLivePagesPinButtonState(true, false, true, false, 519) ==
+         (zan::LivePagesPinButtonState{false, Reason::kNarrowWindow}));
+  assert(zan::ComputeLivePagesPinButtonState(true, false, true, true, 1200) ==
+         (zan::LivePagesPinButtonState{false, Reason::kAlreadySplit}));
+  assert(zan::ComputeLivePagesPinButtonState(true, false, true, true, 400) ==
+         (zan::LivePagesPinButtonState{false, Reason::kAlreadySplit}));
+  assert(zan::ComputeLivePagesPinButtonState(true, false, false, false, 1200) ==
+         (zan::LivePagesPinButtonState{false, Reason::kNoBaseTab}));
+  assert(zan::ComputeLivePagesPinButtonState(false, false, true, false, 1200) ==
+         (zan::LivePagesPinButtonState{false, Reason::kNoBaseTab}));
+  assert(zan::ComputeLivePagesPinButtonState(true, true, true, false, 1200) ==
+         (zan::LivePagesPinButtonState{false, Reason::kModalLocked}));
+
+  assert(zan::IsLivePagesChineseUiLocale("zh-Hans", "en-US"));
+  assert(!zan::IsLivePagesChineseUiLocale("en", "zh-CN"));
+  assert(zan::IsLivePagesChineseUiLocale("auto", "zh-CN"));
+  assert(zan::IsLivePagesChineseUiLocale("auto", "ZH-Hans"));
+  assert(!zan::IsLivePagesChineseUiLocale("auto", "en-US"));
+}
+
+void TestNormalPinTakeoverBoundaries() {
+  zan::LivePagesPinTakeoverCandidate base;
+  base.same_profile = true;
+  base.normal_browser = true;
+  base.browser_closing = false;
+  base.tab_is_pinned = true;
+  base.is_live_companion = false;
+  base.is_placeholder = false;
+  base.is_essential = false;
+  base.is_in_split = false;
+  base.is_modal_locked = false;
+  base.pin_id_matches = true;
+  base.tab_count = 2;
+
+  // Regular pinned tab in multi-tab window: zero-reload takeover, no NTP.
+  assert(zan::EvaluateLivePagesPinTakeover(base) ==
+         (zan::LivePagesPinTakeoverDecision{true, false}));
+
+  // Sole tab in window: insert fallback NTP/placeholder before detach.
+  auto sole = base;
+  sole.tab_count = 1;
+  assert(zan::EvaluateLivePagesPinTakeover(sole) ==
+         (zan::LivePagesPinTakeoverDecision{true, true}));
+
+  // Split tab: skip takeover.
+  auto in_split = base;
+  in_split.is_in_split = true;
+  assert(zan::EvaluateLivePagesPinTakeover(in_split) ==
+         (zan::LivePagesPinTakeoverDecision{false, false}));
+
+  // Modal-locked tab: skip takeover.
+  auto modal = base;
+  modal.is_modal_locked = true;
+  assert(zan::EvaluateLivePagesPinTakeover(modal) ==
+         (zan::LivePagesPinTakeoverDecision{false, false}));
+
+  // Already Live Page companion, unpinned, essential, placeholder, closing,
+  // wrong profile, non-normal, or mismatched pin_id: skip takeover.
+  auto companion = base;
+  companion.is_live_companion = true;
+  assert(!zan::EvaluateLivePagesPinTakeover(companion).should_take_over);
+
+  auto unpinned = base;
+  unpinned.tab_is_pinned = false;
+  assert(!zan::EvaluateLivePagesPinTakeover(unpinned).should_take_over);
+
+  auto essential = base;
+  essential.is_essential = true;
+  assert(!zan::EvaluateLivePagesPinTakeover(essential).should_take_over);
+
+  auto placeholder = base;
+  placeholder.is_placeholder = true;
+  assert(!zan::EvaluateLivePagesPinTakeover(placeholder).should_take_over);
+
+  auto closing = base;
+  closing.browser_closing = true;
+  assert(!zan::EvaluateLivePagesPinTakeover(closing).should_take_over);
+
+  auto other_prof = base;
+  other_prof.same_profile = false;
+  assert(!zan::EvaluateLivePagesPinTakeover(other_prof).should_take_over);
+
+  auto popup_win = base;
+  popup_win.normal_browser = false;
+  assert(!zan::EvaluateLivePagesPinTakeover(popup_win).should_take_over);
+
+  auto mismatch = base;
+  mismatch.pin_id_matches = false;
+  assert(!zan::EvaluateLivePagesPinTakeover(mismatch).should_take_over);
+
+  // Excluded base tab (e.g. chosen base_wc for PinToSplit) must never be
+  // detached, even when pin_id matches.
+  auto excluded = base;
+  excluded.is_excluded_base = true;
+  assert(zan::EvaluateLivePagesPinTakeover(excluded) ==
+         (zan::LivePagesPinTakeoverDecision{false, false}));
+
+  // Three-state takeover fallback guard: only kNotFound may create a new
+  // Live Page instance; kAborted must never fall back to CreateLiveContents.
+  assert(zan::ShouldFallbackCreateAfterLivePagesTakeover(
+      zan::LivePagesTakeoverStatus::kNotFound));
+  assert(!zan::ShouldFallbackCreateAfterLivePagesTakeover(
+      zan::LivePagesTakeoverStatus::kTakenOver));
+  assert(!zan::ShouldFallbackCreateAfterLivePagesTakeover(
+      zan::LivePagesTakeoverStatus::kAborted));
+}
+
+void TestDirectPinToSplitSelfBaseSelection() {
+  using Info = zan::LivePagesPinSplitTabInfo;
+  // Normal active tab (not matching target pin) stays selected.
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{false, false, false, false},
+              Info{false, false, false, true}},
+             0) == 0);
+  // Sole tab IS the target normal Pin: reject (-1) before any takeover.
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{false, false, false, true}}, 0) == -1);
+  // Multi-tab where active is target Pin: pick alternate eligible base tab.
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{false, false, false, true},
+              Info{false, false, false, false}},
+             0) == 1);
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{false, false, false, false},
+              Info{false, false, false, true}},
+             1) == 0);
+  // Multi-tab where only other tabs are in split / placeholder / companion /
+  // same pin_id: reject (-1).
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{false, false, false, true},
+              Info{false, false, true, false},
+              Info{false, false, true, false}},
+             0) == -1);
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{false, false, false, true},
+              Info{true, false, false, false}},
+             0) == -1);
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{false, false, false, true},
+              Info{false, true, false, false}},
+             0) == -1);
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{false, false, false, true},
+              Info{false, false, false, true}},
+             0) == -1);
+  // Active placeholder, companion, or split stays rejected.
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{true, false, false, false},
+              Info{false, false, false, false}},
+             0) == -1);
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{false, true, false, false},
+              Info{false, false, false, false}},
+             0) == -1);
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {Info{false, false, true, false},
+              Info{false, false, false, false}},
+             0) == -1);
+
+  // Multi-Space isolation (Path A): Space B (idx 0, out of space) + Space A
+  // active Pin P (idx 1) + Space A normal tab A (idx 2) -> must pick A (2),
+  // never Space B (0).
+  const Info space_b{false, false, false, false, /*in_window_space=*/false,
+                     false};
+  const Info pin_p{false, false, false, true, /*in_window_space=*/true, false};
+  const Info space_a{false, false, false, false, /*in_window_space=*/true,
+                     false};
+  const Info cold_pin{false, false, false, false, /*in_window_space=*/true,
+                      /*is_unloaded_pin=*/true};
+  assert(zan::SelectLivePagesPinSplitBaseIndex({space_b, pin_p, space_a}, 1) ==
+         2);
+  // Deleting Space A normal tab leaves only Space B (and/or unloaded pin):
+  // reject (-1) cleanly with zero cross-Space pull.
+  assert(zan::SelectLivePagesPinSplitBaseIndex({space_b, pin_p}, 1) == -1);
+  assert(zan::SelectLivePagesPinSplitBaseIndex({space_b, pin_p, cold_pin}, 1) ==
+         -1);
+  // Preferred previous tab in active Space wins over earlier Space A tab,
+  // while cross-Space preferred tab is ignored.
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {space_b, pin_p, space_a, space_a}, 1, /*preferred_index=*/3) ==
+         3);
+  assert(zan::SelectLivePagesPinSplitBaseIndex(
+             {space_b, pin_p, space_a}, 1, /*preferred_index=*/0) == 2);
+
+  // Multi-Space takeover focus isolation (Path B): when Space A only has active
+  // Pin P (idx 1) while Space B has hidden tab (idx 0), unload selection must
+  // return -1 and trigger foreground placeholder instead of jumping to Space B.
+  const std::vector<zan::PinnedUnloadCandidate> multi_space_only_p = {
+      {0, false, false, /*in_active_space=*/false, false, false, false, false,
+       false},
+      {1, false, false, /*in_active_space=*/true, true, false, false, false,
+       false},
+  };
+  const int next_empty_space =
+      zan::SelectNextTabAfterPinnedUnload(multi_space_only_p, 1, 0);
+  assert(next_empty_space == -1);
+  assert(zan::ShouldInsertEmptyPlaceholderForUnload(next_empty_space, true,
+                                                    true, true));
+  const std::vector<zan::PinnedUnloadCandidate> multi_space_with_a = {
+      {0, false, false, /*in_active_space=*/false, false, false, false, false,
+       false},
+      {1, false, false, /*in_active_space=*/true, true, false, false, false,
+       false},
+      {2, false, false, /*in_active_space=*/true, false, false, false, false,
+       false},
+  };
+  assert(zan::SelectNextTabAfterPinnedUnload(multi_space_with_a, 1, 0) == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -311,6 +568,9 @@ int main() {
   TestCompanionClosePolicy();
   TestEvictionAndDecoupledProtection();
   TestOverlayBoundsAndWidthClamp();
+  TestCardHeaderPinButtonAndLocalePolicy();
+  TestNormalPinTakeoverBoundaries();
+  TestDirectPinToSplitSelfBaseSelection();
   TestStoreSyncGateAndRemovedPinDiff();
   TestBindIntentQueueAndWinnerTieBreak();
   std::cout << "live_pages_policy_test: ALL PASSED\n";

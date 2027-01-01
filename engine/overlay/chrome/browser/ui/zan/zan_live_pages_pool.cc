@@ -12,6 +12,7 @@
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/sessions/session_service_factory.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
@@ -246,6 +247,29 @@ bool CloseLivePageCompanionTab(BrowserWindowInterface* browser,
     pool->UnloadWarm(pin_id);
   }
   return true;
+}
+
+void RestoreLivePageTabToSession(BrowserWindowInterface* browser,
+                                 TabStripModel* model,
+                                 content::WebContents* wc,
+                                 bool already_inserted) {
+  if (!browser || !model || !wc) return;
+  const int idx = model->GetIndexOfWebContents(wc);
+  if (idx == TabStripModel::kNoTab) return;
+  auto* helper = sessions::SessionTabHelper::FromWebContents(wc);
+  if (helper) helper->SetWindowID(browser->GetSessionID());
+  auto* service =
+      SessionServiceFactory::GetForProfileIfExisting(browser->GetProfile());
+  if (!service) return;
+  if (!already_inserted) service->TabInserted(wc);
+  service->TabRestored(wc, model->IsTabPinned(idx));
+  if (helper) {
+    service->SetTabIndexInWindow(browser->GetSessionID(), helper->session_id(),
+                                 idx);
+  }
+  if (model->active_index() == idx) {
+    service->SetSelectedTabInWindow(browser->GetSessionID(), idx);
+  }
 }
 
 void SyncLivePagesFromStoreIfReady(Profile* profile,
@@ -533,7 +557,8 @@ void ZanLivePagesPool::SetEnabled(bool enabled) {
 }
 
 void ZanLivePagesPool::SetCardWidthDip(int width_dip) {
-  const int clamped = ClampLivePagesCardWidthDip(width_dip, 10000);
+  const int clamped =
+      ClampLivePagesCardWidthDip(width_dip, kLivePagesCardMaxWidthDip);
   if (card_width_dip_ == clamped) return;
   card_width_dip_ = clamped;
   NotifyChanged();
@@ -685,6 +710,14 @@ std::optional<std::string_view> ZanLivePagesPool::FindBoundPinUrl(
     const std::string& pin_id) const {
   for (const auto& info : bound_pins_) {
     if (info.pin_id == pin_id) return std::string_view(info.url);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string_view> ZanLivePagesPool::FindBoundPinTitle(
+    const std::string& pin_id) const {
+  for (const auto& info : bound_pins_) {
+    if (info.pin_id == pin_id) return std::string_view(info.title);
   }
   return std::nullopt;
 }
