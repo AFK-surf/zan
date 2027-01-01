@@ -36,17 +36,42 @@ pub fn reset_pending_launch() -> Unit {
 /// Formats a user-facing diagnostic message for a non-zero `zan_launch_installed` status.
 pub fn format_launch_error(dir : String, status : Int) -> String {
   if status == -1 {
-    "Could not start ZanLauncher.exe in \{dir}. Please open Zan from the Start Menu or reinstall."
+    tr1_worker(
+      "Could not start ZanLauncher.exe in {0}. Please open Zan from the Start Menu or reinstall.",
+      "无法在 {0} 中启动 ZanLauncher.exe。请从开始菜单打开 Zan，或重新安装。",
+      dir,
+    )
   } else if status == -2 {
-    "Timed out waiting for Zan to start from \{dir}. Click Try Again to keep waiting without starting a duplicate window."
+    tr1_worker(
+      "Timed out waiting for Zan to start from {0}. Click Try Again to keep waiting without starting a duplicate window.",
+      "等待 {0} 中的 Zan 启动超时。点击“重试”继续等待，不会重复打开窗口。",
+      dir,
+    )
   } else if status == -4 {
-    "Zan exited unexpectedly while starting in \{dir}. Click Try Again or reinstall."
+    tr1_worker(
+      "Zan exited unexpectedly while starting in {0}. Click Try Again or reinstall.",
+      "Zan 在 {0} 启动时意外退出。请点击“重试”或重新安装。",
+      dir,
+    )
   } else if status == 127 {
-    "Zan browser engine could not be started in \{dir} (exit code 127). Please reinstall."
+    tr1_worker(
+      "Zan browser engine could not be started in {0} (exit code 127). Please reinstall.",
+      "无法在 {0} 中启动 Zan 浏览器引擎（退出码 127）。请重新安装。",
+      dir,
+    )
   } else if status == 126 {
-    "Zan browser engine exited immediately during startup in \{dir} (exit code 126). Please reinstall."
+    tr1_worker(
+      "Zan browser engine exited immediately during startup in {0} (exit code 126). Please reinstall.",
+      "Zan 浏览器引擎在 {0} 启动时立即退出（退出码 126）。请重新安装。",
+      dir,
+    )
   } else {
-    "Zan Launcher failed in \{dir} (status \{status}). Click Try Again or open Zan from the Start Menu."
+    tr2_worker(
+      "Zan Launcher failed in {0} (status {1}). Click Try Again or open Zan from the Start Menu.",
+      "Zan 启动器在 {0} 运行失败（状态码 {1}）。请点击“重试”或从开始菜单打开 Zan。",
+      dir,
+      "\{status}",
+    )
   }
 }
 
@@ -63,7 +88,7 @@ pub fn run_engine_pipe(
   emit : (InstallerEv) -> Unit,
 ) -> Int {
   if engine_exe == "" {
-    emit(InstallerEv::Failed("Installer engine path is missing. Please re-run Zan Setup."))
+    emit(InstallerEv::Failed(tr_worker("Installer engine path is missing. Please re-run Zan Setup.", "缺少安装引擎路径，请重新运行 Zan 安装程序。")))
     return -1
   }
   let eng_bytes = engine_exe.to_bytes()
@@ -77,7 +102,7 @@ pub fn run_engine_pipe(
     if set_default_browser { 1 } else { 0 },
   ) }
   if handle == 0L {
-    emit(InstallerEv::Failed("Could not launch installer engine: \{engine_exe}"))
+    emit(InstallerEv::Failed(tr1_worker("Could not launch installer engine: {0}", "无法启动安装引擎：{0}", engine_exe)))
     return -1
   }
 
@@ -106,14 +131,14 @@ pub fn run_engine_pipe(
   }
   let code = unsafe { c_zan_pipe_finish(handle) }
   if line_overflow {
-    emit(InstallerEv::Failed("Installer engine sent an oversized protocol line."))
+    emit(InstallerEv::Failed(tr_worker("Installer engine sent an oversized protocol line.", "安装引擎返回了过长的协议数据。")))
     return if code != 0 { code } else { -2 }
   }
   if code != 0 {
     let msg = if last_error != "" {
       last_error
     } else {
-      "Installer engine exited with code \{code}."
+      tr1_worker("Installer engine exited with code {0}.", "安装引擎异常退出（退出码 {0}）。", "\{code}")
     }
     emit(InstallerEv::Failed(msg))
     return code
@@ -123,7 +148,7 @@ pub fn run_engine_pipe(
     return 1
   }
   if pending_done == "" {
-    emit(InstallerEv::Failed("Installer engine exited without confirming completion."))
+    emit(InstallerEv::Failed(tr_worker("Installer engine exited without confirming completion.", "安装引擎已退出，但未确认安装完成。")))
     return 1
   }
   emit(InstallerEv::Completed(pending_done))
@@ -148,7 +173,7 @@ pub fn handle_cmd_native(
       // reinstall to the same directory never reuses a stale pre-reinstall result.
       unsafe { c_zan_launch_reset_pending() }
       if engine_exe == "" {
-        emit(InstallerEv::Failed("Installer engine path is not configured. Please launch Zan Setup directly."))
+        emit(InstallerEv::Failed(tr_worker("Installer engine path is not configured. Please launch Zan Setup directly.", "未配置安装引擎路径，请直接运行 Zan 安装程序。")))
       } else {
         let _ = run_engine_pipe(engine_exe, dir, create_desktop, set_default_browser, emit)
       }
