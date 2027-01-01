@@ -811,6 +811,7 @@ def test_engine_ratchet_gate() -> None:
     ):
         with tempfile.TemporaryDirectory(prefix=f"zan_ratchet_sb_{label}_") as td:
             root = pathlib.Path(td)
+            write_zan(root, "zan_invar_abi.h", "#define ZAN_INVAR_CAP_OK (1u << 0)\n")
             for rel, count in files.items():
                 write_zan(root, rel, "int a;\n" * count)
             checked, _, violations = check_engine_ratchet.check_repo(root)
@@ -824,6 +825,7 @@ def test_engine_ratchet_gate() -> None:
     ):
         with tempfile.TemporaryDirectory(prefix=f"zan_ratchet_sync_{label}_") as td:
             root = pathlib.Path(td)
+            write_zan(root, "zan_invar_abi.h", "#define ZAN_INVAR_CAP_OK (1u << 0)\n")
             for rel, count in files.items():
                 write_zan(root, rel, "int c;\n" * count)
             checked, _, violations = check_engine_ratchet.check_repo(root)
@@ -890,6 +892,58 @@ def test_engine_ratchet_gate() -> None:
         )
         assert res_ignore.returncode == 0, f"expected comments & tests ignored, got: {res_ignore.stderr!r}"
         assert "sidebar=100/18044" in res_ignore.stdout and "sync=0/23013" in res_ignore.stdout and "abi_caps=1/32" in res_ignore.stdout, res_ignore.stdout
+
+    # 7. Missing zan_invar_abi.h inside an existing engine/overlay/chrome/browser/ui/zan/ directory must fail red.
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_missing_hdr_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_sidebar.cc", "int a;\n")
+        checked, _, violations = check_engine_ratchet.check_repo(root)
+        assert checked and len(violations) == 1 and "missing required ABI capability header" in violations[0], violations
+
+    # 8. zan_invar_bridge.c parity against zan_invar_abi.h:
+    #    - swapped bit 30 & bit 31 fails red;
+    #    - unknown ZAN_INVAR_CAP_* not in zan_invar_abi.h fails red;
+    #    - matching bit definitions pass green.
+    bridge_rel = pathlib.Path("ui/packages/zan_shell/src/zan_invar_bridge.c")
+    abi_pair = (
+        "#define ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN (1u << 30)\n"
+        "#define ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN (1u << 31)\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_bridge_swap_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_abi.h", abi_pair)
+        bp = root / bridge_rel
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        bp.write_text(
+            "#define ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN (1u << 31)\n"
+            "#define ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN (1u << 30)\n",
+            encoding="utf-8",
+        )
+        checked, _, violations = check_engine_ratchet.check_repo(root)
+        assert checked and len(violations) == 2, violations
+        assert all("mismatches zan_invar_abi.h" in v for v in violations), violations
+
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_bridge_unknown_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_abi.h", abi_pair)
+        bp = root / bridge_rel
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        bp.write_text(
+            "#define ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN (1u << 30)\n"
+            "#define ZAN_INVAR_CAP_GHOST (1u << 29)\n",
+            encoding="utf-8",
+        )
+        checked, _, violations = check_engine_ratchet.check_repo(root)
+        assert checked and len(violations) == 1 and "ZAN_INVAR_CAP_GHOST is not defined in zan_invar_abi.h" in violations[0], violations
+
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_bridge_ok_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_abi.h", abi_pair)
+        bp = root / bridge_rel
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        bp.write_text(abi_pair, encoding="utf-8")
+        checked, _, violations = check_engine_ratchet.check_repo(root)
+        assert checked and violations == [], violations
 
 
 def test_widevine_rule_4a() -> None:

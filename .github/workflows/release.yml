@@ -41,6 +41,10 @@ on:
         description: "Optional 40-char lowercase commit SHA that a non-reuse workflow_dispatch must run on (prevents main drift between arming ZAN_RELEASE_PUBLISH_LOCK and dispatch)"
         type: string
         default: ""
+      extended_smoke_run_id:
+        description: "GitHub Actions CI run ID with green dual-platform Extended desktop smoke (required when publish_release=true and candidate engineVersion differs from live latest.json)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -1193,6 +1197,24 @@ jobs:
           if [[ "${FOUND_ANY}" -eq 0 ]]; then
             echo "INFO: tag ${TAG} does not exist yet; will create after R2 publish succeeds."
           fi
+
+      - name: Verify extended_smoke gate before R2 publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
+          INPUT_EXTENDED_SMOKE_RUN_ID: ${{ inputs.extended_smoke_run_id }}
+        run: |
+          set -euo pipefail
+          CANDIDATE_ENGINE_VERSION="$(git show "${ARTIFACT_SHA}:engine-manifest.json" | jq -er '.engineVersion | select(type == "string" and length > 0)')"
+          GATE_ARGS=(
+            --expected-head-sha "${ARTIFACT_SHA}"
+            --candidate-engine-version "${CANDIDATE_ENGINE_VERSION}"
+            --repo-slug "${GITHUB_REPOSITORY}"
+          )
+          if [[ -n "${INPUT_EXTENDED_SMOKE_RUN_ID:-}" ]]; then
+            GATE_ARGS+=(--extended-smoke-run-id "${INPUT_EXTENDED_SMOKE_RUN_ID}")
+          fi
+          node scripts/release/verify-extended-smoke-gate.mjs "${GATE_ARGS[@]}"
 
       - name: Publish R2 release artifacts, .zdelta patches & signed latest.json
         id: r2_publish

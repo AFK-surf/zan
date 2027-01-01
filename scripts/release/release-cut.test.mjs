@@ -9,6 +9,7 @@ import { after, describe, it } from "node:test";
 import { recordFor } from "../../engine/scripts/engine-build-id.mjs";
 import {
   PR_REDLINE_WORKFLOW_NAME,
+  buildReleaseDispatchArgs,
   classifyOpenPrs,
   classifyPrepPrBlockerComments,
   classifyPriorityIssues,
@@ -2866,8 +2867,38 @@ describe("release-cut publish and freeze parsing", () => {
         log: (s) => logs.push(s),
       },
     );
-    assert.equal(ghDispatched.filter((a) => a[0] === "workflow" && a[1] === "run").length, 1);
+    const dispatches = ghDispatched.filter((a) => a[0] === "workflow" && a[1] === "run");
+    assert.equal(dispatches.length, 1);
+    assert.deepEqual(dispatches[0], [
+      "workflow", "run", "release.yml", "--ref", "main",
+      "-f", "publish_release=true",
+      "-f", "reuse_run_id=999001",
+      "-f", "extended_smoke_run_id=777001",
+    ]);
     assert.match(logs.join("\n"), /extended_smoke gate: engineVersion changed/);
+
+    // Direct buildReleaseDispatchArgs forwarding & validation for extendedSmokeRunId
+    assert.deepEqual(
+      buildReleaseDispatchArgs({ publishRelease: true, reuseRunId: "999001", extendedSmokeRunId: "777001" }),
+      [
+        "workflow", "run", "release.yml", "--ref", "main",
+        "-f", "publish_release=true",
+        "-f", "reuse_run_id=999001",
+        "-f", "extended_smoke_run_id=777001",
+      ],
+    );
+    assert.deepEqual(
+      buildReleaseDispatchArgs({ publishRelease: true, reuseRunId: "999001" }),
+      [
+        "workflow", "run", "release.yml", "--ref", "main",
+        "-f", "publish_release=true",
+        "-f", "reuse_run_id=999001",
+      ],
+    );
+    assert.throws(
+      () => buildReleaseDispatchArgs({ publishRelease: true, reuseRunId: "999001", extendedSmokeRunId: "not-numeric" }),
+      /Invalid extendedSmokeRunId/,
+    );
   });
 
   it("parseEngineFreeze / updateEngineFreezeAllowlist / isVersionCutFreeze unify '; allow=<nums>' syntax and preserve manual reasons", () => {
@@ -2981,5 +3012,148 @@ describe("release-cut publish and freeze parsing", () => {
     const dryRunPass = runCase({ publish: false, reuseRunId: "", reason: "" });
     assert.equal(dryRunPass.status, 0, `expected dry-run to pass, stderr=${dryRunPass.stderr}`);
     assert.match(dryRunPass.outputs, /version=0\.6\.5/);
+  });
+
+  it("release.yml publish-release runs verify-extended-smoke-gate.mjs on ARTIFACT_SHA before R2 publish and cannot be bypassed by allow_fresh_publish_reason", () => {
+    const releaseYmlPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../.github/workflows/release.yml");
+    const lines = fs.readFileSync(releaseYmlPath, "utf8").split(/\r?\n/);
+
+    // 1. workflow_dispatch.inputs defines extended_smoke_run_id
+    const jobsIdx = lines.findIndex((l) => /^jobs:\s*$/.test(l));
+    assert.ok(jobsIdx > 0, "jobs: section not found in release.yml");
+    const headerLines = lines.slice(0, jobsIdx);
+    assert.ok(
+      headerLines.some((l) => /^\s+extended_smoke_run_id:\s*$/.test(l)),
+      "workflow_dispatch.inputs must declare extended_smoke_run_id",
+    );
+
+    // 2. Locate publish-release job and verify gate step ordering before R2 publish
+    const publishJobIdx = lines.findIndex((l) => /^  publish-release:\s*$/.test(l));
+    assert.ok(publishJobIdx > jobsIdx, "publish-release job not found in release.yml");
+    let publishJobEnd = lines.length;
+    for (let i = publishJobIdx + 1; i < lines.length; i++) {
+      if (/^  [a-zA-Z0-9_-]+:\s*$/.test(lines[i])) {
+        publishJobEnd = i;
+        break;
+      }
+    }
+    const jobLines = lines.slice(publishJobIdx, publishJobEnd);
+    const gateStepIdx = jobLines.findIndex((l) => /^\s+- name:\s*Verify extended_smoke gate before R2 publish\s*$/.test(l));
+    const r2StepIdx = jobLines.findIndex((l) => /^\s+- name:\s*Publish R2 release artifacts/.test(l));
+    assert.ok(gateStepIdx >= 0, "Verify extended_smoke gate before R2 publish step not found in publish-release");
+    assert.ok(r2StepIdx > gateStepIdx, "Verify extended_smoke gate step must run before Publish R2 release artifacts");
+
+    const stepIndent = jobLines[gateStepIdx].match(/^(\s*)/)[1].length;
+    const stepLines = [];
+    for (let i = gateStepIdx + 1; i < jobLines.length; i++) {
+      if (/^\s*-\s+(name|uses):/.test(jobLines[i]) && jobLines[i].match(/^(\s*)/)[1].length <= stepIndent) break;
+      stepLines.push(jobLines[i]);
+    }
+    // Must not have an `if:` clause (allow_fresh_publish_reason only bypasses dry-run reuse, never extended_smoke gate)
+    assert.equal(
+      stepLines.some((l) => /^\s+if:\s*/.test(l)),
+      false,
+      "Verify extended_smoke gate step must not have an if: clause that could bypass the gate",
+    );
+
+    const envIdx = stepLines.findIndex((l) => /^\s+env:\s*$/.test(l));
+    const runIdx = stepLines.findIndex((l) => /^\s+run:\s*\|\s*$/.test(l));
+    assert.ok(envIdx >= 0 && runIdx > envIdx, "expected env: and run: | blocks in Verify extended_smoke gate step");
+    const envMap = {};
+    for (let i = envIdx + 1; i < runIdx; i++) {
+      const m = /^\s+([A-Z0-9_]+):\s*(.+?)\s*$/.exec(stepLines[i]);
+      if (m) envMap[m[1]] = m[2];
+    }
+    assert.equal(envMap.GH_TOKEN, "${{ secrets.GITHUB_TOKEN }}");
+    assert.equal(envMap.ARTIFACT_SHA, "${{ steps.reuse.outputs.artifact_sha || github.sha }}");
+    assert.equal(envMap.INPUT_EXTENDED_SMOKE_RUN_ID, "${{ inputs.extended_smoke_run_id }}");
+
+    const rawRunLines = stepLines.slice(runIdx + 1);
+    const nonEmptyIndents = rawRunLines.filter((l) => l.trim().length > 0).map((l) => l.match(/^(\s*)/)[1].length);
+    const minIndent = Math.min(...nonEmptyIndents);
+    const stepScript = rawRunLines.map((l) => (l.length >= minIndent ? l.slice(minIndent) : "")).join("\n");
+
+    // 3. Execute extracted bash step against a real temp git commit to verify exact CLI wiring
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-release-smoke-step-"));
+    try {
+      const stubBin = path.join(tmp, "bin");
+      const argsLog = path.join(tmp, "node-args.json");
+      fs.mkdirSync(stubBin, { recursive: true });
+      fs.writeFileSync(
+        path.join(stubBin, "node"),
+        `#!/bin/sh\npython3 -c 'import json,sys; open(sys.argv[1],"w").write(json.dumps(sys.argv[2:]))' "${argsLog}" "$@"\n`,
+        { mode: 0o755 },
+      );
+
+      const git = (args) => execFileSync("git", args, { cwd: tmp, encoding: "utf8" }).trim();
+      git(["init", "-q"]);
+      git(["config", "user.email", "test@example.com"]);
+      git(["config", "user.name", "Test"]);
+      fs.writeFileSync(path.join(tmp, "engine-manifest.json"), JSON.stringify({ engineVersion: "0.6.10-m159.0.8154.113" }), "utf8");
+      git(["add", "engine-manifest.json"]);
+      git(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "artifact commit"]);
+      const artifactSha = git(["rev-parse", "HEAD"]);
+
+      // With extended_smoke_run_id supplied
+      const resWithId = spawnSync("bash", ["-c", stepScript], {
+        cwd: tmp,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${stubBin}${path.delimiter}${process.env.PATH || ""}`,
+          GITHUB_REPOSITORY: "AFK-surf/zan",
+          ARTIFACT_SHA: artifactSha,
+          INPUT_EXTENDED_SMOKE_RUN_ID: "777999",
+        },
+      });
+      assert.equal(resWithId.status, 0, `expected gate step to succeed, stderr=${resWithId.stderr}`);
+      assert.deepEqual(JSON.parse(fs.readFileSync(argsLog, "utf8")), [
+        "scripts/release/verify-extended-smoke-gate.mjs",
+        "--expected-head-sha", artifactSha,
+        "--candidate-engine-version", "0.6.10-m159.0.8154.113",
+        "--repo-slug", "AFK-surf/zan",
+        "--extended-smoke-run-id", "777999",
+      ]);
+
+      // Without extended_smoke_run_id (e.g. unchanged engineVersion or fresh publish without run ID)
+      const resNoId = spawnSync("bash", ["-c", stepScript], {
+        cwd: tmp,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${stubBin}${path.delimiter}${process.env.PATH || ""}`,
+          GITHUB_REPOSITORY: "AFK-surf/zan",
+          ARTIFACT_SHA: artifactSha,
+          INPUT_EXTENDED_SMOKE_RUN_ID: "",
+        },
+      });
+      assert.equal(resNoId.status, 0, `expected gate step without run id to invoke verifier, stderr=${resNoId.stderr}`);
+      assert.deepEqual(JSON.parse(fs.readFileSync(argsLog, "utf8")), [
+        "scripts/release/verify-extended-smoke-gate.mjs",
+        "--expected-head-sha", artifactSha,
+        "--candidate-engine-version", "0.6.10-m159.0.8154.113",
+        "--repo-slug", "AFK-surf/zan",
+      ]);
+
+      // Fail closed if engine-manifest.json at ARTIFACT_SHA is missing engineVersion
+      fs.writeFileSync(path.join(tmp, "engine-manifest.json"), JSON.stringify({ appVersion: "0.6.10" }), "utf8");
+      git(["add", "engine-manifest.json"]);
+      git(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "missing engineVersion"]);
+      const badSha = git(["rev-parse", "HEAD"]);
+      const resBad = spawnSync("bash", ["-c", stepScript], {
+        cwd: tmp,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${stubBin}${path.delimiter}${process.env.PATH || ""}`,
+          GITHUB_REPOSITORY: "AFK-surf/zan",
+          ARTIFACT_SHA: badSha,
+          INPUT_EXTENDED_SMOKE_RUN_ID: "777999",
+        },
+      });
+      assert.notEqual(resBad.status, 0, "expected gate step to fail when engineVersion is missing");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -380,12 +380,26 @@ function validateAllowSizeGrowth(raw) {
   return clean;
 }
 
-function buildReleaseDispatchArgs({ publishRelease, reuseRunId = "", expectedSha = "", allowChannelMismatch = "", allowSizeGrowth = "", rolloutPercent = 100 }) {
+export function buildReleaseDispatchArgs({
+  publishRelease,
+  reuseRunId = "",
+  expectedSha = "",
+  allowChannelMismatch = "",
+  allowSizeGrowth = "",
+  rolloutPercent = 100,
+  extendedSmokeRunId = "",
+}) {
   const reason = validateChannelMismatchReason(allowChannelMismatch);
   const sizeGrowth = validateAllowSizeGrowth(allowSizeGrowth);
+  const smokeRunId = String(extendedSmokeRunId || "").trim();
+  if (smokeRunId && !/^\d+$/.test(smokeRunId)) {
+    throw new Error(`Invalid extendedSmokeRunId ${JSON.stringify(extendedSmokeRunId)} (expected numeric run ID)`);
+  }
   const args = ["workflow", "run", RELEASE_WORKFLOW, "--ref", "main", "-f", `publish_release=${publishRelease ? "true" : "false"}`];
-  if (publishRelease) args.push("-f", `reuse_run_id=${reuseRunId}`);
-  else {
+  if (publishRelease) {
+    args.push("-f", `reuse_run_id=${reuseRunId}`);
+    if (smokeRunId) args.push("-f", `extended_smoke_run_id=${smokeRunId}`);
+  } else {
     args.push("-f", "require_win_signing=true");
     if (expectedSha) args.push("-f", `expected_sha=${expectedSha}`);
   }
@@ -2798,7 +2812,18 @@ export async function runPublish(opts, deps = {}) {
     gcloudTarget = checkHumanGcloudAuth(run, env, { checkToken: false });
   }
 
-  run("gh", buildReleaseDispatchArgs({ publishRelease: true, reuseRunId: runId, allowChannelMismatch, allowSizeGrowth, rolloutPercent }), { cwd: repo, env });
+  run(
+    "gh",
+    buildReleaseDispatchArgs({
+      publishRelease: true,
+      reuseRunId: runId,
+      allowChannelMismatch,
+      allowSizeGrowth,
+      rolloutPercent,
+      extendedSmokeRunId: extendedSmokeGate.runId || opts.extendedSmokeRunId || "",
+    }),
+    { cwd: repo, env },
+  );
 
   let gcloudRevoked = false;
   let revokedAccount = null;

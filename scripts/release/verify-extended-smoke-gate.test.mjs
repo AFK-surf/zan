@@ -741,4 +741,128 @@ describe("verify-extended-smoke-gate", () => {
     assert.equal(res.treeSha, null);
     assert.equal(resolverCalls, 0);
   });
+
+  it("CLI main() enforces all 5 host-change red/green gate scenarios (--repo-slug, --json)", async () => {
+    // 1. Host change missing --extended-smoke-run-id -> red
+    await assert.rejects(
+      () =>
+        main(
+          [
+            "--expected-head-sha", HEAD_SHA,
+            "--live-engine-version", LIVE_ENGINE,
+            "--candidate-engine-version", NEXT_ENGINE,
+            "--repo-slug", "AFK-surf/zan",
+          ],
+          { run: () => { throw new Error("should not call gh"); }, log: () => {} },
+        ),
+      /engineVersion changed.*--extended-smoke-run-id/,
+    );
+
+    // 2. Wrong Git tree SHA on merge_group -> red
+    await assert.rejects(
+      () =>
+        main(
+          [
+            "--expected-head-sha", HEAD_SHA,
+            "--live-engine-version", LIVE_ENGINE,
+            "--candidate-engine-version", NEXT_ENGINE,
+            "--repo-slug", "AFK-surf/zan",
+            "--extended-smoke-run-id", "888060",
+          ],
+          {
+            run: makeGhRunner({
+              runId: "888060",
+              headSha: OTHER_SHA,
+              event: "merge_group",
+              commitTrees: { [OTHER_SHA]: TREE_SHA_A, [HEAD_SHA]: TREE_SHA_B },
+            }),
+            log: () => {},
+          },
+        ),
+      /merge_group Git tree SHAs differ/,
+    );
+
+    // 3. Non-merge_group run with mismatched head_sha -> red
+    await assert.rejects(
+      () =>
+        main(
+          [
+            "--expected-head-sha", HEAD_SHA,
+            "--live-engine-version", LIVE_ENGINE,
+            "--candidate-engine-version", NEXT_ENGINE,
+            "--repo-slug", "AFK-surf/zan",
+            "--extended-smoke-run-id", "888061",
+          ],
+          {
+            run: makeGhRunner({
+              runId: "888061",
+              headSha: OTHER_SHA,
+              event: "workflow_dispatch",
+              commitTrees: { [OTHER_SHA]: TREE_SHA_A, [HEAD_SHA]: TREE_SHA_A },
+            }),
+            log: () => {},
+          },
+        ),
+      /tree-SHA match is only allowed for merge_group/,
+    );
+
+    // 4. Missing Extended desktop smoke step on either platform -> red
+    for (const platformJob of ["Browser darwin-arm64 / desktop", "Browser win32-x64 / desktop"]) {
+      const missingSmoke = makeAllGreenJobs().map((j) =>
+        j.name === platformJob
+          ? { ...j, steps: [{ name: "Run browser suites", status: "completed", conclusion: "success" }] }
+          : j,
+      );
+      await assert.rejects(
+        () =>
+          main(
+            [
+              "--expected-head-sha", HEAD_SHA,
+              "--live-engine-version", LIVE_ENGINE,
+              "--candidate-engine-version", NEXT_ENGINE,
+              "--repo-slug", "AFK-surf/zan",
+              "--extended-smoke-run-id", "888062",
+            ],
+            {
+              run: makeGhRunner({
+                runId: "888062",
+                headSha: OTHER_SHA,
+                event: "merge_group",
+                jobs: missingSmoke,
+                commitTrees: { [OTHER_SHA]: TREE_SHA_A, [HEAD_SHA]: TREE_SHA_A },
+              }),
+              log: () => {},
+            },
+          ),
+        new RegExp(`required step "${EXTENDED_SMOKE_STEP_NAME}" in "${platformJob}" is missing`),
+      );
+    }
+
+    // 5. Same Git tree SHA qualified merge_group run -> green
+    const logs = [];
+    const code = await main(
+      [
+        "--expected-head-sha", HEAD_SHA,
+        "--live-engine-version", LIVE_ENGINE,
+        "--candidate-engine-version", NEXT_ENGINE,
+        "--repo-slug", "AFK-surf/zan",
+        "--extended-smoke-run-id", "888063",
+        "--json",
+      ],
+      {
+        run: makeGhRunner({
+          runId: "888063",
+          headSha: OTHER_SHA,
+          event: "merge_group",
+          commitTrees: { [OTHER_SHA]: TREE_SHA_A, [HEAD_SHA]: TREE_SHA_A },
+        }),
+        log: (line) => logs.push(line),
+      },
+    );
+    assert.equal(code, 0);
+    const parsed = JSON.parse(logs.join("\n"));
+    assert.equal(parsed.passed, true);
+    assert.equal(parsed.matchedBy, "merge_group_tree");
+    assert.equal(parsed.treeSha, TREE_SHA_A);
+  });
 });
