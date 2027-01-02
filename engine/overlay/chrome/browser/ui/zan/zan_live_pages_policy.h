@@ -32,7 +32,7 @@ inline constexpr std::string_view kErrWindowUnavailable = "window_unavailable";
 
 }  // namespace live_pages_wire
 
-inline constexpr bool kLivePagesHostRuntimeEnabled = true;
+inline constexpr bool kLivePagesHostRuntimeEnabled = false;
 inline constexpr int kLivePagesRailWidthDip = 52;
 inline constexpr int kLivePagesGapDip = 8;
 inline constexpr int kLivePagesSplitDividerWidthDip = 10;
