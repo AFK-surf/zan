@@ -1,6 +1,8 @@
 """Verify normal and private window creation using native menu input and test-only cookies."""
 import sys
 
+from userdata import settle
+
 URL = "http://127.0.0.1/"
 COOKIE = "zan_window_fixture"
 
@@ -59,3 +61,52 @@ def exercise(browser, until):
         until("original window remains", lambda: pages() == before, browser.proc)
         browser.cdp("Target.activateTarget", targetId=original)
     browser.cdp("Target.detachFromTarget", sessionId=source)
+
+
+def drag_window(browser, until, target, point, *, scale=1):
+    """Drag from a native screen point and restore the original window bounds."""
+    from layout import window_bounds
+    original = browser.cdp("Browser.getWindowForTarget", targetId=target)
+    bounds = original["bounds"]
+    if bounds["windowState"] != "normal":
+        raise AssertionError(f"Expected a movable browser window, got {bounds}")
+    dx, dy = 44, 28
+    end = (point[0] + round(dx * scale), point[1] + round(dy * scale))
+    last_bounds = None
+
+    def moved():
+        nonlocal last_bounds
+        current = window_bounds(browser, target)
+        last_bounds = current
+        actual = (current["left"] - bounds["left"], current["top"] - bounds["top"])
+        if abs(actual[0] - dx) <= 2 and abs(actual[1] - dy) <= 2:
+            if (current["width"], current["height"]) != (bounds["width"], bounds["height"]):
+                raise AssertionError(f"Dragging the toolbar resized the browser: {bounds} -> {current}")
+            return actual
+
+    keys = ("left", "top", "width", "height")
+
+    def restore():
+        browser.cdp("Browser.setWindowBounds", windowId=original["windowId"],
+                    bounds={key: bounds[key] for key in keys})
+
+        def restored():
+            current = window_bounds(browser, target)
+            return (current.get("windowState") == bounds["windowState"]
+                    and all(abs(current[key] - bounds[key]) <= 2 for key in keys))
+
+        until("native window restored", restored, browser.proc, seconds=3)
+
+    failed = True
+    try:
+        browser.desktop.drag(point, end)
+        try:
+            actual = until(f"native window moved by ({dx}, {dy})", moved, browser.proc, seconds=3)
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"{error}\nDrag point={point}, end={end}, bounds={bounds}, last_bounds={last_bounds}"
+            ) from error
+        failed = False
+        return actual
+    finally:
+        settle(failed, restore)

@@ -21,6 +21,7 @@ import favorites
 import frame_intervals
 import layout
 import mac_candidate
+import toolbar_span
 import win_candidate
 from address_search import (
     _requires_sidebar_space_scroll,
@@ -1003,13 +1004,20 @@ def member_case(start, profile, until):
             browser.check(f"active {name}: host address hidden")
 
 
-def layout_cases(exe, lib):
-    for name, run_case in (
-        ("restart", layout.restart_case),
-        ("fullscreen", layout.fullscreen_case),
-        ("member", member_case),
-        ("private_right_pref_ignored", layout.private_right_pref_ignored_case),
-    ):
+LAYOUT_CASES = ("restart", "fullscreen", "member", "private_right_pref_ignored", "toolbar_span")
+
+
+def layout_cases(exe, lib, *, only=None, allow_legacy_span=False):
+    def spanning_toolbar(start, profile, wait):
+        # Leave room to drag right and down inside the macOS runner's work area.
+        with start(title="Toolbar layout", extra_args=["--window-position=24,48", "--window-size=900,560"]) as browser:
+            toolbar_span.exercise(browser, wait, allow_legacy=allow_legacy_span)
+
+    cases = (layout.restart_case, layout.fullscreen_case, member_case,
+             layout.private_right_pref_ignored_case, spanning_toolbar)
+    for name, run_case in zip(LAYOUT_CASES, cases):
+        if only is not None and name != only:
+            continue
         began = time.monotonic()
         print(f"Starting layout case: {name}", flush=True)
         try:
@@ -1679,7 +1687,8 @@ CI_PHASE_GROUPS = {
 }
 
 
-def run_ci_suites(browser, override, trace_lib=None, *, tier="full", phase_group="all"):
+def run_ci_suites(browser, override, trace_lib=None, *, tier="full", phase_group="all",
+                  allow_legacy_span=False):
     if tier not in ("smoke", "full"):
         raise RuntimeError(f"Unsupported CI tier: {tier!r}")
     if phase_group not in CI_PHASE_GROUPS:
@@ -1723,7 +1732,8 @@ def run_ci_suites(browser, override, trace_lib=None, *, tier="full", phase_group
             if "sidebar" in selected:
                 run_phase("Run sidebar", lambda: check_sidebar_actions(browser, override))
             if "layout" in selected:
-                run_phase("Run layout", lambda: layout_cases(browser, override))
+                layout_options = {"allow_legacy_span": True} if allow_legacy_span else {}
+                run_phase("Run layout", lambda: layout_cases(browser, override, **layout_options))
         if "trace" in selected and trace_lib is not None:
             try:
                 t_swap = time.monotonic()
@@ -1796,6 +1806,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=not TRACE.enabled)
     parser.add_argument("--suite", choices=("profiles", "sidebar", "layout", "ci", "extended_smoke", "atc"),
                         help="Run a single suite (or ci for all CI suites on one staged browser).")
+    parser.add_argument("--layout-case", choices=LAYOUT_CASES,
+                        help="Run only this case with --suite layout.")
     parser.add_argument("--tier", choices=("smoke", "full"), default="full",
                         help="CI suite tier (smoke or full; only valid with --suite ci).")
     parser.add_argument("--ci-group", choices=tuple(CI_PHASE_GROUPS), default="all",
@@ -1806,6 +1818,8 @@ def main():
                         help="Action-trace UI library for the final phase of --suite ci.")
     parser.add_argument("--manifest", type=Path, default=Path("engine-manifest.json"))
     args = parser.parse_args()
+    if args.layout_case and args.suite != "layout":
+        parser.error("--layout-case requires --suite layout")
     manifest = json.loads(args.manifest.read_text())
     version = manifest["engineVersion"]
     if not meets_min_engine_version(version):
@@ -1840,6 +1854,8 @@ def main():
             raise RuntimeError("--tier smoke requires --suite ci")
         if args.ci_group != "all":
             raise RuntimeError("--ci-group requires --suite ci")
+    allow_legacy_span = (args.suite in ("ci", "layout")
+                         and toolbar_span.allows_legacy_span(version, exe))
     packaged_lib = (mac_candidate.packaged(exe) if sys.platform == "darwin" and not lib
                     else win_candidate.packaged(exe, args.manifest) if sys.platform == "win32" and not lib
                     else None)
@@ -1867,7 +1883,8 @@ def main():
         ):
             verify_win_remote_dlls(browser)
         if args.suite == "ci":
-            run_ci_suites(browser, override, trace_lib, tier=args.tier, phase_group=args.ci_group)
+            run_ci_suites(browser, override, trace_lib, tier=args.tier, phase_group=args.ci_group,
+                          allow_legacy_span=allow_legacy_span)
         elif args.suite == "extended_smoke":
             import extended_smoke
             extended_smoke.run(
@@ -1904,7 +1921,7 @@ def main():
             return
         elif args.suite == "layout":
             start = time.monotonic()
-            layout_cases(browser, override)
+            layout_cases(browser, override, only=args.layout_case, allow_legacy_span=allow_legacy_span)
             print(f"Real layout gate passed in {time.monotonic() - start:.1f}s")
             return
         else:

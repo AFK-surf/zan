@@ -1,4 +1,6 @@
 """Locate an element in Zan's native AX tree and send input to its PID."""
+from itertools import count
+
 import ApplicationServices as AX
 try:
     import CoreFoundation as _CF
@@ -9,6 +11,7 @@ import time
 
 import frame_intervals
 
+_DRAG_EVENT_NUMBERS = count(1)
 _AX_VALUE_TYPE_ID = getattr(AX, "AXValueGetTypeID", lambda: None)()
 _AX_VALUE_ERROR_TYPE = getattr(AX, "kAXValueTypeAXError", getattr(AX, "kAXValueAXErrorType", 5))
 
@@ -264,19 +267,40 @@ class DesktopInput:
                    Q.kCGEventMouseMoved, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp)
 
     def drag(self, start, end, *, steps=8, sleep=time.sleep):
+        # Rounding the two AX points independently can change the displacement.
+        displacement = tuple(round(b - a) for a, b in zip(start, end))
+        start = tuple(map(round, start))
+        end = tuple(a + d for a, d in zip(start, displacement))
         self.require_own_point(start)
         self.require_own_point(end)
-        def send(kind, pos):
-            event = Q.CGEventCreateMouseEvent(None, kind, pos, Q.kCGMouseButtonLeft)
+        source = Q.CGEventSourceCreate(Q.kCGEventSourceStateHIDSystemState)
+        event_number = next(_DRAG_EVENT_NUMBERS)
+
+        def send(kind, pos, delta=None):
+            event = Q.CGEventCreateMouseEvent(source, kind, pos, Q.kCGMouseButtonLeft)
+            if kind != Q.kCGEventMouseMoved:
+                Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventNumber, event_number)
+                Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventClickState, 1)
+            if delta is not None:
+                Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventDeltaX, delta[0])
+                Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventDeltaY, delta[1])
             Q.CGEventPost(Q.kCGHIDEventTap, event)
+
         began = frame_intervals.boundary()
         send(Q.kCGEventMouseMoved, start)
         sleep(.025)
         send(Q.kCGEventLeftMouseDown, start)
         try:
+            # Give AppKit time to hand the mouse-down to WindowServer.
+            sleep(.05)
+            previous = start
             for i in range(1, steps + 1):
-                sleep(.025)
-                send(Q.kCGEventLeftMouseDragged, tuple(a + (b - a) * i / steps for a, b in zip(start, end)))
+                pos = tuple(a + round(d * i / steps) for a, d in zip(start, displacement))
+                delta = tuple(b - a for a, b in zip(previous, pos))
+                send(Q.kCGEventLeftMouseDragged, pos, delta)
+                previous = pos
+                if i < steps:
+                    sleep(.025)
             sleep(.05)
         finally:
             send(Q.kCGEventLeftMouseUp, end)
