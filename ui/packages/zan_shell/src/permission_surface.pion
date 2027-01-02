@@ -9,6 +9,13 @@ import "signals"
 import "strs"
 import "view"
 
+///| Which edge of the popup surface content box the card aligns to (`"top"` default, `"bottom"` when flipped above anchor).
+#derive(Eq)
+pub enum PermissionAnchorEdge {
+  Top
+  Bottom
+}
+
 ///| Wire-level state for a `"permission_prompt"` remote surface.
 #derive(Eq)
 pub struct PermissionSurfaceState {
@@ -16,7 +23,10 @@ pub struct PermissionSurfaceState {
   dark : Bool
   card_width : Double
   cooldown_active : Bool
+  reduced_motion : Bool
+  anchor_edge : PermissionAnchorEdge
   ui_language : Option[String]
+  mic_level : Double
   model : PermissionPromptModel
 }
 
@@ -26,7 +36,10 @@ pub fn PermissionSurfaceState::empty() -> PermissionSurfaceState {
     dark: false,
     card_width: 0.0,
     cooldown_active: false,
+    reduced_motion: false,
+    anchor_edge: PermissionAnchorEdge::Top,
     ui_language: None,
+    mic_level: 0.0,
     model: PermissionPromptModel::basic(PermissionKind::Notifications, ""),
   }
 }
@@ -109,12 +122,13 @@ pub fn parse_permission_prompt_json(raw : String) -> Option[PermissionSurfaceSta
   let kind = permission_kind_from_key(kind_key, fallback_title=title)
   let items = permission_parse_items(obj)
 
-  // Devices: support structured `devices: { cameras, mics, selectedCameraId, selectedMicId }`,
+  // Devices: support structured `devices: { cameras, mics, selectedCameraId, selectedMicId, micState }`,
   // flat top-level `cameras`/`mics`, or unified `devices: [{ id, label, kind, selected }]`.
   let mut cameras : Array[PermissionDevice] = []
   let mut mics : Array[PermissionDevice] = []
   let mut sel_cam = jv_str(obj, "selectedCameraId", "")
   let mut sel_mic = jv_str(obj, "selectedMicId", "")
+  let mut mic_state_raw = jv_str(obj, "micState", "")
   match json::obj_get(obj, "devices") {
     Some(dev_obj) if dev_obj is json::JsonValue::JObj(_) => {
       cameras = permission_parse_device_array(json::obj_get(dev_obj, "cameras"))
@@ -124,6 +138,10 @@ pub fn parse_permission_prompt_json(raw : String) -> Option[PermissionSurfaceSta
       }
       if sel_mic == "" {
         sel_mic = jv_str(dev_obj, "selectedMicId", "")
+      }
+      let dev_mic_state = jv_str(dev_obj, "micState", "")
+      if dev_mic_state != "" {
+        mic_state_raw = dev_mic_state
       }
     }
     Some(json::JsonValue::JArr(arr)) => {
@@ -153,12 +171,30 @@ pub fn parse_permission_prompt_json(raw : String) -> Option[PermissionSurfaceSta
 
   let has_camera = kind == PermissionKind::Camera || kind == PermissionKind::CameraAndMic || !cameras.is_empty()
   let has_mic = kind == PermissionKind::Microphone || kind == PermissionKind::CameraAndMic || !mics.is_empty()
+  let mic_state = if mic_state_raw == "live" {
+    PermissionMicState::Live
+  } else if mic_state_raw == "silent" {
+    PermissionMicState::Silent
+  } else if mic_state_raw == "none" {
+    PermissionMicState::None
+  } else if !mics.is_empty() {
+    // Legacy host compatibility: omitted micState falls back to "live" whenever mics are present.
+    PermissionMicState::Live
+  } else {
+    PermissionMicState::None
+  }
   let note_raw = jv_str(obj, "storageNote", "")
   let note = if note_raw != "" { note_raw } else { jv_str(obj, "note", "") }
-  let mic_level = jv_double_or(obj, "micLevel", 0.0).max(0.0).min(1.0)
+  let mic_level = clamp_mic_level(jv_double_or(obj, "micLevel", 0.0))
   let card_width = jv_double_or(obj, "cardWidth", 0.0)
   let dark = jv_bool(obj, "dark", false)
   let cooldown_active = jv_bool(obj, "cooldownActive", false)
+  let reduced_motion = jv_bool(obj, "reducedMotion", false)
+  let anchor_edge = if jv_str(obj, "anchorEdge", "") == "bottom" {
+    PermissionAnchorEdge::Bottom
+  } else {
+    PermissionAnchorEdge::Top
+  }
   let ui_lang_raw = jv_str(obj, "uiLanguage", "")
   let ui_language = if ui_lang_raw == "auto" || ui_lang_raw == "en" || ui_lang_raw == "zh-Hans" {
     Some(ui_lang_raw)
@@ -172,7 +208,10 @@ pub fn parse_permission_prompt_json(raw : String) -> Option[PermissionSurfaceSta
     dark,
     card_width,
     cooldown_active,
+    reduced_motion,
+    anchor_edge,
     ui_language,
+    mic_level,
     model: PermissionPromptModel::{
       kind,
       origin,
@@ -189,7 +228,7 @@ pub fn parse_permission_prompt_json(raw : String) -> Option[PermissionSurfaceSta
       has_mic,
       mics,
       selected_mic_id: sel_mic,
-      mic_level,
+      mic_state,
     },
   })
 }
@@ -254,18 +293,33 @@ pub fn build_permission_prompt_surface(
   state : signals::Signal[PermissionSurfaceState],
   send : (String, String) -> Unit,
 ) -> Unit {
-  let dark_by = fn() -> Bool { state.get().dark }
-  let shown_by = fn() -> Bool { state.get().prompt_id > 0L }
+  let dark_c = signals::computed(fn(_) { state.get().dark })
+  let shown_c = signals::computed(fn(_) { state.get().prompt_id > 0L })
+  let prompt_id_c = signals::computed(fn(_) { state.get().prompt_id })
+  let card_width_c = signals::computed(fn(_) { state.get().card_width })
+  let reduced_motion_c = signals::computed(fn(_) { state.get().reduced_motion })
+  let anchor_edge_c = signals::computed(fn(_) { state.get().anchor_edge })
+  let model_c = signals::computed(fn(_) { state.get().model })
+  let mic_level_c = signals::computed(fn(_) { clamp_mic_level(state.get().mic_level) })
+  let dark_by = fn() -> Bool { dark_c.get() }
+  let shown_by = fn() -> Bool { shown_c.get() }
   lg::provide_dark_by(root, fn() { Some(dark_by()) })
   let _ = root
   .padding((POPUP_MENU_SHADOW_D, POPUP_MENU_SHADOW_D, POPUP_MENU_SHADOW_D, POPUP_MENU_SHADOW_D))
+  .lies_along(fn() {
+    if anchor_edge_c.get() == PermissionAnchorEdge::Bottom {
+      view::Lies::End
+    } else {
+      view::Lies::Start
+    }
+  })
   .rigid()
   .points(false)
   root.show(shown_by, at_once=true, fn(host : view::View) -> Unit {
     let _ = host.rigid().points(false)
     let _ = build_permission_card(
       host,
-      fn() { state.get().model },
+      fn() { model_c.get() },
       fn(decision : PermissionDecision) -> Unit {
         let cur = state.untracked()
         if cur.prompt_id <= 0L {
@@ -273,6 +327,8 @@ pub fn build_permission_prompt_surface(
         }
         send("permissionPromptAction", permission_action_json(cur.prompt_id, permission_decision_wire_str(decision)))
       },
+      mic_level_by=fn() { mic_level_c.get() },
+      reduced_motion_by=fn() { reduced_motion_c.get() },
       on_select_device=fn(is_camera : Bool, dev_id : String) -> Unit {
         let cur = state.untracked()
         if cur.prompt_id <= 0L {
@@ -296,7 +352,7 @@ pub fn build_permission_prompt_surface(
       },
       dark_by=dark_by,
       avail_w_by=fn() -> Double {
-        let cw = state.get().card_width
+        let cw = card_width_c.get()
         if cw > 0.0 {
           cw + 16.0
         } else {
@@ -306,7 +362,7 @@ pub fn build_permission_prompt_surface(
       },
       own_window=true,
       shown=shown_by,
-      reopen_key=fn() -> String { state.get().prompt_id.to_string() },
+      reopen_key=fn() -> String { prompt_id_c.get().to_string() },
       shadow_room=POPUP_MENU_SHADOW_D,
     )
   })
