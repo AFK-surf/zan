@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_little_zan_policy.h"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,13 +20,17 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
+#include "base/scoped_observation.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
+#include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/devtools/devtools_toggle_action.h"
+#include "chrome/browser/devtools/devtools_window.h"
 #include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/lifetime/application_lifetime_desktop.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
@@ -37,6 +42,7 @@
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
@@ -82,6 +88,8 @@
 #include "components/permissions/permission_request_manager.h"
 #include "components/prefs/pref_service.h"
 #include "components/zoom/page_zoom.h"
+#include "components/zoom/zoom_controller.h"
+#include "components/zoom/zoom_observer.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/download_item_utils.h"
 #include "content/public/browser/file_select_listener.h"
@@ -103,6 +111,7 @@
 #include "content/public/common/page_zoom.h"
 #include "content/public/common/referrer.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
 #include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom.h"
@@ -367,7 +376,8 @@ class LittleZan final : public views::WidgetDelegate,
                         public views::WidgetObserver,
                         public views::ViewObserver,
                         public content::WebContentsDelegate,
-                        public ui::AcceleratorTarget {
+                        public ui::AcceleratorTarget,
+                        public zoom::ZoomObserver {
  public:
   LittleZan(Profile* profile, std::unique_ptr<ScopedProfileKeepAlive> keep)
       : keep_profile_(std::move(keep)),
@@ -389,6 +399,7 @@ class LittleZan final : public views::WidgetDelegate,
       omnibox_session_->Reset();
     }
     DetachBar();
+    zoom_observation_.Reset();
     standalone_host_.DetachForPromoteOrDestroy();
     // Init may fail before the widget observer owns teardown.
     if (contents_) {
@@ -477,6 +488,10 @@ class LittleZan final : public views::WidgetDelegate,
     contents_->SetDelegate(this);
     page_->SetWebContents(contents_.get());
     standalone_host_.Attach(contents_.get(), profile_, widget_.get(), page_);
+    if (auto* zoom_ctrl =
+            zoom::ZoomController::FromWebContents(contents_.get())) {
+      zoom_observation_.Observe(zoom_ctrl);
+    }
     AttachPeekLinkArming(contents_.get());
     download_observer_ = std::make_unique<ZanDownloadObserver>(
         base::DoNothing(),
@@ -513,15 +528,21 @@ class LittleZan final : public views::WidgetDelegate,
     auto* focus = widget_->GetFocusManager();
     static_assert(ui::VKEY_C == kStandaloneKeyC &&
                   ui::VKEY_D == kStandaloneKeyD &&
+                  ui::VKEY_F == kStandaloneKeyF &&
+                  ui::VKEY_I == kStandaloneKeyI &&
+                  ui::VKEY_J == kStandaloneKeyJ &&
                   ui::VKEY_L == kStandaloneKeyL &&
                   ui::VKEY_O == kStandaloneKeyO &&
+                  ui::VKEY_P == kStandaloneKeyP &&
                   ui::VKEY_R == kStandaloneKeyR &&
+                  ui::VKEY_S == kStandaloneKeyS &&
                   ui::VKEY_W == kStandaloneKeyW &&
                   ui::VKEY_0 == kStandaloneKey0 &&
                   ui::VKEY_NUMPAD0 == kStandaloneKeyNumpad0 &&
                   ui::VKEY_ADD == kStandaloneKeyAdd &&
                   ui::VKEY_SUBTRACT == kStandaloneKeySubtract &&
                   ui::VKEY_F5 == kStandaloneKeyF5 &&
+                  ui::VKEY_F12 == kStandaloneKeyF12 &&
                   ui::VKEY_OEM_PLUS == kStandaloneKeyOemPlus &&
                   ui::VKEY_OEM_MINUS == kStandaloneKeyOemMinus &&
                   ui::VKEY_OEM_4 == kStandaloneKeyOem4 &&
@@ -556,6 +577,31 @@ class LittleZan final : public views::WidgetDelegate,
                      ui::Accelerator(ui::VKEY_RIGHT, ui::EF_ALT_DOWN),
                      ui::Accelerator(ui::VKEY_D, ui::EF_ALT_DOWN)}) {
       focus->RegisterAccelerator(key, ui::AcceleratorManager::kHighPriority,
+                                 this);
+    }
+#endif
+    // Page-level shortcuts register at kNormalPriority so web pages receive
+    // keydown first and may call preventDefault() before Little Zan handles them.
+    for (auto key : {ui::Accelerator(ui::VKEY_F, kCommand),
+                     ui::Accelerator(ui::VKEY_P, kCommand),
+                     ui::Accelerator(ui::VKEY_S, kCommand)}) {
+      focus->RegisterAccelerator(key, ui::AcceleratorManager::kNormalPriority,
+                                 this);
+    }
+#if BUILDFLAG(IS_MAC)
+    for (auto key :
+         {ui::Accelerator(ui::VKEY_S, kCommand | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_I, kCommand | ui::EF_ALT_DOWN),
+          ui::Accelerator(ui::VKEY_J, kCommand | ui::EF_ALT_DOWN)}) {
+      focus->RegisterAccelerator(key, ui::AcceleratorManager::kNormalPriority,
+                                 this);
+    }
+#else
+    for (auto key :
+         {ui::Accelerator(ui::VKEY_F12, ui::EF_NONE),
+          ui::Accelerator(ui::VKEY_I, kCommand | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_J, kCommand | ui::EF_SHIFT_DOWN)}) {
+      focus->RegisterAccelerator(key, ui::AcceleratorManager::kNormalPriority,
                                  this);
     }
 #endif
@@ -838,6 +884,7 @@ class LittleZan final : public views::WidgetDelegate,
       omnibox_session_->Reset();
     }
     DetachBar();
+    zoom_observation_.Reset();
     standalone_host_.DetachForPromoteOrDestroy();
     if (contents_) {
       page_->SetWebContents(nullptr);
@@ -1364,6 +1411,27 @@ class LittleZan final : public views::WidgetDelegate,
       case LittleZanUnhandledKey::kZoomReset:
         AcceleratorPressed(ui::Accelerator(ui::VKEY_0, kCommand));
         return;
+      case LittleZanUnhandledKey::kFind:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_F, kCommand));
+        return;
+      case LittleZanUnhandledKey::kPrint:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_P, kCommand));
+        return;
+      case LittleZanUnhandledKey::kSavePage:
+        AcceleratorPressed(ui::Accelerator(ui::VKEY_S, kCommand));
+        return;
+      case LittleZanUnhandledKey::kDevTools:
+        AcceleratorPressed(ui::Accelerator(
+            ui::VKEY_I,
+            kCommand | (BUILDFLAG(IS_MAC) ? ui::EF_ALT_DOWN
+                                          : ui::EF_SHIFT_DOWN)));
+        return;
+      case LittleZanUnhandledKey::kDevToolsConsole:
+        AcceleratorPressed(ui::Accelerator(
+            ui::VKEY_J,
+            kCommand | (BUILDFLAG(IS_MAC) ? ui::EF_ALT_DOWN
+                                          : ui::EF_SHIFT_DOWN)));
+        return;
     }
   }
 
@@ -1545,7 +1613,9 @@ class LittleZan final : public views::WidgetDelegate,
     }
   }
 
-  bool Promote(std::string id) {
+  bool Promote(
+      std::string id,
+      base::WeakPtr<BrowserWindowInterface>* out_target = nullptr) {
     if (!contents_ || widget_->IsClosed() || before_unload_ ||
         (!id.empty() && !HasSpace(id))) {
       return false;
@@ -1577,6 +1647,7 @@ class LittleZan final : public views::WidgetDelegate,
     }
     auto promoted = contents_->GetWeakPtr();
     ResetDownloadFeedback();
+    zoom_observation_.Reset();
     standalone_host_.DetachForPromoteOrDestroy(/*for_promote=*/true);
     contents_->SetDelegate(nullptr);
 #if BUILDFLAG(IS_MAC)
@@ -1599,6 +1670,9 @@ class LittleZan final : public views::WidgetDelegate,
                   promoted.get())) {
         permissions->UpdateAnchor();
       }
+    }
+    if (out_target) {
+      *out_target = weak_target;
     }
     return true;
   }
@@ -1981,6 +2055,76 @@ class LittleZan final : public views::WidgetDelegate,
     zoom::PageZoom::Zoom(contents_.get(), zoom);
   }
 
+  void SavePage() {
+    if (!contents_ || !widget_ || widget_->IsClosed() || before_unload_) {
+      return;
+    }
+    contents_->OnSavePage();
+  }
+
+  void OpenDevTools(bool show_console) {
+    if (!contents_ || !widget_ || widget_->IsClosed() || before_unload_) {
+      return;
+    }
+    if (show_console) {
+      DevToolsWindow::OpenDevToolsWindow(
+          contents_.get(), DevToolsToggleAction::ShowConsolePanel(),
+          DevToolsOpenedByAction::kMainMenuOrMainShortcut);
+    } else {
+      DevToolsWindow::OpenDevToolsWindow(
+          contents_.get(), DevToolsOpenedByAction::kMainMenuOrMainShortcut);
+    }
+  }
+
+  void PromoteAndRunCommand(int command_id) {
+    if (!contents_ || !widget_ || widget_->IsClosed() || before_unload_) {
+      return;
+    }
+    base::WeakPtr<BrowserWindowInterface> target;
+    if (!Promote(target_, &target)) {
+      return;
+    }
+    widget_->Close();
+    if (target && !target->IsDeleteScheduled()) {
+      chrome::ExecuteCommand(target.get(), command_id);
+    }
+  }
+
+  void OnZoomControllerDestroyed(zoom::ZoomController* /*source*/) override {
+    zoom_observation_.Reset();
+  }
+
+  void OnZoomChanged(
+      const zoom::ZoomController::ZoomChangedEventData& data) override {
+    if (!contents_ || data.web_contents != contents_.get() || !widget_ ||
+        widget_->IsClosed() || before_unload_) {
+      return;
+    }
+    const GURL& visible = contents_->GetVisibleURL();
+    const GURL& url =
+        !visible.is_valid() ? contents_->GetLastCommittedURL() : visible;
+    const int old_percent = static_cast<int>(
+        std::lround(blink::ZoomLevelToZoomFactor(data.old_zoom_level) * 100.0));
+    const int new_percent = static_cast<int>(
+        std::lround(blink::ZoomLevelToZoomFactor(data.new_zoom_level) * 100.0));
+    ZoomToastInput input;
+    input.is_active_tab = true;
+    input.is_active_host_window = widget_->IsActive();
+    input.is_empty_placeholder = false;
+    input.is_blank_or_internal_ntp = !url.is_valid() || url.IsAboutBlank() ||
+                                     IsAboutBlankSpec(url.spec()) ||
+                                     IsInternalNewTabUrlSpec(url.spec());
+    input.is_pdf_document = IsPdfMimeType(contents_->GetContentsMimeType());
+    input.has_persistent_zoom_indicator = false;
+    input.sidebar_collapsed = false;
+    input.can_show_bubble = data.can_show_bubble;
+    input.old_zoom_percent = old_percent;
+    input.new_zoom_percent = new_percent;
+    if (ShouldShowZoomToast(input)) {
+      ShowToast(FormatZoomToast(new_percent));
+    }
+  }
+
   void ContentsZoomChange(bool zoom_in) override {
     ZoomPage(zoom_in ? content::PAGE_ZOOM_IN : content::PAGE_ZOOM_OUT);
   }
@@ -2049,6 +2193,21 @@ class LittleZan final : public views::WidgetDelegate,
         return true;
       case StandaloneShortcutAction::kZoomReset:
         ZoomPage(content::PAGE_ZOOM_RESET);
+        return true;
+      case StandaloneShortcutAction::kFind:
+        PromoteAndRunCommand(IDC_FIND);
+        return true;
+      case StandaloneShortcutAction::kPrint:
+        PromoteAndRunCommand(IDC_PRINT);
+        return true;
+      case StandaloneShortcutAction::kSavePage:
+        SavePage();
+        return true;
+      case StandaloneShortcutAction::kDevTools:
+        OpenDevTools(/*show_console=*/false);
+        return true;
+      case StandaloneShortcutAction::kDevToolsConsole:
+        OpenDevTools(/*show_console=*/true);
         return true;
     }
   }
@@ -2318,6 +2477,8 @@ class LittleZan final : public views::WidgetDelegate,
   base::CallbackListSubscription remote_fallback_sub_;
 #endif
   views::UnhandledKeyboardEventHandler unhandled_keyboard_event_handler_;
+  base::ScopedObservation<zoom::ZoomController, zoom::ZoomObserver>
+      zoom_observation_{this};
   base::WeakPtrFactory<LittleZan> weak_{this};
 };
 

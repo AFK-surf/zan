@@ -55,26 +55,13 @@ LIFE = r"""
 #include "chrome/browser/ui/zan/zan_peek_motion_policy.h"
 #include "chrome/browser/ui/zan/zan_peek_policy.h"
 namespace pm = zan::peek_motion;
-using zan::kStandaloneKey0;
-using zan::kStandaloneKeyAdd;
-using zan::kStandaloneKeyC;
-using zan::kStandaloneKeyD;
-using zan::kStandaloneKeyEscape;
-using zan::kStandaloneKeyF5;
-using zan::kStandaloneKeyL;
-using zan::kStandaloneKeyLeft;
-using zan::kStandaloneKeyNumpad0;
-using zan::kStandaloneKeyO;
-using zan::kStandaloneKeyOem4;
-using zan::kStandaloneKeyOem6;
-using zan::kStandaloneKeyOemMinus;
-using zan::kStandaloneKeyOemPlus;
-using zan::kStandaloneKeyR;
-using zan::kStandaloneKeyRight;
-using zan::kStandaloneKeySubtract;
-using zan::kStandaloneKeyW;
-using zan::ResolveStandaloneShortcut;
-using zan::StandaloneShortcutAction;
+using zan::kStandaloneKey0; using zan::kStandaloneKeyAdd; using zan::kStandaloneKeyC; using zan::kStandaloneKeyD;
+using zan::kStandaloneKeyEscape; using zan::kStandaloneKeyF; using zan::kStandaloneKeyF5; using zan::kStandaloneKeyF12;
+using zan::kStandaloneKeyI; using zan::kStandaloneKeyJ; using zan::kStandaloneKeyL; using zan::kStandaloneKeyLeft; using zan::kStandaloneKeyNumpad0;
+using zan::kStandaloneKeyO; using zan::kStandaloneKeyOem4; using zan::kStandaloneKeyOem6; using zan::kStandaloneKeyOemMinus;
+using zan::kStandaloneKeyOemPlus; using zan::kStandaloneKeyP; using zan::kStandaloneKeyR; using zan::kStandaloneKeyRight;
+using zan::kStandaloneKeyS; using zan::kStandaloneKeySubtract; using zan::kStandaloneKeyW;
+using zan::ResolveStandaloneShortcut; using zan::StandaloneShortcutAction;
 """ + STD_INCLUDES + r"""#include <cmath>
 
 #define FROM_HERE 0
@@ -166,25 +153,11 @@ struct Animation { static bool PrefersReducedMotion() { return g_reduced; } };
 namespace ui {
 struct Layer;
 enum KeyboardCode {
-  VKEY_UNKNOWN = 0,
-  VKEY_ESCAPE = 0x1B,
-  VKEY_LEFT = 0x25,
-  VKEY_RIGHT = 0x27,
-  VKEY_0 = 0x30,
-  VKEY_C = 0x43,
-  VKEY_D = 0x44,
-  VKEY_L = 0x4C,
-  VKEY_O = 0x4F,
-  VKEY_R = 0x52,
-  VKEY_W = 0x57,
-  VKEY_NUMPAD0 = 0x60,
-  VKEY_ADD = 0x6B,
-  VKEY_SUBTRACT = 0x6D,
-  VKEY_F5 = 0x74,
-  VKEY_OEM_PLUS = 0xBB,
-  VKEY_OEM_MINUS = 0xBD,
-  VKEY_OEM_4 = 0xDB,
-  VKEY_OEM_6 = 0xDD,
+  VKEY_UNKNOWN = 0, VKEY_ESCAPE = 0x1B, VKEY_LEFT = 0x25, VKEY_RIGHT = 0x27, VKEY_0 = 0x30,
+  VKEY_C = 0x43, VKEY_D = 0x44, VKEY_F = 0x46, VKEY_I = 0x49, VKEY_J = 0x4A, VKEY_L = 0x4C,
+  VKEY_O = 0x4F, VKEY_P = 0x50, VKEY_R = 0x52, VKEY_S = 0x53, VKEY_W = 0x57, VKEY_NUMPAD0 = 0x60,
+  VKEY_ADD = 0x6B, VKEY_SUBTRACT = 0x6D, VKEY_F5 = 0x74, VKEY_F12 = 0x7B,
+  VKEY_OEM_PLUS = 0xBB, VKEY_OEM_MINUS = 0xBD, VKEY_OEM_4 = 0xDB, VKEY_OEM_6 = 0xDD,
 };
 constexpr int EF_NONE = 0;
 constexpr int EF_SHIFT_DOWN = 1 << 0;
@@ -486,6 +459,7 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
   base::OneShotTimer closing_deadline_;
   std::optional<uint64_t> closing_open_generation_;
   Observations widget_observations_;
+  struct { void Reset() {} } zoom_observation_;
   std::vector<std::unique_ptr<views::Widget>> pending_widgets_;
   std::vector<std::unique_ptr<content::WebContents>> pending_contents_;
   int notified = 0;
@@ -560,6 +534,7 @@ class ZanPeekWidget : public ui::AcceleratorTarget {
     else if (z == content::PAGE_ZOOM_OUT) ++zoom_out_calls;
     else ++zoom_reset_calls;
   }
+  void FindInPage() {} void PrintPage() {} void SavePage() {} void OpenDevTools(bool) {}
   void OnPageDialogClosed();
 };
 """
@@ -970,9 +945,20 @@ int main() {
     // Repeated registration is idempotent (no duplicate FocusManager entries).
     p.RegisterAcceleratorsOn(p.widget_.get(), true);
     p.RegisterAcceleratorsOn(&browser, false);
-    Check(p.widget_->GetFocusManager()->entries.size() == 20 &&
-          browser.GetFocusManager()->entries.size() == 1,
+    Check(p.widget_->GetFocusManager()->entries.size() == 26 && browser.GetFocusManager()->entries.size() == 1 &&
+          p.widget_->GetFocusManager()->HasPriorityHandler(ui::Accelerator(ui::VKEY_W, ui::EF_PLATFORM_ACCELERATOR)) &&
+          p.widget_->GetFocusManager()->HasPriorityHandler(ui::Accelerator(ui::VKEY_O, ui::EF_PLATFORM_ACCELERATOR)),
           "high-priority standalone shortcuts on Peek widget and Esc-only fallback on browser widget (idempotent)");
+    for (ui::Accelerator page_key : {ui::Accelerator(ui::VKEY_F, ui::EF_PLATFORM_ACCELERATOR),
+                                     ui::Accelerator(ui::VKEY_P, ui::EF_PLATFORM_ACCELERATOR),
+                                     ui::Accelerator(ui::VKEY_S, ui::EF_PLATFORM_ACCELERATOR),
+                                     ui::Accelerator(ui::VKEY_F12, ui::EF_NONE),
+                                     ui::Accelerator(ui::VKEY_I, ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN),
+                                     ui::Accelerator(ui::VKEY_J, ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN)}) {
+      Check(!p.widget_->GetFocusManager()->HasPriorityHandler(page_key) &&
+            p.PreHandleKeyboardEvent(page, {blink::WebInputEvent::Type::kRawKeyDown, page_key}) == content::KeyboardEventProcessingResult::NOT_HANDLED,
+            "page-level shortcuts register at kNormalPriority and do not preempt web keydown");
+    }
 
     p.widget_->active = false;
     browser.active = true;

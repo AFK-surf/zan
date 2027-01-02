@@ -282,8 +282,8 @@ struct NativeWebKeyboardEvent {
 }
 using Event = input::NativeWebKeyboardEvent;
 namespace ui {
-constexpr int VKEY_ESCAPE = 27, EF_NONE = 0, EF_SHIFT_DOWN = 1, EF_CONTROL_DOWN = 2, EF_COMMAND_DOWN = 8;
-constexpr int VKEY_C = 0x43, VKEY_L = 0x4C, VKEY_O = 0x4F, VKEY_W = 0x57, VKEY_R = 0x52, VKEY_0 = 0x30;
+constexpr int VKEY_ESCAPE = 27, EF_NONE = 0, EF_SHIFT_DOWN = 1, EF_CONTROL_DOWN = 2, EF_ALT_DOWN = 4, EF_COMMAND_DOWN = 8;
+constexpr int VKEY_C = 0x43, VKEY_F = 0x46, VKEY_I = 0x49, VKEY_J = 0x4A, VKEY_L = 0x4C, VKEY_O = 0x4F, VKEY_P = 0x50, VKEY_R = 0x52, VKEY_S = 0x53, VKEY_W = 0x57, VKEY_0 = 0x30;
 constexpr int VKEY_OEM_PLUS = 0xBB, VKEY_OEM_MINUS = 0xBD, VKEY_OEM_4 = 0xDB, VKEY_OEM_6 = 0xDD;
 struct Accelerator : Event {
   Accelerator(int c, int m) : Event{c, m} {}
@@ -499,11 +499,11 @@ int main() {
   assert(host.closes == 1);
   host.url_edit_open_ = false;
   assert(host.PreHandleKeyboardEvent(nullptr, Event{27, 1}) == K::NOT_HANDLED);
-  assert(host.PreHandleKeyboardEvent(nullptr, Event{'O', 2}) == K::HANDLED);
-  assert(host.window.commands == 1);
-  assert(host.PreHandleKeyboardEvent(nullptr, Event{'R', 2}) == K::HANDLED);
-  assert(host.PreHandleKeyboardEvent(nullptr, Event{'R', 3}) == K::HANDLED);
-  assert(host.window.commands == 3);
+  assert(host.PreHandleKeyboardEvent(nullptr, Event{'O', 2}) == K::HANDLED && host.window.commands == 1);
+  assert(host.PreHandleKeyboardEvent(nullptr, Event{'R', 2}) == K::HANDLED && host.PreHandleKeyboardEvent(nullptr, Event{'R', 3}) == K::HANDLED && host.window.commands == 3);
+  for (Event e : {Event{0x46, 2}, Event{0x50, 2}, Event{0x53, 2}, Event{0x49, 3}, Event{0x4A, 3}, Event{0x7B, 0}}) {
+    assert(host.PreHandleKeyboardEvent(nullptr, e) == K::NOT_HANDLED);
+  }
   Provider prefs{{8, 9}};
   Launch(Select({1}, Startup::kYes, Provider{}));
   assert(!opens_browser);

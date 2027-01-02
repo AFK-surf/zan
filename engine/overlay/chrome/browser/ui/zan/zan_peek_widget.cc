@@ -18,11 +18,15 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "build/build_config.h"
+#include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
+#include "chrome/browser/devtools/devtools_toggle_action.h"
+#include "chrome/browser/devtools/devtools_window.h"
 #include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/navigator/browser_navigator.h"
@@ -45,6 +49,7 @@
 #include "chrome/browser/ui/zan/zan_session_placement.h"
 #include "chrome/browser/ui/zan/zan_split_header_policy.h"
 #include "chrome/browser/ui/zan/zan_standalone_web_contents_host.h"
+#include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/common/pref_names.h"
 #include "components/input/native_web_keyboard_event.h"
@@ -74,6 +79,7 @@
 #include "content/public/common/page_zoom.h"
 #include "content/public/common/referrer.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
 #include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
@@ -1418,6 +1424,7 @@ ZanPeekWidget::ZanPeekWidget(views::View* anchor_view,
 }
 
 ZanPeekWidget::~ZanPeekWidget() {
+  zoom_observation_.Reset();
   page_observer_.reset();
   std::erase(PeekRegistry(), this);
   UnregisterAcceleratorsFrom(widget_.get());
@@ -1860,15 +1867,21 @@ void ZanPeekWidget::RegisterAcceleratorsOn(views::Widget* target,
   if (include_window_commands) {
     static_assert(ui::VKEY_C == kStandaloneKeyC &&
                   ui::VKEY_D == kStandaloneKeyD &&
+                  ui::VKEY_F == kStandaloneKeyF &&
+                  ui::VKEY_I == kStandaloneKeyI &&
+                  ui::VKEY_J == kStandaloneKeyJ &&
                   ui::VKEY_L == kStandaloneKeyL &&
                   ui::VKEY_O == kStandaloneKeyO &&
+                  ui::VKEY_P == kStandaloneKeyP &&
                   ui::VKEY_R == kStandaloneKeyR &&
+                  ui::VKEY_S == kStandaloneKeyS &&
                   ui::VKEY_W == kStandaloneKeyW &&
                   ui::VKEY_0 == kStandaloneKey0 &&
                   ui::VKEY_NUMPAD0 == kStandaloneKeyNumpad0 &&
                   ui::VKEY_ADD == kStandaloneKeyAdd &&
                   ui::VKEY_SUBTRACT == kStandaloneKeySubtract &&
                   ui::VKEY_F5 == kStandaloneKeyF5 &&
+                  ui::VKEY_F12 == kStandaloneKeyF12 &&
                   ui::VKEY_OEM_PLUS == kStandaloneKeyOemPlus &&
                   ui::VKEY_OEM_MINUS == kStandaloneKeyOemMinus &&
                   ui::VKEY_OEM_4 == kStandaloneKeyOem4 &&
@@ -1906,6 +1919,37 @@ void ZanPeekWidget::RegisterAcceleratorsOn(views::Widget* target,
           ui::Accelerator(ui::VKEY_LEFT, ui::EF_ALT_DOWN),
           ui::Accelerator(ui::VKEY_RIGHT, ui::EF_ALT_DOWN)}) {
       focus->RegisterAccelerator(accel, ui::AcceleratorManager::kHighPriority,
+                                 this);
+    }
+#endif
+    // Page-level shortcuts register at kNormalPriority so web pages receive
+    // keydown first and may call preventDefault() before Peek handles them.
+    for (const ui::Accelerator& accel :
+         {ui::Accelerator(ui::VKEY_F, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_P, ui::EF_PLATFORM_ACCELERATOR),
+          ui::Accelerator(ui::VKEY_S, ui::EF_PLATFORM_ACCELERATOR)}) {
+      focus->RegisterAccelerator(accel, ui::AcceleratorManager::kNormalPriority,
+                                 this);
+    }
+#if BUILDFLAG(IS_MAC)
+    for (const ui::Accelerator& accel :
+         {ui::Accelerator(ui::VKEY_S,
+                          ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_I,
+                          ui::EF_PLATFORM_ACCELERATOR | ui::EF_ALT_DOWN),
+          ui::Accelerator(ui::VKEY_J,
+                          ui::EF_PLATFORM_ACCELERATOR | ui::EF_ALT_DOWN)}) {
+      focus->RegisterAccelerator(accel, ui::AcceleratorManager::kNormalPriority,
+                                 this);
+    }
+#else
+    for (const ui::Accelerator& accel :
+         {ui::Accelerator(ui::VKEY_F12, ui::EF_NONE),
+          ui::Accelerator(ui::VKEY_I,
+                          ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN),
+          ui::Accelerator(ui::VKEY_J,
+                          ui::EF_PLATFORM_ACCELERATOR | ui::EF_SHIFT_DOWN)}) {
+      focus->RegisterAccelerator(accel, ui::AcceleratorManager::kNormalPriority,
                                  this);
     }
 #endif
@@ -2123,6 +2167,86 @@ void ZanPeekWidget::ZoomPage(content::PageZoom zoom) {
   zoom::PageZoom::Zoom(contents_.get(), zoom);
 }
 
+void ZanPeekWidget::FindInPage() {
+  PromoteAndRunCommand(IDC_FIND);
+}
+
+void ZanPeekWidget::PrintPage() {
+  PromoteAndRunCommand(IDC_PRINT);
+}
+
+void ZanPeekWidget::SavePage() {
+  PromoteAndRunCommand(IDC_SAVE_PAGE);
+}
+
+void ZanPeekWidget::OpenDevTools(bool show_console) {
+  if (!CanRunPeekPageShortcut(IsOpen(), contents_ != nullptr,
+                              beforeunload_pending_)) {
+    return;
+  }
+  if (show_console) {
+    DevToolsWindow::OpenDevToolsWindow(
+        contents_.get(), DevToolsToggleAction::ShowConsolePanel(),
+        DevToolsOpenedByAction::kMainMenuOrMainShortcut);
+  } else {
+    DevToolsWindow::OpenDevToolsWindow(
+        contents_.get(), DevToolsOpenedByAction::kMainMenuOrMainShortcut);
+  }
+}
+
+void ZanPeekWidget::PromoteAndRunCommand(int command_id) {
+  if (!CanRunPeekPageShortcut(IsOpen(), contents_ != nullptr,
+                              beforeunload_pending_) ||
+      switch_ || !browser_) {
+    return;
+  }
+  base::WeakPtr<BrowserWindowInterface> target = browser_->GetWeakPtr();
+  if (!PromoteToTab(/*activate=*/true)) {
+    return;
+  }
+  if (target && !target->IsDeleteScheduled()) {
+    chrome::ExecuteCommand(target.get(), command_id);
+  }
+}
+
+void ZanPeekWidget::OnZoomControllerDestroyed(
+    zoom::ZoomController* /*source*/) {
+  zoom_observation_.Reset();
+}
+
+void ZanPeekWidget::OnZoomChanged(
+    const zoom::ZoomController::ZoomChangedEventData& data) {
+  if (!CanRunPeekPageShortcut(IsOpen(), contents_ != nullptr,
+                              beforeunload_pending_) ||
+      data.web_contents != contents_.get() || !widget_ || widget_->IsClosed()) {
+    return;
+  }
+  const GURL& visible = contents_->GetVisibleURL();
+  const GURL& url =
+      !visible.is_valid() ? contents_->GetLastCommittedURL() : visible;
+  const int old_percent = static_cast<int>(
+      std::lround(blink::ZoomLevelToZoomFactor(data.old_zoom_level) * 100.0));
+  const int new_percent = static_cast<int>(
+      std::lround(blink::ZoomLevelToZoomFactor(data.new_zoom_level) * 100.0));
+  ZoomToastInput input;
+  input.is_active_tab = true;
+  input.is_active_host_window =
+      widget_->IsActive() || (browser_widget_ && browser_widget_->IsActive());
+  input.is_empty_placeholder = false;
+  input.is_blank_or_internal_ntp = !url.is_valid() || url.IsAboutBlank() ||
+                                   IsAboutBlankSpec(url.spec()) ||
+                                   IsInternalNewTabUrlSpec(url.spec());
+  input.is_pdf_document = IsPdfMimeType(contents_->GetContentsMimeType());
+  input.has_persistent_zoom_indicator = false;
+  input.sidebar_collapsed = false;
+  input.can_show_bubble = data.can_show_bubble;
+  input.old_zoom_percent = old_percent;
+  input.new_zoom_percent = new_percent;
+  if (ShouldShowZoomToast(input)) {
+    ShowToast(FormatZoomToast(new_percent));
+  }
+}
+
 void ZanPeekWidget::ContentsZoomChange(bool zoom_in) {
   ZoomPage(zoom_in ? content::PAGE_ZOOM_IN : content::PAGE_ZOOM_OUT);
 }
@@ -2156,9 +2280,19 @@ void ZanPeekWidget::AttachStandaloneHost() {
       contents_.get(), profile, widget_.get(), web_view_,
       base::BindRepeating(&ZanPeekWidget::OnStandaloneModalBlockedChanged,
                           weak_factory_.GetWeakPtr()));
+  if (auto* zoom_ctrl =
+          zoom::ZoomController::FromWebContents(contents_.get())) {
+    if (!zoom_observation_.IsObservingSource(zoom_ctrl)) {
+      zoom_observation_.Reset();
+      zoom_observation_.Observe(zoom_ctrl);
+    }
+  } else {
+    zoom_observation_.Reset();
+  }
 }
 
 void ZanPeekWidget::DetachStandaloneHost(bool for_promote) {
+  zoom_observation_.Reset();
   if (standalone_host_) {
     standalone_host_->DetachForPromoteOrDestroy(for_promote);
   }
@@ -2179,6 +2313,7 @@ std::unique_ptr<content::WebContents> ZanPeekWidget::TakeContents(
     bool cancel_dialogs,
     bool for_promote) {
   beforeunload_pending_ = false;
+  zoom_observation_.Reset();
   page_observer_.reset();
   if (cancel_dialogs) {
     CancelPageDialogs();
@@ -3060,6 +3195,21 @@ bool ZanPeekWidget::AcceleratorPressed(const ui::Accelerator& accelerator) {
     case StandaloneShortcutAction::kZoomReset:
       ZoomPage(content::PAGE_ZOOM_RESET);
       return true;
+    case StandaloneShortcutAction::kFind:
+      FindInPage();
+      return true;
+    case StandaloneShortcutAction::kPrint:
+      PrintPage();
+      return true;
+    case StandaloneShortcutAction::kSavePage:
+      SavePage();
+      return true;
+    case StandaloneShortcutAction::kDevTools:
+      OpenDevTools(/*show_console=*/false);
+      return true;
+    case StandaloneShortcutAction::kDevToolsConsole:
+      OpenDevTools(/*show_console=*/true);
+      return true;
   }
 }
 
@@ -3312,6 +3462,7 @@ void ZanPeekWidget::OnWidgetDestroying(views::Widget* widget) {
     return;
   }
   if (widget == widget_.get()) {
+    zoom_observation_.Reset();
     UnregisterAcceleratorsFrom(widget);
     // The Peek window closed natively: Peek ends at once, never hidden nor
     // moved while its widget is destroyed.

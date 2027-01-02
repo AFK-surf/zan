@@ -12,10 +12,13 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_multi_source_observation.h"
+#include "base/scoped_observation.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_peek_switch.h"
+#include "components/zoom/zoom_controller.h"
+#include "components/zoom/zoom_observer.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "content/public/common/page_zoom.h"
@@ -77,7 +80,8 @@ enum class SplitHeaderIntent;
 // Owned by the sidebar `ZanShellView` of the same browser window.
 class ZanPeekWidget : public content::WebContentsDelegate,
                       public views::WidgetObserver,
-                      public ui::AcceleratorTarget {
+                      public ui::AcceleratorTarget,
+                      public zoom::ZoomObserver {
  public:
   enum class PromoteResult {
     kOk,
@@ -210,6 +214,11 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   bool CanHandleAccelerators() const override;
   bool AcceleratorPressed(const ui::Accelerator& accelerator) override;
 
+  // zoom::ZoomObserver:
+  void OnZoomControllerDestroyed(zoom::ZoomController* source) override;
+  void OnZoomChanged(
+      const zoom::ZoomController::ZoomChangedEventData& data) override;
+
  private:
   views::Widget* GetBrowserWidget() const;
   // The active tab's page, or both pages of its split.
@@ -310,6 +319,11 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void ReloadPage(bool bypass_cache);
   void GoHistory(int step);
   void ZoomPage(content::PageZoom zoom);
+  void FindInPage();
+  void PrintPage();
+  void SavePage();
+  void OpenDevTools(bool show_console);
+  void PromoteAndRunCommand(int command_id);
   // Goes where the address typed leads (a search among them); false when
   // nowhere Peek may.
   bool NavigateTyped(const std::u16string& text);
@@ -385,6 +399,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   std::unique_ptr<ZanPeekTabArming> tab_arming_;
   base::ScopedMultiSourceObservation<views::Widget, views::WidgetObserver>
       widget_observations_{this};
+  base::ScopedObservation<zoom::ZoomController, zoom::ZoomObserver>
+      zoom_observation_{this};
   base::WeakPtrFactory<ZanPeekWidget> weak_factory_{this};
 };
 
