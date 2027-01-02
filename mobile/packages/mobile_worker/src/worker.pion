@@ -192,6 +192,9 @@ fn fetch_reason(err : fetch::FetchError) -> mobile_core::SyncDiagReason {
       Some(ioerr::ErrorKind::HostNotFound) | Some(ioerr::ErrorKind::HostLookupTemporary) => .Dns
       Some(ioerr::ErrorKind::ConnectionRefused) | Some(ioerr::ErrorKind::NetworkUnreachable) | Some(ioerr::ErrorKind::HostUnreachable) | Some(ioerr::ErrorKind::ConnectionReset) | Some(ioerr::ErrorKind::ConnectionAborted) => .Connect
       Some(ioerr::ErrorKind::TimedOut) => .Timeout
+      Some(ioerr::ErrorKind::NotConnected) | Some(ioerr::ErrorKind::BrokenPipe) | Some(ioerr::ErrorKind::UnexpectedEof) => .Connect
+      // send() uses in-memory bodies. Plain socket read/write errors can lack a cause.
+      None => .Connect
       _ => if err.kind is fetch::ErrorKind::Connect { .Connect } else { .Unknown }
     }
     _ => .Unknown
@@ -200,7 +203,6 @@ fn fetch_reason(err : fetch::FetchError) -> mobile_core::SyncDiagReason {
 
 fn http_reason(status : Int) -> mobile_core::SyncDiagReason {
   if status >= 300 && status < 400 { return .Redirect }
-  if status >= 200 && status < 300 { return .Parse }
   .Http(status)
 }
 
@@ -243,16 +245,6 @@ fn identity_failure(reason : mobile_core::SyncDiagReason, refreshing : Bool) -> 
     Quota => .QuotaExceeded
     Dns | Connect | Timeout => .Offline
     _ => .TransportError(if refreshing { "refresh" } else { "about" })
-  }
-}
-
-// DAL knows which 403s are retryable. Keep its distinction and discard all free text.
-fn drive_failure(kind : mobile_core::SyncFailureKind, diag : mobile_core::SyncDiag) -> (mobile_core::SyncFailureKind, mobile_core::SyncDiag) {
-  match kind {
-    QuotaExceeded => (kind, mobile_core::SyncDiag::new(diag.stage, .Quota))
-    RateLimited if diag.reason == .Http(403) => (kind, mobile_core::SyncDiag::new(diag.stage, .RateLimit))
-    TransportError(_) => (.TransportError("sync"), diag)
-    _ => (kind, diag)
   }
 }
 
@@ -329,19 +321,6 @@ fn handle_sync_cmd_inner(
   let is_cancelled = fn(wg : Int, ep : Int) {
     guard_.epoch_atom.load() != ep || blocked_epoch.load() == ep || guard_.worker_gen_atom.load() != wg
   }
-  // One diagnostic per command. A successful response only becomes PARSE if the
-  // consumer rejects it. Every subsequent request replaces the previous attempt.
-  let mut diag = mobile_core::SyncDiag::new(.Decode, .Parse)
-  let checked_exec = fn(spec : seep_webdav::HttpRequestSpec) {
-    let stage : mobile_core::SyncDiagStage = match spec.method {
-      "GET" => if spec.path.contains("/files?") { .List } else { .Read }
-      "DELETE" => .Delete
-      _ => .Write
-    }
-    let response = http_exec(spec)
-    diag = mobile_core::SyncDiag::new(stage, match response { Ok(r) => http_reason(r.status); Err(reason) => reason })
-    response
-  }
   match cmd {
     ExchangeToken(wg, ep, rid, token_url, form_body, api_base, now_ms) => {
       let cancelled = fn() { is_cancelled(wg, ep) }
@@ -377,11 +356,10 @@ fn handle_sync_cmd_inner(
     RunSync(req) => {
       let cancelled = fn() { is_cancelled(req.worker_gen, req.session_epoch) }
       if cancelled() { return }
-      let finish_failure = fn(kind : mobile_core::SyncFailureKind) {
+      let finish_failure = fn(kind : mobile_core::SyncFailureKind, diag : mobile_core::SyncDiag) {
         if cancelled() { return }
         if kind == mobile_core::SyncFailureKind::AuthExpired { blocked_epoch.store(req.session_epoch) }
-        let (failure, code) = drive_failure(kind, diag)
-        emit(zan_mobile_app::SyncEv::SyncFailed(req.worker_gen, req.session_epoch, req.sync_seq, failure, code))
+        emit(zan_mobile_app::SyncEv::SyncFailed(req.worker_gen, req.session_epoch, req.sync_seq, kind, diag))
       }
       let can_refresh = req.refresh_token != "" && req.token_url != "" && req.oauth_client_id != ""
       let refresh = fn() -> Result[String, mobile_core::SyncDiagReason] {
@@ -404,8 +382,7 @@ fn handle_sync_cmd_inner(
         }
       }
       let refresh_failed = fn(reason : mobile_core::SyncDiagReason) {
-        diag = mobile_core::SyncDiag::new(.TokenRefresh, reason)
-        finish_failure(identity_failure(reason, true))
+        finish_failure(identity_failure(reason, true), mobile_core::SyncDiag::new(.TokenRefresh, reason))
       }
       // An unbound snapshot cannot contain the account's disk edits. Only a
       // new request after AccountBound and LoadPendingPins may enter the cycle.
@@ -424,13 +401,12 @@ fn handle_sync_cmd_inner(
         match identity {
           Ok(email) => emit(zan_mobile_app::SyncEv::AccountChecked(req.worker_gen, req.session_epoch, req.sync_seq, email))
           Err(reason) => {
-            diag = mobile_core::SyncDiag::new(.About, reason)
-            finish_failure(identity_failure(reason, false))
+            finish_failure(identity_failure(reason, false), mobile_core::SyncDiag::new(.About, reason))
           }
         }
         return
       }
-      let fail = fn() { finish_failure(.TransportError("decode")) }
+      let fail = fn() { finish_failure(.TransportError("decode"), mobile_core::SyncDiag::new(.Decode, .Parse)) }
       let normal_tabs = match zan_mobile_app::decode_mobile_tabs_json(req.tabs_json) { Ok(t) => t; Err(_) => { fail(); return } }
       let (pending_pins, pending_spaces) = if zan_sync_core::trim_ws(req.pending_pins_json) == "" { ([], []) } else {
         match zan_sync_core::parse_spaces_doc(req.pending_pins_json) { Ok(d) => (d.pinned_tabs, d.spaces); Err(_) => { fail(); return } }
@@ -445,7 +421,7 @@ fn handle_sync_cmd_inner(
       let pending_deletes = match decode_pending_history_deletes_json(req.pending_history_deletes_json) { Ok(v) => v; Err(_) => { fail(); return } }
       let self_incog = match mobile_core::decode_self_incognito_spaces_pairs(req.self_incognito_spaces_json) { Ok(v) => v; Err(_) => { fail(); return } }
       let checkpoint = match zan_mobile_app::decode_sync_checkpoint(req.history_cursors_json) { Ok(c) => c; Err(_) => { fail(); return } }
-      let drive_exec = fn(spec : seep_webdav::HttpRequestSpec) { if cancelled() { Err(mobile_core::SyncDiagReason::Cancelled) } else { checked_exec(spec) } }
+      let drive_exec = fn(spec : seep_webdav::HttpRequestSpec) { if cancelled() { Err(mobile_core::SyncDiagReason::Cancelled) } else { http_exec(spec) } }
       let run_once = fn(tok : String) {
         let input = mobile_core::DriveSyncInput::{
           config: dal::GdriveConfig::{ access_token: tok, api_base: req.api_base, upload_base: req.upload_base },
@@ -454,7 +430,6 @@ fn handle_sync_cmd_inner(
         }
         mobile_core::run_drive_sync_cycle(
           input, drive_exec, should_cancel=cancelled, selected_bucket=checkpoint.binding.unwrap_or(""), keep_root=checkpoint.binding == Some(""),
-          on_preflight=fn() { diag = mobile_core::SyncDiag::new(.Write, .Parse) },
           pending_spaces=pending_spaces,
           pending_space_edits=pending_space_edits,
           pending_bookmarks=pending_bookmarks,
@@ -464,7 +439,7 @@ fn handle_sync_cmd_inner(
         )
       }
       let mut res = run_once(req.access_token)
-      if !cancelled() && res is Err(mobile_core::SyncFailureKind::AuthExpired) && can_refresh {
+      if !cancelled() && res is Err(f) && f.kind == .AuthExpired && can_refresh {
         match refresh() {
           Err(reason) => { refresh_failed(reason); return }
           Ok(token) => if !cancelled() { res = run_once(token) }
@@ -473,24 +448,18 @@ fn handle_sync_cmd_inner(
       if cancelled() { return }
       match res {
         Ok(out) => emit(zan_mobile_app::SyncEv::SyncDone(zan_mobile_app::encode_sync_done_payload(req.worker_gen, req.session_epoch, req.sync_seq, out)))
-        Err(kind) => finish_failure(kind)
+        Err(f) => finish_failure(f.kind, f.diag)
       }
     }
     DeleteRemoteDeviceData(wg, ep, access_token, api_base, upload_base, self_device_id) => {
       let cancelled = fn() { is_cancelled(wg, ep) }
       if cancelled() { return }
       let cfg = dal::GdriveConfig::{ access_token, api_base, upload_base }
-      let drive_exec = fn(spec : seep_webdav::HttpRequestSpec) { if cancelled() { Err(mobile_core::SyncDiagReason::Cancelled) } else { checked_exec(spec) } }
+      let drive_exec = fn(spec : seep_webdav::HttpRequestSpec) { if cancelled() { Err(mobile_core::SyncDiagReason::Cancelled) } else { http_exec(spec) } }
       let res = mobile_core::delete_remote_device_data(cfg, self_device_id, drive_exec, should_cancel=cancelled)
       if cancelled() { return }
-      if res is Err(mobile_core::SyncFailureKind::AuthExpired) { blocked_epoch.store(ep) }
-      match res {
-        Ok(_) => emit(zan_mobile_app::SyncEv::RemoteDeviceDataDeleted(wg, ep, res, diag))
-        Err(kind) => {
-          let (failure, code) = drive_failure(kind, diag)
-          emit(zan_mobile_app::SyncEv::RemoteDeviceDataDeleted(wg, ep, Err(failure), code))
-        }
-      }
+      if res is Err(f) && f.kind == .AuthExpired { blocked_epoch.store(ep) }
+      emit(zan_mobile_app::SyncEv::RemoteDeviceDataDeleted(wg, ep, res))
     }
   }
 }

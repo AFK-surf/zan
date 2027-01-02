@@ -4463,7 +4463,7 @@ test "clock rollback visit_id collision preserves private vs public Space owners
 }
 
 fn must_sync_ok(
-  r : Result[mobile_core::DriveSyncOutput, mobile_core::SyncFailureKind],
+  r : Result[mobile_core::DriveSyncOutput, mobile_core::DriveFailure],
 ) -> mobile_core::DriveSyncOutput {
   match r {
     Ok(v) => v
@@ -7879,7 +7879,7 @@ test "structured transport errors use kind and cause even when the message is mi
   let dns = fetch::FetchError::{ kind: .Connect, message: secret, cause: Some(cause) }
   debug_assert(fetch_reason(dns) == .Dns, "DNS via structured cause")
   for kind in [fetch::ErrorKind::Connect, fetch::ErrorKind::Io] {
-    for cause_kind in [ioerr::ErrorKind::HostLookupTemporary, .HostNotFound, .TimedOut, .ConnectionRefused, .NetworkUnreachable, .HostUnreachable, .ConnectionReset, .ConnectionAborted] {
+    for cause_kind in [ioerr::ErrorKind::HostLookupTemporary, .HostNotFound, .TimedOut, .ConnectionRefused, .NetworkUnreachable, .HostUnreachable, .ConnectionReset, .ConnectionAborted, .NotConnected, .BrokenPipe, .UnexpectedEof] {
       let reason = fetch_reason(fetch::FetchError::{ kind, message: secret, cause: Some(ioerr::new(cause_kind, secret)) })
       let expected : mobile_core::SyncDiagReason = match cause_kind { HostLookupTemporary | HostNotFound => .Dns; TimedOut => .Timeout; _ => .Connect }
       debug_assert(reason == expected && identity_failure(reason, false) == .Offline, "structured offline cause")
@@ -7887,12 +7887,41 @@ test "structured transport errors use kind and cause even when the message is mi
   }
   let cases : Array[(fetch::ErrorKind, mobile_core::SyncDiagReason)] = [
     (.Tls, .Tls), (.ReadTimeout, .Timeout), (.ConnectTimeout, .Timeout), (.Timeout, .Timeout),
-    (.Proxy, .Proxy), (.RedirectLoop, .Redirect), (.Connect, .Connect), (.Aborted, .Cancelled),
+    (.Proxy, .Proxy), (.RedirectLoop, .Redirect), (.Connect, .Connect), (.Io, .Connect), (.Protocol, .Parse), (.Aborted, .Cancelled),
   ]
   for item in cases {
     let reason = fetch_reason(fetch::FetchError::{ kind: item.0, message: secret, cause: None })
     debug_assert(reason == item.1, "fetch kind")
   }
+}
+
+test "Drive transport failures preserve offline status and retry without reachability callbacks" {
+  let (app, ctrl) = restart_fixture()
+  let (sw, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  let _ = ctrl.activate_session("mock", Some("lin@example.com"), refresh_token="mock-refresh")
+  for cause in [ioerr::ErrorKind::ConnectionRefused, .NetworkUnreachable, .ConnectionReset, .HostNotFound, .TimedOut] {
+    let err = fetch::FetchError::{ kind: .Io, message: "parse", cause: Some(ioerr::new(cause, "parse")) }
+    let code = match cause { HostNotFound => "DNS"; TimedOut => "TIMEOUT"; _ => "CONNECT" }
+    debug_assert(app.request_sync(), "manual retry during backoff")
+    let cmd = match ctx.recv() { Some(c) => c; None => panic("missing sync") }
+    handle_sync_cmd(cmd, ctrl.worker_guard(), fn(_) { Err(fetch_reason(err)) }, fn(ev) { app.handle_sync_event(ev) })
+    debug_assert(app.sync_diagnostic_code() == "LIST · " + code && app.sync_ui_state() == .Offline, "retain the network cause")
+    debug_assert(!app.sync_banner_kind().message().contains("Could not update") && ctrl.scheduler.backoff_until_ms().is_some(), "offline backoff")
+  }
+  debug_assert(app.sync_banner_kind() == .Waiting, "repeated disconnects wait for a connection")
+  let (pw, saves) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  app.attach_persist_worker(pw)
+  app.handle_persist_event(.SavedTokens(app.ctrl_gen(), app.token_persist_seq(), Err("disk full")))
+  debug_assert(app.trigger_sync_recovery() && app.sync_banner_kind() == .Retrying, "Retry Sync overrides backoff")
+  pw.close()
+  debug_assert(saves.recv() is Some(.SaveTokens(_, _, _)) && saves.recv() is None, "banner retries the failed save once")
+  app.handle_persist_event(.SavedTokens(app.ctrl_gen(), app.token_persist_seq(), Ok(())))
+  let next = match ctx.recv() { Some(c) => c; None => panic("missing retry") }
+  let srv = MockServer::new()
+  handle_sync_cmd(next, ctrl.worker_guard(), fn(r) { srv.handle(r) }, fn(ev) { app.handle_sync_event(ev) })
+  debug_assert(app.sync_ui_state() is .Synced(_) && app.sync_diagnostic_code() == "" && ctrl.scheduler.backoff_until_ms() is None, "recovered")
+  sw.close()
 }
 
 test "failed refresh reports the token endpoint, while a successful refresh reports the retried operation" {

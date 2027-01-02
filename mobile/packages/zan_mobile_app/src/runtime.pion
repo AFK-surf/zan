@@ -124,7 +124,7 @@ pub enum SyncEv {
   TokensRefreshed(Int, Int, String)
   SyncDone(SyncDonePayload)
   SyncFailed(Int, Int, Int, mobile_core::SyncFailureKind, mobile_core::SyncDiag)
-  RemoteDeviceDataDeleted(Int, Int, Result[Int, mobile_core::SyncFailureKind], mobile_core::SyncDiag)
+  RemoteDeviceDataDeleted(Int, Int, Result[Int, mobile_core::DriveFailure])
 }
 
 pub fn SyncEv::worker_gen(self : SyncEv) -> Int {
@@ -134,7 +134,7 @@ pub fn SyncEv::worker_gen(self : SyncEv) -> Int {
     TokensRefreshed(wg, _, _) => wg
     SyncDone(p) => p.worker_gen
     SyncFailed(wg, _, _, _, _) => wg
-    RemoteDeviceDataDeleted(wg, _, _, _) => wg
+    RemoteDeviceDataDeleted(wg, _, _) => wg
   }
 }
 
@@ -805,7 +805,7 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
       self.scheduler.on_sync_failure(now_ms, auth_expired=false)
       SyncApplyOutcome::ErrorUpdated
     }
-    RemoteDeviceDataDeleted(_, epoch, res, diag) => {
+    RemoteDeviceDataDeleted(_, epoch, res) => {
       if epoch != self.session_epoch || !self.delete_in_flight { return SyncApplyOutcome::Ignored }
       self.delete_in_flight = false
       match res {
@@ -815,7 +815,9 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
           self.store.ui_state = if self.is_signed_in() { mobile_core::SyncUiState::Ready } else { mobile_core::SyncUiState::SignedOut }
           SyncApplyOutcome::SnapshotSynced
         }
-        Err(kind) => {
+        Err(failure) => {
+          let kind = failure.kind
+          let diag = failure.diag
           let want_sync = self.sync_pending_followup
           if kind == mobile_core::SyncFailureKind::AuthExpired {
             let _ = self.advance_epoch()
@@ -828,7 +830,7 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
           }
           self.diagnostic = Some(diag)
           self.store.ui_state = mobile_core::SyncUiState::from_failure(kind)
-          let is_cancelled = kind == mobile_core::SyncFailureKind::TransportError("cancelled")
+          let is_cancelled = diag.reason == .Cancelled
           if !is_cancelled && (want_sync || self.scheduler.has_dirty() || self.scheduler.next_due_ms().is_some()) {
             self.scheduler.on_sync_failure(now_ms, auth_expired=false)
           }

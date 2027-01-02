@@ -1161,6 +1161,9 @@ test "sync scheduler wiring: visibility flush, stale triggers, backoff banner (>
   now.v = 281000L
   state.handle_sync_event(SyncEv::SyncFailed(0, ep, r_b1.sync_seq, mobile_core::SyncFailureKind::TransportError("net2"), mobile_core::SyncDiag::new(.List, .Http(503))))
   debug_assert(state.sync_banner_kind() == mobile_core::SyncBannerKind::ConsecutiveFailures(2), "2nd failure surfaces banner")
+  state.on_network_online_change(false)
+  debug_assert(state.sync_banner_kind() == .Waiting && !state.trigger_sync_recovery(), "host offline blocks banner retry")
+  state.on_network_online_change(true)
   now.v = 400999L
   debug_assert(!state.tick_sync_scheduler(), "blocked during 120s backoff")
   now.v = 401000L
@@ -3233,7 +3236,7 @@ test "lifecycle: deferred followup behind offline deletion recovers" {
 
   // Delete completes while still offline: still 0 offline RunSync, in_flight stays false.
   now.v = 4000L
-  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(0, ep, Ok(1), mobile_core::SyncDiag::new(.Delete, .Http(503))))
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(0, ep, Ok(1)))
   debug_assert(!ctrl.scheduler.is_in_flight(), "scheduler remains idle while still offline after delete")
 
   // Reconnect triggers exactly 1 recovered coalesced sync.
@@ -3572,7 +3575,7 @@ test "a failed delete with an earlier followup respects scheduled backoff" {
 
   // Delete fails with 503 -> arms 30s backoff; followup MUST NOT bypass backoff immediately.
   now.v = 13000L
-  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(0, ep, Err(mobile_core::SyncFailureKind::TransportError("503")), mobile_core::SyncDiag::new(.Delete, .Http(503))))
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(0, ep, Err(mobile_core::DriveFailure::{ kind: .TransportError("503"), diag: mobile_core::SyncDiag::new(.Delete, .Http(503)) })))
   debug_assert(!ctrl.scheduler.is_in_flight(), "failed delete did not bypass backoff with immediate RunSync")
   debug_assert(ctrl.scheduler.backoff_until_ms() == Some(43000L), "failed delete armed 30s backoff")
   debug_assert(state.next_sync_wake_delay_ms().is_some(), "wake armed for backoff expiry")
@@ -3720,11 +3723,11 @@ test "old delete error cannot settle a new delete" {
   }
 
   // Late AuthExpired from replaced worker MUST be ignored: new delete stays in flight and session stays signed in.
-  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(old_wg, ep, Err(mobile_core::SyncFailureKind::AuthExpired), mobile_core::SyncDiag::new(.Delete, .Http(503))))
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(old_wg, ep, Err(mobile_core::DriveFailure::{ kind: .AuthExpired, diag: mobile_core::SyncDiag::new(.Delete, .Http(401)) })))
   debug_assert(ctrl.is_delete_in_flight() && ctrl.is_signed_in(), "old delete AuthExpired did not settle new delete or sign out")
 
   // Real completion from new worker settles cleanly.
-  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(new_wg, ep, Ok(1), mobile_core::SyncDiag::new(.Delete, .Http(503))))
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(new_wg, ep, Ok(1)))
   debug_assert(!ctrl.is_delete_in_flight() && ctrl.is_signed_in(), "new delete settled cleanly")
 
   sw2.close()
@@ -3760,10 +3763,10 @@ test "old delete success cannot settle a new delete" {
   }
 
   // Late Ok(1) from replaced worker MUST be ignored: new delete stays in flight.
-  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(old_wg, ep, Ok(1), mobile_core::SyncDiag::new(.Delete, .Http(503))))
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(old_wg, ep, Ok(1)))
   debug_assert(ctrl.is_delete_in_flight(), "old delete Ok did not settle new delete")
 
-  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(new_wg, ep, Ok(1), mobile_core::SyncDiag::new(.Delete, .Http(503))))
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(new_wg, ep, Ok(1)))
   debug_assert(!ctrl.is_delete_in_flight(), "new delete Ok settled cleanly")
 
   sw2.close()
@@ -3838,7 +3841,7 @@ test "successful deletion cannot bypass a sync retry cooldown" {
   }
   debug_assert(!state.request_sync(), "sync deferred while delete in flight")
   now.v = 28000L
-  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(ctrl.worker_gen(), ep, Ok(1), mobile_core::SyncDiag::new(.Delete, .Http(503))))
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(ctrl.worker_gen(), ep, Ok(1)))
   debug_assert(!ctrl.scheduler.is_in_flight(), "successful deletion did not bypass active 30s retry cooldown")
 
   // Once cooldown expires, tick dispatches cleanly.
@@ -3876,7 +3879,7 @@ test "reload releases deferred sync behind a completed delete" {
 
   // Delete completes while local state reload is still buffering -> no premature RunSync.
   now.v = 28000L
-  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(ctrl.worker_gen(), ep, Ok(1), mobile_core::SyncDiag::new(.Delete, .Http(503))))
+  state.handle_sync_event(SyncEv::RemoteDeviceDataDeleted(ctrl.worker_gen(), ep, Ok(1)))
   debug_assert(!ctrl.scheduler.is_in_flight(), "deferred sync waited for local state reload")
 
   // LoadedState finishes -> deferred sync releases and dispatches cleanly.

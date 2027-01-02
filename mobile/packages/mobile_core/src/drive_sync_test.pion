@@ -10,7 +10,7 @@ import "seep_webdav"
 import "zan_sync_core"
 
 fn must_ok[T](r : Result[T, String]) -> T { match r { Ok(v) => v; Err(e) => panic("unexpected Err: " + e) } }
-fn must_sync(r : Result[DriveSyncOutput, SyncFailureKind]) -> DriveSyncOutput { match r { Ok(v) => v; Err(e) => panic("unexpected SyncErr: " + SyncUiState::from_failure(e).message()) } }
+fn must_sync(r : Result[DriveSyncOutput, DriveFailure]) -> DriveSyncOutput { match r { Ok(v) => v; Err(e) => panic("unexpected SyncErr: " + e.diag.code()) } }
 fn must_some[T](o : Option[T], msg : String) -> T { match o { Some(v) => v; None => panic("unexpected None: " + msg) } }
 
 struct FakeDriveEntry {
@@ -452,9 +452,9 @@ test "HTTP 401/429 mapping, 100-page safety limit, should_cancel 0 writes, and s
   let base_in = DriveSyncInput::{ config: test_cfg(), self_device_id: "ios-a", platform: Platform::IOS, normal_tabs: [normal_tab, incog_tab, archived_tab], pending_pins: [], history_cursors: Map::new(), now_ms: 10000L }
 
   srv.force_status = 401
-  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }) is Err(SyncFailureKind::AuthExpired), "HTTP 401 -> AuthExpired")
+  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }) is Err(failure) && failure.kind == .AuthExpired, "HTTP 401 -> AuthExpired")
   srv.force_status = 429
-  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }) is Err(SyncFailureKind::RateLimited), "HTTP 429 -> RateLimited")
+  debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }) is Err(failure) && failure.kind == .RateLimited, "HTTP 429 -> RateLimited")
   srv.force_status = 0
 
   srv.force_infinite_pages = true
@@ -597,9 +597,8 @@ test "strict rejection matrix (0 POST / 0 PATCH): mistyped fields, non-nullable 
   // Over-32 MiB payload rejection (both hard cap >32 MiB and outbound payload exceeding limit) with 0 writes.
   let srv_sz = MockDriveServer::new()
   debug_assert(check_drive_upload_size_limit("{}", max_bytes=33554433L).is_err(), ">32 MiB cap rejected")
-  let mut stage = SyncDiagStage::Decode
-  debug_assert(run_drive_sync_cycle(clean_in, fn(req) { stage = .List; srv_sz.handle(req) }, on_preflight=fn() { stage = .Write }, max_upload_bytes=10L).is_err(), "outbound tabs.json exceeding byte limit rejected")
-  debug_assert(stage == .Write, "size preflight must supersede a successful list")
+  let oversized = run_drive_sync_cycle(clean_in, fn(req) { srv_sz.handle(req) }, max_upload_bytes=10L)
+  debug_assert(oversized is Err(f) && f.diag == SyncDiag::new(.Write, .Parse), "size preflight must supersede a successful list")
   debug_assert(srv_sz.create_count == 0 && srv_sz.patch_count == 0, "0 POST / 0 PATCH on oversized payload")
 
   // P1 #1 LWW invariant regressions: blank id and missing updated_at_ms rejected on both other device and self (with & without pending pins), 0 writes.
@@ -777,6 +776,22 @@ test "secret guard: validate_outbound_sync_payload blocks passwords, passkeys, a
   debug_assert(run_drive_sync_cycle(base_in, fn(req) { srv.handle(req) }, max_upload_bytes=512L, pending_history_visits=[big_visit]).is_err(), "600-byte UTF-8 history JSONL rejected under 512B cap")
 
   debug_assert(srv.create_count == 0 && srv.patch_count == 0, "0 POST / 0 PATCH when any outbound secret or byte guard triggers")
+}
+
+test "corrupt remote history discovered on append is a read failure even with a current cursor" {
+  let ts = 1798538400000L
+  let visit = zan_sync_core::HistoryVisit::{ url: "https://example.com/a", title: "A", visited_at_ms: ts, visit_id: "a", extra: [] }
+  let deletion = zan_sync_core::HistoryDelete::{ url: "https://example.com/b", deleted_at_ms: ts, extra: [] }
+  for file in ["deletes.jsonl", "history/" + zan_sync_core::hour_bucket_from_ms(ts) + ".jsonl"] {
+    let srv = MockDriveServer::new()
+    let path = "v1/devices/phone/" + file
+    let fid = srv.seed(path, "{\n")
+    let input = profile_input()
+    input.history_cursors.set(path, (fid, 2L))
+    let result = run_drive_sync_cycle(input, fn(r) { srv.handle(r) }, pending_history_visits=[visit], pending_history_deletes=[deletion])
+    debug_assert(result is Err(f) && f.diag == SyncDiag::new(.Read, .Parse), "corrupt remote " + file)
+    debug_assert(srv.create_count == 0 && srv.patch_count == 0, "no upload after a corrupt read")
+  }
 }
 
 test "append to non-LF-terminated history/*.jsonl and deletes.jsonl projects old tail rows without resurrecting deleted history" {
