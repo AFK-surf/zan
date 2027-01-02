@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_prompt_media.h"
 
 #include <algorithm>
+#include <span>
 #include <unordered_set>
 #include <utility>
 
@@ -269,6 +270,7 @@ void ZanPromptMedia::StopAudioStream() {
     audio_capturer_.reset();
   }
   mic_level_tracker_.Reset();
+  mic_state_tracker_.Reset();
   mic_level_ = 0.0f;
 }
 
@@ -306,13 +308,22 @@ void ZanPromptMedia::OnAudioCaptured(std::unique_ptr<media::AudioBus> audio_bus,
     return;
   }
   float peak = 0.0f;
-  for (float sample : audio_bus->channel(0)) {
-    if (sample > peak) peak = sample;
+  for (int ch = 0; ch < audio_bus->channels(); ++ch) {
+    const auto channel = audio_bus->channel(ch);
+    const float ch_peak = ComputeAudioSamplesAbsPeak(
+        std::span<const float>(channel.data(), channel.size()));
+    if (ch_peak > peak) peak = ch_peak;
   }
+  const int64_t now_us = NowUs();
+  const bool state_changed = mic_state_tracker_.OnFrame(peak, now_us);
   mic_level_tracker_.SmoothAndClamp(peak);
-  float next_level = 0.0f;
-  if (mic_level_tracker_.ShouldEmit(NowUs(), &next_level)) {
+  float next_level = mic_level_;
+  const bool level_changed =
+      mic_level_tracker_.ShouldEmit(now_us, &next_level);
+  if (level_changed) {
     mic_level_ = next_level;
+  }
+  if (state_changed || level_changed) {
     NotifyStateChanged();
   }
 }

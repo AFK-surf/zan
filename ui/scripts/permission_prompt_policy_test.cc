@@ -1377,6 +1377,127 @@ void TestCooldownResetOnlyOnActualBoundsChange() {
   }
 }
 
+void TestMicMeterStateAndAnchorSnapshotSync() {
+  using zan::ComputeAudioSamplesAbsPeak;
+  using zan::kPermissionMicSilentTimeoutUs;
+  using zan::MicMeterState;
+  using zan::MicMeterStateWireName;
+  using zan::PermissionMicStateTracker;
+  using zan::ShouldPushPermissionSnapshotAfterReposition;
+
+  static_assert(zan::permission_prompt_wire::kMicState == "micState");
+  static_assert(MicMeterStateWireName(MicMeterState::kNone) == "none");
+  static_assert(MicMeterStateWireName(MicMeterState::kLive) == "live");
+  static_assert(MicMeterStateWireName(MicMeterState::kSilent) == "silent");
+
+  // Absolute-value peak extraction: negative half-cycle detected, NaN/Inf ignored.
+  {
+    const float kNaN = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    const std::array<float, 0> empty{};
+    assert(ComputeAudioSamplesAbsPeak(empty) == 0.0f);
+
+    const std::array<float, 3> neg_only{0.0f, -0.25f, -0.10f};
+    assert(ComputeAudioSamplesAbsPeak(neg_only) == 0.25f);
+
+    const std::array<float, 4> mixed{0.12f, -0.35f, 0.20f, -0.05f};
+    assert(ComputeAudioSamplesAbsPeak(mixed) == 0.35f);
+
+    const std::array<float, 5> with_non_finite{kNaN, kInf, -kInf, -0.25f, 0.10f};
+    assert(ComputeAudioSamplesAbsPeak(with_non_finite) == 0.25f);
+
+    const std::array<float, 3> only_non_finite{kNaN, kInf, -kInf};
+    assert(ComputeAudioSamplesAbsPeak(only_non_finite) == 0.0f);
+  }
+
+  // 1) Unauthorized / unstarted / stopped -> "none"; negative non-zero sample -> "live".
+  {
+    PermissionMicStateTracker st;
+    assert(st.state() == MicMeterState::kNone);
+    assert(MicMeterStateWireName(st.state()) == "none");
+
+    const std::array<float, 2> neg_buf{0.0f, -0.25f};
+    const float peak = ComputeAudioSamplesAbsPeak(neg_buf);
+    assert(peak == 0.25f);
+    assert(st.OnFrame(peak, 1'000'000));
+    assert(st.state() == MicMeterState::kLive);
+    assert(MicMeterStateWireName(st.state()) == "live");
+
+    // Subsequent non-zero frame keeps "live" without redundant notification.
+    assert(!st.OnFrame(0.15f, 1'050'000));
+    assert(st.state() == MicMeterState::kLive);
+
+    // Continuous 0.0f frames for < 2.0s stay "live" with 0 notifications.
+    int64_t t = 1'050'000;
+    for (int i = 0; i < 39; ++i) {
+      t += 50'000;  // reaches 3'000'000 (+1.95s after 1'050'000)
+      assert(!st.OnFrame(0.0f, t));
+      assert(st.state() == MicMeterState::kLive);
+    }
+    assert(!st.OnFrame(0.0f, 1'050'000 + kPermissionMicSilentTimeoutUs - 1));
+    assert(st.state() == MicMeterState::kLive);
+
+    // At exactly >= 2.0s of continuous 0.0f -> transitions to "silent" ONCE.
+    assert(st.OnFrame(0.0f, 1'050'000 + kPermissionMicSilentTimeoutUs));
+    assert(st.state() == MicMeterState::kSilent);
+    assert(MicMeterStateWireName(st.state()) == "silent");
+
+    // Further silence emits 0 state-change notifications (no 20 Hz spam).
+    assert(!st.OnFrame(0.0f, 1'050'000 + kPermissionMicSilentTimeoutUs + 50'000));
+    assert(!st.OnFrame(0.0f, 1'050'000 + kPermissionMicSilentTimeoutUs + 500'000));
+    assert(st.state() == MicMeterState::kSilent);
+
+    // NaN / Inf while silent do NOT falsely wake state back to "live".
+    const float kNaN = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    assert(!st.OnFrame(kNaN, 4'000'000));
+    assert(!st.OnFrame(kInf, 4'050'000));
+    assert(!st.OnFrame(-kInf, 4'100'000));
+    assert(st.state() == MicMeterState::kSilent);
+
+    // Any finite non-zero sample immediately restores "live".
+    assert(st.OnFrame(ComputeAudioSamplesAbsPeak(neg_buf), 4'150'000));
+    assert(st.state() == MicMeterState::kLive);
+
+    // Device switch / StopCapture resets cleanly back to "none".
+    st.Reset();
+    assert(st.state() == MicMeterState::kNone);
+    assert(MicMeterStateWireName(st.state()) == "none");
+  }
+
+  // 2) First frame being 0.0f enters "live" and transitions to "silent" at >= 2.0s.
+  {
+    PermissionMicStateTracker st;
+    assert(st.state() == MicMeterState::kNone);
+    assert(st.OnFrame(0.0f, 5'000'000));
+    assert(st.state() == MicMeterState::kLive);
+    assert(!st.OnFrame(0.0f, 5'000'000 + kPermissionMicSilentTimeoutUs - 1));
+    assert(st.state() == MicMeterState::kLive);
+    assert(st.OnFrame(0.0f, 5'000'000 + kPermissionMicSilentTimeoutUs));
+    assert(st.state() == MicMeterState::kSilent);
+    assert(!st.OnFrame(0.0f, 5'000'000 + kPermissionMicSilentTimeoutUs + 100'000));
+    assert(st.state() == MicMeterState::kSilent);
+  }
+
+  // 3) UpdateAnchor snapshot sync policy: push iff anchorEdge or cardWidth
+  //    changed while shown and undecided.
+  {
+    assert(ShouldPushPermissionSnapshotAfterReposition(
+        /*prev_flipped_above=*/false, 316, /*next_flipped_above=*/true, 316,
+        /*shown=*/true, /*decided=*/false));
+    assert(ShouldPushPermissionSnapshotAfterReposition(
+        true, 316, false, 316, true, false));
+    assert(ShouldPushPermissionSnapshotAfterReposition(
+        false, 316, false, 284, true, false));
+    assert(!ShouldPushPermissionSnapshotAfterReposition(
+        false, 316, false, 316, true, false));
+    assert(!ShouldPushPermissionSnapshotAfterReposition(
+        false, 316, true, 284, /*shown=*/false, false));
+    assert(!ShouldPushPermissionSnapshotAfterReposition(
+        false, 316, true, 284, true, /*decided=*/true));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1391,6 +1512,7 @@ int main() {
   TestPromptFamilyActivationTracker();
   TestPromptCardWindowTargeterHitTestBounds();
   TestCooldownResetOnlyOnActualBoundsChange();
+  TestMicMeterStateAndAnchorSnapshotSync();
   std::cout << "permission_prompt_policy_test: OK\n";
   return 0;
 }

@@ -77,6 +77,7 @@ class ZanPromptMedia final : public media_effects::MediaDeviceInfo::Observer {
   size_t camera_count() const { return cameras_.size(); }
   size_t mic_count() const { return mics_.size(); }
   float mic_level() const { return mic_level_; }
+  MicMeterState mic_state() const { return mic_state_tracker_.state(); }
 
  private:
   // media_effects::MediaDeviceInfo::Observer:
@@ -118,6 +119,7 @@ class ZanPromptMedia final : public media_effects::MediaDeviceInfo::Observer {
   bool capture_stopped_ = false;
   float mic_level_ = 0.0f;
   PermissionMicLevelTracker mic_level_tracker_;
+  PermissionMicStateTracker mic_state_tracker_;
   std::unique_ptr<capture_mode::AudioCapturer> audio_capturer_;
 
   base::ScopedObservation<media_effects::MediaDeviceInfo,
