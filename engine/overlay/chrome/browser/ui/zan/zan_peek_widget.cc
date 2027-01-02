@@ -2123,6 +2123,10 @@ void ZanPeekWidget::ZoomPage(content::PageZoom zoom) {
   zoom::PageZoom::Zoom(contents_.get(), zoom);
 }
 
+void ZanPeekWidget::ContentsZoomChange(bool zoom_in) {
+  ZoomPage(zoom_in ? content::PAGE_ZOOM_IN : content::PAGE_ZOOM_OUT);
+}
+
 void ZanPeekWidget::CancelPageDialogs() {
   if (!contents_ || cancelling_page_dialogs_) {
     return;

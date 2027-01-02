@@ -1981,6 +1981,10 @@ class LittleZan final : public views::WidgetDelegate,
     zoom::PageZoom::Zoom(contents_.get(), zoom);
   }
 
+  void ContentsZoomChange(bool zoom_in) override {
+    ZoomPage(zoom_in ? content::PAGE_ZOOM_IN : content::PAGE_ZOOM_OUT);
+  }
+
   bool CanHandleAccelerators() const override { return contents_ != nullptr; }
 
   bool AcceleratorPressed(const ui::Accelerator& key) override {
