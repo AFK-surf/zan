@@ -50,10 +50,12 @@ test "root priority, explicit selection and corrupt profile data fail closed bef
   let _ = srv.seed("v1/devices/mac/bookmarks.json", "{}")
   let _ = srv.seed("v1/devices/mac/profiles/a/tabs.json", "{}")
   let run = fn(id : String) { run_drive_sync_cycle(profile_input(), fn(r) { srv.handle(r) }, selected_bucket=id) }
+  let mut calls = 0
+  let invalid = run_drive_sync_cycle(profile_input(), fn(r) { calls += 1; srv.handle(r) }, selected_bucket="../bad")
+  debug_assert(calls == 1 && invalid is Err(f) && f.diag == SyncDiag::new(.Decode, .Parse), "local binding must not inherit LIST after 200")
   debug_assert(must_sync(run("")).profiles.active == "", "legacy priority")
   debug_assert(must_sync(run("a")).profiles.active == "a", "user choice")
   let writes = srv.create_count + srv.patch_count
-  debug_assert(run("../bad").is_err(), "unsafe path")
   let _ = srv.seed("v1/devices/mac/profiles/a/open_tabs.json", "{}")
   debug_assert(run("a").is_err(), "bad open tabs")
   let _ = srv.seed("v1/devices/mac/index.json", "{}")

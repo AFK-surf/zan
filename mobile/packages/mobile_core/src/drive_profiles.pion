@@ -29,7 +29,7 @@ fn split_profile_path(rest : String) -> Option[(String, String)] {
 fn discover_profiles(
   paths : Array[String], self_id : String, selected : String, keep_root : Bool,
   index : Option[zan_sync_core::ProfileIndexDoc],
-) -> Result[SyncProfiles, SyncFailureKind] {
+) -> Result[SyncProfiles, DriveFailure] {
   let names : Map[String, String] = Map::new()
   let deleted : Map[String, Bool] = Map::new()
   let peers : Map[String, Bool] = Map::new()
@@ -59,7 +59,7 @@ fn discover_profiles(
     if snapshot || history { candidates.set(id, true) }
   }
   if selected != "" && (!zan_sync_core::is_safe_profile_id(selected) || selected == primary) {
-    return Err(SyncFailureKind::TransportError("invalid profile binding"))
+    return Err(drive_failure(.Decode, .Parse))
   }
   let bound = selected != "" || keep_root
   let unlinked = bound && deleted.get(selected).is_some()
@@ -99,7 +99,7 @@ fn peer_tabs(dev : String, meta : Option[zan_sync_core::DeviceMeta], doc : zan_s
 fn merged_today(
   sources : Array[zan_sync_core::DeviceOpenTabsInput], metas : Map[String, zan_sync_core::DeviceMeta],
   now : Int64, hidden : Map[String, Bool],
-) -> Result[Option[zan_sync_core::OtherDeviceTabs], SyncFailureKind] {
+) -> Result[Option[zan_sync_core::OtherDeviceTabs], DriveFailure] {
   let mut latest = -1L
   let mut owner = ""
   for src in sources {
@@ -115,7 +115,7 @@ fn merged_today(
     if entry.deleted_at_ms.is_some() { continue }
     match zan_sync_core::parse_tab_record_value(json::JsonValue::JObj(entry.raw_fields)) {
       Ok(tab) => tabs.push(zan_sync_core::TabRecord::{ ..tab, space_id: zan_sync_core::decode_sync_space_id(tab.space_id.unwrap_or("")) })
-      Err(_) => return Err(SyncFailureKind::TransportError("invalid open tab"))
+      Err(_) => return Err(drive_failure(.Read, .Parse))
     }
   }
   Ok(Some(peer_tabs(owner, metas.get(owner), zan_sync_core::TabsDoc::{ platform: "", updated_at_ms: doc.updated_at_ms, tabs, extra: [] })))

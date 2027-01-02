@@ -1492,6 +1492,12 @@ pub fn MobileAppState::request_sync_feedback(self : MobileAppState) -> String {
   "Could not start sync."
 }
 
+// A failed connection leaves the scheduler online until the host says otherwise.
+// The banner can still start a manual retry while automatic requests back off.
+fn MobileAppState::can_retry_sync(self : MobileAppState, ctrl : MobileAuthSyncController) -> Bool {
+  ctrl.scheduler.is_online() && !self.is_buffering_startup() && ctrl.store.device_id != ""
+}
+
 pub fn MobileAppState::sync_banner_kind(self : MobileAppState) -> mobile_core::SyncBannerKind {
   let _ = self.sync_rev.get()
   let _ = self.settings_rev.get()
@@ -1499,9 +1505,10 @@ pub fn MobileAppState::sync_banner_kind(self : MobileAppState) -> mobile_core::S
   guard self.sync_ctrl.v is Some(ctrl) else { return .Hidden }
   let banner = ctrl.scheduler.banner_kind()
   if banner is mobile_core::SyncBannerKind::ConsecutiveFailures(_) {
-    if !ctrl.scheduler.is_online() || self.is_buffering_startup() || ctrl.store.device_id == "" { return .Waiting }
+    if !self.can_retry_sync(ctrl) { return .Waiting }
     if ctrl.has_pending_sync_followup() || self.sync_requested_while_loading_pins.v > 0 { return .Queued }
     if ctrl.is_sync_in_flight() { return .Retrying }
+    if ctrl.store.ui_state == .Offline { return .Waiting }
   }
   banner
 }
@@ -1713,7 +1720,7 @@ pub fn MobileAppState::trigger_sync_recovery(self : MobileAppState) -> Bool {
       if !sent { self.bump_sync() }
       sent
     }
-    Waiting => false
+    Waiting => self.sync_ctrl.v is Some(ctrl) && self.can_retry_sync(ctrl) && self.request_sync()
     mobile_core::SyncBannerKind::Hidden => false
   }
 }

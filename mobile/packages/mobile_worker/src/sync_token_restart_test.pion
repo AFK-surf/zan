@@ -1,3 +1,5 @@
+import "fs"
+import "os"
 import "mobile_core"
 import "ui"
 import "zan_mobile_app"
@@ -50,22 +52,39 @@ test "restart: disk errors are visible without disclosing paths and clear on rec
   debug_assert(app.sync_auth_notice() == "", "successful write restores confidence")
 }
 
-test "restart: Sync now retries a failed save and a fresh app restores the account" (w : World) {
+test "restart: disconnected Sync now saves once and a fresh app syncs the restored account" (w : World) {
   let dir = make_tmp_dir(w, "token-retry")
   let (app, ctrl) = restart_fixture()
   let (worker, ctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
   app.attach_persist_worker(worker)
   let _ = ctrl.activate_session("mock", Some("lin@example.com"), refresh_token="mock-refresh")
   app.handle_persist_event(.SavedTokens(app.ctrl_gen(), app.token_persist_seq(), Err("disk full")))
-  let _ = app.request_sync()
+  let (sw, sync) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(sw)
+  debug_assert(app.request_sync_feedback() == "Syncing…", "manual retry without a network callback")
+  let cmd = match sync.recv() { Some(c) => c; None => panic("missing sync") }
+  handle_sync_cmd(cmd, ctrl.worker_guard(), fn(_) { Err(.Connect) }, fn(ev) { app.handle_sync_event(ev) })
+  debug_assert(app.sync_ui_state() == .Offline && app.sync_diagnostic_code() == "LIST · CONNECT", "disconnected")
+  sw.close()
   worker.close()
   let retry = match ctx.recv() { Some(cmd) => cmd; None => panic("missing retry") }
-  debug_assert(retry is .SaveTokens(_, _, _), "retry the current account")
+  debug_assert(retry is .SaveTokens(_, _, _) && ctx.recv() is None, "save exactly once")
   handle_persist_cmd(w, dir, retry, fn(ev) { app.handle_persist_event(ev) })
-  debug_assert(app.sync_auth_notice() == "" && file_exists(w, sync_tokens_path(dir)), "retry saved")
+  debug_assert(app.sync_auth_notice() == "" && app.sync_ui_state() == .Offline, "disk success preserves offline state")
+  if os::os_name() != "windows" {
+    debug_assert(fs::stat(w, sync_tokens_path(dir)) is Ok(meta) && meta.mode == 384, "private credentials (0600)")
+  }
   let (cold, restored) = restart_fixture()
   handle_persist_cmd(w, dir, .LoadTokens(cold.ctrl_gen(), restored.session_epoch()), fn(ev) { cold.handle_persist_event(ev) })
   debug_assert(restored.is_signed_in() && restored.persistent_account_key() == Some("lin@example.com"), "fresh app restored the saved account")
+  let (online, queue) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  restored.attach_worker(online)
+  debug_assert(cold.request_sync(), "sync the restored account")
+  let next = match queue.recv() { Some(c) => c; None => panic("missing sync after restart") }
+  let srv = MockServer::new()
+  handle_sync_cmd(next, restored.worker_guard(), fn(req) { srv.handle(req) }, fn(ev) { cold.handle_sync_event(ev) })
+  debug_assert(cold.sync_ui_state() is .Synced(_) && srv.post_count > 0 && cold.sync_diagnostic_code() == "", "online after restart")
+  online.close()
   cleanup_tmp_dir(w, dir)
 }
 
