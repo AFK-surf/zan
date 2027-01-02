@@ -73,6 +73,18 @@ pub struct SplitHeaderState {
   pub can_peek : Bool
   ///| Peek's Split View can be pressed (not where the tab behind is in one already).
   pub can_split : Bool
+  ///| On top of the Live Pages floating card (32pt title + 4 action buttons).
+  pub live_page : Bool
+  ///| Live Pages rail side: decides the Pin to Split icon highlight edge.
+  pub rail_on_right : Bool
+  ///| Live Page Reload button enabled.
+  pub can_reload : Bool
+  ///| Live Page Open as Tab button enabled.
+  pub can_open_as_tab : Bool
+  ///| Live Page Close button enabled.
+  pub can_close : Bool
+  ///| Fixed reason code when Live Page Pin to Split is disabled.
+  pub pin_disabled_reason : String
 }
 
 pub fn SplitHeaderState::empty() -> SplitHeaderState {
@@ -83,6 +95,19 @@ pub fn SplitHeaderState::empty() -> SplitHeaderState {
     page_bg: None,
     drm: DrmBadgeState::empty(),
     peek: false, can_peek: false, can_split: true,
+    live_page: false, rail_on_right: true,
+    can_reload: true, can_open_as_tab: true, can_close: true,
+    pin_disabled_reason: "",
+  }
+}
+
+pub fn split_header_pin_disabled_reason_text(reason : String) -> String {
+  match reason {
+    "already_split" => tr("Split View already has two panes. Open it as a tab instead.", "已有两栏分屏，无法再固定。可在主标签页中打开。")
+    "window_too_narrow" => tr("Window is too narrow to pin to Split View (< 520 DIP).", "窗口过窄，无法固定到分屏（需至少 520 DIP）。")
+    "no_base_tab" => tr("Open a page first before pinning to Split View.", "请先打开一个页面再固定到分屏。")
+    "modal_locked" => tr("Finish the active dialog before pinning to Split View.", "请先完成当前对话框再固定到分屏。")
+    _ => ""
   }
 }
 
@@ -278,13 +303,14 @@ fn split_header_icon_btn(
   icon_by : () -> String,
   on_press : (view::View) -> Unit,
   disabled~ : () -> Bool = fn() { false },
+  description? : () -> String,
   spin? : ShellSpin,
   icon_size~ : Double = IC_COMPACT,
   other? : (String, (view::View) -> Double),
 ) -> view::View {
   let dark_by = fn() { split_header_bg_is_dark(look.get()) }
   let lean = ShellLean::new()
-  headless::button(parent, label_by, fn(v : view::View) { if !disabled() { lean.sent(); on_press(v) } }, disabled=disabled, fn(b : view::View, btn : headless::Button) {
+  let v = headless::button(parent, label_by, fn(v : view::View) { if !disabled() { lean.sent(); on_press(v) } }, disabled=disabled, fn(b : view::View, btn : headless::Button) {
     let held = fn() { btn.pressed() && !disabled() }
     let hover_t = shell_fade_asym(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
     let _ = b.width(SPLIT_HEADER_BTN_W).height(SPLIT_HEADER_H - SPLIT_HEADER_DIVIDER_H).rigid().center()
@@ -312,6 +338,20 @@ fn split_header_icon_btn(
       }
     })
   })
+  match description {
+    Some(desc_by) => {
+      let _ = v.says(view::Live::By(fn() {
+        let d = desc_by()
+        if d == "" {
+          Some(view::said(view::Role::Button, label=label_by()))
+        } else {
+          Some(view::said(view::Role::Button, label=label_by(), description=d))
+        }
+      }))
+    }
+    None => ()
+  }
+  v
 }
 
 ///| A control at the head of a row, the gap after it its own: once no longer `on` it fades and closes up with `shown`, and is gone when `goes` ends.
@@ -470,7 +510,15 @@ pub fn build_split_header(
   lg::provide_dark_by(root, fn() { Some(dark_by()) })
   let _ = root.fill().height(SPLIT_HEADER_H).ground(0x00000000L).clips(true)
     .says(view::Live::By(fn() {
-      Some(view::said(view::Role::Toolbar, label=if state.get().peek { tr("Peek Header", "速览标题栏") } else { tr("Split View Header", "分屏标题栏") }))
+      let s = state.get()
+      let lbl = if s.live_page {
+        tr("Live Page Header", "实时页面标题栏")
+      } else if s.peek {
+        tr("Peek Header", "速览标题栏")
+      } else {
+        tr("Split View Header", "分屏标题栏")
+      }
+      Some(view::said(view::Role::Toolbar, label=lbl))
     }))
 
   // Top-only rounded header surface: extends `r` below root so root's clip cuts bottom corners square.
@@ -490,7 +538,58 @@ pub fn build_split_header(
     let _ = bar.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(SPLIT_HEADER_DIVIDER_H)))
       .row(true).padding((SP_6, SP_0, SPLIT_HEADER_PAD_RIGHT, SP_0)).lines_up(Some(view::Along::Middle))
 
-    let _ = bar.box(fn(left : view::View) {
+    bar.show(fn() { state.get().live_page }, at_once=true, fn(lp_bar : view::View) {
+      let _ = lp_bar.fill().row(true).lines_up(Some(view::Along::Middle)).gap(SP_6)
+      let _ = lp_bar.box(fn(tw : view::View) {
+        let _ = tw.grow(1.0).shrink(1.0).min_width(0.0).padding((SP_6, SP_0, SP_0, SP_0)).points(false)
+          .words(fn() {
+            let t = state.get().title.trim()
+            if t != "" { t } else { tr("Live Page", "实时页面") }
+          }, look=view::WordsLook::of(12.5, weight=500, wrap=true, max_lines=1))
+          .ink(fn() { split_header_primary_ink(SplitHeaderState::{ ..look_c.get(), active: true }) })
+          .allow_ellipsis(true)
+      })
+      let _ = lp_bar.box(fn(actions : view::View) {
+        let _ = actions.row(true).rigid().lines_up(Some(view::Along::Middle)).gap(SPLIT_HEADER_GAP)
+        let _ = split_header_icon_btn(
+          actions, look_c,
+          fn() { tr("Pin to Split", "固定到分屏") },
+          fn() { if state.get().rail_on_right { "panel-right" } else { "panel-left" } },
+          fn(_) { emit(SplitHeaderIntent::ToggleSplitView) },
+          disabled=fn() { !state.get().can_split },
+          description=fn() {
+            let s = state.get()
+            if s.can_split { "" } else { split_header_pin_disabled_reason_text(s.pin_disabled_reason) }
+          },
+        )
+        let _ = split_header_icon_btn(
+          actions, look_c,
+          fn() { tr("Reload", "刷新") },
+          fn() { ICON_RELOAD },
+          fn(_) { reload_spin.spin(); emit(SplitHeaderIntent::Reload) },
+          disabled=fn() { !state.get().can_reload },
+          spin=reload_spin,
+        )
+        let _ = split_header_icon_btn(
+          actions, look_c,
+          fn() { tr("Open as Tab", "在标签页中打开") },
+          fn() { ICON_EXTERNAL },
+          fn(_) { emit(SplitHeaderIntent::OpenAsTab) },
+          disabled=fn() { !state.get().can_open_as_tab },
+        )
+        let _ = split_header_icon_btn(
+          actions, look_c,
+          fn() { tr("Close", "关闭") },
+          fn() { ICON_CLOSE },
+          fn(_) { emit(SplitHeaderIntent::ClosePane) },
+          disabled=fn() { !state.get().can_close },
+        )
+      })
+    })
+
+    bar.show(fn() { !state.get().live_page }, at_once=true, fn(pane_bar : view::View) {
+      let _ = pane_bar.fill().row(true).lines_up(Some(view::Along::Middle))
+      let _ = pane_bar.box(fn(left : view::View) {
       let _ = left.row(true).rigid().lines_up(Some(view::Along::Middle))
       split_header_slot(left, fn() { layout_c.get().show_grip }, is_pane, SPLIT_HEADER_GRIP_W, mode_goes, as_pane, fn(slot : view::View) {
         split_header_grip(slot, look_c, emit)
@@ -510,7 +609,7 @@ pub fn build_split_header(
       })
     })
 
-    let _ = bar.box(fn(mid : view::View) {
+      let _ = pane_bar.box(fn(mid : view::View) {
       let _ = mid.grow(1.0).shrink(1.0).min_width(0.0).height(bar_h).row(true).lines_up(Some(view::Along::Middle)).gap(0.0).padding((SP_6, SP_0, SP_6, SP_0)).clips(true)
       let add_spacer = fn() {
         let _ = mid.box(fn(sp : view::View) {
@@ -615,7 +714,7 @@ pub fn build_split_header(
       add_spacer()
     })
 
-    let _ = bar.box(fn(right : view::View) {
+      let _ = pane_bar.box(fn(right : view::View) {
       let _ = right.row(true).rigid().lines_up(Some(view::Along::Middle))
       split_header_slot(right, fn() { layout_c.get().show_site_controls }, is_pane, SPLIT_HEADER_BTN_W, mode_goes, as_pane, fn(slot : view::View) {
         held_back(slot, fn(b : view::View) {
@@ -641,6 +740,7 @@ pub fn build_split_header(
         })
       })
       let _ = split_header_icon_btn(right, look_c, fn() { if state.get().peek { tr("Close Peek", "关闭速览") } else { tr("Close Split Pane", "关闭分屏窗格") } }, fn() { ICON_CLOSE }, fn(_) { emit(SplitHeaderIntent::ClosePane) })
+      })
     })
   })
 

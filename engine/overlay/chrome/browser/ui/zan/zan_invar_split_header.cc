@@ -162,6 +162,7 @@ class ZanInvarSplitHeader final
 
   // On the Peek card (CreatePeekHeader).
   void BecomePeek(base::RepeatingCallback<bool(SplitHeaderIntent)> takes) {
+    on_peek_ = true;
     takes_ = std::move(takes);
     awaits_color_ = true;
     color_deadline_.Start(FROM_HERE, kPeekHeaderColorDeadline,
@@ -178,7 +179,37 @@ class ZanInvarSplitHeader final
       }
     }
   }
-  bool on_peek() const { return !takes_.is_null(); }
+  // On the Live Pages floating card (CreateLivePageHeader).
+  void BecomeLivePage(base::RepeatingCallback<bool(SplitHeaderIntent)> takes) {
+    live_page_ = true;
+    takes_ = std::move(takes);
+  }
+  bool on_peek() const { return on_peek_; }
+  bool on_live_page() const { return live_page_; }
+  int UpdateLivePage(const LivePageHeaderLook& look) {
+    live_look_ = look;
+    dark_mode_ = look.dark;
+    is_active_ = true;
+    is_private_ = false;
+    top_radii_ = gfx::RoundedCornersF(look.corner_radius, look.corner_radius, 0.0f, 0.0f);
+    if (!browser_ || !IsShellEnabled() || !GetWidget()) {
+      Release();
+      SetVisible(false);
+      return 0;
+    }
+    if (!mounted() && !Mount()) {
+      SetVisible(false);
+      return 0;
+    }
+    SetVisible(true);
+    SetTopCorners(top_radii_);
+    Push();
+    return kSplitHeaderHeight;
+  }
+  void ReleaseLivePage() {
+    Release();
+    SetVisible(false);
+  }
   // Drawn, or in a moment: a page that is drawn says its color then, one still
   // on its way may take any time.
   bool presents_soon() const {
@@ -247,6 +278,7 @@ class ZanInvarSplitHeader final
 
   void ApplyThemeAndRefresh(base::WeakPtr<ZanInvarSidebar> sidebar,
                             bool dark_mode, bool is_private) {
+    if (on_live_page()) return;
     const bool dark_changed = dark_mode_ != dark_mode;
     sidebar_ = std::move(sidebar);
     dark_mode_ = dark_mode;
@@ -303,7 +335,7 @@ class ZanInvarSplitHeader final
     views::View::VisibilityChanged(from, visible);
     if (visible) {
       Sync();
-      if (mounted() && (!sampled_bg_.has_value() || sample_dirty_)) {
+      if (mounted() && !on_live_page() && (!sampled_bg_.has_value() || sample_dirty_)) {
         ScheduleSample(kSplitHeaderThemeSampleMs);
       }
     } else {
@@ -316,7 +348,7 @@ class ZanInvarSplitHeader final
     const bool resized = sz != last_layout_size_;
     last_layout_size_ = sz;
     Sync();
-    if (resized && mounted() && GetVisible() && !sz.IsEmpty()) {
+    if (resized && mounted() && !on_live_page() && GetVisible() && !sz.IsEmpty()) {
       ScheduleSample(kSplitHeaderResizeSettleMs);
     }
   }
@@ -408,7 +440,7 @@ class ZanInvarSplitHeader final
  private:
   ZanInvarSplitHeader* Sibling() const {
     for (ZanInvarSplitHeader* h : LiveHeaders()) {
-      if (h != this && h->browser() == browser() && h->mounted() &&
+      if (h != this && !h->on_live_page() && h->browser() == browser() && h->mounted() &&
           h->GetVisible() && h->parent() && parent() &&
           h->parent()->parent() == parent()->parent())
         return h;
@@ -522,7 +554,7 @@ class ZanInvarSplitHeader final
   uint64_t Key() const { return reinterpret_cast<uint64_t>(this); }
 
   bool Mount() {
-    loader_ = LoaderThatDraws(on_peek());
+    loader_ = LoaderThatDraws(on_peek() || on_live_page());
     if (!loader_) return false;
     static constexpr ZanInvarHostVtable kHost = {sizeof(ZanInvarHostVtable), 0, &Invoke, nullptr, nullptr};
     const auto attach = [&] {
@@ -588,9 +620,34 @@ class ZanInvarSplitHeader final
 #endif
 
   void Push() {
+    if (!mounted() || !browser_ || !GetWidget()) return;
+    if (on_live_page()) {
+      base::DictValue snap;
+      snap.Set("livePage", true);
+      snap.Set("title", live_look_.title);
+      snap.Set("dark", live_look_.dark);
+      snap.Set("darkMode", live_look_.dark);
+      snap.Set("active", true);
+      snap.Set("isPrivate", false);
+      snap.Set("railOnRight", live_look_.rail_on_right);
+      snap.Set("canSplit", live_look_.can_split);
+      snap.Set("pinDisabledReason", live_look_.pin_disabled_reason);
+      snap.Set("canReload", live_look_.can_reload);
+      snap.Set("canOpenAsTab", live_look_.can_open_as_tab);
+      snap.Set("canClose", live_look_.can_close);
+      snap.Set("cornerRadius", static_cast<double>(live_look_.corner_radius));
+      stand_in_->layer()->AsSolidColor()->SetColor(
+          SkColor4f::FromColor(ground()));
+      auto json = base::WriteJson(snap);
+      if (json && *json != last_) {
+        last_ = *json;
+        loader_->push_snapshot()(surface_, json->data(), json->size());
+      }
+      return;
+    }
     content::WebContents* wc = web_contents_.get();
     // (first with the page's color, bound after the mount: else drawn without, it fades to it)
-    if (!mounted() || !browser_ || !GetWidget() || web_contents() != wc) return;
+    if (web_contents() != wc) return;
     base::DictValue snap;
     GURL url = (wc && !IsEmptyPlaceholderTab(wc)) ? wc->GetVisibleURL() : GURL();
     std::string title = wc ? base::UTF16ToUTF8(wc->GetTitle()) : std::string();
@@ -699,6 +756,14 @@ class ZanInvarSplitHeader final
 
   bool RunIntent(const std::string& method, const std::string& json) {
     auto args = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+    if (on_live_page()) {
+      if (!IsDrawn() || !args) return false;
+      const SplitHeaderAnchor r{args->FindInt("x").value_or(-1), args->FindInt("y").value_or(-1),
+                                args->FindInt("w").value_or(-1), args->FindInt("h").value_or(-1)};
+      const auto intent = SplitHeaderRoute(method, args->size(), r, width());
+      if (!intent) return false;
+      return !takes_.is_null() && takes_.Run(*intent);
+    }
     // (a drag ends however it finds the window: hidden, it would hang on)
     if (drag_ && args && args->empty()) {
       if (method == "endPaneDrag") {
@@ -1009,9 +1074,12 @@ class ZanInvarSplitHeader final
   std::unique_ptr<ZanPaneDrag> drag_;
   bool carried_ = false;
   int drag_tab_id_ = -1;
-  // On the Peek card: what sees its buttons first, and what it is drawn as.
+  // On the Peek / Live Page card: what sees its buttons first, and what it is drawn as.
+  bool on_peek_ = false;
+  bool live_page_ = false;
   base::RepeatingCallback<bool(SplitHeaderIntent)> takes_;
   PeekHeaderLook look_;
+  LivePageHeaderLook live_look_;
   bool at_rest_ = true;
   bool aside_ = false;
   // Not drawn yet, for the page's color: drawn without, it is dark over a light
@@ -1040,7 +1108,7 @@ ZanInvarSplitHeader* Find(views::View* c) { return const_cast<ZanInvarSplitHeade
 
 const ZanInvarSplitHeader* PaneHeader(BrowserWindowInterface* browser, const content::WebContents* wc) {
   for (const ZanInvarSplitHeader* h : LiveHeaders()) {
-    if (wc && h->page() == wc && h->browser() == browser && !h->on_peek() && h->parent()) return h;
+    if (wc && h->page() == wc && h->browser() == browser && !h->on_peek() && !h->on_live_page() && h->parent()) return h;
   }
   return nullptr;
 }
@@ -1108,6 +1176,20 @@ bool PeekHeaderAwaitsColor(const views::View* header) { return AsPeek(header)->a
 void OnPeekHeaderColorSettled(views::View* header, base::OnceClosure settled) { AsPeek(header)->OnColorSettled(std::move(settled)); }
 bool PeekHeaderPresentsSoon(const views::View* header) { return AsPeek(header)->presents_soon(); }
 SkColor PeekHeaderGround(const views::View* header) { return AsPeek(header)->ground(); }
+
+std::unique_ptr<views::View> CreateLivePageHeader(
+    BrowserWindowInterface* browser,
+    base::RepeatingCallback<bool(SplitHeaderIntent)> takes) {
+  auto header = std::make_unique<ZanInvarSplitHeader>(browser);
+  header->BecomeLivePage(std::move(takes));
+  return header;
+}
+int UpdateLivePageHeader(views::View* header, const LivePageHeaderLook& look) {
+  return header ? AsPeek(header)->UpdateLivePage(look) : 0;
+}
+void ReleaseLivePageHeader(views::View* header) {
+  if (header) AsPeek(header)->ReleaseLivePage();
+}
 
 gfx::Rect SplitPaneBoundsInScreen(BrowserWindowInterface* browser, const content::WebContents* wc) {
   const ZanInvarSplitHeader* h = PaneHeader(browser, wc);

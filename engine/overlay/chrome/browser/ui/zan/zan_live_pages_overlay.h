@@ -39,6 +39,7 @@ class WebView;
 namespace zan {
 
 class ZanLivePagesPool;
+enum class SplitHeaderIntent;
 
 class ZanLivePagesOverlay final : public content::WebContentsDelegate,
                                   public content::WebContentsObserver,
@@ -128,7 +129,6 @@ class ZanLivePagesOverlay final : public content::WebContentsDelegate,
   void OnWidgetDestroying(views::Widget*) override;
 
  private:
-  class HeaderView;
   class ModalFileSelectListener;
   class ResizeHandleView;
   class ScrimView;
@@ -163,8 +163,9 @@ class ZanLivePagesOverlay final : public content::WebContentsDelegate,
   base::ScopedClosureRunner AcquireModalLock();
   int GetNetSplitWidthDip() const;
   LivePagesPinButtonState ComputeCurrentPinButtonState() const;
-  std::u16string ResolveHeaderTitle() const;
-  void RefreshHeaderState();
+  std::string ResolveHeaderTitle() const;
+  int RefreshHeaderState();
+  bool HandleHeaderIntent(SplitHeaderIntent intent);
   void ApplyResizeDrag(int start_width_dip, int drag_delta_x_dip);
   void OnPinButtonPressed();
   void OnReloadButtonPressed();
@@ -176,7 +177,7 @@ class ZanLivePagesOverlay final : public content::WebContentsDelegate,
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<ScrimView> scrim_ = nullptr;
   raw_ptr<views::View> card_host_ = nullptr;
-  raw_ptr<HeaderView> header_view_ = nullptr;
+  raw_ptr<views::View> header_view_ = nullptr;
   raw_ptr<views::WebView> web_view_ = nullptr;
   raw_ptr<ResizeHandleView> resize_handle_ = nullptr;
   std::unique_ptr<content::WebContents> contents_;

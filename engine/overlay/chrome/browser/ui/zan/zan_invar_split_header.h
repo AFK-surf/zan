@@ -7,6 +7,7 @@
 #include "third_party/skia/include/core/SkColor.h"
 
 #include <memory>
+#include <string>
 
 class BrowserWindowInterface;
 namespace content { class WebContents; }
@@ -66,6 +67,23 @@ void OnPeekHeaderColorSettled(views::View* header, base::OnceClosure settled);
 // Not presented, but its page's color is known: worth waiting for.
 bool PeekHeaderPresentsSoon(const views::View* header);
 SkColor PeekHeaderGround(const views::View* header);
+
+struct LivePageHeaderLook {
+  std::string title;
+  bool dark = false;
+  bool rail_on_right = true;
+  bool can_split = true;
+  std::string pin_disabled_reason;
+  bool can_reload = true;
+  bool can_open_as_tab = true;
+  bool can_close = true;
+  float corner_radius = 12.0f;
+};
+std::unique_ptr<views::View> CreateLivePageHeader(
+    BrowserWindowInterface* browser,
+    base::RepeatingCallback<bool(SplitHeaderIntent)> takes);
+int UpdateLivePageHeader(views::View* header, const LivePageHeaderLook& look);
+void ReleaseLivePageHeader(views::View* header);
 
 // Where `wc`'s pane of the Split View is, header included; empty when none.
 gfx::Rect SplitPaneBoundsInScreen(BrowserWindowInterface* browser,

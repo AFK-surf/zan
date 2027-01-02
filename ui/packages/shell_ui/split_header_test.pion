@@ -1,0 +1,194 @@
+// Unit tests for Live Pages header mode (`live_page = true`) and regression checks
+// for `live_page = false` in `shell_ui/split_header.pion`.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn lp_state(
+  title~ : String = "Slack",
+  dark~ : Bool = false,
+  rail_on_right~ : Bool = true,
+  can_split~ : Bool = true,
+  pin_disabled_reason~ : String = "",
+  can_reload~ : Bool = true,
+  can_open_as_tab~ : Bool = true,
+  can_close~ : Bool = true,
+) -> SplitHeaderState {
+  SplitHeaderState::{
+    ..SplitHeaderState::empty(),
+    title,
+    dark,
+    corner_radius: 12.0,
+    live_page: true,
+    rail_on_right,
+    can_split,
+    pin_disabled_reason,
+    can_reload,
+    can_open_as_tab,
+    can_close,
+  }
+}
+
+test "split_header live_page EN/ZH switching, 4 buttons, disabled states, and pin_disabled_reason" {
+  reset_locale_for_test()
+  let sig = signals::signal(lp_state(title="Linear"))
+  let intents : Array[String] = []
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_split_header(root, sig, fn(it : SplitHeaderIntent) -> Unit {
+        match it {
+          SplitHeaderIntent::ToggleSplitView => intents.push("pin")
+          SplitHeaderIntent::Reload => intents.push("reload")
+          SplitHeaderIntent::OpenAsTab => intents.push("tab")
+          SplitHeaderIntent::ClosePane => intents.push("close")
+          _ => intents.push("other")
+        }
+      })
+    },
+    w=420.0,
+    h=SPLIT_HEADER_H,
+    theme=lg::ui_theme,
+    fanout_limit=64,
+  )
+  t.draw()
+
+  // EN toolbar + 4 buttons + title
+  let tb = t.get(view::Role::Toolbar, label="Live Page Header")
+  debug_assert(tb.label == "Live Page Header", "EN toolbar label")
+  debug_assert(t.find("Linear") is Some(_), "title rendered")
+  for lbl in ["Pin to Split", "Reload", "Open as Tab", "Close"] {
+    let b = t.get(view::Role::Button, label=lbl)
+    debug_assert(!b.disabled, "EN enabled: " + lbl)
+  }
+  debug_assert(t.all(view::Role::Button).length() == 4, "exact 4 buttons in live_page mode")
+  debug_assert(t.contrast_faults().length() == 0, "EN light contrast == 0")
+
+  // Emit all 4 intents
+  t.act(view::Role::Button, view::Action::Activate, label="Pin to Split")
+  t.act(view::Role::Button, view::Action::Activate, label="Reload")
+  t.act(view::Role::Button, view::Action::Activate, label="Open as Tab")
+  t.act(view::Role::Button, view::Action::Activate, label="Close")
+  t.draw()
+  debug_assert(intents == ["pin", "reload", "tab", "close"], "all 4 intents emitted: " + intents.join(","))
+
+  // Narrow window disabled reason in EN
+  intents.clear()
+  sig.set(lp_state(
+    title="",
+    dark=true,
+    rail_on_right=false,
+    can_split=false,
+    pin_disabled_reason="window_too_narrow",
+    can_reload=false,
+    can_open_as_tab=false,
+    can_close=false,
+  ))
+  t.draw()
+  debug_assert(t.find("Live Page") is Some(_), "empty title falls back to EN Live Page")
+  let pin_en = t.get(view::Role::Button, label="Pin to Split")
+  debug_assert(pin_en.disabled, "Pin to Split disabled when !can_split")
+  debug_assert(pin_en.description == "Window is too narrow to pin to Split View (< 520 DIP).", "EN narrow reason: " + pin_en.description)
+  debug_assert(t.get(view::Role::Button, label="Reload").disabled, "Reload disabled")
+  debug_assert(t.get(view::Role::Button, label="Open as Tab").disabled, "Open as Tab disabled")
+  debug_assert(t.get(view::Role::Button, label="Close").disabled, "Close disabled")
+  debug_assert(t.contrast_faults().length() == 0, "EN dark contrast == 0")
+
+  // Disabled buttons must not emit intents
+  t.act(view::Role::Button, view::Action::Activate, label="Pin to Split")
+  t.act(view::Role::Button, view::Action::Activate, label="Reload")
+  t.act(view::Role::Button, view::Action::Activate, label="Open as Tab")
+  t.act(view::Role::Button, view::Action::Activate, label="Close")
+  t.draw()
+  debug_assert(intents.length() == 0, "disabled buttons emit nothing")
+
+  // Switch to ZH: toolbar, fallback title, 4 labels, and all pin_disabled_reason codes update
+  set_locale(Locale::ZhHans)
+  t.draw()
+  debug_assert(t.get(view::Role::Toolbar, label="实时页面标题栏").label == "实时页面标题栏", "ZH toolbar label")
+  debug_assert(t.find("实时页面") is Some(_), "empty title falls back to ZH 实时页面")
+  let pin_zh = t.get(view::Role::Button, label="固定到分屏")
+  debug_assert(pin_zh.disabled, "ZH Pin to Split disabled")
+  debug_assert(pin_zh.description == "窗口过窄，无法固定到分屏（需至少 520 DIP）。", "ZH narrow reason: " + pin_zh.description)
+  for lbl in ["固定到分屏", "刷新", "在标签页中打开", "关闭"] {
+    let _ = t.get(view::Role::Button, label=lbl)
+  }
+  debug_assert(split_header_pin_disabled_reason_text("already_split") == "已有两栏分屏，无法再固定。可在主标签页中打开。", "ZH already_split")
+  debug_assert(split_header_pin_disabled_reason_text("no_base_tab") == "请先打开一个页面再固定到分屏。", "ZH no_base_tab")
+  debug_assert(split_header_pin_disabled_reason_text("modal_locked") == "请先完成当前对话框再固定到分屏。", "ZH modal_locked")
+  debug_assert(split_header_pin_disabled_reason_text("") == "", "empty reason")
+
+  reset_locale_for_test()
+  t.dispose()
+}
+
+test "split_header live_page zero overlap and zero contrast faults across widths and themes" {
+  reset_locale_for_test()
+  for dark in [false, true] {
+    for rail_on_right in [true, false] {
+      for w in [200.0, 320.0, 420.0, 720.0] {
+        let sig = signals::signal(lp_state(
+          title="Very Long Live Page Title That Should Ellipsize Cleanly",
+          dark=dark,
+          rail_on_right=rail_on_right,
+          can_split=w >= 320.0,
+          pin_disabled_reason=if w < 320.0 { "window_too_narrow" } else { "" },
+        ))
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_split_header(root, sig, fn(_) { () }) },
+          w=w,
+          h=SPLIT_HEADER_H,
+          theme=lg::ui_theme,
+          dark=dark,
+          fanout_limit=64,
+        )
+        t.draw()
+        debug_assert(t.contrast_faults().length() == 0, "dark=\{dark} w=\{w}: contrast == 0")
+        let btns = t.all(view::Role::Button)
+        debug_assert(btns.length() == 4, "4 buttons at w=\{w}")
+        for i in 0..<btns.length() {
+          let r = btns[i].rect
+          debug_assert(r.0 >= -0.5 && r.0 + r.2 <= w + 0.5 && r.2 > 0.0 && r.3 > 0.0, "btn in bounds at w=\{w}")
+          for j in (i + 1)..<btns.length() {
+            let o = btns[j].rect
+            let overlap = r.0 < o.0 + o.2 - 0.5 && o.0 < r.0 + r.2 - 0.5 && r.1 < o.1 + o.3 - 0.5 && o.1 < r.1 + r.3 - 0.5
+            debug_assert(!overlap, "no button overlap at w=\{w}")
+          }
+        }
+        t.dispose()
+      }
+    }
+  }
+}
+
+test "split_header live_page=false regression preserves Split View and Peek toolbars" {
+  reset_locale_for_test()
+  let sig = signals::signal(SplitHeaderState::{
+    ..SplitHeaderState::empty(),
+    url: "https://example.com",
+    host: "example.com",
+    title: "Example",
+    can_go_back: true,
+    active: true,
+    live_page: false,
+  })
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_split_header(root, sig, fn(_) { () }) },
+    w=640.0,
+    h=SPLIT_HEADER_H,
+    theme=lg::ui_theme,
+    fanout_limit=64,
+  )
+  t.draw()
+  debug_assert(t.get(view::Role::Toolbar, label="Split View Header").label == "Split View Header", "Split View toolbar preserved")
+  let _ = t.get(view::Role::Button, label="Back")
+  let _ = t.get(view::Role::Button, label="Address Bar")
+  let _ = t.get(view::Role::Button, label="Close Split Pane")
+
+  sig.set(SplitHeaderState::{ ..sig.untracked(), peek: true })
+  t.draw()
+  debug_assert(t.get(view::Role::Toolbar, label="Peek Header").label == "Peek Header", "Peek toolbar preserved")
+  let _ = t.get(view::Role::Button, label="Close Peek")
+  t.dispose()
+}
