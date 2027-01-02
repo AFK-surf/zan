@@ -295,10 +295,21 @@ index f81af1cfc88ba6187ca85a2eac28802c2ccbd949..b5db91a450df6eb05f2269796be02099
        shortcut_manager &&
        profile->GetPrefs()->HasPrefPath(prefs::kProfileIconVersion)) {
 diff --git a/chrome/install_static/chromium_install_modes.h b/chrome/install_static/chromium_install_modes.h
-index a6d969df56d13d94eaa968934f909d6fd23b5f2f..8bffaf736bc08c0fc936f00877768b11f51c7a04 100644
+index a6d969df56d13d94eaa968934f909d6fd23b5f2f..c482aac1885df369401db3967265573ade33bb29 100644
 --- a/chrome/install_static/chromium_install_modes.h
 +++ b/chrome/install_static/chromium_install_modes.h
-@@ -54,8 +54,9 @@ inline constexpr auto kInstallModes = std::to_array<InstallConstants>({
+@@ -21,7 +21,9 @@ inline constexpr wchar_t kCompanyPathName[] = L"";
+ 
+ // The brand-specific product name to be included as a component of the install
+ // and user data directory paths.
+-inline constexpr wchar_t kProductPathName[] = L"Chromium";
++// ZAN_WIN_APP_IDENTITY: align default Windows User Data dir (%LOCALAPPDATA%\Zan\User Data)
++// with ZanLauncher.exe so direct chrome.exe launches reuse the running Zan instance.
++inline constexpr wchar_t kProductPathName[] = L"Zan";
+ 
+ // The brand-specific safe browsing client name.
+ inline constexpr char kSafeBrowsingName[] = "chromium";
+@@ -54,8 +56,9 @@ inline constexpr auto kInstallModes = std::to_array<InstallConstants>({
          .logo_suffix = L"",  // No logo suffix for the primary install mode.
          .app_guid =
              L"",  // Empty app_guid since no integration with Google Update.
@@ -310,6 +321,72 @@ index a6d969df56d13d94eaa968934f909d6fd23b5f2f..8bffaf736bc08c0fc936f00877768b11
          .browser_prog_id_prefix = L"ChromiumHTM",  // Browser ProgID prefix.
          .browser_prog_id_description =
              L"Chromium HTML Document",  // Browser ProgID description.
+@@ -63,36 +66,38 @@ inline constexpr auto kInstallModes = std::to_array<InstallConstants>({
+         .pdf_prog_id_prefix = L"ChromiumPDF",  // PDF ProgID prefix.
+         .pdf_prog_id_description =
+             L"Chromium PDF Document",  // PDF ProgID description.
++        // ZAN_WIN_APP_IDENTITY: dedicated COM/ActiveSetup GUIDs so Zan never
++        // invokes upstream Chromium Elevation/Toast/Tracing COM services.
+         .active_setup_guid =
+-            L"{7D2B3E1D-D096-4594-9D8F-A6667F12E0AC}",  // Active Setup
++            L"{D03054AD-4002-4A7A-9470-6CCA06C67BFA}",  // Active Setup
+                                                         // GUID.
+-        .toast_activator_clsid = {0x635EFA6F,
+-                                  0x08D6,
+-                                  0x4EC9,
+-                                  {0xBD, 0x14, 0x8A, 0x0F, 0xDE, 0x97, 0x51,
+-                                   0x59}},  // Toast Activator CLSID.
+-        .elevator_clsid = {0xD133B120,
+-                           0x6DB4,
+-                           0x4D6B,
+-                           {0x8B, 0xFE, 0x83, 0xBF, 0x8C, 0xA1, 0xB1,
+-                            0xB0}},  // Elevator CLSID.
+-        .elevator_iid = {0xbb19a0e5,
+-                         0xc6,
+-                         0x4966,
+-                         {0x94, 0xb2, 0x5a, 0xfe, 0xc6, 0xfe, 0xd9,
+-                          0x3a}},  // IElevator IID and TypeLib
+-        // {BB19A0E5-00C6-4966-94B2-5AFEC6FED93A}.
++        .toast_activator_clsid = {0x821DC9F6,
++                                  0x5914,
++                                  0x485A,
++                                  {0xA4, 0x36, 0xAC, 0x76, 0xFF, 0xFC, 0x9A,
++                                   0x1F}},  // Toast Activator CLSID.
++        .elevator_clsid = {0x03F8A7CB,
++                           0x9ECA,
++                           0x4B32,
++                           {0xA2, 0x5B, 0x6B, 0xAA, 0x5F, 0x81, 0xAD,
++                            0xD8}},  // Elevator CLSID.
++        .elevator_iid = {0x4dd5caea,
++                         0x592d,
++                         0x4bb2,
++                         {0xaa, 0x5b, 0xb9, 0x7b, 0xfc, 0xd7, 0x45,
++                          0xd9}},  // IElevator IID and TypeLib
++        // {4DD5CAEA-592D-4BB2-AA5B-B97BFCD745D9}.
+         .old_elevator_iids = {},
+-        .tracing_service_clsid = {0x83f69367,
+-                                  0x442d,
+-                                  0x447f,
+-                                  {0x8b, 0xcc, 0x0e, 0x3f, 0x97, 0xbe, 0x9c,
+-                                   0xf2}},  // SystemTraceSession CLSID.
+-        .tracing_service_iid = {0xe0b03e2d,
+-                                0x7682,
+-                                0x4d83,
+-                                {0xb9, 0xff, 0x45, 0x74, 0xaf, 0x72, 0x05,
+-                                 0x00}},  // ISystemTraceSessionChromium IID and
++        .tracing_service_clsid = {0x4c5d5bf2,
++                                  0x781a,
++                                  0x4f28,
++                                  {0xac, 0xe9, 0x02, 0xfe, 0xb3, 0xff, 0x30,
++                                   0xaf}},  // SystemTraceSession CLSID.
++        .tracing_service_iid = {0xc6f23b98,
++                                0x0125,
++                                0x4ae7,
++                                {0xb4, 0x75, 0x28, 0x68, 0x25, 0x62, 0x3c,
++                                 0x76}},  // ISystemTraceSessionChromium IID and
+                                           // TypeLib
+         .old_tracing_service_iids = kOldTracingServiceIids,
+         .default_channel_name =
 diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
 index 833293873f5e82151264c849bae2230c0b94904c..5817567d260fde82bba1fba32f7e9992e72a8a44 100644
 --- a/components/embedder_support/user_agent_utils.cc
