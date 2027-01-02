@@ -198,6 +198,7 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   content::PictureInPictureResult EnterPictureInPicture(
       content::WebContents* web_contents) override;
   void ExitPictureInPicture() override;
+  void ContentsZoomChange(bool zoom_in) override;
 
   // views::WidgetObserver:
   void OnWidgetBoundsChanged(views::Widget* widget,
