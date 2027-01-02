@@ -5,6 +5,7 @@ import "mobile_core"
 import "mobile_tokens"
 import "mobile_ui"
 import "signals"
+import "ui"
 import "view"
 
 #render_thread
@@ -135,13 +136,18 @@ fn family_sync(v : view::View, s : FamilyState) -> Unit {
           }
         })
       }
-      let _ = mobile_ui::ValueRow(sec, title=fn() { if mode == "signed_in" { "Status" } else { "Sync Status" } }, value=fn() { app.sync_settings_status() })
+      // The status can be a full sentence. A ValueRow truncates it on narrow phones.
+      let _ = sec.box(fn(status) {
+        let _ = status.pad_xy(mobile_tokens::page_x, mobile_tokens::sp_8).gap(view::Live::Is(mobile_tokens::sp_4))
+        let _ = mobile_ui::Label(status, text=fn() { if mode == "signed_in" { "Status" } else { "Sync Status" } }, style=.Body)
+        let _ = mobile_ui::Footnote(status, text=fn() { app.sync_settings_status() })
+      })
       sec.switch_by(fn() { app.sync_diagnostic_code() != "" }, fn(note, shown) {
         if shown { let _ = mobile_ui::Footnote(note.pad_xy(mobile_tokens::page_x, 0.0), text=fn() { app.sync_diagnostic_code() }) }
       })
       if mode == "signed_in" { family_sync_devices(sec, s) }
-      let _ = sec.box(fn(row) {
-        if mode == "signed_in" { let _ = row.wraps(view::Live::Is(Some(mobile_tokens::sp_12)), reverse=true) }
+      sec.switch_by(fn() { mode != "signed_out" && app.sync_diagnostic_log() != "" }, fn(row, can_copy) {
+        if mode != "signed_out" { let _ = row.wraps(view::Live::Is(Some(mobile_tokens::sp_12)), reverse=true) }
         let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(mobile_tokens::sp_12)).pad_xy(mobile_tokens::page_x, mobile_tokens::sp_12)
         let act = fn(label : String, main : Bool, run : () -> Unit) {
           let _ = mobile_ui::Button(row, label=fn() { label }, kind=if main { .Primary } else { .Secondary }, size=.M, on_press=run)
@@ -153,6 +159,12 @@ fn family_sync(v : view::View, s : FamilyState) -> Unit {
           })
         } else {
           act(if mode == "reauth" { "Sign In" } else { "Sign in with Google" }, true, fn() { let _ = app.start_sign_in() })
+        }
+        if can_copy {
+          act("Copy log", false, fn() {
+            ui::clipboard_set(app.sync_diagnostic_log())
+            s.toasts.show(.Note, fn() { "Sync log copied" })
+          })
         }
         if mode != "signed_out" { act("Sign out", false, fn() { app.sign_out_sync() }) }
       })

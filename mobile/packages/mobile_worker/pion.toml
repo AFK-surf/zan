@@ -9,6 +9,7 @@ ioerr = { std = true }
 json = { std = true }
 os = { std = true }
 rand = { std = true }
+regex = { std = true }
 thread = { std = true }
 dal = { workspace = true }
 hostapi = { workspace = true }

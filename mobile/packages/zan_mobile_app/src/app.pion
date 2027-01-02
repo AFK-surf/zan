@@ -124,6 +124,9 @@ pub struct MobileAppState {
   priv last_state_persist_error : signals::Ref[String]
   priv last_pins_persist_error : signals::Ref[String]
   priv last_token_persist_error : signals::Ref[Option[TokenPersistError]]
+  priv sync_log_generation : AtomicInt
+  priv sync_log : signals::Ref[String]
+  priv sync_log_started : signals::Ref[Bool]
   priv sync_auth_notice : signals::Ref[String]
   priv about_open : signals::Signal[Bool]
   priv find_open_sig : signals::Signal[Bool]
@@ -205,6 +208,9 @@ pub fn MobileAppState::new(clock~ : () -> Int64 = fn() { hostapi::wall_ms().to_i
     last_state_persist_error: signals::ref_new(""),
     last_pins_persist_error: signals::ref_new(""),
     last_token_persist_error: signals::ref_new(None),
+    sync_log_generation: AtomicInt::new(0),
+    sync_log: signals::ref_new(""),
+    sync_log_started: signals::ref_new(false),
     sync_auth_notice: signals::ref_new(""),
     about_open: signals::signal(false),
     find_open_sig: signals::signal(false),
@@ -1367,6 +1373,7 @@ pub fn MobileAppState::sync_feature_enabled(self : MobileAppState) -> Bool {
 fn MobileAppState::reconcile_sync_feature_change(self : MobileAppState, prev_enabled : Bool, next_enabled : Bool) -> Unit {
   if !next_enabled {
     if prev_enabled {
+      self.reset_sync_log()
       self.sync_invalidation_gen.v += 1
       self.boot_auto_restored.v = false
       self.mem_pre_token_space_edits.clear()
@@ -1462,6 +1469,11 @@ fn MobileAppState::sync_settings_status(self : MobileAppState) -> String {
     return "Sign in again and allow Drive access."
   }
   state.message()
+}
+
+pub fn MobileAppState::sync_diagnostic_log(self : MobileAppState) -> String {
+  let _ = self.sync_rev.get()
+  if self.manager.v.settings.sync_feature_enabled { self.sync_log.v } else { "" }
 }
 
 pub fn MobileAppState::sync_diagnostic_code(self : MobileAppState) -> String {
@@ -1602,7 +1614,18 @@ fn auth_rejected_notice(reason : String, ui_err : mobile_core::SyncUiState) -> S
   ui_err.message()
 }
 
+fn MobileAppState::reset_sync_log(self : MobileAppState) -> Unit {
+  let _ = self.sync_log_generation.fetch_add(1)
+  self.sync_log.v = ""
+  self.sync_log_started.v = false
+}
+
 fn MobileAppState::activate_interactive_sync(self : MobileAppState) -> Unit {
+  // A paused session still owns its history. Invalidate its queued writes
+  // before saving the replacement account, preserving same-account retries.
+  if self.sync_ctrl.v is Some(ctrl) && ctrl.replaced_account() {
+    self.reset_sync_log()
+  }
   self.auto_restore_eligible.v = false
   self.tokens_load_in_flight_epoch.v = -1
   self.sync_auth_notice.v = ""
@@ -1620,7 +1643,7 @@ fn MobileAppState::activate_interactive_sync(self : MobileAppState) -> Unit {
     self.apply_deferred_unpin_tombstones(ctrl)
     self.apply_deferred_space_edits(ctrl)
   }
-  self.persist_sync_tokens(clear_if_unpersistable=true)
+  self.persist_sync_tokens(interactive=true)
   let _ = self.request_pending_pins_load()
 }
 
@@ -1811,7 +1834,7 @@ pub fn MobileAppState::attach_persist_worker(self : MobileAppState, w : ui::Work
     self.pending_clear_tokens_before_attach.v = false
     self.token_persist_seq.v += 1
     let seq = self.token_persist_seq.v
-    if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v, seq)) {
+    if !w.send(PersistCmd::ClearSession(self.ctrl_gen.v, seq)) {
       self.last_token_persist_error.v = Some(.Clear("persist worker closed"))
       self.bump_sync()
     }
@@ -1860,6 +1883,7 @@ pub fn MobileAppState::ensure_sync_worker(self : MobileAppState) -> Bool {
 
 pub fn MobileAppState::attach_sync_controller(self : MobileAppState, ctrl : MobileAuthSyncController) -> Unit {
   self.ctrl_gen.v += 1
+  self.reset_sync_log()
   if self.sync_ctrl.v is Some(old) {
     let _ = old.advance_epoch()
     old.close_worker()
@@ -2053,6 +2077,13 @@ fn MobileAppState::persist_pending_pins_mutation(self : MobileAppState) -> Unit 
 
 pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistEv) -> Unit {
   match ev {
+    LoadedDiagnosticLog(cg, ep, log) => {
+      if cg == self.ctrl_gen.v && self.manager.v.settings.sync_feature_enabled &&
+      self.sync_ctrl.v is Some(ctrl) && ep == ctrl.session_epoch() && self.sync_log.v == "" {
+        self.sync_log.v = log
+        self.bump_sync()
+      }
+    }
     LoadedState(gen, res) => {
       if self.state_load_phase.v != StateLoadPhase::Loading(gen) { return }
       match res {
@@ -2493,12 +2524,8 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
       if ctrl.session_epoch() != ep || ctrl.is_signed_in() || ctrl.oauth.phase != mobile_core::MobileAuthPhase::Idle { return }
       match res {
         Ok(Some(raw)) => {
-          // The shared parser also accepts partial refresh responses. A mobile
-          // snapshot must be complete before we bind an account or replay edits.
-          if zan_sync_core::parse_stored_tokens(raw) is Ok(tokens) &&
-          zan_sync_core::trim_ws(tokens.access_token) != "" &&
-          zan_sync_core::trim_ws(tokens.refresh_token) != "" &&
-          zan_sync_core::trim_ws(tokens.account_email.unwrap_or("")) != "" {
+          if restorable_sync_tokens(raw) is Some(tokens) {
+            self.sync_note("LoadTokens hit has_refresh=true")
             self.last_token_persist_error.v = None
             self.sync_auth_notice.v = ""
             let _ = ctrl.restore_stored_tokens(tokens, self.now())
@@ -2520,11 +2547,13 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
           } else {
             self.boot_auto_restored.v = false
             self.mem_pre_token_space_edits.clear()
+            self.sync_note("LoadTokens invalid")
             self.last_token_persist_error.v = Some(.Invalid)
             self.bump_sync()
           }
         }
         Ok(None) => {
+          self.sync_note("LoadTokens missing")
           self.boot_auto_restored.v = false
           self.mem_pre_token_space_edits.clear()
           if self.last_token_persist_error.v is Some(.Read(_)) {
@@ -2535,6 +2564,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
         Err(e) => {
           self.boot_auto_restored.v = false
           self.mem_pre_token_space_edits.clear()
+          self.sync_note("LoadTokens failed")
           self.last_token_persist_error.v = Some(.Read(e))
           self.bump_sync()
         }
@@ -2542,6 +2572,7 @@ pub fn MobileAppState::handle_persist_event(self : MobileAppState, ev : PersistE
     }
     SavedTokens(cg, seq, res) | ClearedTokens(cg, seq, res) => {
       guard cg == self.ctrl_gen.v && seq == self.token_persist_seq.v else { return }
+      if ev is SavedTokens(_, _, _) { self.sync_note(if res.is_err() { "SaveTokens failed" } else { "SaveTokens ok" }) }
       match res {
         Ok(_) => if self.last_token_persist_error.v.is_some() { self.last_token_persist_error.v = None; self.bump_sync() }
         Err(e) => {
@@ -3097,7 +3128,7 @@ fn MobileAppState::update_missing_worker_notice(self : MobileAppState, can_save 
   }
 }
 
-fn MobileAppState::persist_sync_tokens(self : MobileAppState, clear_if_unpersistable~ : Bool = false) -> Unit {
+fn MobileAppState::persist_sync_tokens(self : MobileAppState, interactive~ : Bool = false) -> Unit {
   if !self.manager.v.settings.sync_feature_enabled { return }
   guard self.sync_ctrl.v is Some(ctrl) else { return }
   let snapshot = ctrl.stored_tokens_json()
@@ -3111,15 +3142,17 @@ fn MobileAppState::persist_sync_tokens(self : MobileAppState, clear_if_unpersist
       self.pending_clear_tokens_before_attach.v = false
       self.token_persist_seq.v += 1
       let seq = self.token_persist_seq.v
-      if !w.send(PersistCmd::SaveTokens(self.ctrl_gen.v, seq, raw)) {
+      let cmd = if interactive && ctrl.replaced_account() { PersistCmd::ReplaceTokens(self.ctrl_gen.v, seq, raw) } else { PersistCmd::SaveTokens(self.ctrl_gen.v, seq, raw) }
+      if !w.send(cmd) {
         self.last_token_persist_error.v = Some(.Save("persist worker closed"))
         self.bump_sync()
       }
     }
-    None => if clear_if_unpersistable {
+    None => if interactive {
       self.token_persist_seq.v += 1
       let seq = self.token_persist_seq.v
-      if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v, seq)) {
+      let cmd = if ctrl.replaced_account() { PersistCmd::ClearSession(self.ctrl_gen.v, seq) } else { PersistCmd::ClearTokens(self.ctrl_gen.v, seq) }
+      if !w.send(cmd) {
         self.last_token_persist_error.v = Some(.Clear("persist worker closed"))
         self.bump_sync()
       }
@@ -3137,6 +3170,19 @@ fn MobileAppState::dispatch_pending_sync_followup(self : MobileAppState) -> Bool
   self.request_sync()
 }
 
+fn MobileAppState::record_sync_log(self : MobileAppState, round : String) -> Unit {
+  if !self.manager.v.settings.sync_feature_enabled { return }
+  self.sync_log.v = mobile_core::append_sync_round(self.sync_log.v, round)
+  // Fold startup notes into the first HTTP round. Never put a log write
+  // in front of the account's initial pending edit load.
+  if self.sync_log_started.v && self.persist_worker.v is Some(w) { let _ = w.send(.SaveDiagnosticLog(self.sync_log.v, self.sync_log_generation, self.sync_log_generation.load())) }
+  self.bump_sync()
+}
+
+fn MobileAppState::sync_note(self : MobileAppState, note : String) -> Unit {
+  self.record_sync_log("sync v1 ts_ms=\{self.now()} " + note + "\n")
+}
+
 pub fn MobileAppState::handle_sync_event_for(self : MobileAppState, ctrl_gen : Int, ev : SyncEv) -> Unit {
   if ctrl_gen != self.ctrl_gen.v { return }
   self.handle_sync_event(ev)
@@ -3144,9 +3190,16 @@ pub fn MobileAppState::handle_sync_event_for(self : MobileAppState, ctrl_gen : I
 
 pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> Unit {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
+  if ev is DiagnosticLog(wg, ep, round) {
+    if !self.manager.v.settings.sync_feature_enabled || wg != ctrl.worker_gen() || ep != ctrl.session_epoch() { return }
+    self.sync_log_started.v = true
+    self.record_sync_log(round)
+    return
+  }
   let prev_ep = ctrl.session_epoch()
   let previous = ctrl.store.profiles.active
-  match ctrl.apply_event(ev, self.now()) {
+  let applied_at = self.now()
+  match ctrl.apply_event(ev, applied_at) {
     Ignored => return
     SessionActivated => self.activate_interactive_sync()
     AccountBound => {
@@ -3166,6 +3219,12 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
       if ctrl.take_tokens_dirty() { self.persist_sync_tokens() }
     }
     SnapshotSynced => {
+      if ev is SyncDone(_) {
+        let view = ctrl.store.view
+        let mut tabs = 0
+        for peer in view.other_devices { tabs += peer.1.length() }
+        self.sync_note("merged remote_devices=\{view.other_devices.length()} spaces=\{view.spaces.length()} tabs=\{tabs}")
+      }
       if ctrl.store.profiles.unlinked {
         self.clear_deferred_unpin_tombstones()
         self.clear_deferred_space_edits()
@@ -3260,6 +3319,7 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
       let _ = self.dispatch_pending_sync_followup()
     }
     AuthExpired => {
+      self.sync_note("reauth_required backoff_ms=none")
       if self.last_token_persist_error.v is Some(.Save(_)) { self.last_token_persist_error.v = None }
       self.auto_restore_eligible.v = false
       self.tokens_load_in_flight_epoch.v = -1
@@ -3268,6 +3328,9 @@ pub fn MobileAppState::handle_sync_event(self : MobileAppState, ev : SyncEv) -> 
       }
     }
     ErrorUpdated => {
+      if ctrl.scheduler.backoff_until_ms() is Some(due) {
+        self.sync_note("on_sync_failure backoff_ms=\{due - applied_at}")
+      }
       if ctrl.session_epoch() == prev_ep {
         let _ = self.dispatch_pending_sync_followup()
       }
@@ -3449,6 +3512,7 @@ pub fn MobileAppState::sign_out_sync(self : MobileAppState) -> Unit {
   let ctrl = match self.sync_ctrl.v { Some(c) => c; None => return }
   let pre_acc = ctrl.persistent_account_key()
   let _ = ctrl.sign_out()
+  self.reset_sync_log()
   self.sync_invalidation_gen.v += 1
   if !self.has_completed_state_load.v { self.disk_deferred_invalidated.v = true }
   self.sync_auth_notice.v = ""
@@ -3470,7 +3534,7 @@ pub fn MobileAppState::sign_out_sync(self : MobileAppState) -> Unit {
     self.pending_clear_tokens_before_attach.v = false
     self.token_persist_seq.v += 1
     let seq = self.token_persist_seq.v
-    if !w.send(PersistCmd::ClearTokens(self.ctrl_gen.v, seq)) {
+    if !w.send(PersistCmd::ClearSession(self.ctrl_gen.v, seq)) {
       self.last_token_persist_error.v = Some(.Clear("persist worker closed"))
     }
   } else {

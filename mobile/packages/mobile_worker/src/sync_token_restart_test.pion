@@ -19,7 +19,7 @@ test "restart: temporary iOS sign-in is visible even after clearing the previous
   app.attach_persist_worker(worker)
   ctrl.oauth.phase = .ExchangingCode(1)
   let tokens = must_ok(zan_sync_core::parse_oauth_token_response("{\"access_token\":\"mock\",\"account_email\":\"lin@example.com\"}", 1000L))
-  app.handle_sync_event(.TokenExchanged(ctrl.worker_gen(), ctrl.session_epoch(), 1, Ok(tokens), None))
+  app.handle_sync_event(.TokenExchanged(ctrl.worker_gen(), ctrl.session_epoch(), 1, Ok(tokens), None, ""))
   worker.close()
   debug_assert(ctrl.is_signed_in() && ctx.recv() is Some(.ClearTokens(_, _)), "keep session-only login isolated")
   app.handle_persist_event(.ClearedTokens(app.ctrl_gen(), app.token_persist_seq(), Ok(())))
@@ -92,7 +92,7 @@ test "restart: missing Drive identity explains how to recover before closing the
   let (app, ctrl) = restart_fixture()
   ctrl.oauth.phase = .ExchangingCode(1)
   let tokens = must_ok(zan_sync_core::parse_oauth_token_response("{\"access_token\":\"mock\",\"refresh_token\":\"mock-refresh\"}", 1000L))
-  app.handle_sync_event(.TokenExchanged(ctrl.worker_gen(), ctrl.session_epoch(), 1, Ok(tokens), Some(.Http(503))))
+  app.handle_sync_event(.TokenExchanged(ctrl.worker_gen(), ctrl.session_epoch(), 1, Ok(tokens), Some(.Http(503)), ""))
   debug_assert(ctrl.is_signed_in() && ctrl.stored_tokens_json() is None && app.sync_auth_notice().contains("Sync now"), "temporary identity failure is actionable")
 }
 
@@ -129,7 +129,7 @@ test "restart: unavailable persistence follows the current sign-in" {
   app.handle_persist_event(.LoadedTokens(app.ctrl_gen(), ctrl.session_epoch(), Err("cannot read")))
   ctrl.oauth.phase = .ExchangingCode(1)
   let tokens = must_ok(zan_sync_core::parse_oauth_token_response("{\"access_token\":\"mock\",\"refresh_token\":\"mock-refresh\",\"account_email\":\"lin@example.com\"}", 1000L))
-  app.handle_sync_event(.TokenExchanged(ctrl.worker_gen(), ctrl.session_epoch(), 1, Ok(tokens), None))
+  app.handle_sync_event(.TokenExchanged(ctrl.worker_gen(), ctrl.session_epoch(), 1, Ok(tokens), None, ""))
   debug_assert(ctrl.is_signed_in() && app.sync_diagnostic_code() == "SIGN-IN · SAVE", "stale read error retired")
   app.sign_out_sync()
   debug_assert(app.sync_auth_notice() == "" && app.token_persist_error() == "", "no save to retry after logout")

@@ -1,0 +1,205 @@
+import "fetch"
+import "fs"
+import "ioerr"
+import "http"
+import "mobile_core"
+import "seep_webdav"
+import "ui"
+import "zan_mobile_app"
+
+fn diagnostic_spec() -> seep_webdav::HttpRequestSpec {
+  seep_webdav::HttpRequestSpec::{
+    method: "GET", url: "https://www.googleapis.com/drive/v3/files/opaqueId?alt=media", path: "/files/opaqueId",
+    headers: [seep_webdav::HttpHeader::new("Authorization", "Bearer opaqueToken")], body: Bytes::new(0), allow_redirects: false,
+  }
+}
+
+test "sync log preserves new transport diagnostics and removes secrets" {
+  let raw = "Authorization: Bearer secret-tok lin@example.com ?q=secret file_id=12345 https://private.example/path?a=1 access_token=secret refresh_token=secret code=12345 state=private title=\"Space title\" https://www.googleapis.com/drive/v3/files/12345?alt=media nw_connection waiting (domain=1, code=54) domain=1 code=54"
+  let safe = redact_sync_error_message(raw)
+  for forbidden in ["Authorization", "Bearer", "secret", "@", "12345", "private", "/drive", "Space", "title", "token", "state"] {
+    debug_assert(!safe.contains(forbidden), forbidden)
+  }
+  debug_assert(safe.contains("nw_connection waiting (domain=1, code=54)") && safe.contains("domain=1 code=54"), "keep native diagnostics")
+  for msg in ["HTTP status code: 407", "TLS alert handshake_failure", "proxy tunnel 407", "Darwin / future CONNECT method: rejected (domain=1 code=54)", "socket read failed", "connection closed before the response", "TLS handshake failed", "DNS lookup failed", "TLS handshake with www.googleapis.com:443 failed: domain=2 code=-65554", "connect to oauth2.googleapis.com:443: cannot resolve host: Name or service not known"] {
+    debug_assert(redact_sync_error_message(msg) == msg, msg)
+  }
+  debug_assert(redact_sync_error_message("Bearer TLS code=12345 state=token").contains("12345") == false, "no standalone token or OAuth code")
+  let env = redact_sync_error_message("Authorization: Basic abc123\nclient_secret=hidden https://www.googleapis.com/drive/v3/files/rawid?alt=media file_id=12345 lin@example.com")
+  for leak in ["abc123", "hidden", "rawid", "media", "12345", "@"] { debug_assert(!env.contains(leak), env) }
+  debug_assert(env.contains("<email>") && env.contains("?<redacted>"), env)
+  debug_assert(redact_sync_error_message(raw + raw + raw + raw).length() <= 300, "bounded")
+}
+
+test "sync log second read is reset on the wire" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "listen")
+  let port = tcp_local_port(w, listener)
+  let base = "http://127.0.0.1:" + port.to_string()
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-log", .IOS, api_base=base + "/drive/v3")
+  let app = zan_mobile_app::MobileAppState::new()
+  app.attach_sync_controller(ctrl)
+  app.manager.v.settings.sync_feature_enabled = true
+  let (worker, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(worker)
+  let _ = ctrl.activate_session("secret-tok", Some("lin@example.com"))
+  debug_assert(ctrl.request_sync([], 1000L), "queue")
+  worker.close()
+  let reset = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let srv = MockServer::new()
+      for device in ["desk-a", "desk-b"] {
+        let _ = srv.seed("v1/devices/" + device + "/spaces.json", "{\"spaces\":[],\"pinnedTabs\":[]}")
+      }
+      let mut n = 0
+      while true {
+        let fd = tcp_accept(w, listener)
+        if n >= 2 {
+          // Reset this READ and refuse its retry, so even platforms where
+          // a reset lacks a cause return an OS code on the final attempt.
+          let _ = tcp_read(w, fd, 1)
+          reset.store(1)
+          tcp_close(w, listener)
+          tcp_close(w, fd)
+          break
+        }
+        guard http::conn_read_request_timeout(w, http::new_conn(fd), 10000) is Ok(Some(req)) else { tcp_close(w, fd); break }
+        let path = req.path + "?" + req.query
+        let resp = match srv.handle(seep_webdav::HttpRequestSpec::{
+          method: req.method, url: base + path, path, headers: [], body: req.body.to_bytes(), allow_redirects: false,
+        }) { Ok(r) => r; Err(_) => panic("unexpected request") }
+        let out = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + resp.body.length().to_string() + "\r\n\r\n" + resp.body.to_string()
+        debug_assert(tcp_write(w, fd, out) == out.length(), "reply")
+        tcp_close(w, fd)
+        n += 1
+      }
+    })
+    run_sync_worker(w, ctx, ctrl.worker_guard())
+    if reset.load() == 0 {
+      let wake = tcp_connect(w, "127.0.0.1", port)
+      if wake >= 0 { tcp_close(w, wake) }
+    }
+  })
+  if reset.load() == 0 { tcp_close(w, listener) }
+  for pair in worker.take_events() { app.handle_sync_event(pair.1) }
+  let log = app.sync_diagnostic_log()
+  let code = app.sync_diagnostic_code()
+  debug_assert(code.starts_with("READ · CONNECT · #2/2") && code.length() <= 120, code)
+  let parts = code.split(" ")[6].split(":")
+  debug_assert(parts.length() == 2 && parts[1].to_int() is Some(n) && n != 0 && log.contains("code=" + parts[1] + " "), code + " / " + log)
+  for field in ["platform=ios", "app_version=", "seq=", "epoch=", "token_ttl_ms=", "ts_ms=", "online=", "account_bound=true", "has_refresh=false", "buckets=", "LIST GET drive/list", "resp_status=200 resp_bytes=", "req_bytes=", "dev#2", "host=127.0.0.1", "pages=1", "spaces.json=2", "elapsed_ms=", "io_msg=", "backoff_ms=30000", "keep=true", "listed=2 devices=2", "#3 READ GET drive/read:spaces.json", "attempt=1/2", "attempt=2/2", "ms=", "ERR kind=", "cause=", "code=", "msg=", "outcome=ERR diag=" + code] {
+    debug_assert(log.contains(field), field + " missing from " + log)
+  }
+  for secret in ["secret-tok", "@", "desk-", "?", "Bearer"] { debug_assert(!log.contains(secret), secret) }
+}
+
+test "sync log private rolling persistence, restart, off and sign out" (w : World) {
+  let dir = make_tmp_dir(w, "log")
+  let path = path_join(dir, "sync_diag.log")
+  let (app, ctrl) = restart_fixture()
+  let (worker, ctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  app.attach_persist_worker(worker)
+  let ep = ctrl.activate_session("mock", Some("lin@example.com"), refresh_token="mock-refresh")
+  let round = "sync v1 #1\noutcome=OK diag=- total_ms=10\n"
+  app.handle_sync_event(.DiagnosticLog(ctrl.worker_gen(), ep, round))
+  app.set_sync_feature_enabled(false)
+  app.handle_sync_event(.DiagnosticLog(ctrl.worker_gen(), ctrl.session_epoch(), round))
+  worker.close()
+  let _ = drain_closed_persist(w, dir, ctx)
+  debug_assert(!file_exists(w, path) && app.sync_diagnostic_log() == "", "off never queues a write")
+  app.manager.v.settings.sync_feature_enabled = true
+  let resumed = ctrl.session_epoch()
+  let (pw, pc) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  app.attach_persist_worker(pw)
+  let mut body = ""
+  for _ in 0..<200 { body += "#1 LIST GET drive/list try=1/2\n" }
+  for i in 0..<16 {
+    app.handle_sync_event(.DiagnosticLog(ctrl.worker_gen(), resumed, "sync v1 #" + i.to_string() + "\n" + body + "outcome=OK diag=- total_ms=10\n"))
+  }
+  pw.close()
+  let _ = drain_closed_persist(w, dir, pc)
+  let log = app.sync_diagnostic_log()
+  debug_assert(log.to_bytes().length() > 32768 && log.to_bytes().length() <= 65536 && !log.contains("#0\n") && log.contains("#15\n"), "recent rounds")
+  debug_assert(fs::stat(w, path) is Ok(meta) && meta.mode == 384, "0600")
+  guard ctrl.stored_tokens_json() is Some(tokens) else { panic("missing saved session") }
+  let _ = must_ok(atomic_write_text(w, sync_tokens_path(dir), tokens))
+  let (cold, restored) = restart_fixture()
+  handle_persist_cmd(w, dir, .LoadTokens(cold.ctrl_gen(), restored.session_epoch()), fn(ev) { cold.handle_persist_event(ev) })
+  debug_assert(cold.sync_diagnostic_log().contains("LoadTokens hit has_refresh=true") && cold.sync_diagnostic_log().contains("#15\n"), "restart")
+  let (logout, jobs) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+  cold.attach_persist_worker(logout)
+  cold.sign_out_sync()
+  logout.close()
+  let _ = drain_closed_persist(w, dir, jobs)
+  debug_assert(!file_exists(w, path) && cold.sync_diagnostic_log() == "", "sign out")
+  cleanup_tmp_dir(w, dir)
+}
+
+test "sync log keeps the failing tail and native cause in a large round" (w : World) {
+  let log = SyncLog::new(w, zan_mobile_app::SyncContext::{ platform: .IOS, expires_at_ms: 0L, online: true, account_bound: true, has_refresh: true, buckets: 1 }, "sync", 1, 1)
+  log.line("#1 LIST GET drive/list try=1/2 keep=true ms=1 HTTP 200 bytes=10000")
+  log.progress(.Listed(300, 3, 1, "meta.json=300"))
+  for i in 0..<300 {
+    log.progress(.File(.Read, "meta.json", 1))
+    log.line("#\{i} READ GET drive/read:meta.json try=1/2 keep=true ms=5 HTTP 200 bytes=10")
+  }
+  let err = fetch::FetchError::{ kind: .Io, cause: Some(ioerr::with_code(.ConnectionReset, 54, "proxy tunnel 407 file_id=private")), message: "nw_connection waiting (domain=1, code=54) Bearer secret" }
+  log.record_error(w, "READ ", err, diagnostic_spec())
+  let diag = mobile_core::SyncDiag::new(.Read, .Connect, detail=log.detail)
+  let round = log.finish(w, Some(diag))
+  debug_assert(round.to_bytes().length() <= 8192 && round.contains("listed=300") && round.contains("outcome=ERR"), "retain context")
+  debug_assert(diag.code().contains("READ · CONNECT · #300/300 meta.json io:54 nw_connection waiting (domain=1, code=54)") && round.contains("io_msg=proxy tunnel 407"), diag.code())
+  let long = mobile_core::SyncDiag::new(.Read, .Connect, detail=log.detail + log.detail + log.detail)
+  debug_assert(long.code().length() == 120 && mobile_core::SyncDiag::new(.Read, .Connect).code() == "READ · CONNECT", "summary limit and legacy code")
+  debug_assert(!round.contains("private") && !round.contains("secret"), "no backend secrets")
+}
+
+test "sync log keeps Google error details without leaking user data" {
+  let error = http_error_excerpt("{\"error\":{\"status\":\"PERMISSION_DENIED\",\"errors\":[{\"reason\":\"insufficientPermissions\"}],\"message\":\"proxy tunnel 407 lin@example.com File not found: xyz opaqueId opaqueToken\"},\"title\":\"private\",\"access_token\":\"secret\"}", diagnostic_spec())
+  for expected in ["PERMISSION_DENIED", "insufficientPermissions", "proxy tunnel 407", "<email>"] { debug_assert(error.contains(expected), error) }
+  for secret in ["xyz", "private", "secret", "@", "opaqueId", "opaqueToken"] { debug_assert(!error.contains(secret), error) }
+}
+
+test "sync log records 401 rotation and redacted Drive rejection on the wire" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "listen")
+  let port = tcp_local_port(w, listener)
+  let base = "http://127.0.0.1:" + port.to_string()
+  let cfg = mobile_core::MobileAuthConfig::{ ..ios_cfg(), token_url: base + "/token" }
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(cfg, "ios-auth", .IOS, api_base=base + "/drive/v3")
+  let app = zan_mobile_app::MobileAppState::new()
+  app.attach_sync_controller(ctrl)
+  app.manager.v.settings.sync_feature_enabled = true
+  let (worker, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(worker)
+  let _ = ctrl.activate_session("old-secret", Some("lin@example.com"), refresh_token="refresh-secret", expires_at_ms=1L)
+  debug_assert(ctrl.request_sync([], 1000L), "queue")
+  worker.close()
+  let accepted = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, listener)
+      accepted.store(1)
+      let conn = http::new_conn(fd)
+      for pair in [(401, "expired"), (200, "{\"access_token\":\"fresh-secret\",\"refresh_token\":\"new-secret\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"), (403, "{\"error\":{\"status\":\"DENIED\",\"message\":\"proxy tunnel 407 fresh-secret lin@example.com\"}}")] {
+        guard http::conn_read_request_timeout(w, conn, 10000) is Ok(Some(_)) else { break }
+        reply_keep(w, fd, pair.0, pair.1)
+      }
+      tcp_close(w, fd)
+      tcp_close(w, listener)
+    })
+    run_sync_worker(w, ctx, ctrl.worker_guard())
+    if accepted.load() == 0 {
+      let wake = tcp_connect(w, "127.0.0.1", port)
+      if wake >= 0 { tcp_close(w, wake) }
+    }
+  })
+  for ev in worker.take_events() { app.handle_sync_event(ev.1) }
+  app.handle_persist_event(.SavedTokens(app.ctrl_gen(), app.token_persist_seq(), Err("private")))
+  let log = app.sync_diagnostic_log()
+  for field in ["token_ttl_ms=-", "resp_status=401", "REFRESH trigger=401", "REFRESH POST oauth/token", "rotated=true", "resp_status=403", "status=DENIED", "proxy tunnel 407", "SaveTokens failed", "reauth_required backoff_ms=none"] {
+    debug_assert(log.contains(field), field + " absent from " + log)
+  }
+  for secret in ["@", "secret", "private", "ios-auth"] { debug_assert(!log.contains(secret) && !app.sync_diagnostic_code().contains(secret), secret) }
+}

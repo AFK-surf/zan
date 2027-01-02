@@ -42,6 +42,9 @@ pub enum PersistCmd {
   LoadTokens(Int, Int)
   SaveTokens(Int, Int, String)
   ClearTokens(Int, Int)
+  ClearSession(Int, Int)
+  ReplaceTokens(Int, Int, String)
+  SaveDiagnosticLog(String, AtomicInt, Int)
 }
 
 pub enum PersistEv {
@@ -51,6 +54,7 @@ pub enum PersistEv {
   LoadedPendingPins(Int, Int, Int, String, Result[Option[String], String])
   SavedPins(Int, Int, Result[Unit, String])
   ClearedPins(Int, Int, Result[Unit, String])
+  LoadedDiagnosticLog(Int, Int, String)
   LoadedTokens(Int, Int, Result[Option[String], String])
   SavedTokens(Int, Int, Result[Unit, String])
   ClearedTokens(Int, Int, Result[Unit, String])
@@ -67,7 +71,25 @@ pub enum SyncApplyOutcome {
   ErrorUpdated
 }
 
+pub struct SyncContext {
+  pub platform : mobile_core::Platform
+  pub expires_at_ms : Int64
+  pub online : Bool
+  pub account_bound : Bool
+  pub has_refresh : Bool
+  pub buckets : Int
+}
+
+fn MobileAuthSyncController::sync_context(self : MobileAuthSyncController) -> SyncContext {
+  SyncContext::{
+    platform: self.platform, expires_at_ms: self.token_expires_at_ms,
+    online: self.scheduler.is_online(), account_bound: self.persistent_account_key.is_some(),
+    has_refresh: self.has_refresh_token(), buckets: self.store.profiles.available.length(),
+  }
+}
+
 pub struct SyncRequest {
+  pub context : SyncContext
   pub worker_gen : Int
   pub session_epoch : Int
   pub sync_seq : Int
@@ -92,9 +114,9 @@ pub struct SyncRequest {
 }
 
 pub enum SyncCmd {
-  ExchangeToken(Int, Int, Int, String, String, String, Int64)
+  ExchangeToken(Int, Int, Int, String, String, String, Int64, SyncContext)
   RunSync(SyncRequest)
-  DeleteRemoteDeviceData(Int, Int, String, String, String, String)
+  DeleteRemoteDeviceData(Int, Int, String, String, String, String, SyncContext)
 }
 
 pub struct SyncDonePayload {
@@ -119,7 +141,8 @@ pub struct SyncDonePayload {
 }
 
 pub enum SyncEv {
-  TokenExchanged(Int, Int, Int, Result[zan_sync_core::OAuthTokens, mobile_core::SyncDiagReason], Option[mobile_core::SyncDiagReason])
+  DiagnosticLog(Int, Int, String)
+  TokenExchanged(Int, Int, Int, Result[zan_sync_core::OAuthTokens, mobile_core::SyncDiagReason], Option[mobile_core::SyncDiagReason], String)
   AccountChecked(Int, Int, Int, String)
   TokensRefreshed(Int, Int, String)
   SyncDone(SyncDonePayload)
@@ -129,7 +152,8 @@ pub enum SyncEv {
 
 pub fn SyncEv::worker_gen(self : SyncEv) -> Int {
   match self {
-    TokenExchanged(wg, _, _, _, _) => wg
+    DiagnosticLog(wg, _, _) => wg
+    TokenExchanged(wg, _, _, _, _, _) => wg
     AccountChecked(wg, _, _, _) => wg
     TokensRefreshed(wg, _, _) => wg
     SyncDone(p) => p.worker_gen
@@ -349,6 +373,7 @@ pub struct MobileAuthSyncController {
   priv mut diagnostic : Option[mobile_core::SyncDiag]
   priv mut tokens_dirty : Bool
   priv mut persistent_account_key : Option[String]
+  priv mut replaced_account : Bool
   priv mut requested_bucket : Option[String]
   priv mut history_cursors : Map[String, (String, Int64)]
   priv mut last_history_count : Int
@@ -368,7 +393,7 @@ pub fn MobileAuthSyncController::new(config : mobile_core::MobileAuthConfig, dev
     platform, api_base, upload_base,
     epoch_atom: AtomicInt::new(0), worker_gen_atom: AtomicInt::new(0), active_worker_ops: AtomicInt::new(0), session_epoch: 0, next_sync_seq: 1, latest_dispatched_seq: 0, last_event_seq: 0,
     access_token: None, refresh_token: "", token_expires_at_ms: 0L, tokens_dirty: false, diagnostic: None,
-    persistent_account_key: None, requested_bucket: None, history_cursors: Map::new(),
+    persistent_account_key: None, replaced_account: false, requested_bucket: None, history_cursors: Map::new(),
     last_history_count: 0, ios_web_auth: None, sync_worker: None,
     worker_gen: 0, sync_in_flight: false, sync_pending_followup: false,
     delete_in_flight: false,
@@ -412,6 +437,7 @@ pub fn MobileAuthSyncController::close_worker(self : MobileAuthSyncController) -
   self.retire_worker()
 }
 pub fn MobileAuthSyncController::session_epoch(self : MobileAuthSyncController) -> Int { self.session_epoch }
+fn MobileAuthSyncController::replaced_account(self : MobileAuthSyncController) -> Bool { self.replaced_account }
 pub fn MobileAuthSyncController::persistent_account_key(self : MobileAuthSyncController) -> Option[String] { self.persistent_account_key }
 pub fn MobileAuthSyncController::last_history_count(self : MobileAuthSyncController) -> Int { self.last_history_count }
 pub fn MobileAuthSyncController::is_signed_in(self : MobileAuthSyncController) -> Bool { self.access_token.is_some() }
@@ -515,6 +541,9 @@ pub fn MobileAuthSyncController::activate_session(
     _ => None
   }
   let same_acc = next_acc.is_some() && next_acc == self.persistent_account_key
+  // The scheduler retains a paused session even after the access token is
+  // gone. Unidentified sessions cannot prove they belong to the same user.
+  self.replaced_account = self.scheduler.is_signed_in() && !same_acc
   let ep = self.advance_epoch()
   if same_acc { self.store.reset_for_reauth() } else { self.store.sign_out() }
   self.requested_bucket = None
@@ -547,6 +576,16 @@ pub fn MobileAuthSyncController::stored_tokens_json(self : MobileAuthSyncControl
     expires_at_ms: self.token_expires_at_ms,
     account_email: Some(acc),
   }))
+}
+
+/// The shared parser accepts partial refresh responses. Both token restore
+/// and the diagnostic history require a complete local account snapshot.
+pub fn restorable_sync_tokens(raw : String) -> Option[zan_sync_core::OAuthTokens] {
+  guard zan_sync_core::parse_stored_tokens(raw) is Ok(tokens) &&
+  zan_sync_core::trim_ws(tokens.access_token) != "" &&
+  zan_sync_core::trim_ws(tokens.refresh_token) != "" &&
+  zan_sync_core::trim_ws(tokens.account_email.unwrap_or("")) != "" else { return None }
+  Some(tokens)
 }
 
 ///| Restores persisted OAuth tokens on cold launch without triggering interactive sign-in.
@@ -589,7 +628,7 @@ pub fn MobileAuthSyncController::handle_ios_callback(self : MobileAuthSyncContro
   let decision = self.oauth.handle_callback(input)
   if decision is mobile_core::AuthCallbackDecision::StartTokenExchange(rid, form_body) {
     let _ = self.advance_epoch()
-    let sent = match self.sync_worker { Some(w) => w.send(SyncCmd::ExchangeToken(self.worker_gen, self.session_epoch, rid, self.oauth.config.token_url, form_body, self.api_base, now_ms)); None => false }
+    let sent = match self.sync_worker { Some(w) => w.send(SyncCmd::ExchangeToken(self.worker_gen, self.session_epoch, rid, self.oauth.config.token_url, form_body, self.api_base, now_ms, self.sync_context())); None => false }
     if !sent {
       let _ = self.oauth.finish_token_exchange(rid, Err("sync_worker_closed"), now_ms)
       self.worker_closed()
@@ -652,6 +691,7 @@ pub fn MobileAuthSyncController::request_sync(self : MobileAuthSyncController, n
   let seq = self.next_sync_seq
   self.next_sync_seq += 1
   let req = SyncRequest::{
+    context: self.sync_context(),
     worker_gen: self.worker_gen, session_epoch: self.session_epoch, sync_seq: seq, access_token: tok,
     refresh_token: self.refresh_token, token_url: self.oauth.config.token_url, oauth_client_id: self.oauth.config.client_id,
     account_email: self.persistent_account_key.unwrap_or(""),
@@ -688,7 +728,7 @@ pub fn MobileAuthSyncController::request_delete_remote_device_data(self : Mobile
   guard self.access_token is Some(tok) && self.sync_worker is Some(w) && mobile_core::validate_mobile_device_id(self.store.device_id).is_ok() else { return false }
   if self.delete_in_flight { return true }
   if self.has_active_worker_ops() { return false }
-  if !w.send(SyncCmd::DeleteRemoteDeviceData(self.worker_gen, self.session_epoch, tok, self.api_base, self.upload_base, self.store.device_id)) { self.worker_closed(); return false }
+  if !w.send(SyncCmd::DeleteRemoteDeviceData(self.worker_gen, self.session_epoch, tok, self.api_base, self.upload_base, self.store.device_id, self.sync_context())) { self.worker_closed(); return false }
   self.delete_in_flight = true
   true
 }
@@ -698,12 +738,13 @@ pub fn MobileAuthSyncController::request_delete_remote_device_data(self : Mobile
 pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev : SyncEv, now_ms : Int64) -> SyncApplyOutcome {
   if ev.worker_gen() != self.worker_gen { return SyncApplyOutcome::Ignored }
   match ev {
-    TokenExchanged(_, epoch, rid, result, about_error) => {
+    DiagnosticLog(_, _, _) => SyncApplyOutcome::Ignored
+    TokenExchanged(_, epoch, rid, result, about_error, detail) => {
       if epoch != self.session_epoch || self.oauth.phase != mobile_core::MobileAuthPhase::ExchangingCode(rid) { return SyncApplyOutcome::Ignored }
       let parsed = match result {
         Ok(t) => Ok(t)
         Err(reason) => {
-          self.diagnostic = Some(mobile_core::SyncDiag::new(.OAuthExchange, reason))
+          self.diagnostic = Some(mobile_core::SyncDiag::new(.OAuthExchange, reason, detail~))
           Err("exchange")
         }
       }
@@ -712,7 +753,7 @@ pub fn MobileAuthSyncController::apply_event(self : MobileAuthSyncController, ev
           let _ = self.activate_session(tokens.access_token, tokens.account_email, now_ms=now_ms, refresh_token=tokens.refresh_token, expires_at_ms=tokens.expires_at_ms)
           if about_error is Some(reason) {
             self.store.ui_state = mobile_core::SyncUiState::Ready
-            self.diagnostic = Some(mobile_core::SyncDiag::new(.About, reason))
+            self.diagnostic = Some(mobile_core::SyncDiag::new(.About, reason, detail~))
           }
           SyncApplyOutcome::SessionActivated
         }

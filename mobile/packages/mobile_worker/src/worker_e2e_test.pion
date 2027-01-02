@@ -959,6 +959,7 @@ test "9. P1#4/#5 401 blocks queued same-epoch RunSync pre-drain, seq precedes Au
   debug_assert(srv.http_calls == 1 && blocked.load() == ep1, "sync 1 made 1 HTTP call and latched blocked_epoch")
   srv.force_drive_status = 0
   let synthetic_req = zan_mobile_app::SyncRequest::{
+    context: zan_mobile_app::SyncContext::{ platform: .IOS, expires_at_ms: 0L, online: true, account_bound: true, has_refresh: false, buckets: 0 },
     worker_gen: ctrl.worker_gen(), session_epoch: ep1, sync_seq: 99, access_token: "tok-9", refresh_token: "", token_url: "", oauth_client_id: "", account_email: "alice@example.com",
     api_base: "http://127.0.0.1:9/drive/v3", upload_base: "http://127.0.0.1:9/upload/drive/v3",
     self_device_id: "ios-dev-9", platform_wire: "ios", tabs_json: "[]", pending_pins_json: "",
@@ -1189,7 +1190,7 @@ test "11. disabling Sync cancels queued RunSync and ExchangingCode with 0 HTTP, 
   debug_assert(ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "disable cancelled ExchangingCode back to Idle")
   debug_assert(pump_sync_once(sctx2, ctrl.worker_guard(), fn(r) { srv.handle(r) }), "pumped cancelled ExchangeToken")
   debug_assert(srv.token_post_count == calls_before, "cancelled ExchangeToken performed 0 /token POSTs")
-  state.handle_sync_event(zan_mobile_app::SyncEv::TokenExchanged(ctrl.worker_gen(), ep_before_off, rid, Err(.Parse), None))
+  state.handle_sync_event(zan_mobile_app::SyncEv::TokenExchanged(ctrl.worker_gen(), ep_before_off, rid, Err(.Parse), None, ""))
   debug_assert(!ctrl.is_signed_in() && ctrl.oauth.phase == mobile_core::MobileAuthPhase::Idle, "late TokenExchanged ignored without activating session")
   if sw_ref.v is Some(w_last) { w_last.close() }
 
