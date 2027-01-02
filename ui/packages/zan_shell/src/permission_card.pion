@@ -16,6 +16,7 @@
 
 import "headless"
 import "lg"
+import "motion"
 import "shell_ui"
 import "signals"
 import "ui"
@@ -33,6 +34,8 @@ pub let PERM_DEVICE_OPT_H : Double = 28.0
 pub let PERM_DEVICE_MAX_VISIBLE : Int = 5
 pub let PERM_MIC_METER_W : Double = 48.0
 pub let PERM_MIC_METER_H : Double = 3.0
+pub let PERM_MIC_SPRING_RESPONSE_S : Double = 0.08
+pub let PERM_MIC_CROSSFADE_MS : Double = 120.0
 pub let PERM_PREVIEW_BASE_W : Double = 288.0
 pub let PERM_PREVIEW_BASE_H : Double = 162.0
 ///| Dark-mode macOS Liquid Glass backdrop tint (~80% charcoal): preserves native NSGlassEffectView blur and
@@ -61,8 +64,18 @@ pub struct PermissionItem {
   kind : PermissionKind
 }
 
+///| Microphone live-level indicator state for the mic row's trailing accessory slot.
+#derive(Eq)
+pub enum PermissionMicState {
+  Live
+  Silent
+  None
+}
+
 ///| Pure UI model for the permission prompt card (fed by mock data in PR 2, C++ bridge in PR 3-6).
 ///| Language follows `shell_ui::current_locale()` reactively.
+///| Live microphone level is deliberately excluded and passed via an independent `Signal[Double]`
+///| so 20Hz audio metering never fans out to card-level closures or triggers layout.
 #derive(Eq)
 pub struct PermissionPromptModel {
   kind : PermissionKind
@@ -80,7 +93,7 @@ pub struct PermissionPromptModel {
   has_mic : Bool
   mics : Array[PermissionDevice]
   selected_mic_id : String
-  mic_level : Double
+  mic_state : PermissionMicState
 }
 
 pub fn PermissionPromptModel::basic(
@@ -105,8 +118,29 @@ pub fn PermissionPromptModel::basic(
     has_mic: false,
     mics: [],
     selected_mic_id: "",
-    mic_level: 0.0,
+    mic_state: PermissionMicState::Live,
   }
+}
+
+///| Clamps a raw microphone level into `[0.0, 1.0]`, sanitizing `NaN` to `0.0`
+///| (`Double::max`/`min` propagate `NaN` in Pion; `-Inf -> 0.0`, `+Inf -> 1.0`).
+pub fn clamp_mic_level(v : Double) -> Double {
+  if v.is_nan() {
+    0.0
+  } else {
+    v.max(0.0).min(1.0)
+  }
+}
+
+///| Fixed width for the mic row's trailing accessory slot (`max(48, measured "No signal" / "无信号")`)
+///| so `live <-> silent` crossfades never shift the device name horizontally.
+pub fn permission_mic_slot_width() -> Double {
+  let text_w = ui::measure_text_width(
+    permission_mic_no_signal_label(),
+    shell_ui::TX_FOOTNOTE,
+    weight=400,
+  ).ceil()
+  PERM_MIC_METER_W.max(text_w)
 }
 
 ///| Resolves card width: 316pt default, `avail_w - 16` when avail < 332, floored at 240pt.
@@ -337,7 +371,7 @@ fn permission_device_dropdown(
                 let _ = tw.grow(1.0).basis(0.0).min_width(0.0).points(false)
                 let _ = <ui::Text
                   in={tw}
-                  size={12.5}
+                  size={shell_ui::TX_BODY}
                   weight={400}
                   lines={1}
                   color_by=>{shell_ui::shell_frame_ink(dark_by())}
@@ -362,6 +396,9 @@ fn permission_media_row(
   parent : view::View,
   is_camera : Bool,
   model_by : () -> PermissionPromptModel,
+  mic_level_by : () -> Double,
+  reduced_motion_by : () -> Bool,
+  reset_key_by : () -> (String, Bool, String, PermissionKind),
   devices_by : () -> Array[PermissionDevice],
   selected_id_by : () -> String,
   dropdown_open : signals::Signal[Bool],
@@ -422,7 +459,7 @@ fn permission_media_row(
             let _ = tw.grow(1.0).basis(0.0).min_width(0.0).points(false)
             let _ = <ui::Text
               in={tw}
-              size={12.5}
+              size={shell_ui::TX_BODY}
               weight={400}
               lines={1}
               color_by=>{shell_ui::shell_frame_ink(dark_by())}
@@ -456,7 +493,7 @@ fn permission_media_row(
           let _ = tw.grow(1.0).basis(0.0).min_width(0.0).points(false)
           let _ = <ui::Text
             in={tw}
-            size={12.5}
+            size={shell_ui::TX_BODY}
             weight={400}
             lines={1}
             color_by=>{if has_devices() { shell_ui::shell_frame_ink(dark_by()) } else { permission_muted_text_ink(dark_by()) }}
@@ -465,30 +502,135 @@ fn permission_media_row(
         })
       })
 
-      // Right accessory: mic 48x3 neutral level bar OR camera Preview toggle (`headless::toggle`).
+      // Right accessory: mic trailing slot (`live` 48x3 spring-shifted bar / `silent` "No signal" crossfade / `none` hidden)
+      // OR camera Preview toggle (`headless::toggle`).
       if !is_camera {
-        line.show(has_devices, at_once=true, fn(meter_slot : view::View) -> Unit {
-          let _ = meter_slot
-          .width(PERM_MIC_METER_W)
-          .height(PERM_MIC_METER_H)
-          .radius(PERM_MIC_METER_H / 2.0)
-          .clips(true)
+        let show_mic_acc = fn() -> Bool {
+          has_devices() && model_by().mic_state != PermissionMicState::None
+        }
+        line.show(show_mic_acc, at_once=true, fn(acc_slot : view::View) -> Unit {
+          let is_reduced = fn() -> Bool { ui::reduced_motion() || reduced_motion_by() }
+          let is_live = fn() -> Bool { model_by().mic_state == PermissionMicState::Live }
+          let live_way = motion::NodeWay::new(if signals::untracked(is_live) { 1.0 } else { 0.0 })
+          let prev_live_reset = signals::ref_new(signals::untracked(reset_key_by))
+          let snap_live_pending = signals::ref_new(false)
+          acc_slot.reacts(fn() { (reset_key_by(), is_live()) }, fn(pair) {
+            let (rk, on) = pair
+            let dst = if on { 1.0 } else { 0.0 }
+            if rk != prev_live_reset.v {
+              prev_live_reset.v = rk
+              snap_live_pending.v = true
+              live_way.put(dst)
+            } else if snap_live_pending.v || signals::untracked(is_reduced) {
+              live_way.put(dst)
+            } else {
+              shell_ui::shell_go(live_way, acc_slot, dst, PERM_MIC_CROSSFADE_MS)
+            }
+          }, at_start=false)
+          acc_slot.reacts(is_reduced, fn(red : Bool) {
+            if red {
+              live_way.put(if signals::untracked(is_live) { 1.0 } else { 0.0 })
+            }
+          }, at_start=false)
+          let live_t = fn() -> Double {
+            snap_live_pending.v = false
+            if is_reduced() {
+              if is_live() { 1.0 } else { 0.0 }
+            } else {
+              live_way.shown(acc_slot).max(0.0).min(1.0)
+            }
+          }
+          let clamped_level = fn() -> Double { clamp_mic_level(mic_level_by()) }
+          let mic_spring = motion::spring_response(
+            response=PERM_MIC_SPRING_RESPONSE_S,
+            damping_ratio=1.0,
+            threshold=0.002,
+          )
+          let _ = acc_slot
+          .width(fn() { Some(permission_mic_slot_width()) })
+          .height(PERM_DEVICE_ROW_H)
           .rigid()
-          .ground(fn() { shell_ui::shell_wash(dark_by()) })
           .says(fn() {
-            let lv = model_by().mic_level.max(0.0).min(1.0)
-            Some(view::said(view::Role::Meter, label=permission_mic_meter_a11y_label(), range=(0.0, 1.0, lv)))
+            if model_by().mic_state == PermissionMicState::Silent {
+              Some(view::said(view::Role::Meter, label=permission_mic_meter_silent_a11y_label()))
+            } else {
+              Some(view::said(view::Role::Meter, label=permission_mic_meter_a11y_label(), range=(0.0, 1.0, clamped_level())))
+            }
           })
-          let _ = meter_slot.box(fn(bar : view::View) -> Unit {
-            let _ = bar
-            .height(PERM_MIC_METER_H)
-            .width(fn() {
-              let lv = model_by().mic_level.max(0.0).min(1.0)
-              Some(PERM_MIC_METER_W * lv)
+
+          // Live 48x3 meter layer: paint-only `View::shift` (laid == 0) + 80ms critically damped spring.
+          let _ = acc_slot.box(fn(live_layer : view::View) -> Unit {
+            let _ = live_layer
+            .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .row(true)
+            .lies_along(view::Lies::End)
+            .lines_up(Some(view::Along::Middle))
+            .points(false)
+            .alpha(fn() { live_t() })
+            let _ = live_layer.box(fn(meter_track : view::View) -> Unit {
+              let _ = meter_track
+              .width(PERM_MIC_METER_W)
+              .height(PERM_MIC_METER_H)
+              .radius(PERM_MIC_METER_H / 2.0)
+              .clips(true)
+              .rigid()
+              .ground(fn() { shell_ui::shell_wash(dark_by()) })
+              let _ = meter_track.box(fn(bar : view::View) -> Unit {
+                let level_way = motion::NodeWay::new(signals::untracked(clamped_level))
+                let prev_level_reset = signals::ref_new(signals::untracked(reset_key_by))
+                let snap_level_pending = signals::ref_new(false)
+                bar.reacts(fn() { (reset_key_by(), clamped_level()) }, fn(pair) {
+                  let (rk, dst) = pair
+                  if rk != prev_level_reset.v {
+                    prev_level_reset.v = rk
+                    snap_level_pending.v = true
+                    level_way.put(dst)
+                  } else if snap_level_pending.v || signals::untracked(is_reduced) {
+                    level_way.put(dst)
+                  } else {
+                    level_way.go(bar, dst, mic_spring)
+                  }
+                }, at_start=false)
+                bar.reacts(is_reduced, fn(red : Bool) {
+                  if red {
+                    level_way.put(signals::untracked(clamped_level))
+                  }
+                }, at_start=false)
+                let shown_level = fn() -> Double {
+                  snap_level_pending.v = false
+                  if is_reduced() { clamped_level() } else { clamp_mic_level(level_way.shown(bar)) }
+                }
+                let _ = bar
+                .width(PERM_MIC_METER_W)
+                .height(PERM_MIC_METER_H)
+                .radius(PERM_MIC_METER_H / 2.0)
+                .rigid()
+                .ground(fn() { shell_ui::shell_frame_ink(dark_by()) })
+                .shift(fn() {
+                  let lv = shown_level()
+                  (lv - 1.0, 0.0)
+                })
+              })
             })
-            .radius(PERM_MIC_METER_H / 2.0)
-            .rigid()
-            .ground(fn() { shell_ui::shell_frame_ink(dark_by()) })
+          })
+
+          // Silent "No signal" / "无信号" layer: right-aligned inside the same fixed-width slot, 120ms crossfade.
+          let _ = acc_slot.box(fn(silent_layer : view::View) -> Unit {
+            let _ = silent_layer
+            .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .row(true)
+            .lies_along(view::Lies::End)
+            .lines_up(Some(view::Along::Middle))
+            .points(false)
+            .alpha(fn() { 1.0 - live_t() })
+            let _ = <ui::Text
+              in={silent_layer}
+              size={shell_ui::TX_FOOTNOTE}
+              weight={400}
+              lines={1}
+              color_by=>{permission_muted_text_ink(dark_by())}
+              text_by=>{permission_mic_no_signal_label()}
+            />
           })
         })
       } else {
@@ -583,6 +725,8 @@ pub fn build_permission_card(
   parent : view::View,
   model_by : () -> PermissionPromptModel,
   on_decision : (PermissionDecision) -> Unit,
+  mic_level_by~ : () -> Double = fn() { 0.0 },
+  reduced_motion_by~ : () -> Bool = fn() { false },
   on_select_device~ : (Bool, String) -> Unit = fn(_, _) { () },
   on_toggle_device_list~ : (Bool, Bool) -> Unit = fn(_, _) { () },
   on_toggle_preview~ : (Bool) -> Unit = fn(_) { () },
@@ -615,6 +759,10 @@ pub fn build_permission_card(
   let card_w_by = fn() -> Double { permission_card_width(avail_w_by()) }
   let inner_w_by = fn() -> Double { (card_w_by() - PERM_CARD_PAD * 2.0).max(160.0) }
   let title_by = fn() -> String { permission_title(model_by().kind) }
+  let reset_key_by = fn() -> (String, Bool, String, PermissionKind) {
+    let m = model_by()
+    (reopen_key(), shown(), m.origin, m.kind)
+  }
 
   let card = parent.box(fn(card : view::View) -> Unit {
     zan_menu_card_surface(card, dark_by, own_window~, shown~, reopen_key~, shadow_room~, mac_dark_tint=PERM_CARD_MAC_DARK_TINT)
@@ -747,6 +895,9 @@ pub fn build_permission_card(
           cam_slot,
           true,
           model_by,
+          mic_level_by,
+          reduced_motion_by,
+          reset_key_by,
           fn() { model_by().cameras },
           fn() { sel_camera.get() },
           camera_dd_open,
@@ -771,6 +922,9 @@ pub fn build_permission_card(
           mic_slot,
           false,
           model_by,
+          mic_level_by,
+          reduced_motion_by,
+          reset_key_by,
           fn() { model_by().mics },
           fn() { sel_mic.get() },
           mic_dd_open,
@@ -810,7 +964,7 @@ pub fn build_permission_card(
               let _ = tw.grow(1.0).basis(0.0).min_width(0.0).points(false)
               let _ = <ui::Text
                 in={tw}
-                size={12.5}
+                size={shell_ui::TX_BODY}
                 weight={400}
                 lines={2}
                 wrap

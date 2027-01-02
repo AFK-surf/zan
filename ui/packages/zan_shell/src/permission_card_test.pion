@@ -35,13 +35,13 @@ fn perm_test_cam_devices() -> Array[PermissionDevice] {
   ]
 }
 
-fn perm_test_mic_model() -> PermissionPromptModel {
+fn perm_test_mic_model(mic_state~ : PermissionMicState = PermissionMicState::Live) -> PermissionPromptModel {
   PermissionPromptModel::{
     ..PermissionPromptModel::basic(PermissionKind::Microphone, "example.com"),
     has_mic: true,
     mics: perm_test_mic_devices(),
     selected_mic_id: "mic-1",
-    mic_level: 0.62,
+    mic_state,
   }
 }
 
@@ -55,7 +55,7 @@ fn perm_test_cam_mic_model(origin~ : String = "meet.example.com") -> PermissionP
     has_mic: true,
     mics: perm_test_mic_devices(),
     selected_mic_id: "mic-1",
-    mic_level: 0.45,
+    mic_state: PermissionMicState::Live,
   }
 }
 
@@ -692,13 +692,12 @@ test "permission_card: single device has no combobox, empty device shows muted n
       has_mic: true,
       mics: [PermissionDevice::{ id: "m1", label: "Built-in Mic" }],
       selected_mic_id: "m1",
-      mic_level: 0.3,
     }
     let t1 = ui::Tester::tree(
       fn(root : view::View) -> Unit {
         lg::provide_dark_by(root, fn() { Some(false) })
         let _ = root.padding((20.0, 20.0, 20.0, 20.0)).ground(0xF2F3F5FFL)
-        let _ = build_permission_card(root, fn() { single_m }, fn(_) { () }, dark_by=fn() { false })
+        let _ = build_permission_card(root, fn() { single_m }, fn(_) { () }, mic_level_by=fn() { 0.3 }, dark_by=fn() { false })
       },
       w=360.0,
       h=280.0,
@@ -745,6 +744,440 @@ test "permission_card: single device has no combobox, empty device shows muted n
         t2.dispose()
       }
     }
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+fn perm_test_mic_meter_geom(t : ui::Tester, dark : Bool) -> (Double, Double, Double) {
+  let wash = shell_ui::shell_wash(dark)
+  let ink = shell_ui::shell_frame_ink(dark)
+  let mut track_x : Option[Double] = None
+  let mut bar_x : Option[Double] = None
+  let mut bar_alpha = -1.0
+  for d in t.drawn() {
+    if (d.w - 48.0).abs() < 0.01 && (d.h - 3.0).abs() < 0.01 {
+      if d.ground == wash {
+        track_x = Some(d.x)
+      } else if d.ground == ink {
+        bar_x = Some(d.x)
+        bar_alpha = d.alpha
+      }
+    }
+  }
+  match (track_x, bar_x) {
+    (Some(tx), Some(bx)) => (tx, bx, bar_alpha)
+    _ => panic("mic meter track/bar Drawn rects not found")
+  }
+}
+
+test "permission_card: mic meter laid==0 at 20Hz speaking, 80ms critically damped spring, reducedMotion instant, and idle_2s==0" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let model = signals::signal(perm_test_mic_model())
+    let mic_lv = signals::signal(0.0)
+    let reduced = signals::signal(false)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(0xF2F3F5FFL)
+        let _ = build_permission_card(
+          root,
+          fn() { model.get() },
+          fn(_) { () },
+          mic_level_by=fn() { mic_lv.get() },
+          reduced_motion_by=fn() { reduced.get() },
+          dark_by=fn() { false },
+        )
+      },
+      w=380.0,
+      h=340.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(200.0)
+    t.draw()
+    // Drain initial frame metrics.
+    let _ = t.tree_frames()
+
+    // Simulate 20Hz speaking bursts (12 level updates, 3 x 16.67ms frames each = 600ms total).
+    // Assert BOTH `laid==0 && made==0` AND that the fill bar's Drawn.x actually moves.
+    let levels : Array[Double] = [0.25, 0.72, 0.45, 0.90, 0.60, 0.15, 0.85, 0.50, 0.30, 0.78, 0.40, 0.65]
+    let (_, init_bx, _) = perm_test_mic_meter_geom(t, false)
+    let mut min_bx = init_bx
+    let mut max_bx = init_bx
+    for lv in levels {
+      mic_lv.set(lv)
+      for _ in 0..<3 {
+        t.frame(ms=16.6667)
+      }
+      for f in t.tree_frames() {
+        debug_assert(f.laid == 0 && f.made == 0, "speaking micLevel=\{lv}: expected laid==0 & made==0, got laid=\{f.laid} made=\{f.made}")
+      }
+      let (_, bx, _) = perm_test_mic_meter_geom(t, false)
+      debug_assert(!bx.is_nan(), "speaking bar_x must be finite")
+      if bx < min_bx { min_bx = bx }
+      if bx > max_bx { max_bx = bx }
+    }
+    debug_assert(max_bx - min_bx > 10.0, "expected mic fill bar Drawn.x to move during speaking, got range=\{max_bx - min_bx}")
+
+    // Settle after speaking stops -> advance a full 2 seconds of virtual time (120 x 16.67ms = 2000ms)
+    // and assert 0Hz idle (`idle_2s == 0`) with laid==0 on every single step.
+    t.run_for(400.0)
+    for f in t.tree_frames() {
+      debug_assert(f.laid == 0 && f.made == 0, "settle frame laid=\{f.laid} made=\{f.made}")
+    }
+    let mut idle_unwanted = 0
+    for _ in 0..<120 {
+      t.frame(ms=16.6667)
+      if t.wanted_after().is_finite() || t.frames_paced() > 0.0 || !t.cycles().is_empty() {
+        idle_unwanted += 1
+      }
+    }
+    for f in t.tree_frames() {
+      debug_assert(f.laid == 0 && f.made == 0, "idle_2s frame laid=\{f.laid} made=\{f.made}")
+    }
+    debug_assert(idle_unwanted == 0, "expected idle_2s == 0 over full 2000ms after mic meter settles, got \{idle_unwanted}")
+
+    // Verify reducedMotion snaps to exact target endpoint in 1 frame with laid==0 and 0 pending animation frames.
+    reduced.set(true)
+    t.frame(ms=16.6667)
+    let _ = t.tree_frames()
+    mic_lv.set(0.95)
+    t.frame(ms=16.6667)
+    for f in t.tree_frames() {
+      debug_assert(f.laid == 0 && f.made == 0, "reducedMotion snap must keep laid==0, got laid=\{f.laid}")
+    }
+    debug_assert(!t.wanted_after().is_finite() && t.frames_paced() == 0.0, "reducedMotion must snap in 1 frame with 0 pending frames")
+    let (tx_rm, bx_rm, _) = perm_test_mic_meter_geom(t, false)
+    let expected_rm_x = tx_rm + (0.95 - 1.0) * 48.0
+    debug_assert(
+      (bx_rm - expected_rm_x).abs() < 0.5,
+      "reducedMotion frame-1 bar_x must land at exact target \{expected_rm_x}, got \{bx_rm}",
+    )
+
+    t.dispose()
+  })
+}
+
+test "permission_card: micState live/silent/none anti-jitter fixed slot, 120ms crossfade laid==0, and macOS+Win x Light+Dark x EN+ZH x 316/240 gates" {
+  with_zan_test_globals(fn() {
+    for loc in [shell_ui::Locale::En, shell_ui::Locale::ZhHans] {
+      shell_ui::set_locale(loc)
+      let model = signals::signal(perm_test_mic_model(mic_state=PermissionMicState::Live))
+      let mic_lv = signals::signal(0.55)
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          lg::provide_dark_by(root, fn() { Some(false) })
+          let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(0xF2F3F5FFL)
+          let _ = build_permission_card(
+            root,
+            fn() { model.get() },
+            fn(_) { () },
+            mic_level_by=fn() { mic_lv.get() },
+            dark_by=fn() { false },
+          )
+        },
+        w=380.0,
+        h=340.0,
+        theme=lg::ui_theme,
+      )
+      t.run_for(200.0)
+      t.draw()
+
+      let combo_live = t.get(view::Role::Combobox, label="MacBook Pro Microphone")
+      let meter_live = t.get(view::Role::Meter, label=permission_mic_meter_a11y_label())
+      let expected_slot_w = permission_mic_slot_width()
+      debug_assert((meter_live.rect.2 - expected_slot_w).abs() < 1.0, "live slot width matches pre-measured \{expected_slot_w}, got \{meter_live.rect.2}")
+      let _ = t.tree_frames()
+
+      // Switch live -> silent: 120ms crossfade must trigger ZERO layout and NEVER shift device name.
+      model.set(perm_test_mic_model(mic_state=PermissionMicState::Silent))
+      for _ in 0..<10 {
+        t.frame(ms=16.6667)
+      }
+      for f in t.tree_frames() {
+        debug_assert(f.laid == 0 && f.made == 0, "live->silent crossfade must keep laid==0, got laid=\{f.laid} made=\{f.made}")
+      }
+      let combo_silent = t.get(view::Role::Combobox, label="MacBook Pro Microphone")
+      debug_assert(
+        (combo_live.rect.0 - combo_silent.rect.0).abs() < 0.01 &&
+        (combo_live.rect.2 - combo_silent.rect.2).abs() < 0.01,
+        "live->silent must not shift device combobox: live=\{combo_live.rect.2} silent=\{combo_silent.rect.2}",
+      )
+      let meter_silent = t.get(view::Role::Meter, label=permission_mic_meter_silent_a11y_label())
+      debug_assert((meter_silent.rect.2 - expected_slot_w).abs() < 1.0, "silent slot width matches \{expected_slot_w}")
+      debug_assert(t.find(permission_mic_no_signal_label()) is Some(_), "silent text visible")
+      perm_test_zero_hz(t, "mic silent settled")
+
+      // Switch silent -> live: still laid==0 and device combobox invariant.
+      model.set(perm_test_mic_model(mic_state=PermissionMicState::Live))
+      for _ in 0..<10 {
+        t.frame(ms=16.6667)
+      }
+      for f in t.tree_frames() {
+        debug_assert(f.laid == 0 && f.made == 0, "silent->live crossfade must keep laid==0, got laid=\{f.laid}")
+      }
+      let combo_back = t.get(view::Role::Combobox, label="MacBook Pro Microphone")
+      debug_assert((combo_live.rect.2 - combo_back.rect.2).abs() < 0.01, "silent->live preserves combobox width")
+
+      // Switch to none: hides accessory slot completely and device name reclaims full width.
+      model.set(perm_test_mic_model(mic_state=PermissionMicState::None))
+      t.run_for(120.0)
+      t.draw()
+      debug_assert(t.query(view::Role::Meter, label=permission_mic_meter_a11y_label()) is None, "none hides live meter")
+      debug_assert(t.query(view::Role::Meter, label=permission_mic_meter_silent_a11y_label()) is None, "none hides silent meter")
+      let combo_none = t.get(view::Role::Combobox, label="MacBook Pro Microphone")
+      debug_assert(combo_none.rect.2 > combo_live.rect.2 + 40.0, "none gives device row full width: none=\{combo_none.rect.2} live=\{combo_live.rect.2}")
+      t.dispose()
+    }
+
+    // Full UI quality matrix: macOS (0) + Windows (3) x Light/Dark x EN/ZH x 316/240 x live/silent/none.
+    for platform in [0, 3] {
+      for dark in [false, true] {
+        for loc in [shell_ui::Locale::En, shell_ui::Locale::ZhHans] {
+          shell_ui::set_locale(loc)
+          for avail_w in [340.0, 256.0] {
+            for st in [PermissionMicState::Live, PermissionMicState::Silent, PermissionMicState::None] {
+              let m = perm_test_mic_model(mic_state=st)
+              let t = ui::Tester::tree(
+                fn(root : view::View) -> Unit {
+                  let h = hostapi::host()
+                  h.set_window_backdrop_rect = Some(fn(_, _, _, _, _) { true })
+                  hostapi::set_host(h)
+                  lg::provide_dark_by(root, fn() { Some(dark) })
+                  let _ = root
+                  .padding((POPUP_MENU_SHADOW_D, POPUP_MENU_SHADOW_D, POPUP_MENU_SHADOW_D, POPUP_MENU_SHADOW_D))
+                  .ground(if dark { 0x16171AFFL } else { 0xF2F3F5FFL })
+                  let _ = build_permission_card(
+                    root,
+                    fn() { m },
+                    fn(_) { () },
+                    mic_level_by=fn() { 0.58 },
+                    dark_by=fn() { dark },
+                    avail_w_by=fn() { avail_w },
+                    own_window=true,
+                    shadow_room=POPUP_MENU_SHADOW_D,
+                  )
+                },
+                w=440.0,
+                h=480.0,
+                dark=dark,
+                platform=platform,
+                theme=lg::ui_theme,
+              )
+              t.run_for(200.0)
+              t.draw()
+              let faults = t.contrast_faults()
+              debug_assert(faults.is_empty(), "matrix p=\{platform} d=\{dark} w=\{avail_w} contrast: " + faults.join("; "))
+              t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="matrix p=\{platform} d=\{dark} w=\{avail_w}")
+              // Verify zero overlap between device combobox and trailing mic accessory slot on both 316 and 240 widths.
+              if st != PermissionMicState::None {
+                let cb = t.get(view::Role::Combobox, label="MacBook Pro Microphone")
+                let m_lbl = if st == PermissionMicState::Silent {
+                  permission_mic_meter_silent_a11y_label()
+                } else {
+                  permission_mic_meter_a11y_label()
+                }
+                let acc = t.get(view::Role::Meter, label=m_lbl)
+                debug_assert(cb.rect.0 + cb.rect.2 <= acc.rect.0 + 0.5, "no overlap between device combobox and mic accessory at avail=\{avail_w}")
+              }
+              t.dispose()
+            }
+          }
+        }
+      }
+    }
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "permission_card: reopen_key hot-switch instantly resets micLevel spring and micState crossfade on frame 1" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let model = signals::signal(perm_test_mic_model(mic_state=PermissionMicState::Live))
+    let mic_lv = signals::signal(0.95)
+    let rkey = signals::signal("req-1")
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(0xF2F3F5FFL)
+        let _ = build_permission_card(
+          root,
+          fn() { model.get() },
+          fn(_) { () },
+          mic_level_by=fn() { mic_lv.get() },
+          dark_by=fn() { false },
+          reopen_key=fn() { rkey.get() },
+        )
+      },
+      w=380.0,
+      h=340.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(400.0)
+    t.draw()
+    let (tx1, bx1, a1) = perm_test_mic_meter_geom(t, false)
+    let vis1 = bx1 + 48.0 - tx1
+    debug_assert((vis1 - 0.95 * 48.0).abs() < 0.5 && (a1 - 1.0).abs() < 0.01, "req-1 settled vis=\{vis1} alpha=\{a1}")
+
+    // Hot-switch reopen_key: "req-1" (0.95, Live) -> "req-2" (0.0, Silent).
+    // Frame 1 MUST snap fill bar to exact 0.0 visible width and crossfade alpha to 0.0 with 0 pending frames.
+    rkey.set("req-2")
+    mic_lv.set(0.0)
+    model.set(perm_test_mic_model(mic_state=PermissionMicState::Silent))
+    t.frame(ms=16.6667)
+    let (tx2, bx2, a2) = perm_test_mic_meter_geom(t, false)
+    let vis2 = bx2 + 48.0 - tx2
+    debug_assert(vis2.abs() < 0.01, "reopen_key req-1->req-2 frame-1 visible width must be 0.0, got \{vis2}")
+    debug_assert(a2.abs() < 0.01, "reopen_key Live->Silent frame-1 meter alpha must be 0.0, got \{a2}")
+    debug_assert(!t.wanted_after().is_finite() && t.frames_paced() == 0.0, "reopen_key Live->Silent must have 0 pending fade/spring frames")
+
+    // Hot-switch reopen_key: "req-2" (0.0, Silent) -> "req-3" (0.75, Live).
+    // Frame 1 MUST snap fill bar to exact 0.75 * 48.0 and meter alpha to 1.0 with 0 pending frames.
+    rkey.set("req-3")
+    mic_lv.set(0.75)
+    model.set(perm_test_mic_model(mic_state=PermissionMicState::Live))
+    t.frame(ms=16.6667)
+    let (tx3, bx3, a3) = perm_test_mic_meter_geom(t, false)
+    let vis3 = bx3 + 48.0 - tx3
+    debug_assert((vis3 - 0.75 * 48.0).abs() < 0.01, "reopen_key req-2->req-3 frame-1 visible width must be 36.0, got \{vis3}")
+    debug_assert((a3 - 1.0).abs() < 0.01, "reopen_key Silent->Live frame-1 meter alpha must be 1.0, got \{a3}")
+    debug_assert(!t.wanted_after().is_finite() && t.frames_paced() == 0.0, "reopen_key Silent->Live must have 0 pending fade/spring frames")
+
+    t.dispose()
+  })
+}
+
+test "permission_card: NaN, +/-Inf, and out-of-range micLevel clamping preserves finite Drawn.x, valid a11y range, and 80ms spring recovery" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+    let model = signals::signal(perm_test_mic_model(mic_state=PermissionMicState::Live))
+    let mic_lv = signals::signal(0.4)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(0xF2F3F5FFL)
+        let _ = build_permission_card(
+          root,
+          fn() { model.get() },
+          fn(_) { () },
+          mic_level_by=fn() { mic_lv.get() },
+          dark_by=fn() { false },
+        )
+      },
+      w=380.0,
+      h=340.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(300.0)
+    t.draw()
+
+    let cases : Array[(Double, Double)] = [
+      (0.0 / 0.0, 0.0),
+      (-1.0 / 0.0, 0.0),
+      (1.0 / 0.0, 1.0),
+      (-0.5, 0.0),
+      (1.8, 1.0),
+    ]
+    for pair in cases {
+      let (raw, expected) = pair
+      mic_lv.set(raw)
+      t.frame(ms=16.6667)
+      let (tx_mid, bx_mid, _) = perm_test_mic_meter_geom(t, false)
+      debug_assert(!bx_mid.is_nan() && bx_mid >= tx_mid - 48.5 && bx_mid <= tx_mid + 0.5, "frame-1 bar_x must stay finite & in-bounds, got \{bx_mid}")
+      let meter = t.get(view::Role::Meter, label=permission_mic_meter_a11y_label())
+      match meter.range {
+        Some((lo, hi, v)) => {
+          debug_assert(
+            !v.is_nan() && lo == 0.0 && hi == 1.0 && (v - expected).abs() < 0.001,
+            "Role::Meter range must be finite clamped \{expected}, got (\{lo}, \{hi}, \{v})",
+          )
+        }
+        None => panic("expected Role::Meter range")
+      }
+      t.run_for(400.0)
+      t.draw()
+      let (tx_end, bx_end, _) = perm_test_mic_meter_geom(t, false)
+      let expected_x = tx_end + (expected - 1.0) * 48.0
+      debug_assert(!bx_end.is_nan() && (bx_end - expected_x).abs() < 0.5, "settled bar_x expected \{expected_x}, got \{bx_end}")
+    }
+
+    // Recover from clamped extreme: settle at 0.0, then jump to 0.8 and verify 80ms spring smoothly animates (not stuck, not instant).
+    mic_lv.set(0.0)
+    t.run_for(400.0)
+    t.draw()
+    mic_lv.set(0.8)
+    t.frame(ms=16.6667)
+    let (tx_s, bx_s, _) = perm_test_mic_meter_geom(t, false)
+    let vis_s = bx_s + 48.0 - tx_s
+    debug_assert(vis_s > 1.0 && vis_s < 0.8 * 48.0 - 1.0, "80ms spring recovery after NaN/Inf must animate smoothly, frame-1 vis=\{vis_s}")
+    debug_assert(t.wanted_after().is_finite(), "80ms spring recovery must request next frame")
+    t.run_for(400.0)
+    t.draw()
+    let (tx_f, bx_f, _) = perm_test_mic_meter_geom(t, false)
+    let vis_f = bx_f + 48.0 - tx_f
+    debug_assert((vis_f - 0.8 * 48.0).abs() < 0.5, "80ms spring recovery must settle at 0.8*48=38.4, got \{vis_f}")
+    debug_assert(!t.wanted_after().is_finite(), "80ms spring recovery must settle to 0Hz")
+
+    t.dispose()
+  })
+}
+
+test "permission_card: live EN -> ZH -> EN locale switch updates mic slot width dynamically while keeping speaking laid==0" {
+  with_zan_test_globals(fn() {
+    shell_ui::set_locale(shell_ui::Locale::En)
+    let model = signals::signal(perm_test_mic_model(mic_state=PermissionMicState::Live))
+    let mic_lv = signals::signal(0.45)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        lg::provide_dark_by(root, fn() { Some(false) })
+        let _ = root.padding((24.0, 24.0, 24.0, 24.0)).ground(0xF2F3F5FFL)
+        let _ = build_permission_card(
+          root,
+          fn() { model.get() },
+          fn(_) { () },
+          mic_level_by=fn() { mic_lv.get() },
+          dark_by=fn() { false },
+        )
+      },
+      w=380.0,
+      h=340.0,
+      theme=lg::ui_theme,
+    )
+    t.run_for(200.0)
+    t.draw()
+    let en_w = permission_mic_slot_width()
+    let m_en = t.get(view::Role::Meter, label=permission_mic_meter_a11y_label())
+    debug_assert((m_en.rect.2 - en_w).abs() < 1.0, "EN slot width expected \{en_w}, got \{m_en.rect.2}")
+
+    // Live hot-switch EN -> ZH on the same mounted card.
+    shell_ui::set_locale(shell_ui::Locale::ZhHans)
+    let zh_w = permission_mic_slot_width()
+    t.run_for(120.0)
+    t.draw()
+    let m_zh = t.get(view::Role::Meter, label=permission_mic_meter_a11y_label())
+    debug_assert((m_zh.rect.2 - zh_w).abs() < 1.0, "ZH slot width expected \{zh_w}, got \{m_zh.rect.2}")
+    debug_assert(en_w > zh_w + 1.0, "EN slot width (\{en_w}) should exceed ZH slot width (\{zh_w})")
+
+    // Live hot-switch ZH -> EN back on the same mounted card.
+    shell_ui::set_locale(shell_ui::Locale::En)
+    t.run_for(120.0)
+    t.draw()
+    let m_en2 = t.get(view::Role::Meter, label=permission_mic_meter_a11y_label())
+    debug_assert((m_en2.rect.2 - en_w).abs() < 1.0, "EN restored slot width expected \{en_w}, got \{m_en2.rect.2}")
+
+    // After dynamic locale switches, speaking micLevel updates must still hold laid==0 && made==0.
+    let _ = t.tree_frames()
+    for lv in [0.2, 0.85, 0.35, 0.7] {
+      mic_lv.set(lv)
+      for _ in 0..<3 {
+        t.frame(ms=16.6667)
+      }
+      for f in t.tree_frames() {
+        debug_assert(f.laid == 0 && f.made == 0, "post-locale-switch speaking lv=\{lv} must keep laid==0, got laid=\{f.laid} made=\{f.made}")
+      }
+    }
+
+    t.dispose()
     shell_ui::reset_locale_for_test()
   })
 }

@@ -197,6 +197,14 @@ pub fn permission_mic_meter_a11y_label() -> String {
   shell_ui::tr("Microphone input level", "麦克风输入音量")
 }
 
+pub fn permission_mic_no_signal_label() -> String {
+  shell_ui::tr("No signal", "无信号")
+}
+
+pub fn permission_mic_meter_silent_a11y_label() -> String {
+  shell_ui::tr("Microphone input level: no signal", "麦克风输入音量：无信号")
+}
+
 pub fn permission_devices_a11y_label() -> String {
   shell_ui::tr("Devices", "设备列表")
 }

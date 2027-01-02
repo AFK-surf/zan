@@ -46,7 +46,9 @@ test "permission_surface: parse_permission_prompt_json fail-closed on malformed/
   debug_assert(st.model.has_camera && st.model.cameras.length() == 2 && st.model.selected_camera_id == "c2", "cameras decoded")
   debug_assert(st.model.has_mic && st.model.mics.length() == 2 && st.model.selected_mic_id == "m1", "mics decoded")
   debug_assert(st.model.camera_preview_supported, "cameraPreviewEnabled")
-  debug_assert((st.model.mic_level - 0.75).abs() < 0.001, "micLevel=0.75")
+  debug_assert((st.mic_level - 0.75).abs() < 0.001, "micLevel=0.75")
+  debug_assert(st.model.mic_state == PermissionMicState::Live, "legacy omitted micState with mics falls back to Live")
+  debug_assert(st.anchor_edge == PermissionAnchorEdge::Top, "omitted anchorEdge defaults to Top")
 
   // 4. Generic fallback passes through Chromium localized title; multi-permission decodes items array.
   let gen_raw = "{\"promptId\":9,\"origin\":\"shop.example.com\",\"kind\":\"generic\",\"title\":\"Use your USB key?\"}"
@@ -253,6 +255,143 @@ test "permission_surface: live EN -> ZH -> EN hot-switch updates default buttons
     t.run_for(120.0)
     t.draw()
     debug_assert(t.query(view::Role::Button, label="Allow SmartCard") is Some(_), "smartcard custom allow still preserved back in En")
+
+    t.dispose()
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "permission_surface: devices.micState parsing (live/silent/none/legacy), anchorEdge top vs bottom, and 20Hz micLevel laid==0" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+
+    // 1. Parse devices.micState: "live", "silent", "none", and omitted legacy fallback.
+    let raw_silent = "{\"promptId\":501,\"origin\":\"meet.example.com\",\"kind\":\"mic\",\"anchorEdge\":\"bottom\",\"reducedMotion\":true,\"micLevel\":0.3,\"devices\":{\"mics\":[{\"id\":\"m1\",\"label\":\"Built-in Mic\"}],\"selectedMicId\":\"m1\",\"micState\":\"silent\"}}"
+    match parse_permission_prompt_json(raw_silent) {
+      Some(s) => {
+        debug_assert(s.model.mic_state == PermissionMicState::Silent, "micState=silent")
+        debug_assert(s.anchor_edge == PermissionAnchorEdge::Bottom, "anchorEdge=bottom")
+        debug_assert(s.reduced_motion, "reducedMotion=true")
+      }
+      None => panic("expected valid silent snapshot")
+    }
+    let raw_none = "{\"promptId\":502,\"origin\":\"meet.example.com\",\"kind\":\"mic\",\"devices\":{\"mics\":[{\"id\":\"m1\",\"label\":\"Built-in Mic\"}],\"micState\":\"none\"}}"
+    match parse_permission_prompt_json(raw_none) {
+      Some(s) => debug_assert(s.model.mic_state == PermissionMicState::None, "micState=none")
+      None => panic("expected valid none snapshot")
+    }
+    let raw_legacy_empty = "{\"promptId\":503,\"origin\":\"meet.example.com\",\"kind\":\"mic\",\"devices\":{\"mics\":[]}}"
+    match parse_permission_prompt_json(raw_legacy_empty) {
+      Some(s) => debug_assert(s.model.mic_state == PermissionMicState::None, "legacy empty mics -> None")
+      None => panic("expected valid legacy empty snapshot")
+    }
+
+    // 2. Surface anchorEdge: "top" aligns to top shadow room (52pt), "bottom" aligns to bottom shadow room (h - 52pt).
+    let state = signals::signal(PermissionSurfaceState::empty())
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_permission_prompt_surface(root, state, fn(_, _) { () })
+      },
+      w=440.0,
+      h=520.0,
+      platform=0,
+      theme=lg::ui_theme,
+    )
+    let top_wire = "{\"promptId\":601,\"origin\":\"call.example.com\",\"kind\":\"mic\",\"anchorEdge\":\"top\",\"allowOnceEnabled\":true,\"micLevel\":0.2,\"devices\":{\"mics\":[{\"id\":\"m1\",\"label\":\"Built-in Mic\"}],\"selectedMicId\":\"m1\",\"micState\":\"live\"}}"
+    match parse_permission_prompt_json(top_wire) {
+      Some(ps) => state.set(ps)
+      None => panic("top_wire decode failed")
+    }
+    t.run_for(200.0)
+    t.draw()
+    let dlg_top = t.get(view::Role::Dialog, label="call.example.com — Use your microphone?")
+    debug_assert((dlg_top.rect.1 - POPUP_MENU_SHADOW_D).abs() < 1.0, "anchorEdge=top aligns to top 52pt, got \{dlg_top.rect.1}")
+
+    // 3. Push 10 consecutive 20Hz micLevel snapshots through the real surface pipeline -> EVERY frame laid==0!
+    let _ = t.tree_frames()
+    for step in 1..<11 {
+      let lv = (step % 5).to_double() * 0.22 + 0.1
+      let snap = "{\"promptId\":601,\"origin\":\"call.example.com\",\"kind\":\"mic\",\"anchorEdge\":\"top\",\"allowOnceEnabled\":true,\"micLevel\":" + lv.to_string() + ",\"devices\":{\"mics\":[{\"id\":\"m1\",\"label\":\"Built-in Mic\"}],\"selectedMicId\":\"m1\",\"micState\":\"live\"}}"
+      match parse_permission_prompt_json(snap) {
+        Some(ps) => state.set(ps)
+        None => panic("speaking snap decode failed")
+      }
+      for _ in 0..<3 {
+        t.frame(ms=16.6667)
+      }
+      for f in t.tree_frames() {
+        debug_assert(f.laid == 0 && f.made == 0, "surface 20Hz micLevel step=\{step}: expected laid==0 & made==0, got laid=\{f.laid} made=\{f.made}")
+      }
+    }
+
+    // 4. Switch anchorEdge to "bottom" -> card bottom aligns to h - POPUP_MENU_SHADOW_D.
+    let bottom_wire = "{\"promptId\":601,\"origin\":\"call.example.com\",\"kind\":\"mic\",\"anchorEdge\":\"bottom\",\"allowOnceEnabled\":true,\"micLevel\":0.5,\"devices\":{\"mics\":[{\"id\":\"m1\",\"label\":\"Built-in Mic\"}],\"selectedMicId\":\"m1\",\"micState\":\"live\"}}"
+    match parse_permission_prompt_json(bottom_wire) {
+      Some(ps) => state.set(ps)
+      None => panic("bottom_wire decode failed")
+    }
+    t.run_for(120.0)
+    t.draw()
+    let dlg_bot = t.get(view::Role::Dialog, label="call.example.com — Use your microphone?")
+    let expected_bot_y = 520.0 - POPUP_MENU_SHADOW_D - dlg_bot.rect.3
+    debug_assert(
+      (dlg_bot.rect.1 - expected_bot_y).abs() < 1.0 && dlg_bot.rect.1 > dlg_top.rect.1 + 50.0,
+      "anchorEdge=bottom aligns to bottom edge (\{expected_bot_y}), got \{dlg_bot.rect.1}",
+    )
+
+    t.dispose()
+    shell_ui::reset_locale_for_test()
+  })
+}
+
+test "permission_surface: hot-switch promptId 42 (0.95) -> 43 (0.0) resets meter on frame 1 and clamps wire micLevel" {
+  with_zan_test_globals(fn() {
+    shell_ui::reset_locale_for_test()
+
+    // Wire-level clamping: > 1.0 -> 1.0, < 0.0 -> 0.0.
+    match parse_permission_prompt_json("{\"promptId\":701,\"origin\":\"a.example\",\"kind\":\"mic\",\"micLevel\":1.8,\"devices\":{\"mics\":[{\"id\":\"m1\",\"label\":\"Mic\"}],\"micState\":\"live\"}}") {
+      Some(s) => debug_assert((s.mic_level - 1.0).abs() < 0.0001, "wire micLevel 1.8 clamped to 1.0, got \{s.mic_level}")
+      None => panic("wire 1.8 decode failed")
+    }
+    match parse_permission_prompt_json("{\"promptId\":702,\"origin\":\"a.example\",\"kind\":\"mic\",\"micLevel\":-0.5,\"devices\":{\"mics\":[{\"id\":\"m1\",\"label\":\"Mic\"}],\"micState\":\"live\"}}") {
+      Some(s) => debug_assert(s.mic_level.abs() < 0.0001, "wire micLevel -0.5 clamped to 0.0, got \{s.mic_level}")
+      None => panic("wire -0.5 decode failed")
+    }
+
+    let state = signals::signal(PermissionSurfaceState::empty())
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_permission_prompt_surface(root, state, fn(_, _) { () })
+      },
+      w=440.0,
+      h=480.0,
+      platform=0,
+      theme=lg::ui_theme,
+    )
+
+    // 1. Open promptId 42 with high micLevel=0.95 and let it settle.
+    let p42 = "{\"promptId\":42,\"origin\":\"site-a.example\",\"kind\":\"mic\",\"dark\":false,\"allowOnceEnabled\":true,\"micLevel\":0.95,\"devices\":{\"mics\":[{\"id\":\"m1\",\"label\":\"Built-in Mic\"}],\"selectedMicId\":\"m1\",\"micState\":\"live\"}}"
+    match parse_permission_prompt_json(p42) {
+      Some(ps) => state.set(ps)
+      None => panic("p42 decode failed")
+    }
+    t.run_for(400.0)
+    t.draw()
+    let (tx1, bx1, _) = perm_test_mic_meter_geom(t, false)
+    let vis1 = bx1 + 48.0 - tx1
+    debug_assert((vis1 - 0.95 * 48.0).abs() < 0.5, "prompt 42 settled visible bar width expected ~45.6, got \{vis1}")
+
+    // 2. Hot-switch directly to promptId 43 (site-b.example, micLevel=0.0) WITHOUT passing through 0.
+    // On frame 1, fill bar visible width MUST be exact 0.0 (zero stale residual from prompt 42).
+    let p43 = "{\"promptId\":43,\"origin\":\"site-b.example\",\"kind\":\"mic\",\"dark\":false,\"allowOnceEnabled\":true,\"micLevel\":0.0,\"devices\":{\"mics\":[{\"id\":\"m1\",\"label\":\"Built-in Mic\"}],\"selectedMicId\":\"m1\",\"micState\":\"live\"}}"
+    match parse_permission_prompt_json(p43) {
+      Some(ps) => state.set(ps)
+      None => panic("p43 decode failed")
+    }
+    t.frame(ms=16.6667)
+    let (tx2, bx2, _) = perm_test_mic_meter_geom(t, false)
+    let vis2 = bx2 + 48.0 - tx2
+    debug_assert(vis2.abs() < 0.01, "hot-switch promptId 42->43 frame-1 visible width must be 0.0, got \{vis2}")
 
     t.dispose()
     shell_ui::reset_locale_for_test()
