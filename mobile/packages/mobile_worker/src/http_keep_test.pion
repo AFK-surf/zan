@@ -1,0 +1,213 @@
+import "fetch"
+import "http"
+import "mobile_core"
+import "seep_webdav"
+import "ui"
+import "zan_mobile_app"
+
+fn reply_keep(w : World, fd : Int, status : Int, body : String) -> Unit {
+  let out = "HTTP/1.1 " + status.to_string() + " " + http::status_text_for(status) +
+  "\r\nConnection: keep-alive\r\nContent-Length: " + body.to_bytes().length().to_string() + "\r\n\r\n" + body
+  debug_assert(tcp_write(w, fd, out) == out.length(), "loopback response")
+}
+
+test "Drive worker reuses one connection for a sync and closes it at command end" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "listen")
+  let port = tcp_local_port(w, listener)
+  let base = "http://127.0.0.1:" + port.to_string()
+  let ctrl = zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-keep", .IOS, api_base=base + "/drive/v3", upload_base=base + "/upload/drive/v3")
+  let (worker, ctx) : (ui::Worker[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv]) = ui::Worker::pair()
+  ctrl.attach_worker(worker)
+  let _ = ctrl.activate_session("token", Some("lin@example.com"))
+  debug_assert(ctrl.request_sync([], 1000L), "queue sync")
+  worker.close()
+  let requests = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let srv = MockServer::new()
+      let _ = srv.seed("v1/devices/mac/spaces.json", "{\"spaces\":[],\"pinnedTabs\":[]}")
+      let fd = tcp_accept(w, listener)
+      debug_assert(fd >= 0, "accept")
+      let conn = http::new_conn(fd)
+      while true {
+        match http::conn_read_request_timeout(w, conn, 10000) {
+          Ok(Some(req)) => {
+            let path = req.path + "?" + req.query
+            let resp = match srv.handle(seep_webdav::HttpRequestSpec::{
+              method: req.method, url: base + path, path, headers: [], body: req.body.to_bytes(), allow_redirects: false,
+            }) { Ok(r) => r; Err(_) => panic("unexpected Drive request") }
+            let _ = requests.fetch_add(1)
+            reply_keep(w, fd, resp.status, resp.body.to_string())
+          }
+          Ok(None) => break
+          Err(_) => panic("worker did not close the idle connection cleanly")
+        }
+      }
+      tcp_close(w, fd)
+      tcp_close(w, listener)
+    })
+    run_sync_worker(w, ctx, ctrl.worker_guard())
+    // Also release accept if a regression stops the worker before its first request.
+    if requests.load() == 0 {
+      let wake = tcp_connect(w, "127.0.0.1", port)
+      if wake >= 0 { tcp_close(w, wake) }
+    }
+  })
+  let events = worker.take_events()
+  debug_assert(events.length() == 1 && events[0].1 is zan_mobile_app::SyncEv::SyncDone(_), "completed sync")
+  debug_assert(requests.load() >= 3, "requests per socket: " + requests.load().to_string())
+}
+
+// Close with unread request bytes to force a TCP reset before any response.
+// A final empty connection wakes accept without using a sleep to count attempts.
+fn reset_request(
+  w : World,
+  method : String,
+  resets : Int,
+  cancel~ : Bool = false,
+  status~ : Int = 200,
+) -> (Int, Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason]) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "listen")
+  let port = tcp_local_port(w, listener)
+  let spec = seep_webdav::HttpRequestSpec::{
+    method, url: "http://127.0.0.1:" + port.to_string() + "/file", path: "/file",
+    headers: [], body: Bytes::new(0), allow_redirects: false,
+  }
+  // Leave a connection to a second origin idle for the double reset case.
+  let idle = if resets == 2 { tcp_listen(w, "127.0.0.1", 0) } else { -1 }
+  debug_assert(resets != 2 || idle >= 0, "listen on second origin")
+  let attempts = AtomicInt::new(0)
+  let mut result : Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason] = Err(.Unknown)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let other = if idle >= 0 { tcp_accept(w, idle) } else { -1 }
+      if idle >= 0 {
+        debug_assert(other >= 0 && http::read_http_request(w, other).is_ok(), "prime second origin")
+        reply_keep(w, other, 200, "idle")
+      }
+      while true {
+        let fd = tcp_accept(w, listener)
+        debug_assert(fd >= 0, "accept")
+        if attempts.load() < resets {
+          if tcp_read(w, fd, 1) == "" { tcp_close(w, fd); break }
+          if attempts.fetch_add(1) == 1 && other >= 0 {
+            debug_assert(http::conn_read_request_timeout(w, http::new_conn(other), 10000) is Ok(None), "idle pool emptied before retry")
+          }
+        } else {
+          match http::conn_read_request_timeout(w, http::new_conn(fd), 10000) {
+            Ok(None) => { tcp_close(w, fd); break }
+            Ok(Some(r)) => debug_assert(r.method == method, "original method")
+            Err(_) => panic("invalid request")
+          }
+          let _ = attempts.fetch_add(1)
+          reply_keep(w, fd, status, "ok")
+        }
+        tcp_close(w, fd)
+      }
+      if other >= 0 { tcp_close(w, other) }
+    })
+    let keep = fetch::keep_new(20000)
+    if idle >= 0 {
+      let url = "http://127.0.0.1:" + tcp_local_port(w, idle).to_string() + "/file"
+      debug_assert(execute_http_request(w, seep_webdav::HttpRequestSpec::{ ..spec, url }, keep=Some(keep)).is_ok(), "warm pool")
+      tcp_close(w, idle)
+    }
+    result = execute_http_request(w, spec, keep=Some(keep), should_cancel=fn() { cancel && attempts.load() > 0 })
+    fetch::keep_close(keep)
+    let wake = tcp_connect(w, "127.0.0.1", port)
+    debug_assert(wake >= 0, "wake listener")
+    tcp_close(w, wake)
+  })
+  tcp_close(w, listener)
+  (attempts.load(), result)
+}
+
+test "GET recovers from a reset once and propagates the second reset" (w : World) {
+  let (n, res) = reset_request(w, "GET", 1)
+  debug_assert(n == 2 && res is Ok(r) && r.status == 200 && r.body.to_string() == "ok", "one retry")
+  let (failed, err) = reset_request(w, "GET", 2)
+  debug_assert(failed == 2 && err is Err(.Connect), "stop after two attempts")
+}
+
+test "writes never replay after a reset" (w : World) {
+  for method in ["POST", "PATCH", "DELETE", "PUT"] {
+    let (n, res) = reset_request(w, method, 1)
+    debug_assert(n == 1 && res is Err(.Connect), method)
+  }
+}
+
+test "cancellation after sending GET prevents replay" (w : World) {
+  let (n, res) = reset_request(w, "GET", 1, cancel=true)
+  debug_assert(n == 1 && res is Err(.Cancelled), "cancel before retry")
+}
+
+test "GET preserves HTTP failures without retry" (w : World) {
+  for status in [403, 503] {
+    let (n, res) = reset_request(w, "GET", 0, status=status)
+    debug_assert(n == 1 && res is Ok(r) && r.status == status, "HTTP error")
+  }
+}
+
+// Wait for the second request on the same socket before closing. This puts
+// the FIN after both idle probes without relying on a timer.
+fn reused_get(w : World, first_response : String) -> (Int, Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason]) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "listen")
+  let port = tcp_local_port(w, listener)
+  let base = "http://127.0.0.1:" + port.to_string()
+  let spec = seep_webdav::HttpRequestSpec::{
+    method: "GET", url: base + "/file", path: "/file", headers: [], body: Bytes::new(0), allow_redirects: false,
+  }
+  let attempts = AtomicInt::new(0)
+  let mut result : Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason] = Err(.Unknown)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, listener)
+      debug_assert(fd >= 0, "accept warmup")
+      let conn = http::new_conn(fd)
+      guard http::conn_read_request_timeout(w, conn, 10000) is Ok(Some(warm)) && warm.path == "/warm" else { panic("warmup") }
+      reply_keep(w, fd, 200, "warm")
+      guard http::conn_read_request_timeout(w, conn, 10000) is Ok(Some(req)) && req.path == "/file" else { panic("expected reused socket") }
+      attempts.store(1)
+      if first_response != "" { debug_assert(tcp_write(w, fd, first_response) == first_response.length(), "response") }
+      tcp_close(w, fd)
+
+      // An empty connection from the client marks the end of the test.
+      while true {
+        let next = tcp_accept(w, listener)
+        debug_assert(next >= 0, "accept retry or wake")
+        match http::conn_read_request_timeout(w, http::new_conn(next), 10000) {
+          Ok(None) => { tcp_close(w, next); break }
+          Ok(Some(r)) => debug_assert(r.method == "GET" && r.path == "/file", "same GET")
+          Err(_) => panic("invalid retry")
+        }
+        let _ = attempts.fetch_add(1)
+        reply_keep(w, next, 200, "file")
+        tcp_close(w, next)
+      }
+    })
+    let keep = fetch::keep_new(20000)
+    let warm = seep_webdav::HttpRequestSpec::{ ..spec, url: base + "/warm", path: "/warm" }
+    debug_assert(execute_http_request(w, warm, keep=Some(keep)) is Ok(r) && r.status == 200, "warm pool")
+    result = execute_http_request(w, spec, keep=Some(keep))
+    fetch::keep_close(keep)
+    let wake = tcp_connect(w, "127.0.0.1", port)
+    debug_assert(wake >= 0, "wake listener")
+    tcp_close(w, wake)
+  })
+  tcp_close(w, listener)
+  (attempts.load(), result)
+}
+
+test "reused GET retries once after FIN before the response head" (w : World) {
+  let (attempts, res) = reused_get(w, "")
+  debug_assert(attempts == 2, "GET attempts after FIN: " + attempts.to_string())
+  debug_assert(res is Ok(r) && r.status == 200 && r.body.to_string() == "file", "fresh connection recovered")
+}
+
+test "reused GET rejects a malformed HTTP status line without retry" (w : World) {
+  let (attempts, res) = reused_get(w, "HTTP/1.1 xyz Invalid\r\nContent-Length: 0\r\n\r\n")
+  debug_assert(attempts == 1 && res is Err(.Parse), "protocol error must not replay")
+}
