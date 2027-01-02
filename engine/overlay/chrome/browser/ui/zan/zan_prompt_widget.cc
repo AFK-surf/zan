@@ -262,7 +262,17 @@ bool ZanPromptWidget::Show(const ZanPromptAnchorSnapshot& anchor,
 }
 
 bool ZanPromptWidget::UpdateAnchor(const ZanPromptAnchorSnapshot& anchor) {
-  return widget_ && anchor.valid && Reposition(anchor, true);
+  if (!widget_ || !anchor.valid) return false;
+  const bool prev_flipped_above = flipped_above_;
+  const int prev_card_width = current_card_width_;
+  if (!Reposition(anchor, true)) return false;
+  if (!fallback_triggered_ &&
+      ShouldPushPermissionSnapshotAfterReposition(
+          prev_flipped_above, prev_card_width, flipped_above_,
+          current_card_width_, shown_, gate_.decided())) {
+    if (!PushSnapshot()) return false;
+  }
+  return true;
 }
 
 void ZanPromptWidget::FocusPrompt() {
@@ -685,6 +695,9 @@ bool ZanPromptWidget::PushSnapshot() {
     devices.Set(w::kMics, std::move(mics));
     devices.Set(w::kSelectedCameraId, sel_cam);
     devices.Set(w::kSelectedMicId, sel_mic);
+    devices.Set(w::kMicState,
+                std::string(MicMeterStateWireName(
+                    media_ ? media_->mic_state() : MicMeterState::kNone)));
     root.Set(w::kDevices, std::move(devices));
   }
   auto encoded = base::WriteJson(root);

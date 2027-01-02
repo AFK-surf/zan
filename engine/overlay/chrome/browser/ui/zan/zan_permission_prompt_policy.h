@@ -53,6 +53,10 @@ inline constexpr std::string_view kOpen = "open";
 inline constexpr std::string_view kDeviceKindCamera = "camera";
 inline constexpr std::string_view kDeviceKindMic = "mic";
 inline constexpr std::string_view kMicLevel = "micLevel";
+inline constexpr std::string_view kMicState = "micState";
+inline constexpr std::string_view kMicStateNone = "none";
+inline constexpr std::string_view kMicStateLive = "live";
+inline constexpr std::string_view kMicStateSilent = "silent";
 inline constexpr std::string_view kCameraPreviewEnabled =
     "cameraPreviewEnabled";
 inline constexpr std::string_view kUiLanguage = "uiLanguage";
@@ -659,6 +663,21 @@ constexpr PermissionPromptRepositionDecision DecidePermissionPromptReposition(
   };
 }
 
+// Returns true when UpdateAnchor changed the UI-visible anchor edge or card
+// width while the card is actively shown and undecided, so the host syncs a
+// fresh snapshot without redundant IPC on no-op anchor updates.
+constexpr bool ShouldPushPermissionSnapshotAfterReposition(
+    bool prev_flipped_above,
+    int prev_card_width,
+    bool next_flipped_above,
+    int next_card_width,
+    bool shown,
+    bool decided) {
+  return shown && !decided &&
+         (next_flipped_above != prev_flipped_above ||
+          next_card_width != prev_card_width);
+}
+
 // Single-slot mutual exclusion for camera/mic device dropdowns (#1898 P2-1).
 struct PermissionDeviceListState {
   bool camera_open = false;
@@ -816,6 +835,83 @@ inline constexpr int kPermissionMicLevelRolledAverageSize = 4;
 inline constexpr int64_t kPermissionMicLevelMinIntervalUs = 50'000;
 inline constexpr float kPermissionMicLevelChangeThreshold = 0.01f;
 inline constexpr float kPermissionMicLevelSilenceFloor = 0.001f;
+inline constexpr int64_t kPermissionMicSilentTimeoutUs = 2'000'000;
+
+enum class MicMeterState : uint8_t {
+  kNone,
+  kLive,
+  kSilent,
+};
+
+constexpr std::string_view MicMeterStateWireName(MicMeterState state) {
+  switch (state) {
+    case MicMeterState::kNone:
+      return permission_prompt_wire::kMicStateNone;
+    case MicMeterState::kLive:
+      return permission_prompt_wire::kMicStateLive;
+    case MicMeterState::kSilent:
+      return permission_prompt_wire::kMicStateSilent;
+  }
+  return permission_prompt_wire::kMicStateNone;
+}
+
+// Computes the maximum finite absolute sample value across a PCM buffer,
+// covering both positive and negative half-cycles while ignoring NaN/Inf.
+inline float ComputeAudioSamplesAbsPeak(std::span<const float> samples) {
+  float peak = 0.0f;
+  for (float sample : samples) {
+    if (!std::isfinite(sample)) continue;
+    const float mag = std::fabs(sample);
+    if (mag > peak) peak = mag;
+  }
+  return peak;
+}
+
+// Deterministic microphone meter state machine (explicit monotonic `now_us`):
+// - kNone: not capturing (unauthorized, no device, params failed, stopped, or
+//   stream started but no audio frame received yet).
+// - kLive: stream has delivered at least one frame and has not been strictly
+//   all-zero for >= 2.0s.
+// - kSilent: continuous strictly-zero frames for >= 2.0s (hardware/OS mute);
+//   any finite non-zero sample immediately restores kLive.
+class PermissionMicStateTracker {
+ public:
+  constexpr void Reset() {
+    state_ = MicMeterState::kNone;
+    has_received_frame_ = false;
+    last_nonzero_us_ = 0;
+  }
+
+  // Updates state from a captured frame's absolute peak and monotonic timestamp.
+  // Returns true iff `state()` changed (so callers avoid 20 Hz silence spam).
+  bool OnFrame(float abs_peak, int64_t now_us) {
+    const MicMeterState prev = state_;
+    const bool has_signal =
+        std::isfinite(abs_peak) && std::fabs(abs_peak) > 0.0f;
+    if (!has_received_frame_) {
+      has_received_frame_ = true;
+      last_nonzero_us_ = now_us;
+      state_ = MicMeterState::kLive;
+      return state_ != prev;
+    }
+    if (has_signal) {
+      last_nonzero_us_ = now_us;
+      state_ = MicMeterState::kLive;
+    } else if (state_ == MicMeterState::kLive &&
+               IsElapsedAtLeastUs(now_us, last_nonzero_us_,
+                                  kPermissionMicSilentTimeoutUs)) {
+      state_ = MicMeterState::kSilent;
+    }
+    return state_ != prev;
+  }
+
+  constexpr MicMeterState state() const { return state_; }
+
+ private:
+  MicMeterState state_ = MicMeterState::kNone;
+  bool has_received_frame_ = false;
+  int64_t last_nonzero_us_ = 0;
+};
 
 class PermissionMicLevelTracker {
  public:
