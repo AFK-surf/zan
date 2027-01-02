@@ -75,6 +75,49 @@
   }
   return [super prePerformKeyEquivalent:event window:window];
 }
+
+- (ui::PerformKeyEquivalentResult)postPerformKeyEquivalent:(NSEvent*)event
+                                                    window:(NSWindow*)window
+                                              isRedispatch:(BOOL)isRedispatch {
+  const NSEventModifierFlags flags =
+      event.modifierFlags &
+      (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+       NSEventModifierFlagControl | NSEventModifierFlagShift);
+  NSString* key = event.charactersIgnoringModifiers.lowercaseString;
+  ui::KeyboardCode code = ui::VKEY_UNKNOWN;
+  int mods = ui::EF_NONE;
+  if (flags == NSEventModifierFlagCommand) {
+    code = [key isEqual:@"f"]   ? ui::VKEY_F
+           : [key isEqual:@"p"] ? ui::VKEY_P
+           : [key isEqual:@"s"] ? ui::VKEY_S
+                                : ui::VKEY_UNKNOWN;
+    mods = ui::EF_COMMAND_DOWN;
+  } else if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
+    if ([key isEqual:@"s"]) {
+      code = ui::VKEY_S;
+      mods = ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN;
+    }
+  } else if (flags ==
+             (NSEventModifierFlagCommand | NSEventModifierFlagOption)) {
+    code = [key isEqual:@"i"]   ? ui::VKEY_I
+           : [key isEqual:@"j"] ? ui::VKEY_J
+                                : ui::VKEY_UNKNOWN;
+    mods = ui::EF_COMMAND_DOWN | ui::EF_ALT_DOWN;
+  }
+  if (code != ui::VKEY_UNKNOWN) {
+    auto* widget =
+        views::Widget::GetWidgetForNativeWindow(gfx::NativeWindow(window));
+    if (widget && widget->GetFocusManager() &&
+        (event.isARepeat ||
+         widget->GetFocusManager()->ProcessAccelerator(
+             ui::Accelerator(code, mods)))) {
+      return ui::PerformKeyEquivalentResult::kHandled;
+    }
+  }
+  return [super postPerformKeyEquivalent:event
+                                  window:window
+                            isRedispatch:isRedispatch];
+}
 @end
 
 namespace zan {

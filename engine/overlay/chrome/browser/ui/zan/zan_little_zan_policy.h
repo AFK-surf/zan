@@ -337,6 +337,11 @@ enum class LittleZanUnhandledKey {
   kZoomIn,
   kZoomOut,
   kZoomReset,
+  kFind,
+  kPrint,
+  kSavePage,
+  kDevTools,
+  kDevToolsConsole,
 };
 constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(
     bool mac,
@@ -361,6 +366,18 @@ constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(
       return StandaloneCanOpenUrlEdit(tab_fullscreen)
                  ? LittleZanUnhandledKey::kFocusUrl
                  : LittleZanUnhandledKey::kNone;
+    }
+    if (code == (mac ? 3u : static_cast<uint32_t>(kStandaloneKeyF)) ||
+        (!mac && code == 1102u)) {
+      return LittleZanUnhandledKey::kFind;
+    }
+    if (code == (mac ? 35u : static_cast<uint32_t>(kStandaloneKeyP)) ||
+        (!mac && code == 1112u)) {
+      return LittleZanUnhandledKey::kPrint;
+    }
+    if (code == (mac ? 1u : static_cast<uint32_t>(kStandaloneKeyS)) ||
+        (!mac && code == 1115u)) {
+      return LittleZanUnhandledKey::kSavePage;
     }
     if (code == (mac ? 33u : static_cast<uint32_t>(kLittleZanBackKey)) ||
         (!mac && code == 1091u)) {
@@ -415,6 +432,17 @@ constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(
         (!mac && code == 1114u)) {
       return LittleZanUnhandledKey::kReloadBypassCache;
     }
+    if (!mac && (code == static_cast<uint32_t>(kStandaloneKeyI) ||
+                 code == 1105u)) {
+      return LittleZanUnhandledKey::kDevTools;
+    }
+    if (!mac && (code == static_cast<uint32_t>(kStandaloneKeyJ) ||
+                 code == 1106u)) {
+      return LittleZanUnhandledKey::kDevToolsConsole;
+    }
+    if (mac && code == 1u) {
+      return LittleZanUnhandledKey::kSavePage;
+    }
     if (mac) {
       if (code == 24u) {
         return LittleZanUnhandledKey::kZoomIn;
@@ -431,6 +459,15 @@ constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(
           code == 1045u || code == 1095u) {
         return LittleZanUnhandledKey::kZoomOut;
       }
+    }
+    return LittleZanUnhandledKey::kNone;
+  }
+  if (mac && mods == (primary | kAlt)) {
+    if (code == 34u) {
+      return LittleZanUnhandledKey::kDevTools;
+    }
+    if (code == 38u) {
+      return LittleZanUnhandledKey::kDevToolsConsole;
     }
     return LittleZanUnhandledKey::kNone;
   }
@@ -463,6 +500,9 @@ constexpr LittleZanUnhandledKey LittleZanUnhandledKeyFor(
     }
     if (!mac && code == static_cast<uint32_t>(kLittleZanF5Key)) {
       return LittleZanUnhandledKey::kReload;
+    }
+    if (!mac && code == static_cast<uint32_t>(kStandaloneKeyF12)) {
+      return LittleZanUnhandledKey::kDevTools;
     }
   }
   return LittleZanUnhandledKey::kNone;

@@ -15,15 +15,21 @@ int main() {
   static_assert(zan::kZanCopyUrlToastMessage == "Copied current URL!");
   static_assert(zan::kStandaloneKeyC == 0x43);
   static_assert(zan::kStandaloneKeyD == 0x44);
+  static_assert(zan::kStandaloneKeyF == 0x46);
+  static_assert(zan::kStandaloneKeyI == 0x49);
+  static_assert(zan::kStandaloneKeyJ == 0x4A);
   static_assert(zan::kStandaloneKeyL == 0x4C);
   static_assert(zan::kStandaloneKeyO == 0x4F);
+  static_assert(zan::kStandaloneKeyP == 0x50);
   static_assert(zan::kStandaloneKeyR == 0x52);
+  static_assert(zan::kStandaloneKeyS == 0x53);
   static_assert(zan::kStandaloneKeyW == 0x57);
   static_assert(zan::kStandaloneKey0 == 0x30);
   static_assert(zan::kStandaloneKeyNumpad0 == 0x60);
   static_assert(zan::kStandaloneKeyAdd == 0x6B);
   static_assert(zan::kStandaloneKeySubtract == 0x6D);
   static_assert(zan::kStandaloneKeyF5 == 0x74);
+  static_assert(zan::kStandaloneKeyF12 == 0x7B);
   static_assert(zan::kStandaloneKeyOemPlus == 0xBB);
   static_assert(zan::kStandaloneKeyOemMinus == 0xBD);
   static_assert(zan::kStandaloneKeyOem4 == 0xDB);
@@ -110,11 +116,50 @@ int main() {
                                        false, false, mac, allow_focus) ==
              StandaloneShortcutAction::kNone);
 
+      // Cmd/Ctrl+F, Cmd/Ctrl+P, Cmd/Ctrl+S (exact primary modifier only).
+      assert(ResolveStandaloneShortcut(zan::kStandaloneKeyF, true, false, false,
+                                       false, mac, allow_focus) ==
+             StandaloneShortcutAction::kFind);
+      assert(ResolveStandaloneShortcut(zan::kStandaloneKeyP, true, false, false,
+                                       false, mac, allow_focus) ==
+             StandaloneShortcutAction::kPrint);
+      assert(ResolveStandaloneShortcut(zan::kStandaloneKeyS, true, false, false,
+                                       false, mac, allow_focus) ==
+             StandaloneShortcutAction::kSavePage);
+      for (int key : {zan::kStandaloneKeyF, zan::kStandaloneKeyP}) {
+        assert(ResolveStandaloneShortcut(key, true, true, false, false, mac,
+                                         allow_focus) ==
+               StandaloneShortcutAction::kNone);
+        assert(ResolveStandaloneShortcut(key, true, false, true, false, mac,
+                                         allow_focus) ==
+               StandaloneShortcutAction::kNone);
+        assert(ResolveStandaloneShortcut(key, true, false, false, true, mac,
+                                         allow_focus) ==
+               StandaloneShortcutAction::kNone);
+      }
+      // Cmd+Shift+S saves on macOS (matching Zan's File menu); Ctrl+Shift+S is
+      // reserved on Win/Linux and must return kNone.
+      assert(ResolveStandaloneShortcut(zan::kStandaloneKeyS, true, true, false,
+                                       false, mac, allow_focus) ==
+             (mac ? StandaloneShortcutAction::kSavePage
+                  : StandaloneShortcutAction::kNone));
+      assert(ResolveStandaloneShortcut(zan::kStandaloneKeyS, true, false, true,
+                                       false, mac, allow_focus) ==
+             StandaloneShortcutAction::kNone);
+      assert(ResolveStandaloneShortcut(zan::kStandaloneKeyS, true, false, false,
+                                       true, mac, allow_focus) ==
+             StandaloneShortcutAction::kNone);
+      assert(ResolveStandaloneShortcut(zan::kStandaloneKeyS, true, true, true,
+                                       false, mac, allow_focus) ==
+             StandaloneShortcutAction::kNone);
+
       // Stray other_mod always returns kNone.
       for (int key : {zan::kStandaloneKeyW, zan::kStandaloneKeyO,
                       zan::kStandaloneKeyC, zan::kStandaloneKeyL,
                       zan::kStandaloneKeyR, zan::kStandaloneKeyOemPlus,
-                      zan::kStandaloneKeyOemMinus, zan::kStandaloneKey0}) {
+                      zan::kStandaloneKeyOemMinus, zan::kStandaloneKey0,
+                      zan::kStandaloneKeyI, zan::kStandaloneKeyJ,
+                      zan::kStandaloneKeyF12}) {
         assert(ResolveStandaloneShortcut(key, true, false, false, true, mac,
                                          allow_focus) ==
                StandaloneShortcutAction::kNone);
@@ -173,6 +218,70 @@ int main() {
                 StandaloneShortcutAction::kNone);
   static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyF5, true, false,
                                           false, false, true, false) ==
+                StandaloneShortcutAction::kNone);
+
+  // DevTools: macOS Cmd+Opt+I; Win/Linux Ctrl+Shift+I and unmodified F12.
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyI, true, false,
+                                          true, false, true, false) ==
+                StandaloneShortcutAction::kDevTools);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyI, true, false,
+                                          true, false, false, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyI, true, true,
+                                          true, false, true, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyI, true, false,
+                                          true, true, true, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyI, true, true,
+                                          false, false, false, false) ==
+                StandaloneShortcutAction::kDevTools);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyI, true, true,
+                                          false, false, true, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyI, true, true,
+                                          true, false, false, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyF12, false, false,
+                                          false, false, false, false) ==
+                StandaloneShortcutAction::kDevTools);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyF12, false, false,
+                                          false, false, true, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyF12, true, false,
+                                          false, false, false, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyF12, false, true,
+                                          false, false, false, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyF12, false, false,
+                                          true, false, false, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyF12, false, false,
+                                          false, true, false, false) ==
+                StandaloneShortcutAction::kNone);
+
+  // DevTools Console: macOS Cmd+Opt+J; Win/Linux Ctrl+Shift+J.
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyJ, true, false,
+                                          true, false, true, false) ==
+                StandaloneShortcutAction::kDevToolsConsole);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyJ, true, false,
+                                          true, false, false, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyJ, true, true,
+                                          true, false, true, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyJ, true, false,
+                                          true, true, true, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyJ, true, true,
+                                          false, false, false, false) ==
+                StandaloneShortcutAction::kDevToolsConsole);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyJ, true, true,
+                                          false, false, true, false) ==
+                StandaloneShortcutAction::kNone);
+  static_assert(ResolveStandaloneShortcut(zan::kStandaloneKeyJ, true, true,
+                                          true, false, false, false) ==
                 StandaloneShortcutAction::kNone);
 
   // ResolveStandaloneCopyUrl: respects sharing_hub_enabled, prefers visible

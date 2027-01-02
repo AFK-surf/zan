@@ -651,6 +651,25 @@ int main() {
                 LittleZanUnhandledKey::kZoomReset);
   static_assert(LittleZanUnhandledKeyFor(true, 29u, 9u, false) ==
                 LittleZanUnhandledKey::kNone);
+  // macOS Find / Print / Save (Cmd+S & Cmd+Shift+S) / DevTools (Cmd+Opt+I/J).
+  static_assert(LittleZanUnhandledKeyFor(true, 3u, 8u, false) ==
+                LittleZanUnhandledKey::kFind);
+  static_assert(LittleZanUnhandledKeyFor(true, 35u, 8u, false) ==
+                LittleZanUnhandledKey::kPrint);
+  static_assert(LittleZanUnhandledKeyFor(true, 1u, 8u, false) ==
+                LittleZanUnhandledKey::kSavePage);
+  static_assert(LittleZanUnhandledKeyFor(true, 1u, 9u, false) ==
+                LittleZanUnhandledKey::kSavePage);
+  static_assert(LittleZanUnhandledKeyFor(true, 34u, 12u, false) ==
+                LittleZanUnhandledKey::kDevTools);
+  static_assert(LittleZanUnhandledKeyFor(true, 38u, 12u, false) ==
+                LittleZanUnhandledKey::kDevToolsConsole);
+  static_assert(LittleZanUnhandledKeyFor(true, 34u, 9u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(true, 38u, 9u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(true, 0x7Bu, 0u, false) ==
+                LittleZanUnhandledKey::kNone);
   // Windows embed + remote:
   static_assert(LittleZanUnhandledKeyFor(false, 0x43u, 3u, false) ==
                 LittleZanUnhandledKey::kCopyUrl);
@@ -698,6 +717,39 @@ int main() {
                 LittleZanUnhandledKey::kZoomReset);
   static_assert(LittleZanUnhandledKeyFor(false, 1048u, 2u, false) ==
                 LittleZanUnhandledKey::kZoomReset);
+  // Windows Find / Print / Save / DevTools (Ctrl+Shift+I/J & F12); rejects Ctrl+Shift+S.
+  static_assert(LittleZanUnhandledKeyFor(false, 0x46u, 2u, false) ==
+                LittleZanUnhandledKey::kFind);
+  static_assert(LittleZanUnhandledKeyFor(false, 1102u, 2u, false) ==
+                LittleZanUnhandledKey::kFind);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x50u, 2u, false) ==
+                LittleZanUnhandledKey::kPrint);
+  static_assert(LittleZanUnhandledKeyFor(false, 1112u, 2u, false) ==
+                LittleZanUnhandledKey::kPrint);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x53u, 2u, false) ==
+                LittleZanUnhandledKey::kSavePage);
+  static_assert(LittleZanUnhandledKeyFor(false, 1115u, 2u, false) ==
+                LittleZanUnhandledKey::kSavePage);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x53u, 3u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 1115u, 3u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x49u, 3u, false) ==
+                LittleZanUnhandledKey::kDevTools);
+  static_assert(LittleZanUnhandledKeyFor(false, 1105u, 3u, false) ==
+                LittleZanUnhandledKey::kDevTools);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x4Au, 3u, false) ==
+                LittleZanUnhandledKey::kDevToolsConsole);
+  static_assert(LittleZanUnhandledKeyFor(false, 1106u, 3u, false) ==
+                LittleZanUnhandledKey::kDevToolsConsole);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x7Bu, 0u, false) ==
+                LittleZanUnhandledKey::kDevTools);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x7Bu, 2u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x49u, 6u, false) ==
+                LittleZanUnhandledKey::kNone);
+  static_assert(LittleZanUnhandledKeyFor(false, 0x4Au, 6u, false) ==
+                LittleZanUnhandledKey::kNone);
   // Must not collide with VK_DOWN (40) or VK_DELETE (46).
   static_assert(LittleZanUnhandledKeyFor(false, 40u, 0u, false) ==
                 LittleZanUnhandledKey::kNone);
