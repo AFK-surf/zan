@@ -134,6 +134,7 @@ fn mark_cleared_pin_gen(path : String, gen : Int) -> Unit {
 }
 
 pub fn handle_persist_cmd(w : World, data_dir : String, cmd : zan_mobile_app::PersistCmd, emit : (zan_mobile_app::PersistEv) -> Unit) -> Unit {
+  let log_path = path_join(data_dir, "sync_diag.log")
   match cmd {
     LoadState(gen) => emit(zan_mobile_app::PersistEv::LoadedState(gen, read_optional_text(w, mobile_state_path(data_dir))))
     SaveState(raw) => emit(zan_mobile_app::PersistEv::SavedState(atomic_write_text(w, mobile_state_path(data_dir), raw)))
@@ -169,7 +170,35 @@ pub fn handle_persist_cmd(w : World, data_dir : String, cmd : zan_mobile_app::Pe
       }
       Err(e) => Err(e)
     }))
-    LoadTokens(cg, ep) => emit(zan_mobile_app::PersistEv::LoadedTokens(cg, ep, read_optional_text(w, sync_tokens_path(data_dir))))
+    LoadTokens(cg, ep) => {
+      let stored = read_optional_text(w, sync_tokens_path(data_dir))
+      if stored is Ok(Some(raw)) && zan_mobile_app::restorable_sync_tokens(raw).is_some() {
+        if fs::stat(w, log_path) is Ok(meta) && meta.size <= 65536L && read_optional_text(w, log_path) is Ok(Some(log)) && log.starts_with("sync v1 ") {
+          emit(.LoadedDiagnosticLog(cg, ep, log))
+        }
+      } else {
+        if remove_optional_file(w, log_path) is Err(_) { io_eprintln(w, "[zan-sync] log removal failed") }
+      }
+      emit(.LoadedTokens(cg, ep, stored))
+    }
+    ReplaceTokens(cg, seq, raw) => {
+      // Never bind new credentials to an old account's history.
+      let saved = match remove_optional_file(w, log_path) {
+        Ok(_) => atomic_write_text(w, sync_tokens_path(data_dir), raw)
+        Err(e) => Err(e)
+      }
+      emit(.SavedTokens(cg, seq, saved))
+    }
+    SaveDiagnosticLog(log, generation, expected) => {
+      // A queued save can outlive the user's toggle or sign-out.
+      if generation.load() != expected { return }
+      if atomic_write_text(w, log_path, log) is Err(_) { io_eprintln(w, "[zan-sync] log save failed") }
+    }
+    ClearSession(cg, seq) => {
+      let cleared = remove_optional_file(w, log_path)
+      let tokens = remove_optional_file(w, sync_tokens_path(data_dir))
+      emit(.ClearedTokens(cg, seq, if tokens.is_err() { tokens } else { cleared }))
+    }
     SaveTokens(cg, seq, raw) => emit(zan_mobile_app::PersistEv::SavedTokens(cg, seq, atomic_write_text(w, sync_tokens_path(data_dir), raw)))
     ClearTokens(cg, seq) => emit(zan_mobile_app::PersistEv::ClearedTokens(cg, seq, remove_optional_file(w, sync_tokens_path(data_dir))))
   }
@@ -257,6 +286,7 @@ pub fn execute_http_request(
   spec : seep_webdav::HttpRequestSpec,
   should_cancel~ : () -> Bool = fn() { false },
   keep~ : Option[fetch::Keep] = None,
+  log~ : Option[SyncLog] = None,
 ) -> Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason] {
   let is_lb = match zan_sync_core::validate_endpoint_url(spec.url) { Ok(b) => b; Err(_) => return Err(.Unknown) }
   let req = fetch::minimal(spec.method, spec.url)
@@ -273,14 +303,20 @@ pub fn execute_http_request(
   }
   if spec.body.length() > 0 { fetch::set_body(req, spec.body) }
   if should_cancel() { return Err(.Cancelled) }
-  let resp = match fetch::send(w, req) {
+  let send = fn(attempt : Int) {
+    match log {
+      Some(trace) => trace.send(w, req, spec, attempt, keep.is_some())
+      None => fetch::send(w, req)
+    }
+  }
+  let resp = match send(1) {
     Ok(r) => r
     Err(e) => {
       let reason = fetch_reason(e)
       if spec.method != "GET" || (reason != .Connect && reason != .Timeout) { return Err(reason) }
       if keep is Some(k) { fetch::keep_close(k) }
       if should_cancel() { return Err(.Cancelled) }
-      match fetch::send(w, req) { Ok(r) => r; Err(last) => return Err(fetch_reason(last)) }
+      match send(2) { Ok(r) => r; Err(last) => return Err(fetch_reason(last)) }
     }
   }
   if resp.status >= 300 && resp.status < 400 { return Err(.Redirect) }
@@ -322,10 +358,11 @@ pub fn handle_sync_cmd(
   guard_ : zan_mobile_app::SyncWorkerGuard,
   http_exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason],
   emit : (zan_mobile_app::SyncEv) -> Unit,
+  log~ : Option[SyncLog] = None,
   blocked_epoch~ : AtomicInt = AtomicInt::new(-1),
 ) -> Unit {
   let _ = guard_.active_ops_atom.fetch_add(1)
-  handle_sync_cmd_inner(cmd, guard_, http_exec, emit, blocked_epoch=blocked_epoch)
+  handle_sync_cmd_inner(cmd, guard_, http_exec, emit, log~, blocked_epoch=blocked_epoch)
   let _ = guard_.active_ops_atom.fetch_add(-1)
 }
 
@@ -334,13 +371,16 @@ fn handle_sync_cmd_inner(
   guard_ : zan_mobile_app::SyncWorkerGuard,
   http_exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason],
   emit : (zan_mobile_app::SyncEv) -> Unit,
+  log~ : Option[SyncLog] = None,
   blocked_epoch~ : AtomicInt = AtomicInt::new(-1),
 ) -> Unit {
   let is_cancelled = fn(wg : Int, ep : Int) {
     guard_.epoch_atom.load() != ep || blocked_epoch.load() == ep || guard_.worker_gen_atom.load() != wg
   }
+  let progress = fn(ev : mobile_core::DriveProgress) { if log is Some(t) { t.progress(ev) } }
+  let detail = fn(stage : mobile_core::SyncDiagStage) { match log { Some(t) if t.stage == stage => t.detail; _ => "" } }
   match cmd {
-    ExchangeToken(wg, ep, rid, token_url, form_body, api_base, now_ms) => {
+    ExchangeToken(wg, ep, rid, token_url, form_body, api_base, now_ms, _) => {
       let cancelled = fn() { is_cancelled(wg, ep) }
       if cancelled() { return }
       let spec = seep_webdav::HttpRequestSpec::{
@@ -369,7 +409,7 @@ fn handle_sync_cmd_inner(
         Ok(r) => Err(http_reason(r.status))
         Err(reason) => Err(reason)
       }
-      if !cancelled() { emit(zan_mobile_app::SyncEv::TokenExchanged(wg, ep, rid, res, about_error)) }
+      if !cancelled() { emit(zan_mobile_app::SyncEv::TokenExchanged(wg, ep, rid, res, about_error, detail(if about_error.is_some() { .About } else { .OAuthExchange }))) }
     }
     RunSync(req) => {
       let cancelled = fn() { is_cancelled(req.worker_gen, req.session_epoch) }
@@ -377,11 +417,12 @@ fn handle_sync_cmd_inner(
       let finish_failure = fn(kind : mobile_core::SyncFailureKind, diag : mobile_core::SyncDiag) {
         if cancelled() { return }
         if kind == mobile_core::SyncFailureKind::AuthExpired { blocked_epoch.store(req.session_epoch) }
-        emit(zan_mobile_app::SyncEv::SyncFailed(req.worker_gen, req.session_epoch, req.sync_seq, kind, diag))
+        emit(zan_mobile_app::SyncEv::SyncFailed(req.worker_gen, req.session_epoch, req.sync_seq, kind, mobile_core::SyncDiag::{ ..diag, detail: detail(diag.stage) }))
       }
       let can_refresh = req.refresh_token != "" && req.token_url != "" && req.oauth_client_id != ""
       let refresh = fn() -> Result[String, mobile_core::SyncDiagReason] {
         if cancelled() { return Err(.Cancelled) }
+        if log is Some(t) { t.line("REFRESH trigger=401") }
         let form = zan_sync_core::build_token_refresh_body(req.refresh_token, req.oauth_client_id, None)
         let response = http_exec(seep_webdav::HttpRequestSpec::{
           method: "POST", url: req.token_url, path: "",
@@ -394,6 +435,7 @@ fn handle_sync_cmd_inner(
           Err(e) => Err(token_error(e))
           Ok(nt) => {
             if cancelled() { return Err(.Cancelled) }
+            if log is Some(t) { t.line("REFRESH rotated=\{nt.refresh_token != req.refresh_token}") }
             emit(zan_mobile_app::SyncEv::TokensRefreshed(req.worker_gen, req.session_epoch, zan_sync_core::stringify_stored_tokens(nt)))
             Ok(nt.access_token)
           }
@@ -446,8 +488,9 @@ fn handle_sync_cmd_inner(
           self_device_id: req.self_device_id, platform: mobile_core::Platform::from_wire(req.platform_wire),
           normal_tabs, pending_pins, history_cursors: checkpoint.cursors, now_ms: req.now_ms,
         }
+        if log is Some(t) { t.stage = .List; t.detail = ""; t.pages = 0; t.summary = "" }
         mobile_core::run_drive_sync_cycle(
-          input, drive_exec, should_cancel=cancelled, selected_bucket=checkpoint.binding.unwrap_or(""), keep_root=checkpoint.binding == Some(""),
+          input, drive_exec, progress~, should_cancel=cancelled, selected_bucket=checkpoint.binding.unwrap_or(""), keep_root=checkpoint.binding == Some(""),
           pending_spaces=pending_spaces,
           pending_space_edits=pending_space_edits,
           pending_bookmarks=pending_bookmarks,
@@ -469,15 +512,19 @@ fn handle_sync_cmd_inner(
         Err(f) => finish_failure(f.kind, f.diag)
       }
     }
-    DeleteRemoteDeviceData(wg, ep, access_token, api_base, upload_base, self_device_id) => {
+    DeleteRemoteDeviceData(wg, ep, access_token, api_base, upload_base, self_device_id, _) => {
       let cancelled = fn() { is_cancelled(wg, ep) }
       if cancelled() { return }
       let cfg = dal::GdriveConfig::{ access_token, api_base, upload_base }
       let drive_exec = fn(spec : seep_webdav::HttpRequestSpec) { if cancelled() { Err(mobile_core::SyncDiagReason::Cancelled) } else { http_exec(spec) } }
-      let res = mobile_core::delete_remote_device_data(cfg, self_device_id, drive_exec, should_cancel=cancelled)
+      let res = mobile_core::delete_remote_device_data(cfg, self_device_id, drive_exec, progress~, should_cancel=cancelled)
       if cancelled() { return }
       if res is Err(f) && f.kind == .AuthExpired { blocked_epoch.store(ep) }
-      emit(zan_mobile_app::SyncEv::RemoteDeviceDataDeleted(wg, ep, res))
+      let result = match res {
+        Err(f) => Err(mobile_core::DriveFailure::{ ..f, diag: mobile_core::SyncDiag::{ ..f.diag, detail: detail(f.diag.stage) } })
+        Ok(n) => Ok(n)
+      }
+      emit(zan_mobile_app::SyncEv::RemoteDeviceDataDeleted(wg, ep, result))
     }
   }
 }
@@ -486,14 +533,30 @@ fn handle_sync_cmd_inner(
 pub fn run_sync_worker(w : World, ctx : ui::WorkerCtx[zan_mobile_app::SyncCmd, zan_mobile_app::SyncEv], guard_ : zan_mobile_app::SyncWorkerGuard) -> Unit {
   let blocked_epoch = AtomicInt::new(-1)
   ctx.run_loop(fn(cmd, emit) {
-    let (wg, ep) = match cmd {
-      ExchangeToken(g, e, _, _, _, _, _) => (g, e)
-      RunSync(r) => (r.worker_gen, r.session_epoch)
-      DeleteRemoteDeviceData(g, e, _, _, _, _) => (g, e)
+    let (wg, ep, seq, context, command) = match cmd {
+      ExchangeToken(g, e, rid, _, _, _, _, info) => (g, e, rid, info, "exchange")
+      RunSync(r) => (r.worker_gen, r.session_epoch, r.sync_seq, r.context, "sync")
+      DeleteRemoteDeviceData(g, e, _, _, _, _, info) => (g, e, 0, info, "delete")
     }
     let cancel = fn() { guard_.epoch_atom.load() != ep || blocked_epoch.load() == ep || guard_.worker_gen_atom.load() != wg }
+    if cancel() { return }
+    let trace = SyncLog::new(w, context, command, seq, ep)
     let keep = fetch::keep_new(20000)
-    handle_sync_cmd(cmd, guard_, fn(spec) { execute_http_request(w, spec, should_cancel=cancel, keep=Some(keep)) }, emit, blocked_epoch=blocked_epoch)
+    let exec = fn(spec : seep_webdav::HttpRequestSpec) {
+      if spec.path == zan_sync_core::DRIVE_ABOUT_EMAIL_QUERY { trace.stage = .About }
+      if spec.path == "" { trace.stage = if command == "exchange" { .OAuthExchange } else { .TokenRefresh } }
+      if spec.method == "DELETE" { trace.stage = .Delete }
+      execute_http_request(w, spec, should_cancel=cancel, keep=Some(keep), log=Some(trace))
+    }
+    let mut finished = false
+    handle_sync_cmd(cmd, guard_, exec, fn(ev) {
+      if !(ev is TokensRefreshed(_, _, _)) {
+        finished = true
+        emit(.DiagnosticLog(wg, ep, trace.finish(w, sync_failure(ev))))
+      }
+      emit(ev)
+    }, log=Some(trace), blocked_epoch=blocked_epoch)
+    if !finished { let _ = trace.finish(w, Some(mobile_core::SyncDiag::new(trace.stage, .Cancelled))) }
     fetch::keep_close(keep)
   })
 }

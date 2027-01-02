@@ -8,6 +8,7 @@ import "json"
 import "seep_webdav"
 import "zan_sync_core"
 
+pub let MOBILE_SYNC_VERSION : String = "0.1.0"
 let DRIVE_MAX_FILE_BYTES : Int64 = 33554432L
 let DRIVE_DEVICES_PREFIX : String = "v1/devices/"
 
@@ -82,6 +83,38 @@ fn run_drive_req[T](stage : SyncDiagStage, req_res : Result[seep_webdav::HttpReq
   match parse(resp) { Ok(v) => Ok(v); Err(e) => Err(dal_failure(stage, e, status=resp.status)) }
 }
 
+fn diagnostic_file_kind(path : String) -> String {
+  if path == zan_sync_core::PROFILE_INDEX_FILE_NAME { return "profile_index.json" }
+  let leaf = path.split("/")
+  match leaf[leaf.length() - 1] {
+    "tabs.json" | "open_tabs.json" => "open_tabs.json"
+    "meta.json" => "meta.json"
+    "spaces.json" => "spaces.json"
+    "bookmarks.json" => "bookmarks.json"
+    "profile_index.json" => "profile_index.json"
+    "deletes.jsonl" => "deletes.jsonl"
+    _ => if path.ends_with(".jsonl") { "visits.jsonl" } else { "file" }
+  }
+}
+
+fn report_drive_list(entries : Array[(String, dal::GdrivePathEntry)], progress : (DriveProgress) -> Unit) -> Unit {
+  let counts : Map[String, Int] = Map::new()
+  let devices : Map[String, Bool] = Map::new()
+  let buckets : Map[String, Bool] = Map::new()
+  for item in entries {
+    guard split_device_path(item.0) is Some((device, rest)) else { continue }
+    let kind = diagnostic_file_kind(rest)
+    counts.set(kind, counts.get(kind).unwrap_or(0) + 1)
+    devices.set(device, true)
+    if rest != "meta.json" && rest != "profile_index.json" && rest != zan_sync_core::PROFILE_INDEX_FILE_NAME &&
+    split_profile_path(rest) is Some((bucket, _)) { buckets.set(bucket, true) }
+  }
+  let totals : Array[String] = []
+  for kind in counts.keys() { totals.push(kind + "=" + counts.get(kind).unwrap_or(0).to_string()) }
+  zan_sync_core::sort_strings(totals)
+  progress(.Listed(entries.length(), devices.keys().length(), buckets.keys().length(), totals.join(" ")))
+}
+
 fn list_all_device_entries_raw(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason], should_cancel : () -> Bool) -> Result[Array[(String, dal::GdrivePathEntry)], DriveFailure] {
   let all : Array[(String, dal::GdrivePathEntry)] = []
   let seen : Map[String, Bool] = Map::new()
@@ -103,8 +136,9 @@ fn list_all_device_entries_raw(cfg : dal::GdriveConfig, exec : (seep_webdav::Htt
   Ok(all)
 }
 
-fn list_all_device_files(cfg : dal::GdriveConfig, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason], should_cancel : () -> Bool) -> Result[Map[String, dal::GdrivePathEntry], DriveFailure] {
+fn list_all_device_files(cfg : dal::GdriveConfig, progress : (DriveProgress) -> Unit, exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason], should_cancel : () -> Bool) -> Result[Map[String, dal::GdrivePathEntry], DriveFailure] {
   let raw_entries = list_all_device_entries_raw(cfg, exec, should_cancel)?
+  report_drive_list(raw_entries, progress)
   let grouped : Map[String, Array[dal::GdrivePathEntry]] = Map::new()
   for item in raw_entries {
     match grouped.get(item.0) { Some(list) => list.push(item.1); None => grouped.set(item.0, [item.1]) }
@@ -257,23 +291,26 @@ pub fn delete_remote_device_data(
   self_device_id : String,
   exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason],
   should_cancel~ : () -> Bool = fn() { false },
+  progress~ : (DriveProgress) -> Unit = fn(_) { () },
 ) -> Result[Int, DriveFailure] {
   check_cancelled(should_cancel)?
   if validate_mobile_device_id(self_device_id).is_err() { return Err(drive_failure(.Decode, .Parse, kind=.MissingConfig)) }
   if zan_sync_core::trim_ws(config.access_token) == "" { return Err(drive_failure(.Decode, .Auth, kind=.AuthExpired)) }
   let entries = list_all_device_entries_raw(config, exec, should_cancel)?
+  report_drive_list(entries, progress)
   let fids : Array[String] = []
-  let seen : Map[String, Bool] = Map::new()
+  let seen : Map[String, String] = Map::new()
   for item in entries {
     if split_device_path(item.0) is Some((dev_id, _)) && dev_id == self_device_id {
       let fid = item.1.file_id
-      if fid != "" && seen.get(fid) is None { seen.set(fid, true); fids.push(fid) }
+      if fid != "" && seen.get(fid) is None { seen.set(fid, diagnostic_file_kind(item.0)); fids.push(fid) }
     }
   }
   zan_sync_core::sort_strings(fids)
   let mut deleted = 0
   for fid in fids {
     check_cancelled(should_cancel)?
+    progress(.File(.Delete, seen.get(fid).unwrap_or("file"), 1))
     let req = match dal::gdrive_delete_request(config, fid) { Ok(r) => r; Err(e) => return Err(dal_failure(.Delete, e)) }
     let resp = match exec(req) { Ok(r) => r; Err(e) => return Err(drive_failure(.Delete, e)) }
     match dal::parse_gdrive_delete_response(resp) {
@@ -299,11 +336,12 @@ pub fn run_drive_sync_cycle(
   input : DriveSyncInput,
   exec : (seep_webdav::HttpRequestSpec) -> Result[seep_webdav::HttpResponseView, SyncDiagReason],
   should_cancel~ : () -> Bool = fn() { false },
+  progress~ : (DriveProgress) -> Unit = fn(_) { () },
   selected_bucket~ : String = "",
   keep_root~ : Bool = false,
   max_upload_bytes~ : Int64 = DRIVE_MAX_FILE_BYTES,
   device_name~ : String = "",
-  app_version~ : String = "0.1.0",
+  app_version~ : String = MOBILE_SYNC_VERSION,
   pending_spaces~ : Array[zan_sync_core::LwwEntry] = [],
   pending_space_edits~ : Array[PendingSpaceEdit] = [],
   pending_bookmarks~ : Array[zan_sync_core::LwwEntry] = [],
@@ -352,7 +390,14 @@ pub fn run_drive_sync_cycle(
     if validate_outbound_sync_payload(raw_d).is_err() { return Err(drive_failure(.Decode, .Parse)) }
   }
 
-  let remote = list_all_device_files(input.config, exec, should_cancel)?
+  let slots : Map[String, Int] = Map::new()
+  let slot = fn(device : String) {
+    if slots.get(device) is Some(id) { return id }
+    let id = slots.keys().length() + 1
+    slots.set(device, id)
+    id
+  }
+  let remote = list_all_device_files(input.config, progress, exec, should_cancel)?
   let fresh_file_ids : Map[String, String] = Map::new()
   let paths : Array[String] = []
   for p in remote.keys() {
@@ -369,6 +414,7 @@ pub fn run_drive_sync_cycle(
     guard split_device_path(p) is Some((dev_id, rest)) && remote.get(p) is Some(e) else { continue }
     if rest == zan_sync_core::PROFILE_INDEX_FILE_NAME || rest == "profile_index.json" {
       check_cancelled(should_cancel)?
+      progress(.File(.Read, "profile_index.json", slot(dev_id)))
       let res = read_drive_file_full(input.config, e.file_id, exec)?
       match zan_sync_core::parse_profile_index_doc(res.data.to_string()) {
         Ok(doc) => indexes.push((dev_id, doc))
@@ -376,6 +422,7 @@ pub fn run_drive_sync_cycle(
       }
     } else if rest == "meta.json" {
       check_cancelled(should_cancel)?
+      progress(.File(.Read, "meta.json", slot(dev_id)))
       let resp = fetch_drive_read_resp(input.config, e.file_id, None, exec)?
       if resp.status == 404 { continue }
       let res = match dal::parse_gdrive_read_response(resp, None, DRIVE_MAX_FILE_BYTES) { Ok(v) => v; Err(err) => return Err(dal_failure(.Read, err, status=resp.status)) }
@@ -403,6 +450,7 @@ pub fn run_drive_sync_cycle(
       let entry = match remote.get(p) { Some(e) => e; None => continue }
       if rel == "spaces.json" {
         check_cancelled(should_cancel)?
+        progress(.File(.Read, "spaces.json", slot(dev_id)))
         let res = read_drive_file_full(input.config, entry.file_id, exec)?
         let raw = res.data.to_string()
         let doc = match zan_sync_core::parse_spaces_doc(raw) { Ok(d) => d; Err(_) => return Err(drive_failure(.Read, .Parse)) }
@@ -410,6 +458,7 @@ pub fn run_drive_sync_cycle(
         remote_spaces.push((dev_id, doc))
       } else if rel == "bookmarks.json" {
         check_cancelled(should_cancel)?
+        progress(.File(.Read, "bookmarks.json", slot(dev_id)))
         let res = read_drive_file_full(input.config, entry.file_id, exec)?
         let raw = res.data.to_string()
         let bdoc = match zan_sync_core::parse_bookmarks_doc(raw) { Ok(d) => d; Err(_) => return Err(drive_failure(.Read, .Parse)) }
@@ -418,6 +467,7 @@ pub fn run_drive_sync_cycle(
       } else if (rel == "tabs.json" || rel == zan_sync_core::OPEN_TABS_FILE_NAME) && dev_id != input.self_device_id {
         if rel == "tabs.json" && remote.get(p.slice(0, p.length() - rel.length()) + zan_sync_core::OPEN_TABS_FILE_NAME).is_some() { continue }
         check_cancelled(should_cancel)?
+        progress(.File(.Read, "open_tabs.json", slot(dev_id)))
         let raw = read_drive_file_full(input.config, entry.file_id, exec)?.data.to_string()
         if rel == "tabs.json" {
           match zan_sync_core::parse_tabs_doc(raw) {
@@ -474,10 +524,11 @@ pub fn run_drive_sync_cycle(
   for pair in remote_bookmarks { if pair.0 == input.self_device_id { remote_self_bookmarks = Some(pair.1) } }
   for p in paths {
     if profiles.available.is_empty() { break }
-    guard split_device_path(p) is Some((_, rest)) && split_profile_path(rest) is Some((bucket, rel)) && bucket == profiles.active else { continue }
+    guard split_device_path(p) is Some((dev_id, rest)) && split_profile_path(rest) is Some((bucket, rel)) && bucket == profiles.active else { continue }
     let entry = match remote.get(p) { Some(e) => e; None => continue }
     if rel == "deletes.jsonl" || is_hour_bucket_rel_path(rel) {
       active_history_paths.push(p)
+      progress(.File(.Read, if rel == "deletes.jsonl" { "deletes.jsonl" } else { "visits.jsonl" }, slot(dev_id)))
       let (raw, base_off, was_reset) = read_jsonl_to_eof(input.config, entry, input.history_cursors.get(p), exec, should_cancel)?
       if raw.length() > 0 {
         if rel == "deletes.jsonl" {
@@ -753,6 +804,7 @@ pub fn run_drive_sync_cycle(
         let hpath = own_pfx + "history/" + b + ".jsonl"
         let existing = match remote.get(hpath) {
           Some(e) => {
+            progress(.File(.Read, "visits.jsonl", slot(input.self_device_id)))
             let (raw_b, _, _) = read_jsonl_to_eof(input.config, e, None, exec, should_cancel)?
             raw_b
           }
@@ -834,6 +886,7 @@ pub fn run_drive_sync_cycle(
     let dpath = own_pfx + "deletes.jsonl"
     let existing = match remote.get(dpath) {
       Some(e) => {
+        progress(.File(.Read, "deletes.jsonl", slot(input.self_device_id)))
         let (raw_b, _, _) = read_jsonl_to_eof(input.config, e, None, exec, should_cancel)?
         raw_b
       }
@@ -849,11 +902,14 @@ pub fn run_drive_sync_cycle(
     }
   }
 
+  progress(.File(.Write, "meta.json", slot(input.self_device_id)))
   let _ = upload_drive_json(input.config, fresh_file_ids, device_root + "meta.json", self_meta_wire, input.now_ms, exec, should_cancel)?
+  progress(.File(.Write, "open_tabs.json", slot(input.self_device_id)))
   let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "tabs.json", self_tabs_wire, input.now_ms + 1L, exec, should_cancel)?
 
   let uploaded_space_sigs : Array[(String, String)] = []
   if merged_self_opt is Some((merged_self, merged_wire)) {
+    progress(.File(.Write, "spaces.json", slot(input.self_device_id)))
     let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "spaces.json", merged_wire, input.now_ms + 2L, exec, should_cancel)?
     let surviving_pin_ids : Map[String, Bool] = Map::new()
     for p in merged_self.pinned_tabs { surviving_pin_ids.set(p.id, true) }
@@ -884,6 +940,7 @@ pub fn run_drive_sync_cycle(
 
   let uploaded_bookmark_sigs : Array[(String, String)] = []
   if merged_self_bm_opt is Some((merged_bm, bm_wire)) {
+    progress(.File(.Write, "bookmarks.json", slot(input.self_device_id)))
     let _ = upload_drive_json(input.config, fresh_file_ids, own_pfx + "bookmarks.json", bm_wire, input.now_ms + 3L, exec, should_cancel)?
     for bm in pending_bookmarks { uploaded_bookmark_sigs.push((bm.id, lww_entry_signature(bm))) }
     let next_bms : Array[(String, zan_sync_core::BookmarksDoc)] = []
@@ -901,6 +958,7 @@ pub fn run_drive_sync_cycle(
   let mut seed_off = 4L
   for item in pending_visit_uploads {
     let (hpath, combined, ack_keys) = item
+    progress(.File(.Write, "visits.jsonl", slot(input.self_device_id)))
     let fid = upload_drive_bytes(input.config, fresh_file_ids, hpath, combined, input.now_ms + seed_off, exec, should_cancel)?
     seed_off += 1L
     let (full_visits, nc) = match decode_history_jsonl_appendable(combined, 0L) {
@@ -915,6 +973,7 @@ pub fn run_drive_sync_cycle(
   let uploaded_delete_keys : Array[String] = []
   for k in already_synced_delete_keys { uploaded_delete_keys.push(k) }
   if pending_delete_upload is Some((dpath, combined)) {
+    progress(.File(.Write, "deletes.jsonl", slot(input.self_device_id)))
     let fid = upload_drive_bytes(input.config, fresh_file_ids, dpath, combined, input.now_ms + seed_off, exec, should_cancel)?
     let (full_dels, nc) = match decode_history_deletes_jsonl_appendable(combined, 0L) {
       Ok(v) => v

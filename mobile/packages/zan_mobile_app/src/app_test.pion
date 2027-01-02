@@ -3224,7 +3224,7 @@ test "lifecycle: deferred followup behind offline deletion recovers" {
   debug_assert(state.request_sync(), "sync 2 coalesced as followup")
   debug_assert(ctrl.request_delete_remote_device_data(), "remote delete started")
   match sctx.recv() {
-    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _)) => ()
+    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _, _)) => ()
     _ => panic("expected DeleteRemoteDeviceData")
   }
   state.on_network_online_change(false)
@@ -3564,7 +3564,7 @@ test "a failed delete with an earlier followup respects scheduled backoff" {
   debug_assert(state.request_sync(), "earlier followup coalesced")
   debug_assert(ctrl.request_delete_remote_device_data(), "delete started")
   match sctx.recv() {
-    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _)) => ()
+    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _, _)) => ()
     _ => panic("expected DeleteRemoteDeviceData")
   }
 
@@ -3708,7 +3708,7 @@ test "old delete error cannot settle a new delete" {
   let old_wg = ctrl.worker_gen()
   debug_assert(ctrl.request_delete_remote_device_data(), "old delete dispatched")
   match sctx1.recv() {
-    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _)) if wg == old_wg => ()
+    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _, _)) if wg == old_wg => ()
     _ => panic("expected old DeleteRemoteDeviceData")
   }
 
@@ -3718,7 +3718,7 @@ test "old delete error cannot settle a new delete" {
   debug_assert(new_wg > old_wg, "worker_gen incremented on replacement")
   debug_assert(ctrl.request_delete_remote_device_data(), "new delete dispatched")
   match sctx2.recv() {
-    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _)) if wg == new_wg => ()
+    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _, _)) if wg == new_wg => ()
     _ => panic("expected new DeleteRemoteDeviceData")
   }
 
@@ -3749,7 +3749,7 @@ test "old delete success cannot settle a new delete" {
   let old_wg = ctrl.worker_gen()
   debug_assert(ctrl.request_delete_remote_device_data(), "old delete dispatched")
   match sctx1.recv() {
-    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _)) if wg == old_wg => ()
+    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _, _)) if wg == old_wg => ()
     _ => panic("expected old DeleteRemoteDeviceData")
   }
 
@@ -3758,7 +3758,7 @@ test "old delete success cannot settle a new delete" {
   let new_wg = ctrl.worker_gen()
   debug_assert(ctrl.request_delete_remote_device_data(), "new delete dispatched")
   match sctx2.recv() {
-    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _)) if wg == new_wg => ()
+    Some(SyncCmd::DeleteRemoteDeviceData(wg, _, _, _, _, _, _)) if wg == new_wg => ()
     _ => panic("expected new DeleteRemoteDeviceData")
   }
 
@@ -3836,7 +3836,7 @@ test "successful deletion cannot bypass a sync retry cooldown" {
   // Start delete during cooldown, request sync (deferred behind delete), then complete delete Ok while still in cooldown.
   debug_assert(ctrl.request_delete_remote_device_data(), "delete dispatched")
   match sctx.recv() {
-    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _)) => ()
+    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _, _)) => ()
     _ => panic("expected DeleteRemoteDeviceData")
   }
   debug_assert(!state.request_sync(), "sync deferred while delete in flight")
@@ -3871,7 +3871,7 @@ test "reload releases deferred sync behind a completed delete" {
   let ep = ctrl.activate_session("tok-del-rel", Some("lin@example.com"), now_ms=now.v)
   debug_assert(ctrl.request_delete_remote_device_data(), "delete dispatched")
   match sctx.recv() {
-    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _)) => ()
+    Some(SyncCmd::DeleteRemoteDeviceData(_, _, _, _, _, _, _)) => ()
     _ => panic("expected DeleteRemoteDeviceData")
   }
   debug_assert(!state.request_sync(), "sync deferred behind delete")

@@ -1,4 +1,4 @@
-/// Only these values cross the worker boundary as diagnostics. Never accept free text.
+/// The worker constructs details from transport metadata only.
 #derive(Eq)
 pub enum SyncDiagStage {
   OAuthExchange
@@ -35,14 +35,15 @@ pub enum SyncDiagReason {
 pub struct SyncDiag {
   pub stage : SyncDiagStage
   pub reason : SyncDiagReason
+  pub detail : String
 }
 
-pub fn SyncDiag::new(stage : SyncDiagStage, reason : SyncDiagReason) -> SyncDiag {
-  SyncDiag::{ stage, reason }
+pub fn SyncDiag::new(stage : SyncDiagStage, reason : SyncDiagReason, detail~ : String = "") -> SyncDiag {
+  SyncDiag::{ stage, reason, detail }
 }
 
-pub fn SyncDiag::code(self : SyncDiag) -> String {
-  let stage = match self.stage {
+pub fn SyncDiagStage::label(self : SyncDiagStage) -> String {
+  match self {
     OAuthExchange => "OAUTH"
     TokenRefresh => "REFRESH"
     About => "ABOUT"
@@ -53,6 +54,9 @@ pub fn SyncDiag::code(self : SyncDiag) -> String {
     Decode => "DECODE"
     Worker => "WORKER"
   }
+}
+
+pub fn SyncDiag::code(self : SyncDiag) -> String {
   let reason = match self.reason {
     Http(n) => if n >= 100 && n <= 599 { "HTTP " + n.to_string() } else { "UNKNOWN" }
     Tls => "TLS"
@@ -70,5 +74,33 @@ pub fn SyncDiag::code(self : SyncDiag) -> String {
     WorkerClosed => "CLOSED"
     Unknown => "UNKNOWN"
   }
-  stage + " · " + reason
+  let base = self.stage.label() + " · " + reason
+  if self.detail == "" { return base }
+  let code = base + " · " + self.detail
+  sync_excerpt(code, 120)
+}
+
+pub fn sync_excerpt(text : String, limit : Int) -> String {
+  if text.length() <= limit { return text }
+  let bytes = text.to_bytes()
+  let mut end = limit
+  while end > 0 && (bytes[end].to_int() & 192) == 128 { end -= 1 }
+  text.slice(0, end)
+}
+
+/// Keep complete rounds. The worker bounds each one before it crosses the queue.
+pub fn append_sync_round(previous : String, round : String) -> String {
+  if round == "" || round.to_bytes().length() > 8192 { return previous }
+  let mut log = previous + round
+  while log.to_bytes().length() > 65536 {
+    let next = log.index_of("\nsync v1 ")
+    if next < 0 { return round }
+    log = log.slice(next + 1, log.length())
+  }
+  log
+}
+
+pub enum DriveProgress {
+  Listed(Int, Int, Int, String)
+  File(SyncDiagStage, String, Int)
 }

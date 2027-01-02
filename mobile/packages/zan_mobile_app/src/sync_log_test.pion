@@ -1,0 +1,34 @@
+import "mobile_core"
+import "ui"
+
+test "sync log copy follows availability and clears on sign out" {
+  for size in [(320.0, 1.0), (390.0, 1.0), (951.0, 1.0), (320.0, 1.3)] {
+    let (width, scale) = size
+    let r = family_rig(scale~, dark=scale > 1.0, w=width, h=if width == 951.0 { 669.0 } else { 844.0 }, at=2)
+    let s = r.state
+    let cfg = mobile_core::MobileAuthConfig::ios("ios-client.apps.googleusercontent.com", "com.googleusercontent.apps.ios-client")
+    let ctrl = MobileAuthSyncController::new(cfg, "ios-copy", .IOS)
+    let (sw, _) : (ui::Worker[SyncCmd, SyncEv], ui::WorkerCtx[SyncCmd, SyncEv]) = ui::Worker::pair()
+    ctrl.attach_worker(sw)
+    s.attach_sync_controller(ctrl)
+    let ep = ctrl.activate_session("mock", Some("lin@example.com"))
+    s.set_sync_feature_enabled(true)
+    r.rest()
+    r.go("tap Sync\nwait 600")
+    debug_assert(!r.shows("Copy log"), "no empty action")
+    let log = "sync v1 #1\noutcome=ERR diag=READ · CONNECT total_ms=20\n"
+    s.handle_sync_event(.DiagnosticLog(ctrl.worker_gen(), ep, log))
+    s.handle_sync_event(.SyncFailed(ctrl.worker_gen(), ep, 1, .Offline, mobile_core::SyncDiag::new(.Read, .Connect, detail="#2/2 spaces.json io:54 nw_connection waiting (domain=1 code=54) socket read failed")))
+    r.rest()
+    r.sound("Sync log actions")
+    for label in ["Sync now", "Copy log", "Sign out"] {
+      guard r.at(label) is Some(rect) else { panic(label) }
+      debug_assert(rect.0 >= 0.0 && rect.0 + rect.2 <= width, label)
+    }
+    r.go("tap Copy log\nwait 300")
+    debug_assert(r.t.clipboard() == s.sync_diagnostic_log() && r.t.clipboard().contains(log) && r.shows("Sync log copied"), "copy visible log and confirm")
+    r.go("tap Sign out\nwait 600")
+    s.handle_sync_event(.DiagnosticLog(ctrl.worker_gen(), ep, log))
+    debug_assert(!r.shows("Copy log") && s.sync_diagnostic_log() == "", "late log ignored")
+  }
+}

@@ -1,0 +1,89 @@
+import "mobile_core"
+import "seep_webdav"
+import "ui"
+import "zan_mobile_app"
+import "zan_sync_core"
+
+test "sync log removes bare form and query echoes in wire and decoded form" {
+  let spec = seep_webdav::HttpRequestSpec::{
+    ..diagnostic_spec(), method: "POST", path: "",
+    url: "https://oauth2.googleapis.com/token?pageToken=page%2Babc%3D%3D&q=My+Private%20File&alt=media&spaces=appDataFolder",
+    body: "grant_type=refresh_token&code=4%2F0AfSecret&refresh_token=1%2F%2F0gSecret&client_secret=also%2Bsecret&extra=private+field".to_bytes(),
+  }
+  let raw = "4%2F0AfSecret 4/0AfSecret 1%2F%2F0gSecret 1//0gSecret also%2Bsecret also+secret private+field private field page%2Babc%3D%3D page+abc== My+Private%20File My Private File media appDataFolder"
+  let safe = remove_request_echo(raw, spec)
+  for leak in ["0Af", "0g", "also", "private", "page", "Private"] { debug_assert(!safe.contains(leak), "request echo") }
+  debug_assert(safe.ends_with("media appDataFolder"), "keep public constants")
+  let mixed = http_error_excerpt("rejected 4/0AfSecret refresh_token=rotated-secret", spec)
+  debug_assert(!mixed.contains("rotated-secret") && !mixed.contains("0Af"), "a grant type must not hide a credential label")
+}
+
+test "sync log masks quoted secrets and preserves Darwin domain and code" {
+  for error in ["Bearer \"ya29.secret\"", "Authorization: Bearer \"ya29.secret\"", "Proxy-Authorization: Digest username=\"u\", response=\"secret\"", "title=\"My \\\"Private\\\" Space\"", "title='My \\'Private\\' Space'"] {
+    let safe = redact_sync_error_message(error)
+    for leak in ["Bearer", "ya29", "secret", "username", "response", "Private", "Space"] { debug_assert(!safe.contains(leak), "quoted field leaked") }
+  }
+  for diagnostic in ["Error Domain=kCFErrorDomainCFNetwork Code=-1200", "domain=NSURLErrorDomain code=-1009", "Domain=NSPOSIXErrorDomain Code=54", "domain=net._-test, code=54"] {
+    debug_assert(redact_sync_error_message(diagnostic) == diagnostic, diagnostic)
+  }
+}
+
+test "sync log reauthentication switches account without carrying memory or disk history" (w : World) {
+  for previous in [Some("a@example.com"), None, Some("b@example.com")] {
+    let dir = make_tmp_dir(w, "reauth-log")
+    let (app, ctrl) = restart_fixture()
+    let (worker, ctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+    app.attach_persist_worker(worker)
+    let ep = ctrl.activate_session("token-a", previous, refresh_token="refresh-a")
+    let old = "sync v1 #123 previous-session\n"
+    app.handle_sync_event(.DiagnosticLog(ctrl.worker_gen(), ep, old))
+    debug_assert(pump_persist_once(w, dir, ctx) && file_exists(w, path_join(dir, "sync_diag.log")), "previous log persisted")
+    app.handle_sync_event(.SyncFailed(ctrl.worker_gen(), ep, 1, .AuthExpired, mobile_core::SyncDiag::new(.List, .Http(401))))
+    debug_assert(ctrl.oauth.phase == .PausedReauth, "needs reauthentication")
+    ctrl.oauth.phase = .ExchangingCode(2)
+    let fresh = must_ok(zan_sync_core::parse_stored_tokens("{\"access_token\":\"token-b\",\"refresh_token\":\"refresh-b\",\"account_email\":\"b@example.com\"}"))
+    app.handle_sync_event(.TokenExchanged(ctrl.worker_gen(), ctrl.session_epoch(), 2, Ok(fresh), None, ""))
+    worker.close()
+    let _ = drain_closed_persist(w, dir, ctx)
+    debug_assert(ctrl.persistent_account_key() == Some("b@example.com"), "account switched")
+    let same = previous == Some("b@example.com")
+    debug_assert(app.sync_diagnostic_log().contains("previous-session") == same, "memory history belongs to the same account only")
+    debug_assert(file_exists(w, path_join(dir, "sync_diag.log")) == same, "queued writes cannot revive another account's log")
+    debug_assert(read_optional_text(w, sync_tokens_path(dir)) is Ok(Some(raw)) && raw.contains("token-b"), "keep new credentials")
+    cleanup_tmp_dir(w, dir)
+  }
+}
+
+test "sync log cold start ignores orphaned logs without complete credentials" (w : World) {
+  let dir = make_tmp_dir(w, "orphan-log")
+  let path = path_join(dir, "sync_diag.log")
+  for tokens in ["", "{", "{\"access_token\":\"mock\",\"refresh_token\":\"r\"}"] {
+    let (app, ctrl) = restart_fixture()
+    let _ = must_ok(atomic_write_text(w, path, "sync v1 #123 previous-session\n"))
+    if tokens != "" { let _ = must_ok(atomic_write_text(w, sync_tokens_path(dir), tokens)) }
+    handle_persist_cmd(w, dir, .LoadTokens(app.ctrl_gen(), ctrl.session_epoch()), fn(ev) { app.handle_persist_event(ev) })
+    debug_assert(!app.sync_diagnostic_log().contains("previous-session"), "no orphan on clipboard")
+    debug_assert(!file_exists(w, path), "orphan removed")
+  }
+  cleanup_tmp_dir(w, dir)
+}
+
+test "sync log restores pending edits before saving diagnostics after toggle or reattach" {
+  for reattach in [false, true] {
+    let (app, ctrl) = restart_fixture()
+    app.handle_sync_event(.DiagnosticLog(ctrl.worker_gen(), ctrl.session_epoch(), "sync v1 #123\n"))
+    if reattach {
+      app.attach_sync_controller(zan_mobile_app::MobileAuthSyncController::new(ios_cfg(), "ios-restart", .IOS))
+    } else {
+      app.set_sync_feature_enabled(false)
+      app.set_sync_feature_enabled(true)
+    }
+    let (worker, ctx) : (ui::Worker[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv], ui::WorkerCtx[zan_mobile_app::PersistCmd, zan_mobile_app::PersistEv]) = ui::Worker::pair()
+    app.attach_persist_worker(worker)
+    let raw = "{\"access_token\":\"fresh\",\"refresh_token\":\"refresh\",\"account_email\":\"lin@example.com\"}"
+    guard app.sync_controller() is Some(current) else { panic("controller") }
+    app.handle_persist_event(.LoadedTokens(app.ctrl_gen(), current.session_epoch(), Ok(Some(raw))))
+    worker.close()
+    debug_assert(ctx.recv() is Some(.LoadPendingPins(_, _, _, _, _)), "restore edits before any diagnostic write")
+  }
+}

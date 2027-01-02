@@ -1,0 +1,245 @@
+import "fetch"
+import "ioerr"
+import "json"
+import "mobile_core"
+import "regex"
+import "seep_webdav"
+import "zan_mobile_app"
+import "zan_sync_core"
+
+/// The regex operates on ASCII-folded text. Offsets still refer to the
+/// original UTF-8, so unfamiliar OS and proxy messages retain their spelling.
+let SECRET_VALUE : String = "(?:\"(?:\\\\[^\\r\\n]|[^\"\\\\\\r\\n])*\"?|'(?:\\\\[^\\r\\n]|[^'\\\\\\r\\n])*'?|[^\\s\"',;&}]+)"
+let SENSITIVE : regex::Regex = match regex::compile(
+  "domain=[a-z0-9._-]+,?\\s+code=-?\\d+" +
+  "|(?:[a-z][a-z0-9+.-]*://|www\\.[a-z0-9.-]+/)[^\\s\"'<>]+" +
+  "|(?:/files/|file not found:\\s*|file with id\\s+|file id\\s+)[\"']?[^\\s\"',;]+" +
+  "|(?:(?:proxy-)?authorization[\"']?\\s*[:=]\\s*[\"']?)?bearer\\s+" + SECRET_VALUE +
+  "|(?:proxy-)?authorization[\"']?\\s*[:=][^\\r\\n]*(?:\\r?\\n[ \\t]+[^\\r\\n]*)*" +
+  "|(?:access_token|refresh_token|id_token|client_secret|code_verifier|state|file_?id|device_?id|title|bookmark|space_name|search|query)[\"']?\\s*[:=]\\s*" + SECRET_VALUE +
+  "|(?:code\\s*=|code[\"']\\s*:)\\s*" + SECRET_VALUE +
+  "|\\?[^\\s\"']+" +
+  "|[^\\s\"'<>]*@[^\\s\"'<>]*"
+) {
+  Ok(re) => re
+  Err(e) => panic(e)
+}
+
+pub fn redact_sync_error_message(msg : String, request~ : Option[seep_webdav::HttpRequestSpec] = None) -> String {
+  let out = StringBuilder::with_capacity(300)
+  let mut at = 0
+  for m in regex::find_all(SENSITIVE, zan_sync_core::ascii_lower(msg)) {
+    out.write_string(msg.slice(at, m.start))
+    if m.text.starts_with("domain=") {
+      out.write_string(msg.slice(m.start, m.end))
+    } else if m.text.contains("://") || m.text.starts_with("www.") {
+      let host = endpoint_host(m.text)
+      out.write_string(if host == "other" { "<url>" } else { host })
+      if m.text.contains("?") { out.write_string("?<redacted>") }
+    } else if m.text.starts_with("?") { out.write_string("?<redacted>") }
+    else if m.text.contains("@") { out.write_string("<email>") }
+    else { out.write_string("<redacted>") }
+    at = m.end
+  }
+  out.write_string(msg.slice(at, msg.length()))
+  // Match labeled fields first. A form value like grant_type=refresh_token
+  // can otherwise erase a label before its (different) value is masked.
+  // Strip echoes before truncation so a partial secret never survives.
+  let safe = match request { Some(spec) => remove_request_echo(out.to_string(), spec); None => out.to_string() }
+  mobile_core::sync_excerpt(safe.replace("\n", " ").replace("\r", " ").replace("\t", " "), 300)
+}
+
+fn endpoint_host(url : String) -> String {
+  for host in ["www.googleapis.com", "oauth2.googleapis.com", "127.0.0.1", "localhost"] {
+    for scheme in ["https://", "http://"] {
+      if url.starts_with(scheme + host + "/") || url.starts_with(scheme + host + ":") || url == scheme + host { return host }
+    }
+  }
+  "other"
+}
+
+// Form and URL values may come back verbatim or decoded. Split at the
+// first equals sign so padding in a page token remains part of the value.
+fn remove_parameter_echoes(text : String, encoded : String, query : Bool) -> String {
+  let mut safe = text
+  for field in encoded.split("&") {
+    let eq = field.index_of("=")
+    if eq < 0 || eq + 1 == field.length() { continue }
+    let raw = field.slice(eq + 1, field.length())
+    let decoded = match mobile_core::url_decode_component_strict(raw) { Ok(v) => v; Err(_) => raw }
+    if query && (raw.length() < 6 || field == "spaces=appDataFolder" || field == "alt=media") { continue }
+    safe = safe.replace(raw, "<redacted>")
+    if decoded != raw && decoded != "" { safe = safe.replace(decoded, "<redacted>") }
+  }
+  safe
+}
+
+/// Servers sometimes echo a bare identifier or credential without a field
+/// name. Strip the values from this request as well as the usual labels.
+fn remove_request_echo(text : String, spec : seep_webdav::HttpRequestSpec) -> String {
+  let mut safe = text
+  let q = spec.url.index_of("?")
+  if q >= 0 { safe = remove_parameter_echoes(safe, spec.url.slice(q + 1, spec.url.length()).split("#")[0], true) }
+  let files = spec.url.split("?")[0].split("/files/")
+  if files.length() == 2 && files[1] != "" { safe = safe.replace(files[1], "<file>") }
+  for h in spec.headers {
+    if zan_sync_core::ascii_lower(h.name) == "authorization" && h.value.starts_with("Bearer ") && h.value.length() > 7 {
+      safe = safe.replace(h.value.slice(7, h.value.length()), "<redacted>")
+    }
+  }
+  if spec.path == "" && spec.method == "POST" {
+    safe = remove_parameter_echoes(safe, spec.body.to_string(), false)
+  }
+  safe
+}
+
+/// Only error fields are diagnostic. Other JSON fields can include file data.
+fn http_error_excerpt(raw : String, spec : seep_webdav::HttpRequestSpec) -> String {
+  let text = zan_sync_core::trim_ws(raw)
+  if text.starts_with("<") || text.starts_with("[") { return "<non-API response>" }
+  if !text.starts_with("{") { return mobile_core::sync_excerpt(redact_sync_error_message(text, request=Some(spec)), 160) }
+  guard json::parse(text) is Ok(.JObj(root)) else { return "<invalid JSON>" }
+  let parts : Array[String] = []
+  let fields = match zan_sync_core::j_get(root, "error") { Some(.JObj(obj)) => obj; _ => root }
+  for key in ["status", "reason", "error", "error_description"] {
+    if zan_sync_core::j_get_str(fields, key) is Some(value) { parts.push(key + "=" + value) }
+  }
+  if zan_sync_core::j_get_arr(fields, "errors") is Some(errors) && errors.length() > 0 && errors[0] is .JObj(first) &&
+  zan_sync_core::j_get_str(first, "reason") is Some(reason) { parts.push("reason=" + reason) }
+  if zan_sync_core::j_get_str(fields, "message") is Some(value) { parts.push("message=" + value) }
+  mobile_core::sync_excerpt(redact_sync_error_message(parts.join(" "), request=Some(spec)), 160)
+}
+
+struct SyncLog {
+  start : Int64
+  header : String
+  mut body : String
+  mut summary : String
+  mut stage : mobile_core::SyncDiagStage
+  mut file : String
+  mut slot : Int
+  mut pages : Int
+  mut writes : Int
+  mut listed : Int
+  mut read : Int
+  mut request : Int
+  mut detail : String
+}
+
+let NEXT_ROUND : AtomicInt = AtomicInt::new(1)
+
+fn SyncLog::new(w : World, context : zan_mobile_app::SyncContext, command : String, seq : Int, ep : Int) -> SyncLog {
+  let platform = match context.platform { IOS => "ios"; Android => "android"; _ => "unknown" }
+  let now = clock_now_ms(w)
+  let ttl = if context.expires_at_ms == 0L { "unknown" } else { (context.expires_at_ms - now).to_string() }
+  let header = "sync v1 #\{NEXT_ROUND.fetch_add(1)} \{command} platform=\{platform} app_version=\{mobile_core::MOBILE_SYNC_VERSION} seq=\{seq} epoch=\{ep} ts_ms=\{now} token_ttl_ms=\{ttl} online=\{context.online} account_bound=\{context.account_bound} has_refresh=\{context.has_refresh} buckets=\{context.buckets}"
+  io_eprintln(w, "[zan-sync] " + header)
+  SyncLog::{ start: clock_monotonic_us(), header, body: "", summary: "", stage: .List, file: "file", slot: 0, pages: 0, writes: 0, listed: 0, read: 0, request: 0, detail: "" }
+}
+
+fn SyncLog::line(self : SyncLog, text : String) -> Unit {
+  self.body = self.body + text + "\n"
+  // Leave space for both ends, retaining the LIST summary and the latest failure.
+  if self.body.length() > 7600 {
+    let tail = self.body.slice(mobile_core::sync_excerpt(self.body, 1600).length(), self.body.length())
+    self.body = self.summary + "...\n" + tail.slice(tail.index_of("\n") + 1, tail.length())
+  }
+}
+
+fn SyncLog::progress(self : SyncLog, event : mobile_core::DriveProgress) -> Unit {
+  match event {
+    Listed(n, devices, buckets, counts) => {
+      self.listed = n
+      self.read = 0
+      let summary = "LIST listed=\{n} devices=\{devices} buckets=\{buckets} pages=\{self.pages} \{counts}"
+      self.summary = summary + "\n"
+      self.line(summary)
+    }
+    File(stage, kind, slot) => {
+      self.slot = slot
+      self.stage = stage
+      self.file = kind
+      if stage == .Read { self.read += 1 }
+    }
+  }
+}
+
+fn SyncLog::send(self : SyncLog, w : World, req : fetch::Request, spec : seep_webdav::HttpRequestSpec, attempt : Int, keep : Bool) -> Result[fetch::Response, fetch::FetchError] {
+  let method = spec.method
+  if attempt == 1 { self.request += 1 }
+  let route = match self.stage {
+    About => "about"
+    OAuthExchange | TokenRefresh => "oauth/token"
+    List => "drive/list"
+    Read => "drive/read:" + self.file
+    Write => "drive/write:" + self.file
+    Delete => "drive/delete:" + self.file
+    _ => "unknown"
+  }
+  let verb = match method { "GET" | "DELETE" | "PATCH" | "POST" | "PUT" => method; _ => "OTHER" }
+  let tries = if method == "GET" { 2 } else { 1 }
+  let start = clock_monotonic_us()
+  let res = fetch::send(w, req)
+  let ms = (clock_monotonic_us() - start) / 1000L
+  let dev = if self.stage == .Read || self.stage == .Write || self.stage == .Delete { " dev#\{self.slot}" } else { "" }
+  let prefix = "#\{self.request} \{self.stage.label()} \{verb} \{route}\{dev} host=\{endpoint_host(spec.url)} req_bytes=\{spec.body.length()} attempt=\{attempt}/\{tries} keep=\{keep} elapsed_ms=\{ms} "
+  self.detail = self.step()
+  match res {
+    Ok(r) => {
+      let status = prefix + "resp_status=\{r.status} resp_bytes=\{r.body.length()}"
+      if r.status >= 200 && r.status < 300 {
+        if self.stage == .List { self.pages += 1 }
+        if self.stage == .Write { self.writes += 1 }
+        self.line(status)
+      } else {
+        let body = http_error_excerpt(r.body.to_string(), spec)
+        let line = status + " body=" + body
+        self.line(line)
+        io_eprintln(w, "[zan-sync] " + line)
+        self.detail = zan_sync_core::trim_ws(self.step() + " " + body)
+      }
+    }
+    Err(e) => self.record_error(w, prefix, e, spec)
+  }
+  res
+}
+
+fn SyncLog::step(self : SyncLog) -> String {
+  match self.stage {
+    Read => "#\{self.read}/\{self.listed} " + self.file
+    Write | Delete => "#\{self.request} " + self.file
+    _ => ""
+  }
+}
+
+fn SyncLog::record_error(self : SyncLog, w : World, prefix : String, e : fetch::FetchError, spec : seep_webdav::HttpRequestSpec) -> Unit {
+  let kind = fetch::kind_name(e.kind)
+  let (cause, code) = match e.cause { Some(c) => (ioerr::kind_name(c.kind), c.code); None => ("none", 0) }
+  let msg = redact_sync_error_message(e.message, request=Some(spec))
+  let io_msg = match e.cause { Some(c) => redact_sync_error_message(c.message, request=Some(spec)); None => "" }
+  let line = prefix + "ERR kind=\{kind} cause=\{cause} code=\{code} msg=" + msg + " io_msg=" + io_msg
+  self.line(line)
+  io_eprintln(w, "[zan-sync] " + line)
+  let mut detail = kind + (if e.cause.is_some() { ":\{code}" } else { "" })
+  detail += " " + msg
+  if io_msg != "" && !msg.contains(io_msg) { detail += " " + io_msg }
+  self.detail = if self.step() == "" { detail } else { self.step() + " " + detail }
+}
+
+fn SyncLog::finish(self : SyncLog, w : World, failure : Option[mobile_core::SyncDiag]) -> String {
+  let total = (clock_monotonic_us() - self.start) / 1000L
+  let outcome = match failure { Some(d) => "ERR diag=" + d.code(); None => "OK diag=- writes=" + self.writes.to_string() }
+  let end = "outcome=" + outcome + " total_ms=\{total}"
+  io_eprintln(w, "[zan-sync] " + end)
+  self.header + "\n" + self.body + end + "\n"
+}
+
+fn sync_failure(ev : zan_mobile_app::SyncEv) -> Option[mobile_core::SyncDiag] {
+  match ev {
+    TokenExchanged(_, _, _, Err(reason), _, detail) => Some(mobile_core::SyncDiag::new(.OAuthExchange, reason, detail~))
+    TokenExchanged(_, _, _, _, Some(reason), detail) => Some(mobile_core::SyncDiag::new(.About, reason, detail~))
+    SyncFailed(_, _, _, _, d) => Some(d)
+    RemoteDeviceDataDeleted(_, _, Err(f)) => Some(f.diag)
+    _ => None
+  }
+}

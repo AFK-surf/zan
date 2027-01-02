@@ -55,7 +55,13 @@ test "Drive worker reuses one connection for a sync and closes it at command end
     }
   })
   let events = worker.take_events()
-  debug_assert(events.length() == 1 && events[0].1 is zan_mobile_app::SyncEv::SyncDone(_), "completed sync")
+  debug_assert(events.length() == 2 && events[0].1 is zan_mobile_app::SyncEv::DiagnosticLog(_, _, _) && events[1].1 is zan_mobile_app::SyncEv::SyncDone(_), "completed sync")
+  let app = zan_mobile_app::MobileAppState::new()
+  app.attach_sync_controller(ctrl)
+  app.manager.v.settings.sync_feature_enabled = true
+  for event in events { app.handle_sync_event(event.1) }
+  let log = app.sync_diagnostic_log()
+  debug_assert(log.contains("outcome=OK diag=- writes=2") && log.contains("merged remote_devices=") && log.contains("spaces=0 tabs=0"), log)
   debug_assert(requests.load() >= 3, "requests per socket: " + requests.load().to_string())
 }
 
