@@ -22,8 +22,23 @@ Without `--suite`, `profiles.py` runs profiles then sidebar and stops on
 the first failure. Use `--suite profiles` for recovery, search, windows,
 tabs, Profiles and the Node navigation smoke. Run `--suite layout`
 separately to check saved toolbar and sidebar preferences across a restart,
-one toggle in fullscreen and separate profile choices in a shared window.
-Each layout case reports its duration.
+one toggle in fullscreen, separate profile choices in a shared window, and the
+spanning address toolbar. Each layout case reports its duration.
+
+Run just the toolbar check with `profiles.py --suite layout --layout-case toolbar_span`.
+Use `--ui` to pair the current library with the pinned host. To test a development
+host, run `node engine/scripts/sync-engine.mjs --dev` and pass the synced app or
+executable via `--exe`, along with the current library. The fixture drives one
+collapse and expansion. It samples the native toggle and Back button and uses
+the real page viewport to measure the sidebar's space. It also checks that a
+drag from the toolbar moves the OS window and restores its original bounds.
+The pinned 0.6.16 host uses the existing toolbar gap for the drag and logs a
+skip of the spanning-only assertions, including when an installed app is
+passed via `--exe`. Both layout and CI resolve compatibility from the manifest
+and the actual Chromium binary. A spanning host must pass the same geometry
+checks when the supplied manifest still pins 0.6.16. The motion check verifies
+anchored controls, monotonic Back positions and settled geometry at any
+accessibility polling rate.
 
 Use `--suite sidebar` for sidebar actions alone. It uses a separate temporary
 directory for two launches so the retained Profile windows cannot contribute
