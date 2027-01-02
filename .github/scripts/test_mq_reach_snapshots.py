@@ -27,9 +27,10 @@ RUN = {"id": 7, "event": "merge_group", "status": "completed", "conclusion": "su
        "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}}
 
 
-def snapshot(package, **over):
-    return json.dumps({"format": "reach-snap-v1", "hash_mode": "noline-v1", "verified": True, "packages": [
-        {"package": package, "stable_id": package, "env_fp": "e" * 64, "tests": [{"name": "t", "fp": "f" * 64}]}], **over})
+def snapshot(package, *, pure_inits_fp="d" * 64, **over):
+    return json.dumps({"format": "reach-snap-v2", "hash_mode": "noline-v1", "verified": True, "packages": [
+        {"package": package, "stable_id": package, "env_fp": "e" * 64, "pure_inits_fp": pure_inits_fp,
+         "tests": [{"name": "t", "fp": "f" * 64}]}], **over})
 
 
 def archive(**over):
@@ -85,6 +86,8 @@ class Snapshots(unittest.TestCase):
 
     def test_one_bad_or_missing_snapshot_leaves_the_other(self):
         for bad in (archive(zan_shell__json=None), archive(shell_ui__json=snapshot("shell_ui", verified=False)),
+                    archive(shell_ui__json=snapshot("shell_ui", format="reach-snap-v1")),
+                    archive(shell_ui__json=snapshot("shell_ui", pure_inits_fp="")),
                     archive(zan_shell__json=snapshot("shell_ui")), archive(zan_shell__json="{"), b"not a zip"):
             self.assertEqual(set(self.collect(zips={"macos": bad, "win": archive()})), {"win"})
             for slot in mq.SLOTS:

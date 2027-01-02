@@ -124,10 +124,10 @@ class NativeCI(unittest.TestCase):
         inv = self.root / "inventory.tsv"
         inv_bytes = b"ZAN_ENTRY\tok\n"
 
-        def snap(efp=env_fp, ifp=inv_fp, p=pkg, verified=True):
+        def snap(efp=env_fp, ifp=inv_fp, p=pkg, verified=True, fmt="reach-snap-v2", pfp=env_fp):
             return json.dumps({
-                "format": "reach-snap-v1", "hash_mode": "noline-v1", "verified": verified,
-                "packages": [{"package": p, "stable_id": p, "env_fp": efp,
+                "format": fmt, "hash_mode": "noline-v1", "verified": verified,
+                "packages": [{"package": p, "stable_id": p, "env_fp": efp, "pure_inits_fp": pfp,
                               "tests": [{"name": inv_name, "fp": ifp}]}],
             })
 
@@ -195,7 +195,7 @@ class NativeCI(unittest.TestCase):
 
         # 1. Invalid/unverified baselines never pass --affected-from; zero-exec never leaves .ran.
         for lbl, bad_base in (("missing", None), ("corrupt", "{"), ("unverified", snap(verified=False)),
-                              ("other_pkg", snap(p="other"))):
+                              ("v1", snap(fmt="reach-snap-v1")), ("bad_pfp", snap(pfp="")), ("other_pkg", snap(p="other"))):
             run_case(f"bad_base:{lbl}", base=bad_base, expect_affected=False)
         for mark in ("", "0", "1"):
             run_case(f"zero_exec:{mark}", base=good, report=skipped, mark=mark, expect_affected=True)
@@ -204,6 +204,7 @@ class NativeCI(unittest.TestCase):
         for lbl, kw in (
             ("nonzero_rc", dict(rc=1)), ("failed_test", dict(report=dict(passed, failed=1))),
             ("ok_false", dict(report=dict(passed, ok=False))), ("empty_reach", dict(out="")),
+            ("v1_reach", dict(out=snap(fmt="reach-snap-v1"))), ("bad_pfp_reach", dict(out=snap(pfp=""))),
             ("wrong_pkg_reach", dict(out=snap(p="other"))), ("affected_missing_selection", dict(report=passed)),
         ):
             run_case(f"fail_report:{lbl}", base=good, expect_ok=False, **kw)
@@ -262,7 +263,6 @@ class NativeCI(unittest.TestCase):
             self.assertEqual((self.root / (style + ".list")).read_bytes(),
                              f"package/{component}/index.mjs\n".encode())
 
-
     def test_win_test_workers_validation(self):
         self.assertEqual(resolve_workers({}), run_win_tests.WORKERS)
         self.assertEqual(resolve_workers({"ZAN_WIN_TEST_WORKERS": ""}), run_win_tests.WORKERS)
@@ -301,7 +301,6 @@ class NativeCI(unittest.TestCase):
                 run_win_ci.main()
                 run_win_ci.run_lane_b(launch.call_args.args[0], python_exe="python")
                 self.assertEqual(step.call_args.args[0], ["python", "ui/scripts/run_win_tests.py", *args])
-
 
     def _base_win_ci_env(self, *, browser_changed: bool = True):
         inv = self.root / "inventory.tsv"
@@ -1170,13 +1169,14 @@ class NativeCI(unittest.TestCase):
             self.root / "p2.pid", self.root / "p2.ready", self.root / "p2.stop", self.root / "p2.exited",
         )
         snapshot = {
-            "format": "reach-snap-v1",
+            "format": "reach-snap-v2",
             "hash_mode": "noline-v1",
             "verified": True,
             "packages": [{
                 "package": "zan_shell",
                 "stable_id": "zan_shell",
                 "env_fp": "a" * 64,
+                "pure_inits_fp": "c" * 64,
                 "tests": [{"name": "example", "fp": "b" * 64}],
             }],
         }
