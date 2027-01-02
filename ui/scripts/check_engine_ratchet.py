@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Enforce Zan engine module line ratchets and zan_invar_abi.h uint32_t capability bit bounds.
+"""Enforce Zan engine module line ratchets, Views paint whitelist, and ABI capability bit bounds.
 
 Checks (when engine/overlay/chrome/browser/ui/zan/ exists):
   1. Non-test C/C++/ObjC++ line caps (excluding *_test.* and *_unittest.*):
        - zan_invar_sidebar* (filename or directory segment) <= 18,044 lines
        - zan_sync_* / zan_sync (filename or directory segment) <= 23,013 lines
      Also reports informational overlay_total across all non-test C/C++/ObjC++ files under engine/overlay/.
-  2. zan_invar_abi.h uint32_t capability bit safety bounds (ZAN_INVAR_CAP_*):
+  2. Views self-painting whitelist ratchet (VIEWS_PAINT_WHITELIST):
+       - Scans non-test C/C++/ObjC++ production files under engine/overlay/chrome/browser/ui/zan/
+         after stripping comments and string/char literals for OnPaint(, PaintButtonContents(,
+         gfx::Canvas, and views::Label.
+       - Any non-whitelisted file with >= 1 hit fails red; any whitelisted file above its cap fails red.
+  3. zan_invar_abi.h uint32_t capability bit safety bounds (ZAN_INVAR_CAP_*) & bridge parity:
        - Fails closed if zan_invar_abi.h exists with 0 ZAN_INVAR_CAP_* definitions.
        - Shift amount must be in [0, 31] (prevents C++ uint32_t shift UB).
        - Evaluated mask must be a single non-zero bit within [1, 0xFFFFFFFF].
        - No two ZAN_INVAR_CAP_* constants may map to the same bit.
+       - When bridge_source is provided (or ui/packages/zan_shell/ exists), fails closed if missing
+         and verifies #define/enum/const/constexpr ZAN_INVAR_CAP_* definitions match zan_invar_abi.h.
 """
 
 from __future__ import annotations
@@ -25,9 +32,30 @@ SIDEBAR_MAX_LINES = 18044
 SYNC_MAX_LINES = 23013
 MAX_ABI_CAP_BITS = 32
 
+VIEWS_PAINT_WHITELIST: Dict[str, int] = {
+    "zan_compact_curtain.cc": 1,
+    "zan_frame_theme_view.cc": 4,
+    "zan_frame_theme_view.h": 3,
+    "zan_inset_corner_masks.cc": 2,
+    "zan_live_pages_overlay.cc": 14,
+    "zan_sidebar_resize_grip.cc": 2,
+    "zan_sidebar_resize_grip.h": 2,
+    "zan_split_drop_preview.cc": 2,
+    "zan_top_toolbar.cc": 2,
+    "zan_top_toolbar.h": 1,
+}
+
+_VIEWS_PAINT_RE = re.compile(
+    r"\b(?:OnPaint(?:Background|Border)?\s*\(|PaintButtonContents\s*\(|gfx\s*::\s*Canvas\b|views\s*::\s*(?:Label|LabelButton|MdTextButton|StyledLabel|Link)\b)"
+)
+
 CPP_EXTS = frozenset({".cc", ".h", ".mm", ".c", ".m", ".cpp", ".hpp", ".hh", ".inc", ".inl"})
 
 _DIGIT_SEP_PREV = frozenset("0123456789abcdefABCDEF_")
+_IDENT_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
+_RAW_STR_START_RE = re.compile(r'(?:u8|u|U|L)?R"([^\s()\\]{0,16})\(')
 
 _DEFINE_CAP_RE = re.compile(
     r"^\s*#\s*define\s+(ZAN_INVAR_CAP_[A-Za-z0-9_]+)(?:\s+(.*))?$"
@@ -55,105 +83,177 @@ def _count_lines(path: pathlib.Path) -> int:
     return len(path.read_bytes().splitlines())
 
 
-def _phase2_splice(src: str) -> Tuple[str, List[int]]:
-    """C/C++ Phase 2: join backslash-newline continuations, preserving per-char 1-based physical line."""
+def _lex_strip_cpp(src: str) -> Tuple[str, List[int]]:
+    """Single-pass C/C++ Phase 2+3 lexer: splice `\\\\\\n` outside raw strings, strip comments,
+    and neutralize raw/regular string and char literals while preserving 1-based physical lines.
+
+    - C++11 raw strings (`(?:u8|u|U|L)?R"delim(...)delim"`) do NOT perform `\\\\\\n` splicing inside
+      their body (ISO C++ [lex.pptoken]), emit `""` plus matching `\\n` count to preserve physical
+      line numbers, and fail safe to EOF if unclosed.
+    - Block comments become a single space (matching C/C++ Phase 3).
+    - Single quotes preceded by a digit/hex/underscore are preserved as C++14 digit separators.
+    """
     src = src.replace("\r\n", "\n").replace("\r", "\n")
-    chars: List[str] = []
-    lines: List[int] = []
+    out_chars: List[str] = []
+    out_lines: List[int] = []
     line_no = 1
     i = 0
     n = len(src)
+
+    def _peek_spliced(pos: int, ln: int) -> Tuple[Optional[str], int, int]:
+        while pos + 1 < n and src[pos] == "\\" and src[pos + 1] == "\n":
+            ln += 1
+            pos += 2
+        if pos < n:
+            return src[pos], pos + 1, ln
+        return None, pos, ln
+
     while i < n:
-        if src[i] == "\\" and i + 1 < n and src[i + 1] == "\n":
-            line_no += 1
-            i += 2
-            continue
         ch = src[i]
-        chars.append(ch)
-        lines.append(line_no)
-        if ch == "\n":
+        # Phase 2 line splice outside raw strings / comments / literals.
+        if ch == "\\" and i + 1 < n and src[i + 1] == "\n":
             line_no += 1
-        i += 1
-    return "".join(chars), lines
-
-
-def _phase3_strip_comments_and_literals(
-    spliced: str, spliced_lines: List[int]
-) -> Tuple[str, List[int]]:
-    """C/C++ Phase 3: strip // and /*...*/ comments and neutralize string/char literals.
-
-    Block comments become a single space (matching C/C++ Phase 3) while preserving each remaining
-    character's original 1-based physical line number. Single quotes preceded by a digit/hex/underscore
-    are preserved as C++14 numeric digit separators (e.g. `0x0000'0001u`).
-    """
-    out_chars: List[str] = []
-    out_lines: List[int] = []
-    i = 0
-    n = len(spliced)
-    while i < n:
-        ch = spliced[i]
-        if ch == "/" and i + 1 < n and spliced[i + 1] == "/":
             i += 2
-            while i < n and spliced[i] != "\n":
-                i += 1
             continue
-        if ch == "/" and i + 1 < n and spliced[i + 1] == "*":
-            start_line = spliced_lines[i]
-            i += 2
-            while i + 1 < n and not (spliced[i] == "*" and spliced[i + 1] == "/"):
-                i += 1
-            i = min(i + 2, n)
-            out_chars.append(" ")
-            out_lines.append(start_line)
-            continue
+
+        # C++11 raw string literal (must not be preceded by an identifier character).
+        if ch in ("R", "u", "U", "L") and (
+            not out_chars or out_chars[-1] not in _IDENT_CHARS
+        ):
+            rm = _RAW_STR_START_RE.match(src, i)
+            if rm is not None:
+                delim = rm.group(1)
+                close_seq = f"){delim}\""
+                start_line = line_no
+                body_start = rm.end()
+                close_idx = src.find(close_seq, body_start)
+                if close_idx == -1:
+                    raw_body = src[body_start:]
+                    i = n
+                else:
+                    raw_body = src[body_start:close_idx]
+                    i = close_idx + len(close_seq)
+                out_chars.append('"')
+                out_lines.append(start_line)
+                out_chars.append('"')
+                out_lines.append(start_line)
+                for _ in range(raw_body.count("\n")):
+                    out_chars.append("\n")
+                    out_lines.append(line_no)
+                    line_no += 1
+                continue
+
+        # Line comment `//` and block comment `/* ... */`.
+        if ch == "/":
+            nxt, next_i, next_ln = _peek_spliced(i + 1, line_no)
+            if nxt == "/":
+                i, line_no = next_i, next_ln
+                while i < n:
+                    if src[i] == "\\" and i + 1 < n and src[i + 1] == "\n":
+                        line_no += 1
+                        i += 2
+                        continue
+                    if src[i] == "\n":
+                        break
+                    i += 1
+                continue
+            if nxt == "*":
+                start_line = line_no
+                i, line_no = next_i, next_ln
+                while i < n:
+                    if src[i] == "\\" and i + 1 < n and src[i + 1] == "\n":
+                        line_no += 1
+                        i += 2
+                        continue
+                    if src[i] == "*":
+                        after_star, end_i, end_ln = _peek_spliced(i + 1, line_no)
+                        if after_star == "/":
+                            i, line_no = end_i, end_ln
+                            break
+                    if src[i] == "\n":
+                        line_no += 1
+                    i += 1
+                out_chars.append(" ")
+                out_lines.append(start_line)
+                continue
+
+        # Regular string literal `"..."`.
         if ch == '"':
-            start_line = spliced_lines[i]
+            start_line = line_no
             out_chars.append('"')
             out_lines.append(start_line)
             i += 1
             while i < n:
-                c = spliced[i]
+                if src[i] == "\\" and i + 1 < n and src[i + 1] == "\n":
+                    line_no += 1
+                    i += 2
+                    continue
+                c = src[i]
                 i += 1
                 if c == "\\" and i < n:
-                    i += 1
+                    while i + 1 < n and src[i] == "\\" and src[i + 1] == "\n":
+                        line_no += 1
+                        i += 2
+                    if i < n:
+                        if src[i] == "\n":
+                            line_no += 1
+                        i += 1
                     continue
-                if c == '"' or c == "\n":
-                    if c == '"':
-                        out_chars.append('"')
-                        out_lines.append(start_line)
-                    else:
-                        out_chars.append("\n")
-                        out_lines.append(spliced_lines[i - 1])
+                if c == '"':
+                    out_chars.append('"')
+                    out_lines.append(start_line)
+                    break
+                if c == "\n":
+                    out_chars.append("\n")
+                    out_lines.append(line_no)
+                    line_no += 1
                     break
             continue
+
+        # Character literal `'...'` (excluding C++14 numeric digit separators).
         if ch == "'":
-            if i > 0 and spliced[i - 1] in _DIGIT_SEP_PREV:
+            if out_chars and out_chars[-1] in _DIGIT_SEP_PREV:
                 out_chars.append("'")
-                out_lines.append(spliced_lines[i])
+                out_lines.append(line_no)
                 i += 1
                 continue
-            start_line = spliced_lines[i]
+            start_line = line_no
             out_chars.append("'")
             out_lines.append(start_line)
             i += 1
             while i < n:
-                c = spliced[i]
+                if src[i] == "\\" and i + 1 < n and src[i + 1] == "\n":
+                    line_no += 1
+                    i += 2
+                    continue
+                c = src[i]
                 i += 1
                 if c == "\\" and i < n:
-                    i += 1
+                    while i + 1 < n and src[i] == "\\" and src[i + 1] == "\n":
+                        line_no += 1
+                        i += 2
+                    if i < n:
+                        if src[i] == "\n":
+                            line_no += 1
+                        i += 1
                     continue
-                if c == "'" or c == "\n":
-                    if c == "'":
-                        out_chars.append("'")
-                        out_lines.append(start_line)
-                    else:
-                        out_chars.append("\n")
-                        out_lines.append(spliced_lines[i - 1])
+                if c == "'":
+                    out_chars.append("'")
+                    out_lines.append(start_line)
+                    break
+                if c == "\n":
+                    out_chars.append("\n")
+                    out_lines.append(line_no)
+                    line_no += 1
                     break
             continue
+
         out_chars.append(ch)
-        out_lines.append(spliced_lines[i])
+        out_lines.append(line_no)
+        if ch == "\n":
+            line_no += 1
         i += 1
+
     return "".join(out_chars), out_lines
 
 
@@ -516,35 +616,12 @@ def _extract_non_pp_cap_defs(
     return defs
 
 
-def _collect_define_caps(path: pathlib.Path) -> List[Tuple[int, str, str]]:
-    """Collect `#define ZAN_INVAR_CAP_* <expr>` definitions from a C/C++ source file."""
+def _collect_cap_defs(
+    path: pathlib.Path,
+) -> List[Tuple[int, str, Optional[str], Optional[str]]]:
+    """Collect ZAN_INVAR_CAP_* definitions (#define, enum, const/constexpr) from a C/C++ file."""
     src = path.read_text(encoding="utf-8", errors="replace")
-    spliced, spliced_lines = _phase2_splice(src)
-    cleaned, cleaned_lines = _phase3_strip_comments_and_literals(spliced, spliced_lines)
-    defs: List[Tuple[int, str, str]] = []
-    for line_no, line_text, _ in _split_logical_lines(cleaned, cleaned_lines):
-        if line_text.lstrip().startswith("#"):
-            m = _DEFINE_CAP_RE.match(line_text)
-            if m:
-                defs.append((line_no, m.group(1), (m.group(2) or "").strip()))
-    return defs
-
-
-def check_abi_caps(
-    abi_header: pathlib.Path,
-    *,
-    bridge_source: Optional[pathlib.Path] = None,
-) -> Tuple[int, List[str]]:
-    """Validate ZAN_INVAR_CAP_* definitions in zan_invar_abi.h (and optional zan_invar_bridge.c parity).
-
-    Returns (cap_count, violations).
-    """
-    if not abi_header.is_file():
-        return 0, [f"zan_invar_abi.h: missing required ABI capability header ({abi_header.name})"]
-
-    src = abi_header.read_text(encoding="utf-8", errors="replace")
-    spliced, spliced_lines = _phase2_splice(src)
-    cleaned, cleaned_lines = _phase3_strip_comments_and_literals(spliced, spliced_lines)
+    cleaned, cleaned_lines = _lex_strip_cpp(src)
 
     all_defs: List[Tuple[int, str, Optional[str], Optional[str]]] = []
     non_pp_chars: List[str] = []
@@ -568,6 +645,29 @@ def check_abi_caps(
 
     all_defs.extend(_extract_non_pp_cap_defs("".join(non_pp_chars), non_pp_lines))
     all_defs.sort(key=lambda item: item[0])
+    return all_defs
+
+
+def _count_views_paint_hits(path: pathlib.Path) -> int:
+    """Count Views self-painting pattern hits after stripping comments and literals."""
+    src = path.read_text(encoding="utf-8", errors="replace")
+    cleaned, _ = _lex_strip_cpp(src)
+    return len(_VIEWS_PAINT_RE.findall(cleaned))
+
+
+def check_abi_caps(
+    abi_header: pathlib.Path,
+    *,
+    bridge_source: Optional[pathlib.Path] = None,
+) -> Tuple[int, List[str]]:
+    """Validate ZAN_INVAR_CAP_* definitions in zan_invar_abi.h (and optional zan_invar_bridge.c parity).
+
+    Returns (cap_count, violations).
+    """
+    if not abi_header.is_file():
+        return 0, [f"zan_invar_abi.h: missing required ABI capability header ({abi_header.name})"]
+
+    all_defs = _collect_cap_defs(abi_header)
 
     violations: List[str] = []
     seen_bits: Dict[int, str] = {}
@@ -599,26 +699,35 @@ def check_abi_caps(
         if name not in header_caps:
             header_caps[name] = val
 
-    if bridge_source is not None and bridge_source.is_file():
-        for line_no, name, raw_expr in _collect_define_caps(bridge_source):
-            val, err = _evaluate_cap_expr(raw_expr)
-            if err is not None:
-                violations.append(f"zan_invar_bridge.c:{line_no}: {name}: {err}")
-                continue
-            assert val is not None
-            if name not in header_caps:
-                violations.append(
-                    f"zan_invar_bridge.c:{line_no}: {name} is not defined in zan_invar_abi.h"
-                )
-                continue
-            header_val = header_caps[name]
-            if val != header_val:
-                bridge_bit = val.bit_length() - 1
-                header_bit = header_val.bit_length() - 1
-                violations.append(
-                    f"zan_invar_bridge.c:{line_no}: {name} (bit {bridge_bit}, 0x{val:08x}) "
-                    f"mismatches zan_invar_abi.h (bit {header_bit}, 0x{header_val:08x})"
-                )
+    if bridge_source is not None:
+        if not bridge_source.is_file():
+            violations.append(
+                f"zan_invar_bridge.c: missing required ABI bridge source ({bridge_source.name})"
+            )
+        else:
+            for line_no, name, raw_expr, parse_err in _collect_cap_defs(bridge_source):
+                if parse_err is not None:
+                    violations.append(f"zan_invar_bridge.c:{line_no}: {name}: {parse_err}")
+                    continue
+                assert raw_expr is not None
+                val, err = _evaluate_cap_expr(raw_expr)
+                if err is not None:
+                    violations.append(f"zan_invar_bridge.c:{line_no}: {name}: {err}")
+                    continue
+                assert val is not None
+                if name not in header_caps:
+                    violations.append(
+                        f"zan_invar_bridge.c:{line_no}: {name} is not defined in zan_invar_abi.h"
+                    )
+                    continue
+                header_val = header_caps[name]
+                if val != header_val:
+                    bridge_bit = val.bit_length() - 1
+                    header_bit = header_val.bit_length() - 1
+                    violations.append(
+                        f"zan_invar_bridge.c:{line_no}: {name} (bit {bridge_bit}, 0x{val:08x}) "
+                        f"mismatches zan_invar_abi.h (bit {header_bit}, 0x{header_val:08x})"
+                    )
 
     return cap_count, violations
 
@@ -628,8 +737,9 @@ def check_repo(
     *,
     sidebar_max: int = SIDEBAR_MAX_LINES,
     sync_max: int = SYNC_MAX_LINES,
+    views_paint_whitelist: Optional[Dict[str, int]] = None,
 ) -> Tuple[bool, Dict[str, int], List[str]]:
-    """Run engine line ratchet and ABI capability checks on `root`.
+    """Run engine line ratchet, Views paint whitelist, and ABI capability checks on `root`.
 
     Returns (checked, stats, violations). `checked` is False if
     engine/overlay/chrome/browser/ui/zan does not exist (synthetic repo skip).
@@ -638,10 +748,14 @@ def check_repo(
     if not zan_dir.is_dir():
         return False, {}, []
 
+    whitelist = VIEWS_PAINT_WHITELIST if views_paint_whitelist is None else views_paint_whitelist
+
     sidebar_lines = 0
     sidebar_files: List[Tuple[str, int]] = []
     sync_lines = 0
     sync_files: List[Tuple[str, int]] = []
+    views_paint_total = 0
+    violations: List[str] = []
 
     for path in sorted(zan_dir.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in CPP_EXTS or _is_test_cpp(path.name):
@@ -657,6 +771,21 @@ def check_repo(
             sync_lines += lines
             sync_files.append((rel, lines))
 
+        paint_hits = _count_views_paint_hits(path)
+        if paint_hits > 0:
+            views_paint_total += paint_hits
+            if rel not in whitelist:
+                violations.append(
+                    f"VIEWS_PAINT_RATCHET: {rel} has {paint_hits} Views paint hit(s) "
+                    f"(not in VIEWS_PAINT_WHITELIST; use Invar GPU UI instead)"
+                )
+            elif paint_hits > whitelist[rel]:
+                cap = whitelist[rel]
+                violations.append(
+                    f"VIEWS_PAINT_RATCHET: {rel} has {paint_hits} Views paint hit(s) "
+                    f"(cap <= {cap}, +{paint_hits - cap} over)"
+                )
+
     overlay_dir = root / "engine" / "overlay"
     overlay_total = 0
     if overlay_dir.is_dir():
@@ -665,7 +794,6 @@ def check_repo(
                 continue
             overlay_total += _count_lines(path)
 
-    violations: List[str] = []
     if sidebar_lines > sidebar_max:
         detail = ", ".join(f"{name}={cnt}" for name, cnt in sidebar_files)
         violations.append(
@@ -679,7 +807,10 @@ def check_repo(
             f"(cap <= {sync_max}, +{sync_lines - sync_max} over): {detail}"
         )
 
-    bridge_source = root / "ui" / "packages" / "zan_shell" / "src" / "zan_invar_bridge.c"
+    bridge_dir = root / "ui" / "packages" / "zan_shell"
+    bridge_source: Optional[pathlib.Path] = (
+        bridge_dir / "src" / "zan_invar_bridge.c" if bridge_dir.is_dir() else None
+    )
     abi_caps, abi_violations = check_abi_caps(
         zan_dir / "zan_invar_abi.h",
         bridge_source=bridge_source,
@@ -693,6 +824,8 @@ def check_repo(
         "sync_max": sync_max,
         "overlay_total": overlay_total,
         "abi_caps": abi_caps,
+        "views_paint": views_paint_total,
+        "views_paint_max": sum(whitelist.values()),
     }
     return True, stats, violations
 
@@ -741,7 +874,8 @@ def main(argv: Sequence[str]) -> int:
         f"ENGINE_RATCHET_OK: sidebar={stats['sidebar']}/{stats['sidebar_max']} "
         f"sync={stats['sync']}/{stats['sync_max']} "
         f"overlay_total={stats['overlay_total']} "
-        f"abi_caps={stats['abi_caps']}/{MAX_ABI_CAP_BITS}"
+        f"abi_caps={stats['abi_caps']}/{MAX_ABI_CAP_BITS} "
+        f"views_paint={stats['views_paint']}/{stats['views_paint_max']}"
     )
     return 0
 

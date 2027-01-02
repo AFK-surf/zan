@@ -750,15 +750,16 @@ def test_engine_ratchet_gate() -> None:
     )
     assert res_repo.returncode == 0, f"real repo failed engine ratchet check: {res_repo.stderr!r}"
     m = re.search(
-        r"ENGINE_RATCHET_OK:\s+sidebar=(\d+)/(\d+)\s+sync=(\d+)/(\d+)\s+overlay_total=(\d+)\s+abi_caps=(\d+)/32\b",
+        r"ENGINE_RATCHET_OK:\s+sidebar=(\d+)/(\d+)\s+sync=(\d+)/(\d+)\s+overlay_total=(\d+)\s+abi_caps=(\d+)/32\s+views_paint=(\d+)/(\d+)\b",
         res_repo.stdout,
     )
     assert m is not None, res_repo.stdout
-    sb, sb_max, sy, sy_max, ov_total, abi_caps = (int(x) for x in m.groups())
+    sb, sb_max, sy, sy_max, ov_total, abi_caps, vp, vp_max = (int(x) for x in m.groups())
     assert 0 < sb <= sb_max <= check_engine_ratchet.SIDEBAR_MAX_LINES, res_repo.stdout
     assert 0 < sy <= sy_max <= check_engine_ratchet.SYNC_MAX_LINES, res_repo.stdout
     assert ov_total > 0, res_repo.stdout
     assert 1 <= abi_caps <= 32, res_repo.stdout
+    assert 0 <= vp <= vp_max == sum(check_engine_ratchet.VIEWS_PAINT_WHITELIST.values()), res_repo.stdout
 
     # 1b. Synthetic repo without engine/overlay/chrome/browser/ui/zan skips cleanly (exit 0).
     with tempfile.TemporaryDirectory(prefix="zan_ratchet_empty_") as td:
@@ -944,6 +945,127 @@ def test_engine_ratchet_gate() -> None:
         bp.write_text(abi_pair, encoding="utf-8")
         checked, _, violations = check_engine_ratchet.check_repo(root)
         assert checked and violations == [], violations
+
+    # 8b. Explicit missing bridge_source (direct check_abi_caps and check_repo with ui/packages/zan_shell/) fails closed.
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_bridge_missing_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_abi.h", abi_pair)
+        missing_bp = root / bridge_rel
+        _, violations_direct = check_engine_ratchet.check_abi_caps(
+            root / zan_rel / "zan_invar_abi.h",
+            bridge_source=missing_bp,
+        )
+        assert len(violations_direct) == 1 and "missing required ABI bridge source" in violations_direct[0], violations_direct
+        (root / "ui" / "packages" / "zan_shell").mkdir(parents=True, exist_ok=True)
+        checked, _, violations_repo = check_engine_ratchet.check_repo(root)
+        assert checked and len(violations_repo) == 1 and "missing required ABI bridge source" in violations_repo[0], violations_repo
+
+    # 8c. bridge_source enum / const / constexpr ZAN_INVAR_CAP_* definitions are verified against zan_invar_abi.h.
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_bridge_nonpp_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_abi.h", abi_pair)
+        bp = root / bridge_rel
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        bp.write_text(
+            "enum { ZAN_INVAR_CAP_TOP_TOOLBAR_SPAN = (1u << 31) };\n"
+            "static const uint32_t ZAN_INVAR_CAP_WIN_TOP_TOOLBAR_SPAN = (1u << 30);\n",
+            encoding="utf-8",
+        )
+        checked, _, violations = check_engine_ratchet.check_repo(root)
+        assert checked and len(violations) == 2, violations
+        assert all("mismatches zan_invar_abi.h" in v for v in violations), violations
+
+    # 9. Views self-painting whitelist ratchet:
+    #    - new file outside whitelist with views::Label / OnPaint( fails red;
+    #    - whitelisted file exceeding cap (+1) fails red;
+    #    - comments/strings and *_test.cc/*_unittest.cc do not false-positive.
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_views_new_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_abi.h", "#define ZAN_INVAR_CAP_OK (1u << 0)\n")
+        write_zan(
+            root,
+            "zan_new_widget.cc",
+            "void OnPaint(gfx::Canvas* canvas) { views::Label* lbl = nullptr; }\n",
+        )
+        checked, _, violations = check_engine_ratchet.check_repo(root)
+        assert checked and len(violations) == 1 and "VIEWS_PAINT_RATCHET:" in violations[0] and "zan_new_widget.cc" in violations[0], violations
+
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_views_over_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_abi.h", "#define ZAN_INVAR_CAP_OK (1u << 0)\n")
+        # zan_compact_curtain.cc cap is 1; 2 hits must fail red.
+        write_zan(
+            root,
+            "zan_compact_curtain.cc",
+            "void Draw(gfx::Canvas* a, gfx::Canvas* b) {}\n",
+        )
+        checked, _, violations = check_engine_ratchet.check_repo(root)
+        assert checked and len(violations) == 1 and "VIEWS_PAINT_RATCHET:" in violations[0] and "+1 over" in violations[0], violations
+
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_views_ignore_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_abi.h", "#define ZAN_INVAR_CAP_OK (1u << 0)\n")
+        write_zan(
+            root,
+            "zan_clean_helper.cc",
+            "// OnPaint(gfx::Canvas* c) views::Label PaintButtonContents(\n"
+            'const char* s = "OnPaint( gfx::Canvas views::Label PaintButtonContents(";\n'
+            "class Foo : public gfx::CanvasImageSource {};\n",
+        )
+        write_zan(
+            root,
+            "zan_clean_helper_unittest.cc",
+            "void OnPaint(gfx::Canvas* c) { views::Label* l = nullptr; }\n",
+        )
+        write_zan(
+            root,
+            "zan_compact_curtain.cc",
+            "void Draw(gfx::Canvas* c) {}\n",
+        )
+        checked, stats, violations = check_engine_ratchet.check_repo(root)
+        assert checked and violations == [] and stats["views_paint"] == 1, (stats, violations)
+
+    # 9b. C++11 raw string anti-false-positive: multiline raw string & JSON raw string must score 0.
+    with tempfile.TemporaryDirectory(prefix="zan_ratchet_views_raw_ok_") as td:
+        root = pathlib.Path(td)
+        write_zan(root, "zan_invar_abi.h", "#define ZAN_INVAR_CAP_OK (1u << 0)\n")
+        write_zan(
+            root,
+            "zan_raw_literals.cc",
+            'const char* js = R"JS(\n views::Label OnPaint( gfx::Canvas \n)JS";\n'
+            'const char* j = R"({"a":"views::Label"})";\n'
+            'const char* u8 = u8R"d(PaintButtonContents( OnPaintBackground()d";\n',
+        )
+        checked, stats, violations = check_engine_ratchet.check_repo(root)
+        assert checked and violations == [] and stats["views_paint"] == 0, (stats, violations)
+
+    # 9c. C++11 raw string anti-bypass (quote flip, fake comment opener, raw `)\\\n"` non-splice)
+    #     plus whitespace-tolerant `views :: Label` and `OnPaintBackground(` must all fail red.
+    for label, body in (
+        ("raw_quote_flip", 'const char* s = R"(")"; void OnPaint(gfx::Canvas* c) {}\n'),
+        (
+            "raw_fake_comment",
+            'const char* a = R"("/*)";\n'
+            "void OnPaint(gfx::Canvas* c) { views::Label* l = nullptr; }\n"
+            'const char* b = R"(*/")";\n',
+        ),
+        (
+            "raw_backslash_nl",
+            'const char* k = R"(hello )\\\n"/*)"; void OnPaint(gfx::Canvas* c) {}\n',
+        ),
+        ("spaced_label", "views :: Label* lbl = nullptr;\n"),
+        ("on_paint_bg", "void OnPaintBackground(gfx :: Canvas* c) {}\n"),
+    ):
+        with tempfile.TemporaryDirectory(prefix=f"zan_ratchet_views_{label}_") as td:
+            root = pathlib.Path(td)
+            write_zan(root, "zan_invar_abi.h", "#define ZAN_INVAR_CAP_OK (1u << 0)\n")
+            write_zan(root, "zan_bypass_probe.cc", body)
+            checked, stats, violations = check_engine_ratchet.check_repo(root)
+            assert checked and len(violations) == 1 and "VIEWS_PAINT_RATCHET:" in violations[0] and stats["views_paint"] >= 1, (
+                label,
+                stats,
+                violations,
+            )
 
 
 def test_widevine_rule_4a() -> None:
