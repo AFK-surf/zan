@@ -84,6 +84,12 @@
       return ui::PerformKeyEquivalentResult::kPassToMainMenu;
     }
   }
+  // Peek child window must not let parent browser window's
+  // IDC_TOGGLE_VERTICAL_TABS pre-empt Cmd+S before RenderWidgetHostViewCocoa
+  // (and Peek's postPerformKeyEquivalent: Save Page handler) sees the event.
+  if (flags == NSEventModifierFlagCommand && [key isEqual:@"s"]) {
+    return ui::PerformKeyEquivalentResult::kUnhandled;
+  }
   return [super prePerformKeyEquivalent:event window:window];
 }
 
