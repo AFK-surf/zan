@@ -201,7 +201,7 @@ void TestOverlayBoundsAndWidthClamp() {
   assert(zan::ComputeLivePagesResizedCardWidthDip(420, -100, true, 560) == 232);
   assert(zan::ComputeLivePagesResizedCardWidthDip(420, -100, true, 500) == 200);
 
-  assert(!zan::kLivePagesHostRuntimeEnabled);
+  assert(zan::kLivePagesHostRuntimeEnabled);
   assert(zan::ComputeLivePagesRailTopClearanceDip(true, true, true, false,
                                                   0) == 34);
   assert(zan::ComputeLivePagesRailTopClearanceDip(true, true, true, false,
