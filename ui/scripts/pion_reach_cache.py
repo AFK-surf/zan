@@ -21,6 +21,7 @@ SEED_INVENTORY_ENV = "ZAN_REACH_SEED_INVENTORY"
 MARK_RAN_ENV = "ZAN_REACH_MARK_RAN"
 INVENTORY_TEST = "runtime native host entry inventory"
 INVENTORY_SIDECAR_FORMAT = "reach-inventory-v1"
+REACH_SNAPSHOT_FORMAT = "reach-snap-v2"
 
 
 def _is_sha256(value: object) -> bool:
@@ -139,16 +140,17 @@ def clear_inventory_sidecar(directory: Path, package: str) -> None:
 def read_snapshot_entry(path: Path, package: str) -> tuple[str, dict[str, str]]:
     """Check the envelope and return (env_fp, {test_name: test_fp})."""
     data = json.loads(path.read_bytes())
-    if (data["format"] != "reach-snap-v1" or data["hash_mode"] != "noline-v1"
+    if (data["format"] != REACH_SNAPSHOT_FORMAT or data["hash_mode"] != "noline-v1"
             or data["verified"] is not True):
         raise ValueError("unverified or incompatible reach snapshot")
     entry, = data["packages"]
     if entry["package"] != package or entry["stable_id"] != package:
         raise ValueError("wrong package")
     tests = entry["tests"]
-    if (not _is_sha256(entry["env_fp"]) or not isinstance(tests, list)
-            or not tests or not all(isinstance(t["name"], str) and t["name"]
-                                    and _is_sha256(t["fp"]) for t in tests)):
+    if (not _is_sha256(entry["env_fp"]) or not _is_sha256(entry["pure_inits_fp"])
+            or not isinstance(tests, list) or not tests
+            or not all(isinstance(t["name"], str) and t["name"]
+                       and _is_sha256(t["fp"]) for t in tests)):
         raise ValueError("invalid fingerprints")
     test_fps = {t["name"]: t["fp"] for t in tests}
     if len(test_fps) != len(tests):
