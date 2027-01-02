@@ -187,7 +187,10 @@ fn fetch_reason(err : fetch::FetchError) -> mobile_core::SyncDiagReason {
     TooManyRedirects | RedirectLoop => .Redirect
     ConnectTimeout | Timeout | ReadTimeout => .Timeout
     Aborted => .Cancelled
-    Protocol => .Parse
+    Protocol => match fetch::cause_kind(err) {
+      Some(ioerr::ErrorKind::UnexpectedEof) => .Connect
+      _ => .Parse
+    }
     Connect | Io => match fetch::cause_kind(err) {
       Some(ioerr::ErrorKind::HostNotFound) | Some(ioerr::ErrorKind::HostLookupTemporary) => .Dns
       Some(ioerr::ErrorKind::ConnectionRefused) | Some(ioerr::ErrorKind::NetworkUnreachable) | Some(ioerr::ErrorKind::HostUnreachable) | Some(ioerr::ErrorKind::ConnectionReset) | Some(ioerr::ErrorKind::ConnectionAborted) => .Connect
@@ -248,14 +251,20 @@ fn identity_failure(reason : mobile_core::SyncDiagReason, refreshing : Bool) -> 
   }
 }
 
-///| Executes a `seep_webdav::HttpRequestSpec` over `std/fetch` with no-redirects, safe timeouts, and pre-send cancel check.
-pub fn execute_http_request(w : World, spec : seep_webdav::HttpRequestSpec, should_cancel~ : () -> Bool = fn() { false }) -> Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason] {
+///| Only GET may be replayed once after a transient transport failure.
+pub fn execute_http_request(
+  w : World,
+  spec : seep_webdav::HttpRequestSpec,
+  should_cancel~ : () -> Bool = fn() { false },
+  keep~ : Option[fetch::Keep] = None,
+) -> Result[seep_webdav::HttpResponseView, mobile_core::SyncDiagReason] {
   let is_lb = match zan_sync_core::validate_endpoint_url(spec.url) { Ok(b) => b; Err(_) => return Err(.Unknown) }
   let req = fetch::minimal(spec.method, spec.url)
   let tp = dal::TimeoutPolicy::default()
   req.connect_timeout_ms = tp.connect_ms.to_int()
   req.read_timeout_ms = tp.request_ms.to_int()
   fetch::no_redirects(req)
+  if keep is Some(k) { fetch::set_keep(req, k) }
   if is_lb { fetch::allow_http(req); fetch::no_proxy(req) } else { fetch::use_system_proxy(req) }
   let _ = fetch::set_header(req, "Accept-Encoding", "identity")
   for h in spec.headers {
@@ -264,7 +273,16 @@ pub fn execute_http_request(w : World, spec : seep_webdav::HttpRequestSpec, shou
   }
   if spec.body.length() > 0 { fetch::set_body(req, spec.body) }
   if should_cancel() { return Err(.Cancelled) }
-  let resp = match fetch::send(w, req) { Ok(r) => r; Err(e) => return Err(fetch_reason(e)) }
+  let resp = match fetch::send(w, req) {
+    Ok(r) => r
+    Err(e) => {
+      let reason = fetch_reason(e)
+      if spec.method != "GET" || (reason != .Connect && reason != .Timeout) { return Err(reason) }
+      if keep is Some(k) { fetch::keep_close(k) }
+      if should_cancel() { return Err(.Cancelled) }
+      match fetch::send(w, req) { Ok(r) => r; Err(last) => return Err(fetch_reason(last)) }
+    }
+  }
   if resp.status >= 300 && resp.status < 400 { return Err(.Redirect) }
   let hdrs : Array[seep_webdav::HttpHeader] = []
   for i in 0..<fetch::headers_len(resp.headers) {
@@ -474,7 +492,9 @@ pub fn run_sync_worker(w : World, ctx : ui::WorkerCtx[zan_mobile_app::SyncCmd, z
       DeleteRemoteDeviceData(g, e, _, _, _, _) => (g, e)
     }
     let cancel = fn() { guard_.epoch_atom.load() != ep || blocked_epoch.load() == ep || guard_.worker_gen_atom.load() != wg }
-    handle_sync_cmd(cmd, guard_, fn(spec) { execute_http_request(w, spec, should_cancel=cancel) }, emit, blocked_epoch=blocked_epoch)
+    let keep = fetch::keep_new(20000)
+    handle_sync_cmd(cmd, guard_, fn(spec) { execute_http_request(w, spec, should_cancel=cancel, keep=Some(keep)) }, emit, blocked_epoch=blocked_epoch)
+    fetch::keep_close(keep)
   })
 }
 

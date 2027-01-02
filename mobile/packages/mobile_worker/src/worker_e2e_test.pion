@@ -1592,6 +1592,14 @@ test "16. account switch fail-closed cache/cursor isolation + reversible DeleteR
   cleanup_tmp_dir(w, dir)
 }
 
+// Let the server reply before exiting so shutdown cannot trigger a GET retry.
+fn shutdown_loopback(w : World, base : String) -> Unit {
+  let res = execute_http_request(w, seep_webdav::HttpRequestSpec::{
+    method: "GET", url: base + "/__shutdown", path: "/__shutdown", headers: [], body: Bytes::new(0), allow_redirects: false,
+  })
+  debug_assert(res is Ok(r) && r.status == 200, "loopback shutdown acknowledged")
+}
+
 test "17. real loopback HTTP 127.0.0.1 two-device roundtrip via execute_http_request" (w : World) {
   let l = tcp_listen(w, "127.0.0.1", 0)
   debug_assert(l >= 0, "tcp_listen 127.0.0.1:0")
@@ -1613,7 +1621,6 @@ test "17. real loopback HTTP 127.0.0.1 two-device roundtrip via execute_http_req
   ))
   debug_assert(checked_ctrl.api_base == api_base && checked_ctrl.upload_base == upload_base, "resolved loopback endpoints")
 
-  let stop = AtomicInt::new(0)
   let server_ok = AtomicInt::new(1)
   let desktop_survived = AtomicInt::new(0)
   let mobile_deleted = AtomicInt::new(0)
@@ -1623,10 +1630,9 @@ test "17. real loopback HTTP 127.0.0.1 two-device roundtrip via execute_http_req
       let _ = srv.seed("v1/devices/mac-lb-1/meta.json", "{\"schema_version\":1,\"device_id\":\"mac-lb-1\",\"device_name\":\"Mac Loopback\",\"platform\":\"macos\",\"app_version\":\"0.5.31\",\"updated_at_ms\":1000}")
       let _ = srv.seed("v1/devices/mac-lb-1/spaces.json", "{\"updated_at_ms\":1000,\"spaces\":[{\"id\":\"sp-lb\",\"name\":\"Loopback Space\",\"updated_at_ms\":1000}],\"favorites\":[],\"pinnedTabs\":[]}")
       let _ = srv.seed("v1/devices/mac-lb-1/bookmarks.json", "{\"updated_at_ms\":1000,\"bookmarks\":[{\"id\":\"bm-lb\",\"title\":\"Desk BM\",\"url\":\"https://zan.bz/lb\",\"updated_at_ms\":1000}]}")
-      while stop.load() == 0 {
+      while true {
         let fd = tcp_accept(w, l)
         if fd < 0 { break }
-        if stop.load() != 0 { tcp_close(w, fd); break }
         match http::read_http_request(w, fd) {
           Ok(req) => {
             if req.path == "/__shutdown" {
@@ -1700,9 +1706,7 @@ test "17. real loopback HTTP 127.0.0.1 two-device roundtrip via execute_http_req
     }
     debug_assert(deleted >= 4, "real HTTP deleted all mobile files (meta, tabs, bookmarks, history)")
 
-    // Cleanly wake & stop loopback server.
-    stop.store(1)
-    let _ = execute_http_request(w, seep_webdav::HttpRequestSpec::{ method: "GET", url: base + "/__shutdown", path: "/__shutdown", headers: [], body: Bytes::new(0), allow_redirects: false })
+    shutdown_loopback(w, base)
   })
   tcp_close(w, l)
   debug_assert(server_ok.load() == 1, "loopback HTTP server had 0 unexpected errors")
@@ -1930,7 +1934,6 @@ test "21. cold-restart auto LoadTokens over real 127.0.0.1 HTTP, 401 refresh_tok
   let upload_base = base + "/upload/drive/v3"
   let token_url = base + "/oauth2/token"
 
-  let stop = AtomicInt::new(0)
   let reject_old_b_tok = AtomicInt::new(0)
   let refresh_hits = AtomicInt::new(0)
   let server_ok = AtomicInt::new(1)
@@ -1938,7 +1941,7 @@ test "21. cold-restart auto LoadTokens over real 127.0.0.1 HTTP, 401 refresh_tok
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       let srv = MockServer::new()
-      while stop.load() == 0 {
+      while true {
         let fd = tcp_accept(w, l)
         if fd < 0 { break }
         match http::read_http_request(w, fd) {
@@ -2081,8 +2084,7 @@ test "21. cold-restart auto LoadTokens over real 127.0.0.1 HTTP, 401 refresh_tok
     let tok_disk = match must_ok(read_optional_text(w, sync_tokens_path(dir_b))) { Some(s) => s; None => panic("missing updated sync_tokens.json") }
     debug_assert(tok_disk.contains("acc-tok-b-fresh") && tok_disk.contains("ref-tok-b-2"), "refreshed tokens persisted to sync_tokens.json")
 
-    stop.store(1)
-    let _ = execute_http_request(w, seep_webdav::HttpRequestSpec::{ method: "GET", url: base + "/__shutdown", path: "/__shutdown", headers: [], body: Bytes::new(0), allow_redirects: false })
+    shutdown_loopback(w, base)
   })
   tcp_close(w, l)
   debug_assert(server_ok.load() == 1, "real loopback HTTP server had 0 errors")
